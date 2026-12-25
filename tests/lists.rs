@@ -76,6 +76,7 @@ fn pick(items: &[Item], me: &Item, had: i64) -> i64 {
 #[test]
 fn lists() {
     push_range();
+    nested_lists();
     right_lists();
     wrong_lists();
 }
@@ -90,6 +91,37 @@ fn push_range() {
     assert_eq!(range.call((i64::MAX, i64::MIN)).unwrap(), [7]);
     assert_eq!(range.call((i64::MIN, i64::MIN + 2)).unwrap(), [7, i64::MIN, i64::MIN + 1]);
     assert_eq!(range.call((-1, 2)).unwrap(), [7, -1, 0, 1]);
+}
+
+fn nested_lists() {
+    let mut s = load("nested", "type Tree = { value: int, kids: Tree[] }
+        function tree(n: int, twice: boolean, leaf: int): Tree {
+            let t: Tree = { value: leaf, kids: [] }
+            for (let i = 0; i < n; i++) {
+                t = { value: i, kids: twice ? [t, t] : [t] }
+            }
+            return t
+        }
+        function same(a: Tree, b: Tree): boolean { return a == b }
+        function digest(a: Tree): int { return hash(a) }");
+    // The original depth-first order, including both visits to each shared child.
+    assert_eq!(s.call("tree", [2.into(), true.into(), 7.into()]).unwrap().hash(), 6049206558750535472);
+    for (n, twice) in [(200_000i64, false), (40, true)] {
+        let make = |x: i64| s.call("tree", [n.into(), twice.into(), x.into()]).unwrap();
+        let (a, b, c) = (make(7), make(7), make(8));
+        assert!(a == b && a != c);
+        assert!(s.call("same", [a.clone(), b]).unwrap().bool());
+        assert!(!s.call("same", [a.clone(), c]).unwrap().bool());
+        if twice {
+            let before = Script::live();
+            s.limit = 1000;
+            assert!(s.call("digest", [a.clone()]).unwrap_err().contains("took too long"));
+            assert_eq!(Script::live(), before);
+            s.limit = 100_000_000;
+        } else {
+            assert_eq!(s.call("digest", [a.clone()]).unwrap().int(), a.hash());
+        }
+    }
 }
 
 fn right_lists() {

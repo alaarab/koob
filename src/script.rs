@@ -97,11 +97,11 @@ extern "C" {
     fn rt_find_text(keys: i64, key: i64) -> i64;
     fn rt_unique(x: i64, desc: i64) -> i64;
     fn rt_text_eq(x: i64, y: i64) -> i64;
-    fn rt_list_eq(x: i64, y: i64) -> i64;
+    fn jit_list_eq(x: i64, y: i64) -> i64;
     fn rt_hash_int(h: i64, x: i64) -> i64;
     fn rt_hash_float(h: i64, x: f64) -> i64;
     fn rt_hash_text(h: i64, x: i64) -> i64;
-    fn rt_hash_list(h: i64, x: i64) -> i64;
+    fn jit_hash_list(h: i64, x: i64) -> i64;
 }
 
 /// Where all values of a script are. It isn't safe to use from two threads at once, so everything
@@ -527,7 +527,7 @@ impl Value {
                     Slot::Int | Slot::Byte => rt_hash_int(h, x),
                     Slot::Float => rt_hash_float(h, f64::from_bits(x as u64)),
                     Slot::Text => rt_hash_text(h, x),
-                    Slot::List(_) => rt_hash_list(h, x),
+                    Slot::List(_) => jit_hash_list(h, x),
                 }
             }),
         }
@@ -852,7 +852,7 @@ impl PartialEq for Object {
                     Slot::Int | Slot::Byte => a == b,
                     Slot::Float => f64::from_bits(a as u64) == f64::from_bits(b as u64),
                     Slot::Text => rt_text_eq(a, b) != 0,
-                    Slot::List(_) => rt_list_eq(a, b) != 0,
+                    Slot::List(_) => jit_list_eq(a, b) != 0,
                 }
             })
     }
@@ -912,8 +912,8 @@ pub struct Script {
     #[cfg_attr(not(live), allow(dead_code))]
     path: Option<PathBuf>,
     version: Arc<Version>,
-    /// How many calls and rounds of loops one `call` may take before it fails, so that a
-    /// script can't hang the program. The count is the same on every machine.
+    /// How many steps one `call` may take before it fails. Calls, rounds of loops and
+    /// hashing lists count towards this limit, the same on every machine.
     pub limit: i64,
     stamps: Vec<Stamp>,
     #[cfg_attr(not(live), allow(dead_code))]

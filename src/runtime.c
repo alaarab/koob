@@ -761,6 +761,12 @@ RT int64_t rt_slice(int64_t x, int64_t from, int64_t to) {
     from = place(from, o->len), to = place(to, o->len);
     return from < to ? text_from(BYTES(o) + from, to - from) : VAL(&rt_empty);
 }
+RT int64_t rt_slice_eq(int64_t x, int64_t from, int64_t to, int64_t y) {
+    Obj *a = OBJ(x), *b = OBJ(y);
+    from = place(from, a->len), to = place(to, a->len);
+    if (from >= to) return b->len == 0;
+    return to - from == b->len && !memcmp(BYTES(a) + from, BYTES(b), b->len);
+}
 // The two-way substring search splits the pattern at the later of its maximal
 // suffixes in the two byte orders. Return the split and the suffix's period.
 static int64_t suffix(const uint8_t *t, int64_t n, int reverse, int64_t *period) {
@@ -2823,7 +2829,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(given), F(unique), F(push), F(remove), F(last),
-    F(concat), F(text_eq), F(text_cmp), F(slice), F(char), F(int_text), F(bool_text), F(show), F(is_int),
+    F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),

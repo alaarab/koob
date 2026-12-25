@@ -9,9 +9,9 @@ use crate::opt::{each, registers, written};
 use std::collections::{HashMap, HashSet};
 
 /// Runtime functions that only compute something.
-const PLAIN: [&str; 17] = [
+const PLAIN: [&str; 18] = [
     "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "fmod", "to_int", "text_eq", "text_cmp", "find_int", "find_text", "known",
-    "is_int", "is_float", "fail",
+    "is_int", "is_float", "fail", "slice_eq",
 ];
 /// Those that give back their first list, changed.
 const SAME_LIST: [&str; 11] = ["unique", "reuse", "cut", "push", "insert", "remove", "sort", "sort_by", "append", "reverse", "extend"];

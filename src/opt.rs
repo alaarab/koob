@@ -29,9 +29,9 @@ const SMALL: usize = 60;
 const LARGE: usize = 6000;
 
 /// Runtime functions whose result depends on nothing but their arguments.
-const SAME_AGAIN: [&str; 18] = [
+const SAME_AGAIN: [&str; 19] = [
     "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "to_int", "text_eq", "text_cmp", "is_int", "is_float", "hash_int",
-    "hash_float", "hash_text", "empty_list", "find_int", "find_text",
+    "hash_float", "hash_text", "empty_list", "find_int", "find_text", "slice_eq",
 ];
 /// The ones that can copy the items of a list, so that two lists hold what is in them. The list's
 /// description is their second argument.
@@ -939,7 +939,7 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
         if let (Some(r), true) = (r, SAME_AGAIN.contains(&name)) {
             let v = self.number(Key::Runtime(name, vals));
-            if matches!(name, "text_eq" | "is_int" | "is_float") {
+            if matches!(name, "text_eq" | "slice_eq" | "is_int" | "is_float") {
                 self.narrow(v, 0, 1);
             }
             return self.give(out, r, v, Inst::Runtime(Some(r), name, args));

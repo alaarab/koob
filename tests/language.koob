@@ -117,6 +117,14 @@ test("push, pop and remove", () => {
   expect([...ns, 9, ...ns] == [4, 3, 1, 9, 4, 3, 1] && [...ns] == ns && [0.5, ...[1, 2].map(x => x / 2)] == [0.5, 0.5, 1])
   expect(ns.includes(3) && !ns.includes(7) && ns.indexOf(1) == 2 && [old, xs].indexOf([]) == 1 && old.slice(1, 3) == ["b", "c"])
 })
+test("prefixes and suffixes compare the original bytes", () => {
+  const s = "éab中"
+  expect(s.startsWith("éa") && s.endsWith("b中"))
+  expect(s.startsWith("") && s.endsWith("") && s.startsWith(s) && s.endsWith(s))
+  expect(!s.startsWith("éab中!") && !s.endsWith("!éab中"))
+  const empty = ""
+  expect(s.slice(-2, 1) == empty && s.slice(99) == empty)
+})
 test("loops and early exits", () => {
   expect(early(["a", "", "b", "stop", "c"], "stop") == ["a!", "b!"])
   expect(early(["a", "b", "c", "d"], "") == ["a!", "b!", "c!"])

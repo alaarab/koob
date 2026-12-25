@@ -98,8 +98,9 @@ impl Body {
 pub struct Locs(pub Vec<(usize, u32)>);
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 41] = [
+const INTERNAL: [(&str, &str, &str); 42] = [
     ("slice", "iii", "i"),
+    ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
     ("append", "iii", "i"),
     ("reverse", "ii", "i"),
@@ -304,6 +305,24 @@ pub struct Lower<'p, 'a> {
 #[cfg(test)]
 thread_local! {
     static BLOCK_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn prefix_and_suffix_need_no_temporary_text() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("text", "function sample(): boolean { return \"abc\".endsWith(\"c\") }");
+    project.checked(|p| {
+        for name in ["startsWith", "endsWith"] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            let b = Lower::func(p, &mut Locs::default(), i);
+            let mut direct = false;
+            crate::opt::each(&b.code, &mut |i| {
+                assert!(!matches!(i, Inst::Runtime(_, "slice", _)));
+                direct |= matches!(i, Inst::Runtime(_, "slice_eq", _));
+            });
+            assert!(direct);
+        }
+    }).unwrap();
 }
 
 #[test]
@@ -1414,6 +1433,20 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             Kind::Bin(op, a, b) => {
                 let v = self.pair(a, b);
+                // In startsWith and endsWith the last instruction made a temporary slice
+                // just for this comparison. Nothing has changed its inputs since then.
+                if *op == Op::Eq && v[0].ty == Ty::Text && v[0].owned {
+                    if let Some(Inst::Runtime(Some(r), "slice", args)) = self.code.last() {
+                        if *r == v[0].regs[0] && *r != v[1].regs[0] {
+                            let mut args = args.clone();
+                            self.code.pop();
+                            args.push(v[1].regs[0]);
+                            let same = self.runtime("slice_eq", args, false);
+                            self.done(&v[1]);
+                            return self.val(Ty::Bool, same);
+                        }
+                    }
+                }
                 if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem) || op.bits() {
                     let r = self.arithmetic(*op, &v[0], &v[1], e.line);
                     return self.val(v[0].ty, r);

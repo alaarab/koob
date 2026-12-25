@@ -1440,7 +1440,7 @@ RT double rt_fmod(double x, double y) {
     while (a >= b) {
         double c = b;
         // The biggest b * 2^n that isn't above a.
-        while (c <= a / 2) c *= 2;
+        while (c + c <= a) c += c;
         a -= c;
     }
     return __builtin_copysign(a, x);

@@ -466,6 +466,7 @@ jobs = {f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + na
 jobs["failure messages"] = fails
 jobs["zero bytes in file paths"] = file_paths
 jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
+jobs["subnormal remainder in the browser"] = lambda: browser("tests/limits", 1)
 for e in sorted((root / "examples").iterdir()):
     if any("function draw(" in f.read_text() for f in e.glob(f"*.{name}")):
         jobs[f"{e.name} in the browser"] = lambda e=e: browser(f"examples/{e.name}", 12000)

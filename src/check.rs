@@ -261,8 +261,8 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 36] = [
     ("isInt", &[T], Ty::Bool, 0, "is_int"),
     ("parseInt", &[T], I, 0, "parse_int"),
     ("isNumber", &[T], Ty::Bool, 0, "is_float"),
-    ("parseFloat", &[T], F, 0, "parse_float"),
-    ("Number.parseFloat", &[T], F, 0, "parse_float"),
+    ("parseFloat", &[T], F, 0, "checked_float"),
+    ("Number.parseFloat", &[T], F, 0, "checked_float"),
 ];
 
 pub struct Signature {

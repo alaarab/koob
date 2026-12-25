@@ -2,7 +2,7 @@
 let audio, muted = false;
 const bytes = (p, n) => new Uint8Array(wasm.memory.buffer, p, n);
 const read = (p, n) => new TextDecoder().decode(bytes(p, n).slice());
-const REASONS = { 1: "this expectation is false", 2: "integer overflow, or division by zero", 6: "ran out of memory", 7: "this string isn't a whole number", 8: "files can't be used in a browser", 9: "there is no such key in the map" };
+const REASONS = { 1: "this expectation is false", 2: "integer overflow, or division by zero", 6: "ran out of memory", 7: "this string isn't a whole number", 8: "files can't be used in a browser", 9: "there is no such key in the map", 11: "this string isn't a number" };
 // The shortest digits that give the same 32-bit number.
 function shorten(x) {
   if (!Number.isFinite(x)) return x;

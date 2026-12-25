@@ -98,7 +98,7 @@ impl Body {
 pub struct Locs(pub Vec<(usize, u32)>);
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 42] = [
+const INTERNAL: [(&str, &str, &str); 43] = [
     ("slice", "iii", "i"),
     ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
@@ -107,6 +107,7 @@ const INTERNAL: [(&str, &str, &str); 42] = [
     ("find", "iii", "i"),
     ("char_at", "iii", "i"),
     ("fmod", "ff", "f"),
+    ("parse_float", "i", "f"),
     ("sort_by", "iii", "i"),
     ("empty_list", "", "i"),
     ("find_int", "ii", "i"),
@@ -201,7 +202,7 @@ fn shape_of(p: &Program, t: Ty) -> String {
 }
 
 /// Builtins that take one more argument, the source location, because they can fail.
-const CAN_FAIL: [&str; 5] = ["read_file", "list_files", "write_file", "file_exists", "parse_int"];
+const CAN_FAIL: [&str; 6] = ["read_file", "list_files", "write_file", "file_exists", "parse_int", "checked_float"];
 
 /// Each runtime function's parameters and result. `true` stands for a Float.
 pub fn runtime_functions() -> Vec<(&'static str, Vec<bool>, Option<bool>)> {

@@ -32,6 +32,10 @@ FAIL p
   tests/fails/fails.koob:34: there is no item -1 in a list or string of 0
 FAIL q
   tests/fails/fails.koob:36: there is no such key in the map
+FAIL r
+  tests/fails/fails.koob:37: this string isn't a number
+FAIL s
+  tests/fails/fails.koob:38: this string isn't a number
 FAIL a loop around it is on the next line
   tests/fails/grow.koob:3: integer overflow, or division by zero
-18 failed, 0 passed, 0 cached
+20 failed, 0 passed, 0 cached

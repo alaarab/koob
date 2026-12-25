@@ -1,0 +1,119 @@
+// A postfix desk calculator with persistent stack and undo.
+// Each line is atomic. A bad token rolls the whole line back.
+type Calc = { values: number[], history: number[][] }
+
+function binary(ref values: number[], op: string): string {
+  if (values.length < 2) return "need two numbers"
+  const b = values.pop()
+  const a = values.pop()
+  if (op == "/" && b == 0) return "division by zero"
+  const value = match (op) {
+    "+" => a + b
+    "-" => a - b
+    "*" => a * b
+    "/" => a / b
+    "min" => Math.min(a, b)
+    _ => Math.max(a, b)
+  }
+  values.push(value)
+  return ""
+}
+
+function applyToken(ref values: number[], token: string): string {
+  if (isNumber(token)) {
+    values.push(parseFloat(token))
+    return ""
+  }
+  if (["+", "-", "*", "/", "min", "max"].includes(token)) {
+    return binary(values, token)
+  }
+  if (token == "clear") {
+    values = []
+    return ""
+  }
+  if (token != "drop" && token != "dup" && token != "neg") {
+    return "unknown token " + token
+  }
+  if (values.length == 0) return "empty stack"
+  const top = values.pop()
+  if (token == "neg") values.push(-top)
+  if (token == "dup") {
+    values.push(top)
+    values.push(top)
+  }
+  return ""
+}
+
+function execute(ref c: Calc, row: string): string {
+  const words = row.words()
+  if (words.length == 0) return ""
+  if (words.length == 1 && words[0] == "undo") {
+    if (c.history.length == 0) return "nothing to undo"
+    c.values = c.history.pop()
+    return ""
+  }
+  let work = c.values
+  for (const word of words) {
+    const why = applyToken(work, word)
+    if (why != "") return why
+    if (work.length > 0) {
+      const x = work.at(-1)
+      if (!(Math.abs(x) <= 1.7976931348623157e308)) return "non-finite result"
+    }
+  }
+  c.history.push(c.values)
+  c.values = work
+  return ""
+}
+
+function fresh(): Calc {
+  return { values: [], history: [] }
+}
+
+function main() uses Console {
+  let c = fresh()
+  for (const row of readInput().lines()) {
+    if (row.trim() == "") continue
+    const why = execute(c, row)
+    if (why != "") console.error(why)
+    else console.log(c.values)
+  }
+}
+
+test("operand order", () => {
+  let c = fresh()
+  expect(execute(c, "10 3 - 2 /")).toBe("")
+  expect(c.values).toBe([3.5])
+})
+
+test("rollback and undo", () => {
+  let c = fresh()
+  expect(execute(c, "4")).toBe("")
+  expect(execute(c, "dup * 0 /")).toBe("division by zero")
+  expect(c.values).toBe([4.0])
+  expect(execute(c, "undo")).toBe("")
+  expect(c.values.length).toBe(0)
+  expect(execute(c, "undo")).toBe("nothing to undo")
+})
+
+test("stack instructions", () => {
+  let c = fresh()
+  expect(execute(c, "1 2 max dup neg min")).toBe("")
+  expect(c.values).toBe([-2.0])
+  expect(execute(c, "clear")).toBe("")
+  expect(c.values.length).toBe(0)
+})
+
+test("errors after partial progress", () => {
+  let c = fresh()
+  expect(execute(c, "2 +")).toBe("need two numbers")
+  expect(execute(c, "3 x")).toBe("unknown token x")
+  expect(c.history.length).toBe(0)
+})
+
+test("overflow does not poison later lines", () => {
+  let c = fresh()
+  expect(execute(c, "1e9999")).toBe("non-finite result")
+  expect(execute(c, "1e300 dup *")).toBe("non-finite result")
+  expect(c.values.length).toBe(0)
+})

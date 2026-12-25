@@ -1,0 +1,116 @@
+// Practice against a dealer who stands on soft 17. Supply a table
+// number (1..65535), then h for each hit and s to stand. No wagers.
+const ranks = "A23456789TJQK"
+type Round = { player: string, dealer: string, status: string }
+
+function shoe(seed: int): string {
+  let cards = ranks.repeat(4).split("")
+  for (let i = 51; i > 0; i--) {
+    seed = (seed * 48271) % 2147483647
+    const j = seed % (i + 1)
+    const saved = cards[i]
+    cards[i] = cards[j]
+    cards[j] = saved
+  }
+  return cards.join("")
+}
+
+function score(hand: string): int {
+  let n = 0
+  for (const c of hand) {
+    n += Math.min(10, ranks.indexOf(c) + 1)
+  }
+  if (hand.includes("A") && n <= 11) n += 10
+  return n
+}
+
+function settle(ref r: Round, cards: string, at: int) {
+  const yours = score(r.player)
+  while (score(r.dealer) < 17) {
+    r.dealer += cards[at]
+    at++
+  }
+  const house = score(r.dealer)
+  if (house > 21 || yours > house) r.status = "win"
+  else if (house == yours) r.status = "push"
+  else r.status = "lose"
+}
+
+function deal(cards: string, actions: string): Round {
+  let r: Round = {
+    player: cards[0] + cards[2],
+    dealer: cards[1] + cards[3],
+    status: "hit or stand?"
+  }
+  const natural = score(r.player) == 21
+  if (score(r.dealer) == 21) {
+    r.status = natural ? "push" : "dealer blackjack"
+    return r
+  }
+  if (natural) {
+    r.status = "blackjack"
+    return r
+  }
+  let at = 4
+  for (const c of actions) {
+    if (c == "s") {
+      settle(r, cards, at)
+      return r
+    }
+    if (c != "h") {
+      r.status = "use h or s"
+      return r
+    }
+    r.player += cards[at]
+    at++
+    if (score(r.player) > 21) {
+      r.status = "bust"
+      return r
+    }
+    if (score(r.player) == 21) {
+      settle(r, cards, at)
+      return r
+    }
+  }
+  r.dealer = r.dealer[0] + "?"
+  return r
+}
+
+function main() uses Console {
+  const a = args()
+  if (a.length == 0 || !isInt(a[0])) {
+    console.log("usage: twentyone TABLE [hhs]")
+    return
+  }
+  const seed = parseInt(a[0])
+  if (seed < 1 || seed > 65535) {
+    console.log("table must be 1..65535")
+    return
+  }
+  const r = deal(shoe(seed), a.slice(1).join(""))
+  console.log("dealer", r.dealer)
+  console.log("you", r.player, score(r.player))
+  console.log(r.status)
+}
+
+test("aces change value", () => {
+  expect(score("AA9")).toBe(21)
+  expect(score("AA9T")).toBe(21)
+})
+
+test("shuffle preserves ranks", () => {
+  expect(shoe(4).split("").sort()).toBe(ranks.repeat(4).split("").sort())
+  expect(shoe(4) != shoe(5))
+})
+
+test("naturals", () => {
+  expect(deal("A8K9", "").status).toBe("blackjack")
+  expect(deal("AAKQ", "").status).toBe("push")
+})
+
+test("play and reveal", () => {
+  expect(deal("9A96T", "").dealer).toBe("A?")
+  expect(deal("9A96T", "s").status).toBe("win")
+  expect(deal("9A96T", "h").status).toBe("bust")
+  expect(deal("9897K", "s").dealer).toBe("87K")
+})

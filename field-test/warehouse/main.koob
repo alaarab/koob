@@ -1,0 +1,100 @@
+// Push both crates ($) onto goals (.) with l/r/u/d. z undoes one move.
+// koob run field-test/warehouse rrdrr
+type Board = { man: int, boxes: int[], pushes: int }
+const width = 9
+
+function walls(): string[] {
+  return [
+    "#########",
+    "#       #",
+    "#     . #",
+    "#       #",
+    "#     . #",
+    "#       #",
+    "#########"
+  ]
+}
+
+function initial(): Board {
+  return { man: 20, boxes: [21, 39], pushes: 0 }
+}
+
+function won(b: Board): boolean {
+  const floor = walls().join("")
+  return b.boxes.every(i => floor[i] == ".")
+}
+
+function show(b: Board): string {
+  let cells = walls().join("").split("")
+  for (const i of b.boxes) cells[i] = cells[i] == "." ? "*" : "$"
+  cells[b.man] = cells[b.man] == "." ? "+" : "@"
+  let rows: string[] = []
+  for (let i = 0; i < cells.length; i += width) {
+    rows.push(cells.slice(i, i + width).join(""))
+  }
+  return rows.join("\n")
+}
+
+function move(ref b: Board, key: string): boolean {
+  const offsets: Record<string, int> = { l: -1, r: 1, u: -9, d: 9 }
+  if (!(key in offsets)) return false
+  const delta = offsets[key]
+  const next = b.man + delta
+  const floor = walls().join("")
+  if (floor[next] == "#") return false
+  const box = b.boxes.indexOf(next)
+  if (box >= 0) {
+    const dest = next + delta
+    if (floor[dest] == "#" || b.boxes.includes(dest)) return false
+    b.boxes[box] = dest
+    b.pushes++
+  }
+  b.man = next
+  return true
+}
+
+function play(keys: string): Board {
+  let b = initial()
+  let history: Board[] = []
+  for (const key of keys) {
+    if (key == "z") {
+      if (history.length > 0) b = history.pop()
+    } else {
+      const old = b
+      if (move(b, key)) history.push(old)
+    }
+  }
+  return b
+}
+
+function main() uses Console {
+  const b = play(args().join(""))
+  console.log(show(b))
+  console.log(`${b.pushes} pushes`)
+  console.log(won(b) ? "Delivered!" : "Move l/r/u/d or undo z")
+}
+
+test("solve in six pushes", () => {
+  const b = play("rrrlllddrrr")
+  expect(won(b))
+  expect(b.pushes).toBe(6)
+})
+
+test("undo restores crate and counter", () => {
+  expect(play("rz")).toBe(initial())
+})
+
+test("can't push through a wall", () => {
+  expect(play("rrrrr")).toBe(play("rrrr"))
+})
+
+test("can't push two crates", () => {
+  let b: Board = { man: 20, boxes: [21, 22], pushes: 0 }
+  expect(!move(b, "r"))
+  expect(b.man).toBe(20)
+})
+
+test("blocked moves do not spend undo", () => {
+  expect(play("llz")).toBe(initial())
+  expect(show(initial()).lines().length).toBe(7)
+})

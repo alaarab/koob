@@ -1,0 +1,101 @@
+// Directed journey planner. Each input row: origin destination minutes.
+// Use Dijkstra's algorithm and keep the first equally short route.
+type Edge = { dest: string, cost: int }
+type Path = { stops: string[], minutes: int, error: string }
+
+function problem(s: string): Path {
+  return { stops: [], minutes: 0, error: s }
+}
+
+function route(text: string, start: string, goal: string): Path {
+  let graph: Record<string, Edge[]> = {}
+  for (const row of text.lines()) {
+    const a = row.words()
+    if (a.length == 0) continue
+    if (a.length != 3 || !isInt(a[2])) return problem("bad connection")
+    const cost = parseInt(a[2])
+    if (cost < 0 || cost > 1000000) return problem("invalid travel time")
+    if (!(a[0] in graph)) graph[a[0]] = []
+    if (!(a[1] in graph)) graph[a[1]] = []
+    graph[a[0]].push({ dest: a[1], cost })
+  }
+  if (!(start in graph) || !(goal in graph)) return problem("unknown stop")
+  let distance: Record<string, int> = {}
+  let prev: Record<string, string> = {}
+  let open = Object.keys(graph)
+  distance[start] = 0
+  while (open.length > 0) {
+    let best = -1
+    for (let i = 0; i < open.length; i++) {
+      const name = open[i]
+      if (!(name in distance)) continue
+      if (best < 0 || distance[name] < distance[open[best]]) best = i
+    }
+    if (best < 0) break
+    const here = open[best]
+    open.splice(best, 1)
+    if (here == goal) {
+      let stops = [here]
+      let at = here
+      while (at != start) {
+        at = prev[at]
+        stops.push(at)
+      }
+      return { stops: stops.reverse(), minutes: distance[goal], error: "" }
+    }
+    for (const e of graph[here]) {
+      const alt = distance[here] + e.cost
+      if (!(e.dest in distance) || alt < distance[e.dest]) {
+        distance[e.dest] = alt
+        prev[e.dest] = here
+      }
+    }
+  }
+  return problem("no route")
+}
+
+function main() uses Console {
+  const a = args()
+  if (a.length != 2) {
+    console.error("usage: routes START GOAL")
+    return
+  }
+  const p = route(readInput(), a[0], a[1])
+  if (p.error != "") {
+    console.error(p.error)
+    return
+  }
+  console.log(p.stops.join(" -> "))
+  console.log(p.minutes, "minutes")
+}
+
+test("improve tentative path", () => {
+  const p = route("a c 10\na b 2\nb c 3", "a", "c")
+  expect(p.stops).toBe(["a", "b", "c"])
+  expect(p.minutes).toBe(5)
+})
+
+test("one way and missing endpoints", () => {
+  expect(route("a b 2", "b", "a").error).toBe("no route")
+  expect(route("a b 2", "c", "a").error).toBe("unknown stop")
+})
+
+test("zero cost cycle", () => {
+  const graph = "a b 0\nb a 0\nb c 3"
+  expect(route(graph, "a", "c").minutes).toBe(3)
+  expect(route(graph, "a", "a").stops).toBe(["a"])
+})
+
+test("equal routes use alphabetical frontier", () => {
+  const graph = "a c 1\na b 1\nb d 1\nc d 1"
+  expect(route(graph, "a", "d").stops).toBe(["a", "b", "d"])
+})
+
+test("reject negative edges", () => {
+  expect(route("a b -2", "a", "b").error).toBe("invalid travel time")
+})
+
+test("parallel services need not be ordered by cost", () => {
+  const p = route("a b 7\na b 2\nb c 1", "a", "c")
+  expect(p.minutes).toBe(3)
+})

@@ -1,0 +1,102 @@
+// Two players drop counters into columns 1..7. Replay with an extra
+// digit to take the next turn. Stop at the first win or illegal move.
+type Game = { cells: string[], turn: string, result: string }
+
+function empty(): Game {
+  return { cells: ".".repeat(42).split(""), turn: "X", result: "" }
+}
+
+function ray(g: Game, x: int, y: int, dx: int, dy: int): int {
+  let n = 0
+  x += dx
+  y += dy
+  while (x >= 0 && x < 7 && y >= 0 && y < 6) {
+    if (g.cells[y * 7 + x] != g.turn) return n
+    n++
+    x += dx
+    y += dy
+  }
+  return n
+}
+
+function aligned(g: Game, x: int, y: int, dx: int, dy: int): boolean {
+  const left = ray(g, x, y, -dx, -dy)
+  const right = ray(g, x, y, dx, dy)
+  return left + right >= 3
+}
+
+function drop(ref g: Game, col: int) {
+  if (g.result != "") return
+  if (col < 0 || col >= 7) {
+    g.result = "bad column"
+    return
+  }
+  let y = 5
+  while (y >= 0 && g.cells[y * 7 + col] != ".") y--
+  if (y < 0) {
+    g.result = "full column"
+    return
+  }
+  g.cells[y * 7 + col] = g.turn
+  if (aligned(g, col, y, 1, 0) || aligned(g, col, y, 0, 1) ||
+      aligned(g, col, y, 1, 1) || aligned(g, col, y, 1, -1)) {
+    g.result = g.turn + " wins"
+  } else if (!g.cells.includes(".")) {
+    g.result = "draw"
+  } else {
+    g.turn = g.turn == "X" ? "O" : "X"
+  }
+}
+
+function replay(moves: string): Game {
+  let g = empty()
+  for (const c of moves) {
+    drop(g, "1234567".indexOf(c))
+    if (g.result != "") return g
+  }
+  return g
+}
+
+function threats(g: Game): int[] {
+  let columns: int[] = []
+  for (let i = 0; i < 7; i++) {
+    let copy = g
+    drop(copy, i)
+    if (copy.result == g.turn + " wins") columns.push(i + 1)
+  }
+  return columns
+}
+
+function main() uses Console {
+  const g = replay(args().join(""))
+  for (let i = 0; i < 42; i += 7) {
+    console.log(g.cells.slice(i, i + 7).join(" "))
+  }
+  console.log("1 2 3 4 5 6 7")
+  if (g.result != "") console.log(g.result)
+  else {
+    console.log(g.turn + " to play")
+    const wins = threats(g)
+    if (wins.length > 0) console.log("Winning columns", wins)
+  }
+}
+
+test("vertical and horizontal", () => {
+  expect(replay("1212121").result).toBe("X wins")
+  expect(replay("1727364").result).toBe("X wins")
+})
+
+test("diagonal supported by opposing counters", () => {
+  expect(replay("12234334454").result).toBe("X wins")
+})
+
+test("preview leaves position intact", () => {
+  const g = replay("121212")
+  expect(threats(g)).toBe([1])
+  expect(g.cells[14]).toBe(".")
+})
+
+test("stop at first error", () => {
+  expect(replay("11111112").result).toBe("full column")
+  expect(replay("0").result).toBe("bad column")
+})

@@ -98,6 +98,13 @@ def bots():
             again = run(compiler, "test", d, code=1, timeout=15)
             assert f"FAIL {replay}" in again and why.split(", after")[0] in again, again
             shutil.rmtree(d / "replays")
+        # A bot that fails cannot supply a move for a replay.
+        write("", far)
+        code.write_text(code.read_text().replace("return { by:", "expect(false); return { by:"))
+        for args in [("test", d), ("drive", d, "--random", "1")]:
+            out = run(compiler, *args, code=1, timeout=15)
+            assert f"{code}:6: this expectation is false" in out and "To see it again" not in out, out
+            assert not list((d / "replays").glob("*.play"))
         for rule, why in [("", None), ('never("x", (s: int) => s > 1)', 'has to take the State after a step'), ('never("x", (s: State) => s.at)', ""), (far + "\n" + far, "there are two rules with this name")]:
             write("", rule)
             assert why is None or why in run(compiler, "test", d, code=1)

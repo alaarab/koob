@@ -383,6 +383,9 @@ pub fn random(p: &mut Project, games: i64, seconds: f64, always: Option<&str>) -
     let names = p.file_names();
     let at = f.at.filter(|a| a.0 < names.len() - page::FILES.len()).map_or(String::new(), |(f, line)| format!("{}:{line}: ", names[f]));
     let always = always.map_or(String::new(), |a| format!("always {a}\n"));
-    println!("FAIL {}\n  {at}{}\nTo see it again, play this script:\n{always}{}", f.title, f.text, f.script);
+    println!("FAIL {}\n  {at}{}", f.title, f.text);
+    if let Some(script) = f.script {
+        println!("To see it again, play this script:\n{always}{script}");
+    }
     Ok(false)
 }

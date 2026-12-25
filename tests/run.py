@@ -133,6 +133,20 @@ def bots():
             assert why is None or why in run(compiler, "test", d, code=1)
         code.write_text(COUNTER.replace("LINE", "").replace("RULE", far).replace("function bot", "function other"))
         assert "`function bot(state: State, seed: int): Push`" in run(compiler, "test", d, code=1)
+    # Only the generated bot reads the dimensions.
+    for dimension in ("WIDTH", "HEIGHT"):
+        with tempfile.TemporaryDirectory() as d:
+            code = pathlib.Path(d) / f"main.{name}"
+            code.write_text("""const WIDTH = 1
+const HEIGHT = 1
+function start(): number { return 0 }
+function update(s: number, input: Input): number { return Math.max(input.x, input.y) }
+never("outside", (s: number) => s > 1)
+""")
+            assert "1 passed" in run(compiler, "test", d, timeout=15)
+            assert "1 cached" in run(compiler, "test", d, timeout=15)
+            code.write_text(code.read_text().replace(f"{dimension} = 1", f"{dimension} = 100"))
+            assert 'FAIL never "outside"' in run(compiler, "test", d, code=1, timeout=15)
     return "found, simplified and played again"
 
 

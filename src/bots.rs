@@ -101,6 +101,9 @@ impl Game {
         };
         let h = hash::hash(p);
         let mut all = blake3::Hasher::new();
+        let size = web::size(p);
+        // Generated finger movements use these even when no game function does.
+        all.update(&size.0.to_le_bytes()).update(&size.1.to_le_bytes());
         all.update(env!("BUILD_ID").as_bytes()).update(&[p.single as u8]);
         for f in [Some(start), Some(func), entry(p, "bot"), entry(p, "draw")].into_iter().flatten() {
             all.update(&h.funcs[f]);
@@ -125,7 +128,7 @@ impl Game {
             changes,
             seconds,
             at: (p.funcs[func].0, p.funcs[func].1.line),
-            size: web::size(p),
+            size,
             draws: entry(p, "draw").is_some_and(|f| types(f) == [world] && p.signatures[f].gives() == Some(Ty::Unit)),
             bot,
             parts,

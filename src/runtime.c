@@ -761,14 +761,57 @@ RT int64_t rt_slice(int64_t x, int64_t from, int64_t to) {
     from = place(from, o->len), to = place(to, o->len);
     return from < to ? text_from(BYTES(o) + from, to - from) : VAL(&rt_empty);
 }
+// The two-way substring search splits the pattern at the later of its maximal
+// suffixes in the two byte orders. Return the split and the suffix's period.
+static int64_t suffix(const uint8_t *t, int64_t n, int reverse, int64_t *period) {
+    int64_t left = -1, right = 0, k = 1, p = 1;
+    while (right + k < n) {
+        uint8_t a = t[left + k], b = t[right + k];
+        if (a == b) {
+            if (k == p) right += p, k = 1;
+            else k++;
+        } else if ((a > b) != reverse) {
+            right += k, k = 1, p = right - left;
+        } else {
+            left = right++, k = p = 1;
+        }
+    }
+    *period = p;
+    return left + 1;
+}
 // Where y first is in x at or after `from`, or -1.
 RT int64_t rt_find(int64_t x, int64_t y, int64_t from) {
     Obj *a = OBJ(x), *b = OBJ(y);
     if (from < 0) from = 0;
     if (b->len == 0) return from < a->len ? from : a->len;
-    const char *s = BYTES(a), *t = BYTES(b);
-    for (int64_t i = from; i <= a->len - b->len; i++)
-        if (s[i] == t[0] && !memcmp(s + i, t, b->len)) return i;
+    const uint8_t *s = (const uint8_t *)BYTES(a), *t = (const uint8_t *)BYTES(b);
+    int64_t n = b->len, last = a->len - n;
+    if (from > last) return -1;
+    if (n <= 16) {
+        for (int64_t i = from; i <= last; i++)
+            if (s[i] == t[0] && !memcmp(s + i, t, n)) return i;
+        return -1;
+    }
+    int64_t p, q, cut = suffix(t, n, 0, &p), other = suffix(t, n, 1, &q);
+    if (other > cut) cut = other, p = q;
+    // If the period extends across the split, a shift by p preserves n-p matched bytes.
+    int64_t kept = 0, known = 0;
+    if (!memcmp(t, t + p, cut)) kept = n - p;
+    else p = (cut - 1 > n - cut ? cut - 1 : n - cut) + 1;
+    while (from <= last) {
+        int64_t k = cut > known ? cut : known;
+        while (k < n && s[from + k] == t[k]) k++;
+        if (k < n) {
+            from += k - cut + 1;
+            known = 0;
+        } else {
+            k = cut;
+            while (k > known && s[from + k - 1] == t[k - 1]) k--;
+            if (k <= known) return from;
+            from += p;
+            known = kept;
+        }
+    }
     return -1;
 }
 static struct { Obj o; char c[8]; } chars[128];

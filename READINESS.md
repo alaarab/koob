@@ -22,7 +22,7 @@ game has been tried. The only Amper game with Koob in it is the practice game, a
 | Area | State | What that means | How we know |
 |---|---|---|---|
 | Language | Partly | Enough for rules: types, enums, lists, maps, generics, modules, and functions that take functions. No stored functions, no bytes or other small ints, no threads, and one size of decimals for a whole program. | Test, here. The last three are new. |
-| Compiler | Partly | It has computed wrong results without an error in two cases, see "Two wrong results without an error" below. Both are fixed, and random programs are now also compared with the same ones in Python. NIGHT | Test, here and GitHub |
+| Compiler | Partly | It has computed wrong results without an error in two cases, see "Two wrong results without an error" below. Both are fixed, and random programs are now also compared with the same ones in Python. After both fixes, a run of five and a half hours found no wrong result in 1.2 million random programs, see "The long run" below. | Test, here and GitHub |
 | Speed, 64-bit decimals | Ready | `koob build` on one core takes from 0.3 to 2.9 times as long as plain Rust in 11 programs. Maps of words and recursion are the slow ones. | Measured |
 | Speed inside Amper | Partly | A tick of 2,000 made-up units takes 0.05 ms, which is plenty. A heavy loop with 32-bit decimals, built in, takes 0.79 times as long as in Rust on Linux (4.6 ms against 5.8) and the same on the M4 (3.4 ms). Loaded live it takes 1.22 times as long on Linux (7.1 ms), and 1.9 times on the M4 (6.4 ms), because the compiler for live code doesn't use vector instructions. Live loading is for development, so that is left as it is. **Small calls are slow next to Rust, see "Calls from Rust".** Rules inside a Rust program never use more than one core. | Measured on one core, on Linux with gcc 13.3 on a quiet computer, in turns with Rust, the fastest of ten |
 | Memory | Ready | An hour of play stayed level, and the slowest tick took about 1 ms. A tick that fails gives back all the memory it used: 600 failed ticks leave nothing behind. | Test and measured |
@@ -35,7 +35,7 @@ game has been tried. The only Amper game with Koob in it is the practice game, a
 | Android | Partly | Rules give the same bits in the emulator (x86). For ARM phones they are only built. No Amper game with Koob was built for Android. | Test, GitHub |
 | iPhone | Partly | The same: the simulator on an Intel Mac, and only built for real iPhones. | Test, GitHub |
 | Windows | Partly | Rules and the compiler pass on Windows, without the random tests, which run only on Linux and Apple Macs. The practice game with Koob was built for Windows and never started there. | Test, GitHub. The build was reported, not repeated. |
-| Calls from Rust | Ready, but slow for small rules and for a state with lists | **A small call costs about ten times as much as in Rust.** In the trial, a damage rule took 48 ns built in and 51 live, against 4 in Rust, and a rule that takes lists 77 and 76, against 9. **A rule that keeps a state with lists inside of lists costs 20 to 25 times as much:** 4 to 5 µs a tick against 0.2 (busy machine, no quiet timing, no long run for this rule). Such a state can't go through a quick call yet. That is little for some thousand calls in a tick, and too much for millions. One call that does the work of a whole tick avoids it. In a small benchmark on the M4, a quick call took 22 to 29 ns and a normal one about 90. Each `Script` has memory and a lock of its own: four matches on four threads do three times as many ticks as one alone, the same as four separate processes on that computer. | Trial, test, also with a thread sanitizer, and measured |
+| Calls from Rust | Ready, but slow for small rules and for a state with lists | **A small call costs about ten times as much as in Rust.** In the trial, a damage rule took 48 ns built in and 51 live, against 4 in Rust, and a rule that takes lists 77 and 76, against 9. **A rule that keeps a state with lists inside of lists costs 20 to 25 times as much:** 4 to 5 µs a tick against 0.2 (busy machine, no quiet timing, no long run for this rule). Since then a quick call can take such a state: a made-up rule of the same kind took 130 ns against 55 in Rust (busy machine), and the trial's rule has not been measured that way yet. That is little for some thousand calls in a tick, and too much for millions. One call that does the work of a whole tick avoids it. In a small benchmark on the M4, a quick call took 22 to 29 ns and a normal one about 90. Each `Script` has memory and a lock of its own: four matches on four threads do three times as many ticks as one alone, the same as four separate processes on that computer. | Trial, test, also with a thread sanitizer, and measured |
 | Calls to Rust | Partly | Rules can call functions that the game offers, with numbers and texts. A panic there becomes an error with a line. Where Rust can't catch panics, as in browsers, it ends the game. Such a function must not use Koob itself. | Test, here |
 | Tools | Partly | Tests, live reload, bots that look for broken rules, playing without a window, and marks for errors in the editor. No debugger, profiler, packages, renaming or completion. Amper's script panel only knows Rhai. | Test for what is there, and code |
 | Error messages | Ready, with one gap | File, line and a hint. 113 programs with a mistake are tested. In the trial, rules were broken in 18 ways: 9 were refused before the first call, 8 gave an error, and one was harmless. A failure at run time gives one line, not the calls that led there. | Test, here, and trial |
@@ -61,12 +61,38 @@ In an earlier round, at `796293a`, older copies of the state also stayed as they
 **It is slow next to Rust:** 4 to 5 µs for a tick with about two events, against 0.2 µs, so 20 to 25 times as long. This is a rough figure:
 busy machine, no quiet timing, no long run for this rule.
 
+Since then, `quick` takes and gives such a state without writing and reading its lists around each call. In a neutral, made-up rule with 72 units,
+lists inside of lists and one to three events, a call took 130 ns against 55 in Rust, 2.4 times as long, on a busy M4. With an older copy of the state kept
+at each step it took 671 ns, and the way before took 2,087. This is not the trial's rule, whose number is still missing.
+
 **The trial also found a gap.** The cases of an enum were only compared with Rust by number, so two that changed places in the code went
 unnoticed, and one did what the other should. Now an enum in Rust needs names from `koob::cases!`, which are compared. The number alone is
 only there for those who ask for an `UncheckedCase`. The trial tried it: two swapped cases are refused by name. This changed nothing in the compiled code: 1,350 random programs give byte for byte the
 same before and after it.
 
 **What this doesn't show:** nobody played with these rules, and they are three rules, not a game.
+
+### The long run
+
+With the compiler at `796293a`, which has both fixes below, the random tests ran for five and a half hours on an Apple M4, on up to four cores
+and with new seeds each time:
+
+| | Number | Differences |
+|---|---|---|
+| Programs compared with the same ones in Python | 262,609 | none |
+| Programs whose copies have to stay copies | 63,456, of these 15,872 with checked memory | none |
+| Programs with and without the optimizer | 122,051 | none |
+| Programs on one core and on several | 47,753 | none |
+| Programs with type parameters, or functions as arguments, and the same without | 558,673 | none |
+| Programs with maps, in several files, or with known results | 152,454 | none |
+| Broken or random source | 488,740 | an answer each time, no crash |
+| Edits while the program is watched, or with results kept | 146,985 | none |
+
+The first round didn't write down its numbers for the first two rows, so they are missing here. In the last round the run was paused for five minutes,
+because the disk was almost full, and two programs ran past their time limit in that pause. The tests reported both as different. Each was then run nine more
+times, with and without the optimizer and on several cores, and gave the right result every time.
+
+What changed since then is only at the border to Rust: 3,500 random programs still compile to exactly the same code, for `run` and for `build`.
 
 ### Two wrong results without an error
 
@@ -230,7 +256,7 @@ bench/host/target/release/host cores       # a heavy loop against Rust, with the
 ```
 
 **3. The compiler, for a night.** Each takes a seed and a number of seconds, and stops at the first difference. Use other
-seeds than 1. Here they ran for a few hours at most.
+seeds than 1. Here they ran for five and a half hours, see "The long run".
 
 ```
 cargo build --release

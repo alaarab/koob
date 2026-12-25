@@ -3,11 +3,16 @@
 use koob::{built, Built, Engine, Script, Value};
 use std::fmt::Write;
 
+koob::fields! {
+    struct Vec3 { x: f32, y: f32, z: f32 }
+    struct Swapped { x: f32, z: f32, y: f32 }
+}
+
 const EXPECTED: &str = include_str!("../expected.txt");
 
 fn engine() -> Engine {
     let mut e = Engine::default();
-    e.give("raycast", |(from, _, length): ([f32; 3], [f32; 3], f64)| length - from[0] as f64 / 3.0);
+    e.give("raycast", |(from, _, length): (Vec3, [f32; 3], f64)| length - from.x as f64 / 3.0);
     e.give("say", |(what, loud): (String, bool)| if loud { what.to_uppercase() } else { what });
     e
 }
@@ -104,6 +109,10 @@ pub fn run() -> Result<String, String> {
     let missing = Script::built(built!("parts"), Engine::default()).err().unwrap();
     assert!(missing.contains("`raycast`"), "{missing}");
     let built = all(|_, code, _| Script::built(code, engine()))?;
+    let mut other = engine();
+    other.give("raycast", |(from, _, _): (Swapped, [f32; 3], f64)| (from.x + from.y + from.z) as f64);
+    let swapped = Script::built(built!("parts"), other).err().unwrap();
+    assert!(swapped.ends_with("`raycast` takes `y` where Rust has `z`"), "{swapped}");
     if Script::LIVE {
         let live = all(|name, _, path| {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);

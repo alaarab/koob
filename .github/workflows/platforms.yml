@@ -52,7 +52,7 @@ jobs:
         run: cargo run --release --features live --manifest-path tests/built/Cargo.toml --bin threads
       - name: Rust loads code
         if: success() || failure()
-        run: cargo test --release --no-fail-fast --test script --test engine --test single
+        run: cargo test --release --no-fail-fast --test script --test engine --test single --test fields
       - name: The command
         if: success() || failure()
         run: |

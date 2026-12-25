@@ -41,8 +41,12 @@ impl Sink<'_> {
 }
 
 /// A Rust type that fits a struct, or a part of one, by its order alone: `[f32; 3]` fits
-/// `{ x: number, y: number, z: number }`, and so does `(f64, f64, f64)`.
-pub trait Flat: Sized {
+/// `{ x: number, y: number, z: number }`, and so does `(f64, f64, f64)`. `fields!` and `cases!` make more of them.
+///
+/// # Safety
+/// What `parts`, `take`, `give` and `memory` say has to fit together, and `memory` has to name every byte of the type that isn't padding:
+/// values are made and read by it alone. So only the macros should write this.
+pub unsafe trait Flat: Sized {
     #[doc(hidden)]
     fn parts(out: &mut Vec<Part>);
     /// What each part is called, or nothing where Rust has no name for it.
@@ -60,7 +64,10 @@ pub trait Flat: Sized {
 }
 
 /// What a quick function takes: anything that is `Flat`, and lists of it, as in `(&[Item], i64)`.
-pub trait Args {
+///
+/// # Safety
+/// `fill` has to give as many parts as `takes` says, of these kinds. The macros do.
+pub unsafe trait Args {
     /// The same with any lifetime.
     type With<'a>;
     #[doc(hidden)]
@@ -77,7 +84,10 @@ pub trait Args {
 }
 /// What a quick function gives back: anything that is `Flat`, a `Vec` of it for a list, and a `Value` for a whole struct,
 /// enum, list or map. A function with `ref` parameters gives their new values after what it returns, as in `(Vec<Hit>, Value)`.
-pub trait Gives: Sized {
+///
+/// # Safety
+/// `get` has to read as many parts as `gives` says, of these kinds. The macros do.
+pub unsafe trait Gives: Sized {
     #[doc(hidden)]
     fn gives(out: &mut Takes);
     /// The heap is locked. What isn't part of a `Value` still belongs to the caller after this.
@@ -117,7 +127,7 @@ impl Takes {
 #[macro_export]
 macro_rules! args {
     ($t:ty $(, $($more:tt)+)?) => {
-        impl$(<$($more)+>)? $crate::Args for $t {
+        unsafe impl$(<$($more)+>)? $crate::Args for $t {
             type With<'a> = $t;
             fn takes(out: &mut $crate::Takes) {
                 out.flat::<$t>();
@@ -126,7 +136,7 @@ macro_rules! args {
                 $crate::Flat::give(&with, to);
             }
         }
-        impl$(<$($more)+>)? $crate::Gives for $t {
+        unsafe impl$(<$($more)+>)? $crate::Gives for $t {
             fn gives(out: &mut $crate::Takes) {
                 out.flat::<$t>();
             }
@@ -138,7 +148,7 @@ macro_rules! args {
 }
 args!(());
 args!([T; N], T: Flat, const N: usize);
-impl<T: Flat + 'static> Args for &[T] {
+unsafe impl<T: Flat + 'static> Args for &[T] {
     type With<'a> = &'a [T];
     fn takes(out: &mut Takes) {
         out.big(Some(Rows::new::<T>));
@@ -151,7 +161,7 @@ impl<T: Flat + 'static> Args for &[T] {
         to.next(unsafe { rows.list(items) });
     }
 }
-impl<T: Flat + 'static> Gives for Vec<T> {
+unsafe impl<T: Flat + 'static> Gives for Vec<T> {
     fn gives(out: &mut Takes) {
         out.big(Some(Rows::new::<T>));
     }
@@ -162,7 +172,7 @@ impl<T: Flat + 'static> Gives for Vec<T> {
 }
 /// The state of a game goes in here and comes out again without a copy. If something else holds a part of it, such as a clone,
 /// that part is copied before it changes. A call that fails takes the state with it, so keep a clone if that can happen.
-impl Args for Value {
+unsafe impl Args for Value {
     type With<'a> = Value;
     fn takes(out: &mut Takes) {
         out.big(None);
@@ -176,7 +186,7 @@ impl Args for Value {
         unsafe { o.into_these(kinds) }.into_iter().for_each(|x| to.next(x));
     }
 }
-impl Gives for Value {
+unsafe impl Gives for Value {
     fn gives(out: &mut Takes) {
         out.big(None);
     }
@@ -189,7 +199,7 @@ impl Gives for Value {
 }
 macro_rules! number {
     ($t:ty, $part:ident, $cell:expr, $take:expr, $give:expr $(, $names:expr)?) => {
-        impl Flat for $t {
+        unsafe impl Flat for $t {
             fn parts(out: &mut Vec<Part>) {
                 out.push(Part::$part);
             }
@@ -223,13 +233,13 @@ number!(String, Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit
 pub struct UncheckedCase(pub u8);
 number!(UncheckedCase, Byte, Some(Cell::Byte), |x| UncheckedCase(x as u8), |x: &UncheckedCase| x.0 as i64, |out: &mut Vec<Name>| out.push(Name { number: true, ..Name::default() }));
 
-impl Flat for () {
+unsafe impl Flat for () {
     fn parts(_: &mut Vec<Part>) {}
     fn take(_: &mut Source) {}
     fn give(&self, _: &mut Sink) {}
     fn memory(_: usize, _: &mut Vec<(usize, Option<Cell>)>) {}
 }
-impl<T: Flat, const N: usize> Flat for [T; N] {
+unsafe impl<T: Flat, const N: usize> Flat for [T; N] {
     fn parts(out: &mut Vec<Part>) {
         (0..N).for_each(|_| T::parts(out));
     }
@@ -248,7 +258,7 @@ impl<T: Flat, const N: usize> Flat for [T; N] {
 }
 macro_rules! tuple {
     ($($t:ident $i:tt),*) => {
-        impl<$($t: Flat),*> Flat for ($($t,)*) {
+        unsafe impl<$($t: Flat),*> Flat for ($($t,)*) {
             fn parts(out: &mut Vec<Part>) {
                 $($t::parts(out);)*
             }
@@ -265,7 +275,7 @@ macro_rules! tuple {
                 $($t::memory(at + std::mem::offset_of!(Self, $i), out);)*
             }
         }
-        impl<$($t: Args),*> Args for ($($t,)*) {
+        unsafe impl<$($t: Args),*> Args for ($($t,)*) {
             type With<'a> = ($($t::With<'a>,)*);
             fn takes(out: &mut Takes) {
                 $($t::takes(out);)*
@@ -277,7 +287,7 @@ macro_rules! tuple {
                 $($t::fill(with.$i, bigs, to);)*
             }
         }
-        impl<$($t: Gives),*> Gives for ($($t,)*) {
+        unsafe impl<$($t: Gives),*> Gives for ($($t,)*) {
             fn gives(out: &mut Takes) {
                 $($t::gives(out);)*
             }
@@ -310,7 +320,7 @@ tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 macro_rules! fields {
     ($($(#[$about:meta])* $see:vis struct $name:ident { $($(#[$on:meta])* $open:vis $field:ident: $t:ty),+ $(,)? })+) => {$(
         $(#[$about])* $see struct $name { $($(#[$on])* $open $field: $t),+ }
-        impl $crate::Flat for $name {
+        unsafe impl $crate::Flat for $name {
             fn parts(out: &mut Vec<$crate::Part>) {
                 $(<$t as $crate::Flat>::parts(out);)+
             }
@@ -344,7 +354,7 @@ macro_rules! fields {
 macro_rules! cases {
     ($($(#[$about:meta])* $see:vis enum $name:ident { $($(#[$on:meta])* $case:ident),+ $(,)? })+) => {$(
         $(#[$about])* #[repr(u8)] $see enum $name { $($(#[$on])* $case),+ }
-        impl $crate::Flat for $name {
+        unsafe impl $crate::Flat for $name {
             fn parts(out: &mut Vec<$crate::Part>) {
                 <$crate::UncheckedCase as $crate::Flat>::parts(out);
             }

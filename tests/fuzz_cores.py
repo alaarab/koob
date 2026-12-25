@@ -3,6 +3,7 @@
 usage: fuzz_cores.py COMPILER SEED SECONDS"""
 import os, pathlib, random, subprocess, sys, tempfile, time
 from enough import Enough
+from fuzz_output import same
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -97,11 +98,7 @@ def loop(out):
 
 
 def run(*cmd, **env):
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env={**os.environ, **env})
-    except subprocess.TimeoutExpired:
-        return "slow", ""
-    return r.stdout + "".join(l for l in r.stderr.splitlines(True) if "f3" != l[:2]) + str(r.returncode), r.stderr
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=20, env={**os.environ, **env})
 
 
 enough = Enough(seconds, programs=20, built=2)
@@ -135,23 +132,25 @@ function main() uses Console {{
   for (const row of grid) console.log(show(row))
 }}
 """)
-        want = run(compiler, "run", path, SKIP_OPTIMIZER="1")[0]
+        want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
         count += 1
-        assert " error" not in want or f"{path}:" not in want.split(" error")[0][-400:], want
-        failed += not want.endswith("0")
-        got = {"shared": run(compiler, "run", path, SHARE_ALL="1", MAX_CORES="4")[0], "one core": run(compiler, "run", path)[0]}
-        shared += "Cores {" in run(compiler, "run", path, SHOW_CODE="1")[1]
+        message = want.stdout + want.stderr
+        assert " error" not in message or f"{path}:" not in message.split(" error")[0][-400:], want
+        if want.returncode == 0:
+            assert len(want.stdout.splitlines()) == 10, want
+        failed += want.returncode != 0
+        got = {"shared": run(compiler, "run", path, SHARE_ALL="1", MAX_CORES="4"), "one core": run(compiler, "run", path)}
+        shared += "Cores {" in run(compiler, "run", path, SHOW_CODE="1").stderr
         if count % 10 == 1:
             built += 1
             env = {"SHARE_ALL": "1", "MAX_CORES": "4"}
-            log = run(compiler, "build", path, "-o", f"{d}/built", **env)[0][:-1]
-            got["built"] = log + run(f"{d}/built", **env)[0]
-        for how, text in got.items():
-            # Only the message has to be the same, not how a program says that it failed.
-            clean = lambda s: "\n".join(s[:-1].strip().splitlines()[:9])
-            if clean(text) != clean(want):
+            log = run(compiler, "build", path, "-o", f"{d}/built", **env)
+            assert log.returncode == 0 and not log.stdout and not log.stderr, log
+            got["built"] = run(f"{d}/built", **env)
+        for how, result in got.items():
+            if not same(want, result):
                 keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_cores_{seed}_{count}.{ext}"
                 keep.write_text(path.read_text())
-                sys.exit(f"{how} differs for {keep}\none core, no optimizer:\n{want[-500:]}\n{how}:\n{text[-500:]}")
+                sys.exit(f"{how} differs for {keep}\none core, no optimizer:\n{want}\n{how}:\n{result}")
 print(f"seed {seed}: {count} programs did the same on several cores. {shared} shared loops, {failed} stopped with a failure, and {built} were also built with clang {enough}")
 assert shared > count / 3

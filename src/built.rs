@@ -26,8 +26,11 @@ unsafe impl Sync for Built {}
 
 impl Built {
     /// `built!` calls this with what `build` made.
+    ///
+    /// # Safety
+    /// It has to be what `build` made with this version of the compiler, and stay there for as long as the program runs.
     #[doc(hidden)]
-    pub fn at(raw: *const u8) -> Built {
+    pub unsafe fn at(raw: *const u8) -> Built {
         let raw = unsafe { &*(raw as *const Raw) };
         assert_eq!(raw.format, FORMAT, "the build script used another version of the compiler than the program around the code");
         Built(raw)
@@ -50,7 +53,8 @@ impl Built {
 #[macro_export]
 macro_rules! built {
     ($name:literal) => {
-        $crate::Built::at(include!(concat!(env!("OUT_DIR"), "/", $name, ".built.rs")))
+        // The build script made it, and it is a part of the program.
+        unsafe { $crate::Built::at(include!(concat!(env!("OUT_DIR"), "/", $name, ".built.rs"))) }
     };
 }
 

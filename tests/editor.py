@@ -2,7 +2,7 @@
 import json, pathlib, re, subprocess, sys, tempfile, time
 
 compiler = pathlib.Path(sys.argv[1]).resolve()
-ext = compiler.name
+ext = compiler.stem
 CODE = '''type Ball = { y: number }
 function fall(b: Ball): Ball { return { y: b.y + 1 } }
 test("falls", () => { expect(fall({ y: 1 }).y == 2) })
@@ -100,6 +100,14 @@ with tempfile.TemporaryDirectory(prefix="é ") as d:
     e.tell("textDocument/didClose", {"textDocument": {"uri": main.as_uri()}})
     while e.marks[main.as_uri()]:
         e.read()
+    # An empty intermediate folder does not start a separate program.
+    helper = main.parent / "lib" / "math" / f"helper.{ext}"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("function height(b: Ball): number { return b.y }\n")
+    e.tell("textDocument/didOpen", {"textDocument": {"uri": helper.as_uri(), "version": 1, "text": helper.read_text()}})
+    where = {"textDocument": {"uri": helper.as_uri()}, "position": {"line": 0, "character": 20}}
+    assert [p["uri"] for p in e.ask("textDocument/definition", where)] == [main.as_uri()]
+    assert not e.marks.get(helper.as_uri()), e.marks
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0

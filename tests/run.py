@@ -2,6 +2,7 @@
 
 With a word, only the checks with that in their name run."""
 import concurrent.futures, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import fuzz_output
 
 root = pathlib.Path(__file__).resolve().parent.parent
 name = re.search(r'^name = "(.+)"', (root / "Cargo.toml").read_text(), re.M)[1]
@@ -21,41 +22,45 @@ def start(cmd, **more):
     return subprocess.Popen([str(c) for c in cmd], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, **more)
 
 
-def finish(p):
-    """What a program printed. If the check takes too long, it says what each of its threads was doing."""
+def finish(p, timeout=None):
+    """What a program printed. If it takes longer than it may, or the check does, this says what each of its threads was doing."""
+    left = max(1, check.end - time.time())
     try:
-        return p.communicate(timeout=max(1, check.end - time.time()))
+        return p.communicate(timeout=min(left, timeout or left))
     except subprocess.TimeoutExpired:
-        print(f"HANGS {check.name}: {' '.join(p.args)}\n{stacks(p.pid)}", flush=True)
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        out, err = p.communicate(timeout=30)
-        raise AssertionError(f"not done after {LIMIT:.0f} s, the stacks are above\n" + (out + err)[-1500:])
+            print(f"HANGS {check.name}: {' '.join(p.args)}\n{stacks(p.pid)}", flush=True)
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            out, err = p.communicate(timeout=30)
+        raise AssertionError(f"not done after {min(left, timeout or left):.0f} s, the stacks are above\n" + (out + err)[-1500:])
 
 
 def stacks(group):
-    """The processes of a group, and the stacks of all their threads."""
-    ask = lambda *cmd: subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=120).stdout
-    lines = ask("ps", "-A", "-o", "pid=,pgid=,stat=,etime=,args=").splitlines()
-    mine = [l for l in lines if l.split()[1] == str(group)]
-    out = "\n".join(mine)
-    for pid in (l.split()[0] for l in mine):
-        try:
+    """The processes of a group, and the stacks of all their threads. All of this together may take two minutes."""
+    end = time.time() + 120
+    ask = lambda *cmd: subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=max(1, end - time.time())).stdout
+    out = ""
+    try:
+        mine = [l for l in ask("ps", "-A", "-o", "pid=,pgid=,stat=,etime=,args=").splitlines() if l.split()[1] == str(group)]
+        out = "\n".join(mine)
+        for pid in (l.split()[0] for l in mine):
             if sys.platform == "darwin":
                 out += f"\n--- {pid}\n" + ask("sample", pid, "1", "-mayDie")
             else:
                 # On GitHub only root may look into a process that it didn't start.
                 out += f"\n--- {pid}\n" + ask(*(["sudo", "-n"] if os.environ.get("CI") else []), "gdb", "-p", pid, "-batch", "-ex", "thread apply all bt")
-        except (OSError, subprocess.TimeoutExpired) as e:
-            out += f"\n--- {pid}: {e}"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        out += f"\n--- no more stacks: {e}"
     return out
 
 
-def run(*cmd, code=0):
+def run(*cmd, code=0, timeout=None):
     p = start(cmd)
-    out, err = finish(p)
+    out, err = finish(p, timeout)
     assert p.returncode == code, (out + err)[-1500:]
     return out
 
@@ -88,6 +93,29 @@ def file_paths():
     return "real and fake files reject paths with a zero byte"
 
 
+def rename():
+    """A name already used by another source file must leave the whole tree alone."""
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        shutil.copy(root / "rename.sh", d)
+        (d / "Cargo.toml").write_text('name = "sample"\n')
+        (d / "a.sample").write_text("Sample\n")
+        (d / "lists.sample").write_text("sample\n")
+        (d / "lists.rs").write_text("original\n")
+        run("git", "init", "-q", d, timeout=10)
+        run("git", "-C", d, "add", ".", timeout=10)
+        (d / "lists.rs").write_text("uncommitted\n")
+        snapshot = lambda: {p.name: p.read_bytes() for p in d.iterdir() if p.is_file()}
+        before = snapshot()
+        run(d / "rename.sh", "rs", code=1, timeout=10)
+        assert snapshot() == before
+        run(d / "rename.sh", "other", timeout=10)
+        assert (d / "a.other").read_text() == "Other\n"
+        assert (d / "lists.other").read_text() == "other\n"
+        assert (d / "lists.rs").read_text() == "uncommitted\n"
+    return "kept existing sources"
+
+
 def drive():
     """A script plays a game, and a check that fails tells how to see it again."""
     with tempfile.TemporaryDirectory() as d:
@@ -105,6 +133,35 @@ def drive():
         steps, seconds = re.search(r"after (\d+) steps", out)[1], re.search(r"after (.*) s of", again)[1]
         assert f"{int(steps) / 60:.2f}" == seconds, out + again
         return run(compiler, "drive", "examples/rocks", "--random", "300").strip()
+
+
+def keys():
+    """Each temporary press lasts six steps, including across other key changes."""
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        (d / f"main.{name}").write_text("""
+type World = { fire: int, fired: int, right: int, d: int, digit: int }
+function start(): World { return { fire: 0, fired: 0, right: 0, d: 0, digit: 0 } }
+function update(ref w: World, i: Input) {
+  if (i.fire) w.fire++
+  if (i.fired) w.fired++
+  if (i.right) w.right++
+  if (i.keyDown("D")) w.d++
+  if (i.keyDown("3")) w.digit++
+}
+""")
+        script = d / "keys.play"
+        script.write_text("""0 press Space
+0.05 hold D
+0.20 expect world.fire == 6 && world.fired == 1 && world.right == 9 && world.d == 9
+press Right 3
+0.25 release D
+press Space
+0.30 expect world.fire == 9 && world.fired == 2 && world.digit == 6
+until world.fire == 12
++0.02 expect world.fire == 12 && world.right == 15 && world.d == 12 && world.digit == 6
+""")
+        return run(compiler, "drive", d, script, timeout=15).strip()
 
 
 COUNTER = """
@@ -126,40 +183,153 @@ RULE
 
 def bots():
     """Bots find what breaks a rule, and what is left of their game is as short as it can be."""
+    def call(*args, code=0):
+        return run(compiler, *args, code=code, timeout=15)
+
+    def broken(replay, why):
+        saved = replay.read_bytes()
+        cached = call("test", d, code=1)
+        assert f"FAIL {replay}" in cached and why in cached, cached
+        assert replay.read_bytes() == saved
+        uncached = call("test", d, "--no-cache", code=1)
+        # Only the summary with the pass counts and times may differ.
+        assert cached.splitlines()[:-1] == uncached.splitlines()[:-1], (cached, uncached)
+        assert replay.read_bytes() == saved
+        return cached
+
+    def fixed(total):
+        out = call("test", d)
+        counts = re.search(r"0 failed, (\d+) passed, (\d+) cached", out)
+        assert counts and sum(map(int, counts.groups())) == total, out
+        assert f"0 failed, 0 passed, {total} cached" in call("test", d)
+        assert f"0 failed, {total} passed, 0 cached" in call("test", d, "--no-cache")
+        return out
+
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
         code = d / f"main.{name}"
         write = lambda line, rule: code.write_text(COUNTER.replace("LINE", line).replace("RULE", rule))
         far = 'never("too far", (s: State) => s.at > 20)'
         write("", far)
-        out = run(compiler, "test", d, code=1)
+        out = call("test", d, code=1)
         # It takes seven steps of 3 to get there.
         assert 'FAIL never "too far"' in out and f"{code}:14: this was true after 7 steps" in out, out
         replay = d / "replays/too-far.play"
         assert replay.read_text().count("input") == 1 and "by: 3, jump: false" in replay.read_text(), replay.read_text()
-        out = run(compiler, "test", d, code=1)
+        out = broken(replay, 'never "too far"')
         assert f"FAIL {replay}" in out and f"{code}:14: never" in out and len(list(d.glob("replays/*"))) == 1, out
-        assert f"{code}:14: never" in run(compiler, "drive", d, replay, code=1)
+        assert f"{code}:14: never" in call("drive", d, replay, code=1)
         write("s.at = Math.min(s.at, 20)", far)
-        out = run(compiler, "test", d)
+        out = fixed(2)
         assert "0 failed, 2 passed" in out, out
-        assert "0 failed, 0 passed, 2 cached" in run(compiler, "test", d)
+        assert "0 failed, 0 passed, 2 cached" in call("test", d)
         # A rule about two states.
         write("s.at = Math.min(s.at, 20)", far + '\nnever("back by three", (a: State, b: State) => b.at == a.at - 3)')
-        assert "this was true after 1 step\n    before: { at: 0, held: 0 }\n    after:  { at: -3, held: 0 }" in run(compiler, "test", d, code=1)
+        assert "this was true after 1 step\n    before: { at: 0, held: 0 }\n    after:  { at: -3, held: 0 }" in call("test", d, code=1)
+        broken(d / "replays/back-by-three.play", 'never "back by three"')
+        write("s.at = Math.min(s.at, 20)", far + '\nnever("back by three", (a: State, b: State) => false)')
+        fixed(4)
         shutil.rmtree(d / "replays")
         # Mistakes in the game itself: a wrong index, and a loop that never ends.
         for line, at, why in [("s.at += [1, 2][s.held + 0]", 11, "there is no item 2 in a list or string of 2, after 2 steps"), ("while (s.held == 2) s.at = 0", 8, "took too long, after 2 steps")]:
             write(line, 'never("nothing", (s: State) => false)')
-            out = run(compiler, "test", d, code=1)
+            out = call("test", d, code=1)
             assert why in out and f"{code}:{at}: " in out, out
+            replay, = (d / "replays").glob("*.play")
+            again = broken(replay, why.split(", after")[0])
+            assert f"FAIL {replay}" in again and why.split(", after")[0] in again, again
+            write("", 'never("nothing", (s: State) => false)')
+            fixed(2)
             shutil.rmtree(d / "replays")
+        # A fault in the initial state needs no input, even with a custom move type.
+        write("", 'never("initial", (s: State) => s.at == 0)')
+        assert "this was true after 0 steps" in call("test", d, code=1)
+        replay = d / "replays/initial.play"
+        assert "input" not in replay.read_text()
+        out = broken(replay, 'never "initial"')
+        assert f"FAIL {replay}" in out and 'never "initial", but this was true' in out, out
+        write("", 'never("initial", (s: State) => s.held < 0)')
+        assert "0 failed, 2 passed" in fixed(2)
+        replay.write_text("+0.1 show world\n")
+        assert "begin with what the player does" in call("drive", d, replay, code=1)
+        shutil.rmtree(d / "replays")
+        # A bot that fails cannot supply a move for a replay.
+        write("", far)
+        code.write_text(code.read_text().replace("return { by:", "expect(false); return { by:"))
+        for args in [("test", d), ("test", d, "--no-cache"), ("drive", d, "--random", "1")]:
+            out = call(*args, code=1)
+            assert f"{code}:6: this expectation is false" in out and "To see it again" not in out, out
+            assert not list((d / "replays").glob("*.play"))
+        write("s.at = Math.min(s.at, 20)", far)
+        fixed(1)
         for rule, why in [("", None), ('never("x", (s: int) => s > 1)', 'has to take the State after a step'), ('never("x", (s: State) => s.at)', ""), (far + "\n" + far, "there are two rules with this name")]:
             write("", rule)
-            assert why is None or why in run(compiler, "test", d, code=1)
+            assert why is None or why in call("test", d, code=1)
         code.write_text(COUNTER.replace("LINE", "").replace("RULE", far).replace("function bot", "function other"))
-        assert "`function bot(state: State, seed: int): Push`" in run(compiler, "test", d, code=1)
+        assert "`function bot(state: State, seed: int): Push`" in call("test", d, code=1)
+    # Only the generated bot reads the dimensions.
+    for dimension in ("WIDTH", "HEIGHT"):
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            code = d / f"main.{name}"
+            code.write_text("""const WIDTH = 1
+const HEIGHT = 1
+function start(): number { return 0 }
+function update(s: number, input: Input): number { return Math.max(input.x, input.y) }
+never("outside", (s: number) => s > 1)
+""")
+            assert "1 passed" in call("test", d)
+            assert "1 cached" in call("test", d)
+            code.write_text(code.read_text().replace(f"{dimension} = 1", f"{dimension} = 100"))
+            assert 'FAIL never "outside"' in call("test", d, code=1)
+            broken(d / "replays/outside.play", 'never "outside"')
+            code.write_text(code.read_text().replace("Math.max(input.x, input.y)", "Math.min(1.0, Math.max(input.x, input.y))"))
+            fixed(2)
     return "found, simplified and played again"
+
+
+def copy_coverage():
+    from fuzz_copies import coverage
+    windows = coverage(0, None)
+    assert windows.more(programs=19, with_checked_memory=0)
+    assert not windows.more(programs=20, with_checked_memory=0)
+    checked = coverage(0, "clang")
+    assert checked.more(programs=20, with_checked_memory=4)
+    assert not checked.more(programs=20, with_checked_memory=5)
+    return "require memory checks where supported"
+
+
+def watch_replays():
+    """Changing only a replay must update the test result."""
+    import queue, threading
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        (d / f"main.{name}").write_text(COUNTER.replace("LINE", "").replace("RULE", 'never("nothing", (s: State) => false)'))
+        replay = d / "replays/check.play"
+        replay.parent.mkdir()
+        replay.write_text("expect 1 == 1\n")
+        results = queue.Queue()
+        with subprocess.Popen([compiler, "watch", d], stdout=subprocess.PIPE, text=True) as watcher:
+            def listen():
+                for line in watcher.stdout:
+                    if " cached. " in line:
+                        results.put(line)
+
+            threading.Thread(target=listen, daemon=True).start()
+            try:
+                assert "0 failed, 2 passed" in results.get(timeout=15)
+                saved = replay.stat()
+                replacement = replay.with_suffix(".new")
+                replacement.write_text("expect 1 == 2\n")
+                os.utime(replacement, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+                replacement.replace(replay)
+                assert "1 failed" in results.get(timeout=15)
+                replay.unlink()
+                assert "0 failed" in results.get(timeout=15)
+            finally:
+                watcher.kill()
+                watcher.wait(timeout=5)
+    return "noticed an edited and a deleted replay"
 
 
 def browser(game, steps):
@@ -214,13 +384,25 @@ def errors():
 
 
 def guide():
-    """The programs in the guide work."""
-    blocks = re.findall(r"```js\n(.*?)```", run(compiler, "guide"), re.S)
-    for b in blocks:
+    """Run the guide and the complete examples in the README, including their assertions."""
+    text = run(compiler, "guide")
+    blocks = re.findall(r"```js\n(.*?)```", text, re.S)
+    # Check the non-finite results as written next to the operators and library calls.
+    examples = re.findall(r"`([^`\n]+)` gives `(NaN|-?Infinity)`", text)
+    assert {"1 / 0", "-1 / 0", "0 / 0", 'parseFloat("bad")'} <= {expr for expr, _ in examples}
+    checks = "".join(f'  expect(String({expr})).toBe("{value}")\n' for expr, value in examples)
+    blocks.append('test("non-finite numbers", () => {\n' + checks + '})\n')
+    # The other README snippets are signatures or fragments of a larger program.
+    readme = (root / "README.md").read_text()
+    programs = [b for b in re.findall(r"```js\n(.*?)```", readme, re.S) if re.search(r"^test\(", b, re.M)]
+    assert len(programs) >= 2
+    for b in blocks + programs:
         with tempfile.TemporaryDirectory() as d:
             (pathlib.Path(d) / f"main.{name}").write_text(b)
-            run(compiler, "test", d)
-    return f"{len(blocks)} programs"
+            out = run(compiler, "test", d, "--no-cache", timeout=15)
+            if b in programs:
+                assert re.search(r"0 failed, [1-9]\d* passed", out), out
+    return f"{len(blocks)} guide programs and {len(programs)} README examples"
 
 
 def runtime_work():
@@ -282,6 +464,8 @@ jobs[f"cached results {seed}"] = lambda: run(sys.executable, "tests/fuzz_cache.p
 for s in (seed, seed + 1):
     jobs[f"broken source {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_source.py", compiler, s, seconds).strip()
 jobs[f"random maps {seed}"] = lambda: run(sys.executable, "tests/fuzz_maps.py", compiler, seed, seconds).strip()
+jobs["comparing fuzz results"] = fuzz_output.check
+jobs["copy coverage limits"] = copy_coverage
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()
@@ -293,8 +477,11 @@ jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()
     jobs[f"the same as in Python {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_reference.py", compiler, s, seconds).splitlines()[0]
+jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
+jobs["overlapping key presses"] = keys
 jobs["rules that bots try to break"] = bots
+jobs["watching replays"] = watch_replays
 
 
 def page(path):

@@ -8,7 +8,7 @@ use crate::jit::{self, Outcome};
 use crate::picture::{Canvas, Draw};
 use crate::project::{entry, reachable, Project};
 use crate::{hash, page, web, NAME};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_char;
 use std::fmt::Write;
 use std::path::Path;
@@ -59,6 +59,8 @@ struct Writer {
     /// What happens after each step.
     after: String,
     keys: BTreeSet<String>,
+    /// The latest press of each temporary key. Its release time is known only at run time after `until`.
+    pressed: BTreeMap<String, usize>,
     random: bool,
     game: i64,
     /// The code for a step, the code that ends a tap after it, and the input's type.
@@ -72,19 +74,43 @@ struct Writer {
     now: Option<i64>,
 }
 
-/// The input's fields for the keys that are down.
-fn key_state(keys: &BTreeSet<String>) -> String {
-    let any = |names: &[&str]| names.iter().any(|&n| keys.contains(n));
-    let bits = |from: char| keys.iter().filter(|k| k.len() == 1).map(move |k| k.chars().next().unwrap() as i64 - from as i64);
-    let letters: i64 = bits('A').filter(|b| (0..26).contains(b)).map(|b| 1 << b).sum();
-    let digits: i64 = bits('0').filter(|b| (0..10).contains(b)).map(|b| 1 << b).sum();
-    format!(
-        "input.left = {}; input.right = {}; input.up = {}; input.down = {}; input.fire = {}; input.letters = {letters}; input.digits = {digits}; ",
-        any(&["Left", "A"]), any(&["Right", "D"]), any(&["Up", "W"]), any(&["Down", "S"]), any(&["Space"])
-    )
-}
-
 impl Writer {
+    fn down(&self, key: &str) -> String {
+        if self.keys.contains(key) {
+            "true".into()
+        } else if let Some(line) = self.pressed.get(key) {
+            format!("step < up{line}")
+        } else {
+            "false".into()
+        }
+    }
+    /// Held keys and presses that haven't expired yet, including both ways to steer.
+    fn key_state(&self) -> String {
+        let mut out = String::new();
+        for (arrow, letter) in [("Left", "A"), ("Right", "D"), ("Up", "W"), ("Down", "S")] {
+            write!(out, "input.{} = {} || {}; ", arrow.to_lowercase(), self.down(arrow), self.down(letter)).unwrap();
+        }
+        write!(out, "input.fire = {}; ", self.down("Space")).unwrap();
+        for (field, from, to) in [("letters", b'A', b'Z'), ("digits", b'0', b'9')] {
+            let mut bits = 0;
+            let mut extra = String::new();
+            for k in from..=to {
+                let key = (k as char).to_string();
+                let bit = 1 << (k - from);
+                if self.keys.contains(&key) {
+                    bits |= bit;
+                } else if let Some(line) = self.pressed.get(&key) {
+                    write!(extra, " | (step < up{line} ? {bit} : 0)").unwrap();
+                }
+            }
+            write!(out, "input.{field} = {bits}{extra}; ").unwrap();
+        }
+        out
+    }
+    fn write_keys(&mut self) {
+        let state = self.key_state();
+        self.main += &state;
+    }
     fn keys(&self, names: &str) -> Result<Vec<String>, String> {
         let mut out = vec![];
         for n in names.split([' ', ',']).filter(|n| !n.is_empty()) {
@@ -101,7 +127,13 @@ impl Writer {
     fn play_to(&mut self, step: &str) {
         let random = if self.random { format!("input = Play.random(input, step, {}); ", self.game) } else { String::new() };
         let after = &self.after;
-        writeln!(self.main, "while (step < {step}) {{ {random}before = world; {}; step++; Play.step(); {}broken = Play.rules(before, world); if (broken > 0) return broken; {after}}}", self.update, self.held).unwrap();
+        let mut release = String::new();
+        if !self.pressed.is_empty() {
+            let times: BTreeSet<_> = self.pressed.values().collect();
+            let when = times.iter().map(|line| format!("step == up{line}")).collect::<Vec<_>>().join(" || ");
+            release = format!("if ({when}) {{ {} }}; ", self.key_state());
+        }
+        writeln!(self.main, "while (step < {step}) {{ {random}before = world; {}; step++; Play.step(); {}{release}broken = Play.rules(before, world); if (broken > 0) return broken; {after}}}", self.update, self.held).unwrap();
     }
     fn function(&mut self, line: usize, kind: &str, params: &str, returns: &str, body: &str) {
         self.lines[line] = format!("function Play.{}{line}({params}){returns} {{ {body} }}", kind.to_lowercase());
@@ -115,25 +147,31 @@ impl Writer {
         match word {
             "hold" | "press" => {
                 let names = self.keys(rest)?;
-                if names.iter().any(|k| k == "Space") && !self.keys.contains("Space") {
-                    self.main += "input.fired = true; ";
+                if names.iter().any(|k| k == "Space") {
+                    writeln!(self.main, "if (!({})) input.fired = true", self.down("Space")).unwrap();
                 }
-                let before = self.keys.clone();
-                self.keys.extend(names);
-                writeln!(self.main, "{}", key_state(&self.keys)).unwrap();
                 if word == "press" {
-                    self.keys = before;
                     writeln!(self.main, "const up{line} = step + 6").unwrap();
-                    self.after += &format!("if (step == up{line}) {{ {}}}; ", key_state(&self.keys));
+                    for k in names {
+                        if !self.keys.contains(&k) {
+                            self.pressed.insert(k, line);
+                        }
+                    }
+                } else {
+                    for k in names {
+                        self.pressed.remove(&k);
+                        self.keys.insert(k);
+                    }
                 }
+                self.write_keys();
             }
             "release" => {
                 for k in self.keys(rest)? {
-                    if !self.keys.remove(&k) {
+                    if !self.keys.remove(&k) && self.pressed.remove(&k).is_none() {
                         return Err(format!("{k} isn't down"));
                     }
                 }
-                writeln!(self.main, "{}", key_state(&self.keys)).unwrap();
+                self.write_keys();
             }
             "touch" | "move" | "lift" => self.finger("input", word, rest)?,
             "second" => {
@@ -182,6 +220,7 @@ impl Writer {
             }
             "input" => {
                 needs("what the player does, as a value of the type that the game takes")?;
+                self.pressed.clear();
                 self.first.get_or_insert(line);
                 self.function(line, "Input", &own, &format!(": {}", self.input.clone()), &format!("return {rest}"));
                 writeln!(self.main, "input = Play.input{line}(world)").unwrap();
@@ -197,6 +236,7 @@ impl Writer {
             }
             "random" => {
                 self.game = rest.parse().map_err(|_| "this is `random NUMBER`, and each number gives other input")?;
+                self.pressed.clear();
                 self.random = true;
             }
             _ => return Err(format!("there is no command `{word}`. `{NAME} drive` lists them")),
@@ -245,8 +285,10 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
         if let Some(t) = seconds(time) {
             let step = (t * STEPS).round() as i64;
             if later {
-                writeln!(w.main, "const to{line} = step + {step}").unwrap();
-                w.play_to(&format!("to{line}"));
+                if step > 0 {
+                    writeln!(w.main, "const to{line} = step + {step}").unwrap();
+                    w.play_to(&format!("to{line}"));
+                }
                 w.now = w.now.map(|n| n + step);
             } else {
                 match w.now {
@@ -254,7 +296,9 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
                     None => return Err(Error(line, "nobody knows what time it is after `until`. Write how much later this is, as in `+0.5`".into())),
                     _ => {}
                 }
-                w.play_to(&step.to_string());
+                if w.now != Some(step) {
+                    w.play_to(&step.to_string());
+                }
                 w.now = Some(step);
             }
             text = rest.trim();
@@ -266,8 +310,10 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
     }
     // Without the library's input, nobody knows what one looks like before the script says so.
     let first = match (game.keys, w.first) {
-        (true, _) => "noInput()".into(),
-        (_, Some(line)) => format!("Play.input{line}(world)"),
+        (true, _) => "let input = noInput()".into(),
+        (_, Some(line)) => format!("let input = Play.input{line}(world)"),
+        // A rule can fail in start(), before the player has made a move.
+        (_, None) if w.now == Some(0) => String::new(),
         _ => return Err(Error(1, format!("begin with what the player does, as in `0 input ...`, which takes the game's {}", game.input))),
     };
     let main = format!(
@@ -278,7 +324,7 @@ let world = start()
 let before = world
 let broken = Play.rules(before, world)
 if (broken > 0) return broken
-let input = {first}
+{first}
 let step = 0
 {}return 0\n}}\n",
         if game.keys { game.helpers() } else { String::new() },
@@ -303,7 +349,7 @@ extern "C" fn save_picture(path: *const c_char, len: i64, draws: *const Draw, n:
 }
 
 /// Compiles the game together with more code, and runs that code's `Play.main`.
-fn play(p: &mut Project, more: &[(&str, &str)]) -> Result<Outcome, String> {
+fn play(p: &mut Project, more: &[(&str, &str)], timeout_ms: i64) -> Result<Outcome, String> {
     let mut out = None;
     let dir = if p.dir.is_dir() { p.dir.clone() } else { p.dir.parent().unwrap().to_path_buf() };
     p.with(more, |p| p.checked(|prog| {
@@ -314,7 +360,7 @@ fn play(p: &mut Project, more: &[(&str, &str)]) -> Result<Outcome, String> {
         let h = hash::hash(prog);
         let code = jit::compile(prog, &reachable(&h.func_calls, [main].iter()), &[], true, None);
         // Chance and the clock are the same each time.
-        out = Some(code.run(code.func(main), &[(0, 0), (1, 0)], 0, crate::cli::MEMORY));
+        out = Some(code.run(code.func(main), &[(0, 0), (1, 0)], timeout_ms, crate::cli::MEMORY));
         code.free();
     }))?;
     Ok(out.unwrap())
@@ -333,9 +379,9 @@ pub fn played() -> Played {
 /// What went wrong while a script played, and where.
 type Wrong = (Option<(usize, u32)>, String);
 
-fn run(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<(), Wrong> {
+fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) -> Result<(), Wrong> {
     let [functions, main] = translate(text, game).map_err(|Error(line, e)| (None, format!("{name}:{line}: {e}")))?;
-    let r = play(p, &[(name, &functions), ("the script", &main)]).map_err(|e| (None, e))?;
+    let r = play(p, &[(name, &functions), ("the script", &main)], timeout_ms).map_err(|e| (None, e))?;
     let after = format!(", after {:.2} s of the game", played().step as f64 / STEPS);
     match r {
         Outcome::Done(0, _) => Ok(()),
@@ -351,12 +397,12 @@ fn run(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<(), Wrong
 
 /// Plays a saved script again.
 pub fn replay(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<(), Wrong> {
-    run(p, game, name, text)
+    run(p, game, name, text, crate::cli::TIMEOUT_MS)
 }
 
 pub fn script(p: &mut Project, name: &str, text: &str) -> Result<bool, String> {
     let game = game(p)?;
-    let r = run(p, &game, name, text);
+    let r = run(p, &game, name, text, 0);
     match &r {
         Ok(()) => {
             let Played { all_steps, nanoseconds, slowest, .. } = played();
@@ -383,6 +429,9 @@ pub fn random(p: &mut Project, games: i64, seconds: f64, always: Option<&str>) -
     let names = p.file_names();
     let at = f.at.filter(|a| a.0 < names.len() - page::FILES.len()).map_or(String::new(), |(f, line)| format!("{}:{line}: ", names[f]));
     let always = always.map_or(String::new(), |a| format!("always {a}\n"));
-    println!("FAIL {}\n  {at}{}\nTo see it again, play this script:\n{always}{}", f.title, f.text, f.script);
+    println!("FAIL {}\n  {at}{}", f.title, f.text);
+    if let Some(script) = f.script {
+        println!("To see it again, play this script:\n{always}{script}");
+    }
     Ok(false)
 }

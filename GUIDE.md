@@ -33,7 +33,8 @@ and in folders inside it, is one program without imports (or [with them](#generi
 - `===` and `==` are the same, and compare contents. A NaN is unequal to itself, even inside a list. `const` freezes everything inside, so use `let` for what changes.
 - `for (const x of xs) x.n += 1` changes the items in the list, and so does `for (const x of xs) hurt(x)`. `for (const c of text)` goes over the characters of a string. Outside of such a head, `of` is a name like any other. So are `type` and `test`, but `match` is reserved.
 - **`int` and `number`** are two types. `let x = 0` is an int with 64 bits. `/` always gives a number, so divide ints with `Math.trunc(a / b)`
-  or `Math.floor(a / b)`, which are exact for all ints whose quotient fits. `%` has the sign of the left side. Integer overflow and integer division by zero stop the program.
+  or `Math.floor(a / b)` for an exact integer quotient. `%` has the sign of the left side. Integer overflow and a zero divisor in these integer
+  operations stop the program. With ordinary division, `1 / 0` gives `Infinity`, `-1 / 0` gives `-Infinity`, and `0 / 0` gives `NaN`.
 - **Bit operations** `& | ^ ~ << >>` work on all 64 bits, so mask 32-bit arithmetic: `h = Math.imul(h ^ c, 16777619) & 0xffffffff`. There is no `>>>`: with the mask, `>>` is enough.
 - **No null, undefined, exceptions, classes, regular expressions, `switch` or stored functions.** A missing key or a bad index stops
   the program, so check first (`key in map`, `i < xs.length`) or use `map[key] ?? 0`. For something that may fail, return an object
@@ -174,7 +175,8 @@ Everything there is. A name from JavaScript that isn't here doesn't exist. Your 
 - **Strings**: `length`, `slice(from, to)`, `substring`, `charAt(i)`, `indexOf(part, from)`, `includes`, `startsWith`, `endsWith`, `split(by)`, `lines()`, `words()` (split at white space),
   `trim()`, `replace` (the first), `replaceAll`, `repeat(n)`, `padStart(n, " ")`, `padEnd`, `toLowerCase`, `toUpperCase`, `charCodeAt(i)`,
   `String.fromCodePoint(n)`, and for one character `isDigit(c)`, `isLetter(c)` (a to z), `isSpace(c)`.
-- **Numbers**: `isInt(s)` and `isNumber(s)` say if a string is one, then `parseInt(s)` and `parseFloat(s)` read it (they stop the program if it isn't).
+- **Numbers**: `isInt(s)` and `isNumber(s)` say if a string is one, then `parseInt(s)` and `parseFloat(s)` read it.
+  Invalid input stops `parseInt`. For decimals, `parseFloat("bad")` gives `NaN`. Check with `Number.isNaN(x)`.
   `String(x)`, `x.toFixed(2)`, `int(x)`, `Math.floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `atan2`, `exp`, `log`, `hypot`, `sign`, `imul`, `PI`,
   `clamp(x, low, high)`, `remainder(a, b)` (never negative).
 - **Console**: `console.log(a, b)`, `console.error(s)`, `readInput()` (all of standard input as a string), `args()`.

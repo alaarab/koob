@@ -2670,7 +2670,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 if let (Kind::Text(_), Ty::Enum(_), true) = (&a.kind, tb, *op != Op::Add) {
                     ta = self.expr(a, tb)?;
                 }
-                if ta == Ty::Empty && matches!(tb, Ty::List(_) | Ty::Map(_)) {
+                if ta == Ty::Empty && (matches!(tb, Ty::List(_)) || matches!((&a.kind, tb), (Kind::Object(..), Ty::Map(_)))) {
                     ta = tb;
                     a.ty.set(tb);
                 }

@@ -287,8 +287,8 @@ steps on every machine. Each `Script` has memory of its own, so a server can run
 at once on several threads.
 
 A shared tree can have many more paths than nodes. Adoption copies each shared list once.
-Hashing visits every path. A script call can hash up to `limit` list item slots, including one
-unit per eight bytes of nested text, with lists nested up to 256 deep. In Rust,
+Hashing visits every path, and each item of a list counts as a step of `limit`, as does each
+eight bytes of a text in one. In Rust,
 `value.try_hash(limit)` returns `None` if the budget runs out. `value.hash()` has no limit.
 
 `declare function raycast(from: Vec3, length: number): number { return -1 }` is a function that the

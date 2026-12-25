@@ -24,6 +24,8 @@ void rt_free(int64_t);
 #else
 #define CHECK_STACK(line) if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < run->stack_end, 0)) rt_out_of_stack(line);
 #endif
+#define COUNT_ROUNDS(i, end, line) if (__builtin_expect((end > i ? (uint64_t)end - (uint64_t)i : 0) >= (uint64_t)run->steps, 0)) { run->steps = -1; rt_out_of_steps(line); } \
+    run->steps -= (end > i ? end - i : 0) + 1;
 #define COUNT_STEP(line) if (__builtin_expect(--run->steps < 0, 0)) rt_out_of_steps(line);
 "#;
 /// These do the usual case without a call.
@@ -62,6 +64,10 @@ struct Out {
     memo: HashSet<usize>,
     texts: Vec<Rc<str>>,
     lists: BTreeSet<u32>,
+    /// Whether the rounds of the next loop are counted already.
+    counted: bool,
+    /// Which registers of the function are pointers to an item.
+    places: Vec<bool>,
     /// Whether the code is a `Part`, which counts its steps.
     part: bool,
     /// The place of the function that is being written.
@@ -72,6 +78,9 @@ struct Out {
 fn c_type(float: bool) -> &'static str {
     if float { "double" } else { "int64_t" }
 }
+fn reg_type(b: &Body, r: usize) -> &'static str {
+    if b.is_single(r as R) { "float" } else { c_type(b.regs[r]) }
+}
 fn ret_type(r: &[bool]) -> String {
     match r {
         [] => "void".into(),
@@ -81,7 +90,7 @@ fn ret_type(r: &[bool]) -> String {
 }
 /// The functions of a `Part` hand on a pointer to what they need of the heap.
 fn head(i: usize, b: &Body, part: bool) -> String {
-    let params: Vec<String> = part.then(|| "Run *run".into()).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", c_type(b.regs[k])))).collect();
+    let params: Vec<String> = part.then(|| "Run *restrict run".into()).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
     let params = if params.is_empty() { "void".into() } else { params.join(", ") };
     format!("static {} f{i}({params})", ret_type(&b.returns))
 }
@@ -98,7 +107,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
     let mut o = Out {
         code: String::new(),
         memo: if let Target::Page(p) = &target { p.memo.clone() } else { HashSet::new() },
-        texts: vec![], lists: BTreeSet::new(), part: matches!(target, Target::Part(_)), line: 0, single: p.single };
+        texts: vec![], lists: BTreeSet::new(), part: matches!(target, Target::Part(_)), counted: false, places: vec![], line: 0, single: p.single };
     if o.part {
         o.lists = (0..p.types.list_count()).collect();
     }
@@ -188,7 +197,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
                     1 => set(0, &call),
                     n => format!(" {} x = {call};{}", ret_type(&b.returns), (0..n).map(|k| set(k, &format!("x.v{k}"))).collect::<String>()),
                 };
-                writeln!(s, "static void c{i}(const int64_t *a, int64_t *r, Run *run) {{{body} }}").unwrap();
+                writeln!(s, "static void c{i}(const int64_t *a, int64_t *r, Run *restrict run) {{{body} }}").unwrap();
             }
             let calls: Vec<String> = funcs.iter().map(|i| format!("c{i}")).collect();
             let descs: String = o.lists.iter().map(|l| format!("&d{l}, ")).collect();
@@ -286,13 +295,39 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
     (s, locs)
 }
 
+/// The registers that only ever hold the address of an item, to load from it or store to it. C
+/// compilers do several rounds of a loop at once only if they see such an address as a pointer.
+fn places(b: &Body) -> Vec<bool> {
+    let mut places = vec![false; b.regs.len()];
+    opt::each(&b.code, &mut |i| {
+        if let Inst::Item(r, ..) | Inst::KnownItem(r, ..) = i {
+            places[*r as usize] = true;
+        }
+    });
+    opt::each(&b.code, &mut |i| {
+        let mut others = |r: &R| places[*r as usize] = false;
+        match i {
+            Inst::Load(r, ..) => others(r),
+            Inst::Store(_, _, r) => others(r),
+            Inst::Item(_, l, i, ..) | Inst::KnownItem(_, l, i, _) => [l, i].into_iter().for_each(others),
+            Inst::If(c, ..) => others(c),
+            Inst::Loop(_) => {}
+            i => opt::registers(&mut i.clone(), &mut |r, _| others(r)),
+        }
+    });
+    places
+}
+
 impl Out {
     fn func(&mut self, i: usize, b: &Body) {
         writeln!(self.code, "{} {{", head(i, b, self.part)).unwrap();
-        for (float, zero) in [(false, "0"), (true, "0")] {
-            let v: Vec<String> = (b.params..b.regs.len()).filter(|&k| b.regs[k] == float).map(|k| format!("r{k} = {zero}")).collect();
+        self.places = places(b);
+        for kind in ["int64_t", "double", "float", "char"] {
+            let is = |&k: &usize| kind == if self.places[k] { "char" } else { reg_type(b, k) };
+            let star = if kind == "char" { "*" } else { "" };
+            let v: Vec<String> = (b.params..b.regs.len()).filter(is).map(|k| format!("{star}r{k} = 0")).collect();
             if !v.is_empty() {
-                writeln!(self.code, "{} {};", c_type(float), v.join(", ")).unwrap();
+                writeln!(self.code, "{kind} {};", v.join(", ")).unwrap();
             }
         }
         if self.part {
@@ -301,6 +336,12 @@ impl Out {
         }
         self.block(&b.code, b);
         self.code.push_str("__builtin_unreachable();\n}\n");
+    }
+    fn cast(&self, at: R) -> &'static str {
+        if self.places[at as usize] { "" } else { "(uintptr_t)" }
+    }
+    fn value(&self, r: R) -> &'static str {
+        if self.places[r as usize] { "" } else { "VAL" }
     }
     fn block(&mut self, code: &[Inst], b: &Body) {
         code.iter().for_each(|i| self.inst(i, b));
@@ -331,6 +372,9 @@ impl Out {
                     format!("if (__builtin_expect({f}_overflow(r{x}, r{y}, &r{r}), 0)) rt_fail(ARITHMETIC, {loc});")
                 };
                 let plain = |s: &str| format!("r{r} = r{x} {s} r{y};");
+                // Without this, C works with 32 bits if both sides have them.
+                let wide = if b.is_single(*x) && b.is_single(*y) && !b.is_single(*r) { "(double)" } else { "" };
+                let float = |s: &str| format!("r{r} = {wide}r{x} {s} r{y};");
                 let check = format!("if (__builtin_expect(r{y} == 0 || (r{y} == -1 && r{x} == INT64_MIN), 0)) rt_fail(ARITHMETIC, {loc});");
                 match op {
                     Bin::Add => over("add"),
@@ -354,29 +398,30 @@ impl Out {
                     Bin::Le | Bin::FLe => plain("<="),
                     Bin::Gt | Bin::FGt => plain(">"),
                     Bin::Ge | Bin::FGe => plain(">="),
-                    Bin::FAdd => plain("+"),
-                    Bin::FSub => plain("-"),
-                    Bin::FMul => plain("*"),
-                    Bin::FDiv => plain("/"),
+                    Bin::FAdd => float("+"),
+                    Bin::FSub => float("-"),
+                    Bin::FMul => float("*"),
+                    Bin::FDiv => float("/"),
                 }
             }
             Inst::Un(op, r, a) => match op {
                 Un::Not => format!("r{r} = !r{a};"),
                 Un::FNeg => format!("r{r} = -r{a};"),
                 Un::FAbs => format!("r{r} = __builtin_fabs(r{a});"),
+                Un::Sqrt if b.is_single(*r) => format!("r{r} = __builtin_sqrtf(r{a});"),
                 Un::Sqrt => format!("r{r} = __builtin_sqrt(r{a});"),
                 Un::Floor => format!("r{r} = __builtin_floor(r{a});"),
                 Un::Ceil => format!("r{r} = __builtin_ceil(r{a});"),
                 Un::ToFloat => format!("r{r} = (double)r{a};"),
                 Un::ToSingle | Un::Round => format!("r{r} = (double)(float)r{a};"),
             },
-            Inst::Load(r, at, s) => format!("r{r} = *({} *)(uintptr_t)(r{at} + {});", cell_type(s.cell), s.from),
-            Inst::Store(at, s, r) => format!("*({} *)(uintptr_t)(r{at} + {}) = r{r};", cell_type(s.cell), s.from),
+            Inst::Load(r, at, s) => format!("r{r} = *({} *){}(r{at} + {});", cell_type(s.cell), self.cast(*at), s.from),
+            Inst::Store(at, s, r) => format!("*({} *){}(r{at} + {}) = r{r};", cell_type(s.cell), self.cast(*at), s.from),
             Inst::Len(r, a) => format!("r{r} = OBJ(r{a})->len;"),
             Inst::Item(r, l, i, n, loc) => format!(
-                "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)OBJ(r{l})->len, 0)) rt_fail_index(r{i}, OBJ(r{l})->len, {loc}); r{r} = VAL(BYTES(OBJ(r{l})) + r{i} * {n});"
+                "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)OBJ(r{l})->len, 0)) rt_fail_index(r{i}, OBJ(r{l})->len, {loc}); r{r} = {}(BYTES(OBJ(r{l})) + r{i} * {n});", self.value(*r)
             ),
-            Inst::KnownItem(r, l, i, n) => format!("r{r} = VAL(BYTES(OBJ(r{l})) + r{i} * {n});"),
+            Inst::KnownItem(r, l, i, n) => format!("r{r} = {}(BYTES(OBJ(r{l})) + r{i} * {n});", self.value(*r)),
             Inst::Call(_, f, args) if self.memo.contains(f) => {
                 let Inst::Call(outs, ..) = i else { unreachable!() };
                 let sets: String = outs.iter().enumerate().map(|(i, r)| format!(" r{r} = x.v{i};")).collect();
@@ -422,9 +467,14 @@ impl Out {
                 }
                 "}".into()
             }
+            Inst::Rounds(..) if !self.part => return,
+            Inst::Rounds(i, end) => {
+                self.counted = true;
+                format!("COUNT_ROUNDS(r{i}, r{end}, {})", self.line)
+            }
             Inst::Loop(code) => {
                 self.code.push_str("for (;;) {\n");
-                if self.part {
+                if self.part && !std::mem::take(&mut self.counted) {
                     writeln!(self.code, "COUNT_STEP({})", self.line).unwrap();
                 }
                 self.block(code, b);

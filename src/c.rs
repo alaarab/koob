@@ -15,8 +15,9 @@ pub fn compiler() -> cc::Build {
         // that this compiles watches the end of the stack itself.
         c.flag("-fno-stack-check");
     }
-    // Never fuse a * b + c into one rounding, which only some processors can do.
-    for flag in ["-ffp-contract=off", "-fno-strict-aliasing", "-fbracket-depth=100000"] {
+    // Never fuse a * b + c into one rounding, which only some processors can do. And a square root
+    // is one instruction if it doesn't have to set `errno`.
+    for flag in ["-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing", "-fbracket-depth=100000"] {
         let msvc = format!("/clang:{flag}");
         c.flag_if_supported(if var("CARGO_CFG_TARGET_ENV") == "msvc" { &msvc } else { flag });
     }

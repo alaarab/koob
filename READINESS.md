@@ -59,7 +59,9 @@ four changes and 20,000 made-up runs came out as in Rust, built in and live, onc
 Every older copy of the state stayed as it was, also after calls that failed and after reloads.
 
 **The trial also found a gap.** The cases of an enum were only compared with Rust by number, so two that changed places in the code went
-unnoticed, and one did what the other should. `koob::cases!` now compares their names. Use it for every enum that Rust and the rules share.
+unnoticed, and one did what the other should. Now an enum in Rust needs names from `koob::cases!`, which are compared. The number alone is
+only there for those who ask for an `UncheckedCase`. This changed nothing in the compiled code: 1,350 random programs give byte for byte the
+same before and after it.
 
 **What this doesn't show:** nobody played with these rules, and they are three rules, not a game.
 

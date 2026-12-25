@@ -162,6 +162,39 @@ never("outside", (s: number) => s > 1)
     return "found, simplified and played again"
 
 
+def watch_replays():
+    """Changing only a replay must update the test result."""
+    import queue, threading
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        (d / f"main.{name}").write_text(COUNTER.replace("LINE", "").replace("RULE", 'never("nothing", (s: State) => false)'))
+        replay = d / "replays/check.play"
+        replay.parent.mkdir()
+        replay.write_text("expect 1 == 1\n")
+        results = queue.Queue()
+        with subprocess.Popen([compiler, "watch", d], stdout=subprocess.PIPE, text=True) as watcher:
+            def listen():
+                for line in watcher.stdout:
+                    if " cached. " in line:
+                        results.put(line)
+
+            threading.Thread(target=listen, daemon=True).start()
+            try:
+                assert "0 failed, 2 passed" in results.get(timeout=15)
+                saved = replay.stat()
+                replacement = replay.with_suffix(".new")
+                replacement.write_text("expect 1 == 2\n")
+                os.utime(replacement, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+                replacement.replace(replay)
+                assert "1 failed" in results.get(timeout=15)
+                replay.unlink()
+                assert "0 failed" in results.get(timeout=15)
+            finally:
+                watcher.kill()
+                watcher.wait(timeout=5)
+    return "noticed an edited and a deleted replay"
+
+
 def browser(game, steps):
     """A game's state has to be the same, bit for bit, inside the compiler, in a native
     program and in WebAssembly."""
@@ -287,6 +320,7 @@ for s in (seed, seed + 1):
 jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
 jobs["rules that bots try to break"] = bots
+jobs["watching replays"] = watch_replays
 
 
 def page(path):

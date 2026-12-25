@@ -589,6 +589,21 @@ impl Project {
         dir.join(FOLDER)
     }
 
+    fn replay_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = std::fs::read_dir(self.replays()).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        paths.retain(|p| p.extension().is_some_and(|x| x == END));
+        paths.sort();
+        paths
+    }
+
+    /// Watch the contents too, since a quick edit can keep both the size and timestamp.
+    pub fn replay_hashes(&self) -> Vec<(PathBuf, Result<blake3::Hash, std::io::ErrorKind>)> {
+        self.replay_paths().into_iter().map(|path| {
+            let hash = std::fs::read(&path).map(|bytes| blake3::hash(&bytes)).map_err(|e| e.kind());
+            (path, hash)
+        }).collect()
+    }
+
     /// Plays the saved replays, and then lets the bots look for something new. A new replay
     /// is only saved if `save` says so.
     pub fn try_rules(&mut self, work: i64, cached: bool, save: bool) -> Result<Tried, String> {
@@ -611,10 +626,7 @@ impl Project {
             }
         };
         let mut new = vec![];
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(self.replays()).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        paths.retain(|p| p.extension().is_some_and(|x| x == END));
-        paths.sort();
-        for path in paths {
+        for path in self.replay_paths() {
             let name = path.display().to_string();
             let text = match std::fs::read_to_string(&path) {
                 Ok(t) => t,

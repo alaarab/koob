@@ -4,7 +4,7 @@
 // usage: node play.cjs KOOB FOLDER     (a copy of examples/squeeze, which this changes)
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
 const { execFileSync, spawn } = require("node:child_process");
-const { readdirSync, readFileSync, writeFileSync } = require("node:fs");
+const { mkdirSync, readdirSync, readFileSync, writeFileSync } = require("node:fs");
 const assert = require("node:assert");
 
 const [koob, folder] = process.argv.slice(2);
@@ -109,6 +109,16 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
   });
   writeFileSync(folder + "/script.txt", tap);
   execFileSync(koob, ["drive", folder, folder + "/script.txt"], { timeout: 15000 });
+
+  // Changing only a replay updates the tests on the page.
+  mkdirSync(folder + "/replays", { recursive: true });
+  const replay = folder + "/replays/check.play";
+  writeFileSync(replay, "expect true\n");
+  await edit('TITLE = "Squeeze"', 'TITLE = "With rules"\nnever("nothing", (w: World) => false)', () => document.title === "With rules" && !problem);
+  writeFileSync(replay, "expect false\n");
+  await page.waitForFunction(() => problem.includes("check.play"), null, { timeout: 20000 });
+  writeFileSync(replay, "expect true\n");
+  await page.waitForFunction(() => !problem, null, { timeout: 20000 });
 
   // Nobody else can read the code.
   const { request } = require("node:http");

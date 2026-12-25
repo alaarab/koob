@@ -73,3 +73,6 @@ function deep(n: int): int { const a = deep(n + 1); return pick([a, n, a + n], a
 function forever(n: int): int { while (true) { } return n }
 function wrong(n: int): int { expect(n * 2).toBe(n + 2); return n }
 function key(w: World): int { return w.count["nobody"] }
+enum Side { Left, Right }
+declare function facing(s: Side): Side { return s }
+function around(s: Side): Side uses Engine { return facing(s) }

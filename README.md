@@ -287,7 +287,9 @@ of all their items. With `""` as the path, that is the value itself, such as a l
 `Script::quick` finds a function whose types are only compared once, so that calls take less than 0.1 microseconds. It takes lists
 as slices: `quick::<(&[Item], i64), i64>("pick")`. That is the way to give a small list to a rule many times.
 These go by the order of fields. With a struct from `koob::fields!` in Rust the names have to be the same too, so fields that
-change places are an error and not a wrong number. A rule that is called often should get a small `limit` of its own: a call
+change places are an error and not a wrong number. An enum in Rust comes from `koob::cases!`, and has to have the cases of the one
+in the code. Only a `koob::UncheckedCase` takes the number of a case, and notices nothing if two of them change places.
+A rule that is called often should get a small `limit` of its own: a call
 that never ends takes about 0.2 seconds with the usual one, and microseconds with 10,000.
 
 To find out whether the compiler or a rule is wrong, set `SKIP_OPTIMIZER=1` for the build of the program, or when it runs if it loads

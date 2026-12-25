@@ -133,7 +133,10 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String]) -> Vec<u8
         w.int(f.line as usize);
         w.list(&f.params, |w, &s| w.slot(s));
         w.list(&f.ret, |w, &s| w.slot(s));
-        f.names.iter().for_each(|n| w.list(n, |w, s| w.text(s)));
+        f.names.iter().for_each(|all| w.list(all, |w, n| {
+            w.text(&n.path);
+            w.list(&n.cases, |w, c| w.text(c));
+        }));
     });
     w.0
 }

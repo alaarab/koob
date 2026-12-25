@@ -2,11 +2,13 @@
 let audio, muted = false;
 const bytes = (p, n) => new Uint8Array(wasm.memory.buffer, p, n);
 const read = (p, n) => new TextDecoder().decode(bytes(p, n).slice());
-const REASONS = { 1: "this expectation is false", 2: "integer overflow, or division by zero", 6: "ran out of memory", 7: "this string isn't a whole number", 8: "files can't be used in a browser", 9: "there is no such key in the map" };
+const REASONS = { 1: "this expectation is false", 2: "integer overflow, or division by zero", 6: "ran out of memory", 7: "this string isn't a whole number", 8: "files can't be used in a browser", 9: "there is no such key in the map", 11: "this string isn't a number" };
 // The shortest digits that give the same 32-bit number.
 function shorten(x) {
+  if (!Number.isFinite(x)) return x;
   const all = x.toExponential(100).replace("-", "").replace(".", "");
-  for (let n = 0; ; n++) {
+  // Nine significant digits suffice to round-trip a finite 32-bit number.
+  for (let n = 0; n <= 8; n++) {
     let near = x.toExponential(n);
     // The executable rounds a tie to the even digit, and JavaScript rounds it up.
     if (/[13579]e/.test(near) && /^50*e/.test(all.slice(n + 1))) near = near.replace(/\d(?=e)/, d => d - 1);
@@ -14,6 +16,7 @@ function shorten(x) {
     const up = near.replace(/[0-8](?=e)/, d => +d + 1);
     for (const s of [near, up]) if (Math.fround(+s) === x) return +s;
   }
+  return x;
 }
 const env = {
   fail(code, loc, a, b) {

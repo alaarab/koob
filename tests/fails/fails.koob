@@ -34,3 +34,5 @@ test("o", () => { expect(0.5 < 0.25) })
 test("p", () => { let xs: int[] = []; xs.pop() })
 test("q", () => { const m: Record<string, int> = {}
   expect(m["x"] == 0) })
+test("r", () => { expect(Number.isNaN(parseFloat("oops"))) })
+test("s", () => { expect(Number.isNaN(Number.parseFloat("1e+"))) })

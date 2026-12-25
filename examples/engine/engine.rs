@@ -49,11 +49,14 @@ fn main() -> Result<(), String> {
     let hits = script.call("hits", [world.clone()])?.int();
     save(&rules.replace("SPEED = 2\n", "SPEED = 50\n"))?;
     let t = Instant::now();
-    assert!(script.reload()?);
-    world = script.adopt(&world)?;
+    // Accept the new code only if both the world and the next tick are ready.
+    let Some((kept, tick)) = script.reload_with(|next| {
+        Ok((next.adopt(&world)?, next.quick::<(Value, f64), Value>("step")?))
+    })? else { return Err("the rules did not change".into()) };
+    world = kept;
     println!("reload, keep state {:>9.1} ms", t.elapsed().as_secs_f64() * 1e3);
     assert_eq!(script.call("hits", [world.clone()])?.int(), hits);
-    world = step(&script, world)?;
+    world = tick.call((world, 1.0 / 60.0))?;
     println!("enemy 0 is now {:?}", world.get("enemies.0")?);
 
     std::fs::remove_file(&file).map_err(|e| e.to_string())

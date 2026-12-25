@@ -1,0 +1,103 @@
+// Compare two files by line. Emit a shortest edit script with context.
+// A deletion wins ties so replacements read old before new.
+type Edit = { op: string, text: string }
+
+function lengths(a: string[], b: string[]): int[][] {
+  let zero: int[] = []
+  for (let j = 0; j <= b.length; j++) zero.push(0)
+  let table: int[][] = []
+  for (let i = 0; i <= a.length; i++) table.push(zero)
+  for (let i = a.length - 1; i >= 0; i--) {
+    let row = zero
+    const next = table[i + 1]
+    for (let j = b.length - 1; j >= 0; j--) {
+      if (a[i] == b[j]) row[j] = 1 + next[j + 1]
+      else row[j] = Math.max(next[j], row[j + 1])
+    }
+    table[i] = row
+  }
+  return table
+}
+
+function compare(a: string[], b: string[]): Edit[] {
+  const table = lengths(a, b)
+  let edits: Edit[] = []
+  let i = 0
+  let j = 0
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] == b[j]) {
+      edits.push({ op: " ", text: a[i] })
+      i++
+      j++
+    } else if (j == b.length ||
+               (i < a.length && table[i + 1][j] >= table[i][j + 1])) {
+      edits.push({ op: "-", text: a[i] })
+      i++
+    } else {
+      edits.push({ op: "+", text: b[j] })
+      j++
+    }
+  }
+  return edits
+}
+
+function summary(edits: Edit[]): string {
+  const added = edits.filter(e => e.op == "+").length
+  const removed = edits.filter(e => e.op == "-").length
+  return `+${added} -${removed}`
+}
+
+function main() uses Console, Files {
+  const paths = args()
+  if (paths.length != 2) {
+    console.error("usage: diff OLD NEW")
+    return
+  }
+  for (const path of paths) {
+    if (!fileExists(path)) {
+      console.error("missing file " + path)
+      return
+    }
+  }
+  const a = readFile(paths[0]).lines()
+  const b = readFile(paths[1]).lines()
+  if ((a.length + 1) * (b.length + 1) > 4000000) {
+    console.error("too many lines for the comparison table")
+    return
+  }
+  const edits = compare(a, b)
+  for (const e of edits) console.log(e.op + " " + e.text)
+  console.log(summary(edits))
+}
+
+test("replace in place", () => {
+  const edits = compare(["a", "b", "c"], ["a", "d", "c"])
+  expect(edits.map(e => e.op).join("")).toBe(" -+ ")
+  expect(summary(edits)).toBe("+1 -1")
+})
+
+test("reconstruct both sides with duplicate lines", () => {
+  const a = ["a", "a", "b", "d"]
+  const b = ["a", "b", "a", "d"]
+  const edits = compare(a, b)
+  expect(edits.filter(e => e.op != "+").map(e => e.text)).toBe(a)
+  expect(edits.filter(e => e.op != "-").map(e => e.text)).toBe(b)
+  expect(summary(edits)).toBe("+1 -1")
+})
+
+test("empty and equal", () => {
+  expect(summary(compare([], ["x"]))).toBe("+1 -0")
+  expect(summary(compare(["x"], []))).toBe("+0 -1")
+  expect(summary(compare(["x"], ["x"]))).toBe("+0 -0")
+})
+
+test("preserve blank lines", () => {
+  const edits = compare(["", "a"], ["a"])
+  expect(edits[0].text).toBe("")
+  expect(edits[0].op).toBe("-")
+})
+
+test("no shared lines", () => {
+  const edits = compare(["a", "b"], ["c", "d"])
+  expect(summary(edits)).toBe("+2 -2")
+})

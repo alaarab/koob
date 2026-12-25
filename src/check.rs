@@ -261,8 +261,8 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 36] = [
     ("isInt", &[T], Ty::Bool, 0, "is_int"),
     ("parseInt", &[T], I, 0, "parse_int"),
     ("isNumber", &[T], Ty::Bool, 0, "is_float"),
-    ("parseFloat", &[T], F, 0, "parse_float"),
-    ("Number.parseFloat", &[T], F, 0, "parse_float"),
+    ("parseFloat", &[T], F, 0, "checked_float"),
+    ("Number.parseFloat", &[T], F, 0, "checked_float"),
 ];
 
 pub struct Signature {
@@ -324,6 +324,8 @@ pub struct Program<'a> {
     pub generics: Vec<(usize, Generic<'a>)>,
     /// What was made out of them so far, for these types.
     made: RefCell<HashMap<(usize, Vec<Ty>), Global>>,
+    /// Those whose types are being looked at.
+    asking: RefCell<Vec<(usize, Vec<Ty>)>>,
     /// The same the other way around.
     from: RefCell<HashMap<Global, (usize, Vec<Ty>)>>,
     /// What stands for a type parameter while a definition is checked. All that is known about it
@@ -371,6 +373,20 @@ impl<'a> Program<'a> {
     /// How the items of a list type are stored.
     pub fn layout(&self, list: u32) -> Layout {
         layout(&self.types.slots(self.types.item(list)), self.single)
+    }
+    /// Whether a list of this type can hold a decimal somewhere.
+    pub fn floats(&self, list: u32) -> bool {
+        let (mut seen, mut next) = (HashSet::from([list]), vec![list]);
+        while let Some(l) = next.pop() {
+            for s in self.types.slots(self.types.item(l)) {
+                match s {
+                    Slot::Float => return true,
+                    Slot::List(l) if seen.insert(l) => next.push(l),
+                    _ => {}
+                }
+            }
+        }
+        false
     }
     /// The name of the function that `space.name(...)` calls, if `space` isn't a value.
     pub fn spaced(&self, space: Sym, name: Sym) -> Option<Sym> {
@@ -451,6 +467,11 @@ impl<'a> Program<'a> {
     /// Whether function `i` was made out of one with type parameters, so no name stands for it alone.
     pub fn is_made(&self, i: usize) -> bool {
         matches!(self.funcs[i].1, Of::Made(_))
+    }
+    /// The linker leaves an untagged name only where a caller can pick one definition.
+    pub fn entry_name(&self, i: usize) -> Option<&str> {
+        let name = self.names.get(self.funcs[i].1.name);
+        (!self.is_made(i) && !name.contains(Names::TAG)).then_some(name)
     }
     /// A type that every program with HTML has.
     fn page_type(&self, name: &str) -> Ty {
@@ -539,13 +560,20 @@ impl<'a> Program<'a> {
             return Ok(Some(g));
         }
         let g = &self.generics[k].1;
-        // After them come the functions that it gets.
-        self.allowed(g, &types[..types.len().min(g.types().len())], line)?;
+        let this = (k, types.to_vec());
+        if self.asking.borrow().contains(&this) {
+            return err(line, format!("what `{}` allows depends on itself", self.names.get(g.name())));
+        }
         if self.depth(types) > 12 || self.made.borrow().len() > 20_000 {
             let name = self.names.get(g.name());
             let what = if types.iter().any(|&t| self.as_given(t).is_some()) { "function each time, so there is no end to the functions" } else { "type each time, so there is no end to the types" };
             return err(line, format!("`{name}` leads to itself with another {what} it needs"));
         }
+        // After them come the functions that it gets.
+        self.asking.borrow_mut().push(this);
+        let ok = self.allowed(g, &types[..types.len().min(g.types().len())], line);
+        self.asking.borrow_mut().pop();
+        ok?;
         Ok(None)
     }
     fn remember(&self, k: usize, types: Vec<Ty>, g: Global) {
@@ -941,6 +969,7 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         enums: Grow::default(),
         generics: vec![],
         made: RefCell::default(),
+        asking: RefCell::default(),
         from: RefCell::default(),
         stand_ins: RefCell::default(),
         laid: cell::Cell::default(),
@@ -1476,7 +1505,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 let t = self.place(x)?;
                 self.field(t, *f, e.line)
             }
-            Kind::Index(x, i) => {
+            Kind::Index(x, i, _) => {
                 let (key, what, item) = match self.place(x)? {
                     Ty::List(l) => (Ty::Int, "the index", self.p.types.item(l)),
                     Ty::Map(m) => (self.p.types.map(m).0, "the key", self.p.types.map(m).1),
@@ -1548,6 +1577,13 @@ impl<'p, 'a> Checker<'p, 'a> {
             (Pattern::Any(name), _) => {
                 if arm.patterns.len() > 1 && name.is_some() {
                     return err(arm.line, "patterns that share an arm can't name values".into());
+                }
+                if let (Some(n), Ty::Enum(i)) = (name, t) {
+                    let e = &p.types.enums[i as usize];
+                    if e.find(*n).is_some() {
+                        let (n, e) = (p.names.get(*n), p.names.get(e.name));
+                        return err(arm.line, format!("`{n}` names any value here, but it is also a case of `{e}`. Write `{e}.{n}` for the case, or use another name"));
+                    }
                 }
                 self.vars.extend(name.map(|n| (n, t, false)));
                 Ok(())
@@ -1774,7 +1810,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             return err(e.line, format!("{} can't be shown as a string", self.p.show(t)));
         }
         self.shows(t);
-        cast(e, Cast::Text, Ty::Text);
+        cast(e, Ty::Text);
         Ok(())
     }
     /// The names of a struct's fields are part of its text, so a cached result depends on them.
@@ -2528,7 +2564,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 }
                 self.field(t, *f, e.line)?
             }
-            Kind::Index(x, i) => {
+            Kind::Index(x, i, _) => {
                 let t = self.expr(x, Ty::Unit)?;
                 if let Ty::Map(m) = t {
                     let (key, value) = p.types.map(m);
@@ -2648,8 +2684,9 @@ impl<'p, 'a> Checker<'p, 'a> {
                 if let (Kind::Text(_), Ty::Enum(_), true) = (&a.kind, tb, *op != Op::Add) {
                     ta = self.expr(a, tb)?;
                 }
-                if ta == Ty::Empty {
+                if ta == Ty::Empty && (matches!(tb, Ty::List(_)) || matches!((&a.kind, tb), (Kind::Object(..), Ty::Map(_)))) {
                     ta = tb;
+                    a.ty.set(tb);
                 }
                 match (ta, tb) {
                     (Ty::Int, Ty::Int) if *op == Op::Div && !whole => {
@@ -2901,11 +2938,13 @@ impl<'p, 'a> Checker<'p, 'a> {
                             return err(e.line, format!("`{name}` doesn't work on {}{hint}", p.show(t)));
                         }
                         if let Some(b) = args.get(1) {
-                            if (t, self.expr(b, t)?) == (Ty::Int, Ty::Float) {
+                            // Only once. With many arguments, each is a part of the one before.
+                            let tb = self.expr(b, t)?;
+                            if (t, tb) == (Ty::Int, Ty::Float) {
                                 to_float(&args[0]);
                                 return Ok(Ty::Float);
                             }
-                            self.value(b, t, "the second argument")?;
+                            self.becomes(b, tb, t, "the second argument")?;
                         }
                         if matches!(s, Special::Print | Special::Text) {
                             self.shows(t);
@@ -2980,21 +3019,21 @@ fn apart(a: &str, b: &str) -> usize {
 /// Turns an int into a number where it is used.
 fn to_float(e: &Expr) {
     if e.ty.get() == Ty::Int {
-        cast(e, Cast::Float, Ty::Float);
+        cast(e, Ty::Float);
     }
 }
 /// Makes `e` give a value of type `to`. If it is a choice, then each branch does that.
-fn cast(e: &Expr, how: Cast, to: Ty) {
+fn cast(e: &Expr, to: Ty) {
     if matches!(e.ty.get(), Ty::Never | Ty::Unit) {
         return;
     }
-    e.ty.set(to);
-    let block = |b: &Block| b.tail.iter().for_each(|e| cast(e, how, to));
+    let from = e.ty.replace(to);
+    let block = |b: &Block| b.tail.iter().for_each(|e| cast(e, to));
     match &e.kind {
         Kind::If(_, a, Some(b)) => [a, b].into_iter().for_each(block),
         Kind::Block(b) => block(b),
         Kind::Match(_, arms) => arms.iter().for_each(|a| block(&a.body)),
-        _ => e.cast.set(how),
+        _ => e.cast.set(if to == Ty::Text { Cast::Text(from) } else { Cast::Float }),
     }
 }
 fn block_to_float(b: &Block) {

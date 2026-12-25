@@ -22,7 +22,7 @@ use std::sync::{mpsc::Sender, Mutex};
 pub type Entry = extern "C" fn() -> i64;
 
 extern "C" {
-    fn jit_init(argc: i32, argv: *const *const c_char);
+    fn jit_init(argc: i32, argv: *const *const c_char, timers: i32);
     fn jit_run(f: Entry, fakes: *const i64, timeout_ms: i64, memory: i64, out: *mut Report) -> i32;
     /// What compiled code uses of the heap that `jit_run` has.
     fn jit_first() -> *mut Run;
@@ -36,7 +36,13 @@ pub fn init(args: &[String]) {
         .iter()
         .map(|a| std::ffi::CString::new(a.as_str()).unwrap().into_raw() as *const c_char)
         .collect();
-    unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr()) }
+    unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr(), 1) }
+}
+
+/// Embedded calls count steps and never arm the command's wall-clock timer.
+pub fn init_script() {
+    crate::script::shared();
+    unsafe { jit_init(0, std::ptr::null(), 0) }
 }
 
 pub enum Outcome {
@@ -60,6 +66,7 @@ struct DescData {
     refs: i64,
     size: i64,
     kinds: *const Kind,
+    floats: i64,
 }
 /// The runtime's `SlotKind`: what it is, how far into the item, and a list's description.
 type Kind = [i64; 3];
@@ -107,7 +114,7 @@ impl Data {
         let slots = p.types.slots(p.types.item(list));
         let layout = p.layout(list);
         let refs = slots.iter().filter(|s| s.is_ref()).count() as i64;
-        let d = Box::new(DescData { slots: slots.len() as i64, refs, size: layout.size as i64, kinds: std::ptr::null() });
+        let d = Box::new(DescData { slots: slots.len() as i64, refs, size: layout.size as i64, kinds: std::ptr::null(), floats: p.floats(list) as i64 });
         let at = &*d as *const DescData as i64;
         // This comes first, since a list can hold structs that hold the same kind of list.
         self.descs.insert(list, d);
@@ -182,6 +189,23 @@ pub struct Embed {
     pub(crate) run: *mut Run,
     /// Functions of that program that take the place of some of these, by address.
     pub given: HashMap<usize, i64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn contexts_are_reused_for_call_wrappers_too() {
+    let mut project = crate::project::Project::open("", false);
+    let code: String = (0..40).map(|i| format!("function rule{i}(): int {{ return {i} }}\n")).collect();
+    project.add("rules", &code);
+    CONTEXTS.set(0);
+    let script = crate::Script::part(&project, "rule").unwrap();
+    assert_eq!(script.call("rule39", []).unwrap().int(), 39);
+    // At most five helpers, five waiting jobs, and the one being lowered.
+    assert!(CONTEXTS.get() <= 11);
 }
 
 /// `embed` adds what is needed to call each function from outside.
@@ -263,29 +287,47 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
     // Cranelift takes most of the time, and can work on many functions at once.
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let helpers = (all.len() / 8).min(cores - 1);
-    let (send, waiting) = std::sync::mpsc::channel::<(FuncId, Context)>();
+    let (send, waiting) = std::sync::mpsc::sync_channel::<(FuncId, Context)>(helpers);
     let waiting = Mutex::new(waiting);
     // Used contexts go back, because making and dropping them is slow.
     let (give_back, spare) = std::sync::mpsc::channel::<Context>();
+    let context = || spare.try_recv().unwrap_or_else(|_| {
+        #[cfg(test)]
+        CONTEXTS.set(CONTEXTS.get() + 1);
+        Context::new()
+    });
+    let compile_one = |id: FuncId, mut cx: Context, give_back: &Sender<Context>| {
+        cx.compile(&*isa, &mut Default::default()).unwrap();
+        let buffer = &cx.compiled_code().unwrap().buffer;
+        let spans: Vec<_> = buffer.get_srclocs_sorted().iter().map(|s| (s.start, s.end, s.loc.as_abs().bits())).collect();
+        let relocs: Vec<_> = buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &cx.func, id)).collect();
+        let result = (id, buffer.min_alignment as u64, buffer.data().to_vec(), relocs, spans);
+        cx.clear();
+        let _ = give_back.send(cx);
+        result
+    };
     let work = |give_back: Sender<Context>| {
         let mut done = vec![];
         loop {
             let next = waiting.lock().unwrap().recv();
-            let Ok((id, mut cx)) = next else { return done };
-            cx.compile(&*isa, &mut Default::default()).unwrap();
-            let buffer = &cx.compiled_code().unwrap().buffer;
-            let spans: Vec<_> = buffer.get_srclocs_sorted().iter().map(|s| (s.start, s.end, s.loc.as_abs().bits())).collect();
-            let relocs: Vec<_> = buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &cx.func, id)).collect();
-            done.push((id, buffer.min_alignment as u64, buffer.data().to_vec(), relocs, spans));
-            cx.clear();
-            let _ = give_back.send(cx);
+            let Ok((id, cx)) = next else { return done };
+            done.push(compile_one(id, cx, &give_back));
         }
     };
     let mut calls = vec![];
     let compiled = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..helpers).map(|_| give_back.clone()).map(|g| scope.spawn(|| work(g))).collect();
+        // When the queue fills, help compile instead of building up contexts. With no
+        // helpers the queue has no slots and this thread compiles every function.
+        let mut done = vec![];
+        let mut submit = |id, cx| {
+            use std::sync::mpsc::TrySendError::{Disconnected, Full};
+            if let Err(Full((id, cx)) | Disconnected((id, cx))) = send.try_send((id, cx)) {
+                done.push(compile_one(id, cx, &give_back));
+            }
+        };
         for ((&id, body), &line) in all.iter().zip(bodies.iter().chain(&test_bodies)).zip(&lines) {
-            let mut cx = spare.try_recv().unwrap_or_else(|_| Context::new());
+            let mut cx = context();
             cx.func.signature = signature(&module, body);
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
             let entry = b.create_block();
@@ -308,10 +350,10 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
             g.b.ins().trap(TrapCode::unwrap_user(1));
             g.b.seal_all_blocks();
             g.b.finalize(config);
-            send.send((id, cx)).unwrap();
+            submit(id, cx);
         }
         for (&i, body) in funcs.iter().zip(&bodies).filter(|_| callable) {
-            let mut cx = Context::new();
+            let mut cx = context();
             cx.func.signature = sig(&module, &[false; 3], &[]);
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
             let entry = b.create_block();
@@ -330,10 +372,10 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
             b.finalize(config);
             let id = module.declare_function(&format!("c{i}"), Linkage::Local, &cx.func.signature).unwrap();
             calls.push(id);
-            send.send((id, cx)).unwrap();
+            submit(id, cx);
         }
         drop(send);
-        let mut done = work(give_back);
+        done.extend(work(give_back));
         threads.into_iter().for_each(|t| done.extend(t.join().unwrap()));
         done
     });
@@ -442,9 +484,7 @@ impl Gen<'_, '_, '_> {
         let (line, flags) = (self.line.unwrap_or(-1), MemFlagsData::trusted());
         let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
         let steps = self.b.ins().load(I64, flags, at, 0);
-        let any = self.b.ins().icmp(IntCC::SignedGreaterThan, end, i);
-        let (n, zero) = (self.b.ins().isub(end, i), self.b.ins().iconst(I64, 0));
-        let n = self.b.ins().select(any, n, zero);
+        let n = self.bin(ir::Bin::Distance, end, i);
         // The difference can need all 64 bits, without a sign.
         let over = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, n, steps);
         let left = self.b.ins().isub(steps, n);
@@ -729,8 +769,14 @@ impl Gen<'_, '_, '_> {
                 let whole = self.b.ins().band_imm_s(up, -(1i64 << k));
                 return self.b.ins().isub(a, whole);
             }
-            AddFast => return i.iadd(a, b),
-            SubFast => return i.isub(a, b),
+            Distance => {
+                let any = i.icmp(IntCC::SignedGreaterThan, a, b);
+                let n = self.b.ins().isub(a, b);
+                let zero = self.b.ins().iconst(I64, 0);
+                return self.b.ins().select(any, n, zero);
+            }
+            AddFast | AddWrap => return i.iadd(a, b),
+            SubFast | SubWrap => return i.isub(a, b),
             MulFast => return i.imul(a, b),
             And => return i.band(a, b),
             Or => return i.bor(a, b),
@@ -738,7 +784,15 @@ impl Gen<'_, '_, '_> {
             Left => return i.ishl(a, b),
             Right => return i.sshr(a, b),
             Div | DivFast => return i.sdiv(a, b),
-            Rem | RemFast => return i.srem(a, b),
+            Rem => {
+                // Signed remainder alone gives zero for the overflowing division.
+                let min = i.icmp_imm_s(IntCC::Equal, a, i64::MIN);
+                let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
+                let over = self.b.ins().band(min, minus_one);
+                self.b.ins().trapnz(over, TrapCode::INTEGER_OVERFLOW);
+                return self.b.ins().srem(a, b);
+            }
+            RemFast => return i.srem(a, b),
             FAdd => return i.fadd(a, b),
             FSub => return i.fsub(a, b),
             FMul => return i.fmul(a, b),

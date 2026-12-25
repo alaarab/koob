@@ -1,0 +1,11 @@
+// The native run only calls update. Drawing and playing sound in the browser
+// must leave the same state for the next step.
+type World = { step: int, units: int[], notes: int[], title: string }
+
+function start(): World { return { step: 0, units: [1, 2], notes: [3, 4], title: "Ready" } }
+function update(ref w: World, input: Input, seconds: number) {
+  w.step++
+  w.title = "Step " + w.step
+}
+function sound(w: World) uses Sound { w.notes.reverse() }
+function draw(w: World) uses Canvas { w.units.reverse() }

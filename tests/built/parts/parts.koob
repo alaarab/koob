@@ -76,3 +76,12 @@ function key(w: World): int { return w.count["nobody"] }
 enum Side { Left, Right }
 declare function facing(s: Side): Side { return s }
 function around(s: Side): Side uses Engine { return facing(s) }
+
+enum Expr { Num(int), Neg(Expr), Many(Expr[]) }
+function negative(): Expr { return Expr.Neg(Expr.Num(7)) }
+function identity(n: number): number { return n }
+function fill(from: int, to: int): int[] {
+  let xs: int[] = []
+  for (let i = from; i < to; i++) xs.push(i)
+  return xs
+}

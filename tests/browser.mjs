@@ -13,6 +13,9 @@ const game = instance.exports;
 game.start();
 for (let i = 0; i < Number(process.argv[3]); i++) {
   game.update((i * 37) % 480, (i * 53) % 720, +(i % 9 < 7), +(i % 9 === 0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 / 60);
-  if (i % 600 === 0) console.log(String(game.state_hash()));
+  if (i % 600 === 0) {
+    game.draw();
+    console.log(String(game.state_hash()));
+  }
 }
 console.log(String(game.state_hash()));

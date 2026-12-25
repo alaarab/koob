@@ -1,0 +1,13 @@
+function main() uses Console {
+  const g = replay(args().join(""))
+  for (let i = 0; i < 42; i += 7) {
+    console.log(g.cells.slice(i, i + 7).join(" "))
+  }
+  console.log("1 2 3 4 5 6 7")
+  if (g.result != "") console.log(g.result)
+  else {
+    console.log(g.turn + " to play")
+    const wins = threats(g)
+    if (wins.length > 0) console.log("Winning columns", wins)
+  }
+}

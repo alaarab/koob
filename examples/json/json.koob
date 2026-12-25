@@ -25,7 +25,7 @@ function fail(r: Reader, why: string): Reader {
 }
 function lineOf(s: string, at: int): int {
   let line = 1
-  for (let i = 0; i < at; i++) { if (s[i] == "\n") { line++ } }
+  for (let i = 0; i < Math.min(at, s.length); i++) { if (s[i] == "\n") { line++ } }
   return line
 }
 // The next character, or "" at the end.
@@ -138,6 +138,7 @@ function readString(r: Reader): Quoted {
     r.at++
     if (peek(r) == "u") {
       let code = readHex(r.text, r.at + 1)
+      if (code < 0) { return { text: "", r: fail(r, "expected four digits after `\\u`") } }
       r.at += 5
       // Two halves make one character that doesn't fit in four digits.
       if (code >= 55296 && code < 56320 && hasNext(r, "\\u")) {
@@ -147,7 +148,6 @@ function readString(r: Reader): Quoted {
           r.at += 6
         }
       }
-      if (code < 0) { return { text: "", r: fail(r, "expected four digits after `\\u`") } }
       out += String.fromCodePoint(code)
     } else {
       out += match (peek(r)) {
@@ -305,6 +305,11 @@ test("names are sorted, and spaces don't matter", () => {
 })
 test("escapes", () => {
   expect(tidy("\"\\u0041\\u00e9\\ud834\\udd1e\\u0001\\/\"") == "\"Aé𝄞\\u0001/\"")
+})
+test("truncated Unicode escapes report the line of the escape", () => {
+  expect(tidy('"\\u1')).toBe("line 1: expected four digits after `\\u`")
+  expect(tidy('\n"\\u12\n3')).toBe("line 2: expected four digits after `\\u`")
+  expect(tidy('"abc\\')).toBe("line 1: this text never ends")
 })
 test("mistakes say where they are", () => {
   expect(tidy("[1,\n2") == "line 2: expected `,` or `]`")

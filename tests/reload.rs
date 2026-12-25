@@ -43,3 +43,22 @@ fn saved_twice_at_once() {
     assert!(!s.reload().unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn same_name_different_kind() {
+    let dir = std::env::temp_dir().join(format!("kind-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("main.{NAME}"));
+    let code = |mode: &str, value: &str| format!(
+        "{mode}\ntype World = {{ mode: Mode }}\nfunction start(): World {{ return {{ mode: {value} }} }}\n"
+    );
+    std::fs::write(&file, code("enum Mode { Calm, Angry }", "Mode.Angry")).unwrap();
+    let mut s = Script::load(&dir).unwrap();
+    let old = s.call("start", []).unwrap();
+    std::fs::write(&file, code("type Mode = { cooldown: int }", "{ cooldown: 50 }")).unwrap();
+    assert!(s.reload().unwrap());
+    let fresh = s.call("start", []).unwrap();
+    assert_eq!(s.adopt(&old).unwrap().get("mode.cooldown").unwrap().int(), 0);
+    assert_eq!(s.adopt_into(&old, Some(fresh)).unwrap().get("mode.cooldown").unwrap().int(), 50);
+    std::fs::remove_dir_all(dir).unwrap();
+}

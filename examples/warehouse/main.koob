@@ -1,0 +1,22 @@
+function main() uses Console {
+  let a = args()
+  let n = 0
+  if (a.length > 0 && a[0].startsWith("@")) {
+    const index = "123456789".indexOf(a[0].slice(1))
+    if (a[0].length != 2 || index < 0) {
+      console.error("choose @1 through @9")
+      return
+    }
+    n = index
+    a = a.slice(1)
+  }
+  const w = play(n, a.join(""))
+  const b = w.board
+  let cells = b.floor.split("")
+  if (b.open) cells = cells.map(c => c == "|" ? " " : c)
+  for (const i of b.boxes) cells[i] = cells[i] == "." ? "*" : "$"
+  cells[b.man] = "@"
+  for (let i = 0; i < 63; i += 9) console.log(cells.slice(i, i + 9).join(""))
+  console.log(`${b.pushes} pushes, ${w.past.length} steps, par ${par(n)}`)
+  console.log(won(b) ? "Delivered!" : "l/r/u/d, undo z, redo y")
+}

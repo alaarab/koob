@@ -1,0 +1,105 @@
+// Finite Life with dead borders. Read a rectangle of # and . on stdin.
+// Stop early on a repeated generation and report the period.
+type Grid = { rows: string[], error: string }
+
+function loadGrid(text: string): Grid {
+  const rows = text.lines()
+  if (rows.length == 0 || rows[0] == "") {
+    return { rows: [], error: "empty grid" }
+  }
+  for (const row of rows) {
+    if (row.length != rows[0].length) {
+      return { rows: [], error: "uneven rows" }
+    }
+    for (const c of row) {
+      if (c != "." && c != "#") {
+        return { rows: [], error: "use . and #" }
+      }
+    }
+  }
+  return { rows, error: "" }
+}
+
+function countNear(rows: string[], x: int, y: int): int {
+  let total = 0
+  for (let j = y - 1; j <= y + 1; j++) {
+    if (j < 0 || j >= rows.length) continue
+    for (let i = x - 1; i <= x + 1; i++) {
+      if (i == x && j == y) continue
+      if (i < 0 || i >= rows[j].length) continue
+      if (rows[j][i] == "#") total++
+    }
+  }
+  return total
+}
+
+function evolve(rows: string[]): string[] {
+  let out: string[] = []
+  for (let y = 0; y < rows.length; y++) {
+    let row = ""
+    for (let x = 0; x < rows[y].length; x++) {
+      const n = countNear(rows, x, y)
+      const alive = n == 3 || (n == 2 && rows[y][x] == "#")
+      row += alive ? "#" : "."
+    }
+    out.push(row)
+  }
+  return out
+}
+
+type Result = { rows: string[], generation: int, period: int }
+
+function simulate(rows: string[], limit: int): Result {
+  let seen: Record<string, int> = {}
+  for (let i = 0; i <= limit; i++) {
+    const state = rows.join("")
+    if (state in seen) {
+      return { rows, generation: i, period: i - seen[state] }
+    }
+    if (i < limit) {
+      seen[state] = i
+      rows = evolve(rows)
+    }
+  }
+  return { rows, generation: limit, period: 0 }
+}
+
+function main() uses Console {
+  const g = loadGrid(readInput())
+  if (g.error != "") {
+    console.error(g.error)
+    return
+  }
+  const a = args()
+  if (a.length > 0 && !isInt(a[0])) {
+    console.error("expected generation count")
+    return
+  }
+  const n = a.length == 0 ? 100 : parseInt(a[0])
+  if (n < 0 || n > 10000) {
+    console.error("use 0..10000 generations")
+    return
+  }
+  const r = simulate(g.rows, n)
+  console.log(r.rows.join("\n"))
+  console.log("generation", r.generation)
+  if (r.period > 0) console.log("period", r.period)
+}
+
+test("blinker rotates", () => {
+  const b = ["...", "###", "..."]
+  expect(evolve(b)).toBe([".#.", ".#.", ".#."])
+  expect(simulate(b, 2).period).toBe(2)
+  expect(simulate(b, 1).period).toBe(0)
+})
+
+test("still life against border", () => {
+  expect(simulate(["##", "##"], 10).generation).toBe(1)
+  expect(simulate(["#"], 10).generation).toBe(2)
+})
+
+test("validate cells", () => {
+  expect(loadGrid("..\n.").error).toBe("uneven rows")
+  expect(loadGrid("x").error != "")
+  expect(loadGrid(".\n").rows).toBe(["."])
+})

@@ -85,7 +85,11 @@ fn send(mut m: Value) {
 }
 
 fn path_of(uri: &Value) -> Option<PathBuf> {
-    let s = uri.as_str()?.strip_prefix("file://")?.as_bytes();
+    path_in(uri.as_str()?, cfg!(windows)).map(PathBuf::from)
+}
+/// `file:///a%20b` as a path. On Windows, `file:///C:/a` is `C:\\a`, and `file://server/a` is `\\\\server\\a`.
+fn path_in(uri: &str, windows: bool) -> Option<String> {
+    let s = uri.strip_prefix("file://")?.as_bytes();
     let mut out = vec![];
     let mut i = 0;
     while i < s.len() {
@@ -101,17 +105,49 @@ fn path_of(uri: &Value) -> Option<PathBuf> {
             }
         }
     }
-    Some(PathBuf::from(String::from_utf8(out).ok()?))
+    let path = String::from_utf8(out).ok()?;
+    if !windows {
+        return Some(path);
+    }
+    let local = path.strip_prefix('/').filter(|p| p.as_bytes().get(1) == Some(&b':'));
+    Some(local.map_or_else(|| format!("//{path}"), String::from).replace('/', "\\"))
 }
 fn uri_of(p: &Path) -> String {
+    uri_from(&p.to_string_lossy(), cfg!(windows))
+}
+fn uri_from(path: &str, windows: bool) -> String {
     let mut out = String::from("file://");
-    for &b in p.to_string_lossy().as_bytes() {
+    let mut path = path.to_string();
+    if windows {
+        path = path.replace('\\', "/");
+        match path.strip_prefix("//") {
+            Some(shared) => path = shared.into(),
+            None => out.push('/'),
+        }
+    }
+    for (i, &b) in path.as_bytes().iter().enumerate() {
         match b {
+            b':' if windows && i == 1 => out.push(':'),
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
             _ => out += &format!("%{b:02X}"),
         }
     }
     out
+}
+
+#[test]
+fn paths_in_the_editor() {
+    assert_eq!(path_in("https://example.com/game", false), None);
+    for (windows, path, uri) in [
+        (false, "/games/a b/é#.koob", "file:///games/a%20b/%C3%A9%23.koob"),
+        (true, r"C:\games\a b\é#.koob", "file:///C:/games/a%20b/%C3%A9%23.koob"),
+        (true, r"\\server\share\main.koob", "file://server/share/main.koob"),
+    ] {
+        assert_eq!(path_in(uri, windows).as_deref(), Some(path));
+        assert_eq!(uri_from(path, windows), uri);
+    }
+    // Some editors write the drive's colon like this.
+    assert_eq!(path_in("file:///c%3A/a.koob", true).as_deref(), Some(r"c:\a.koob"));
 }
 
 fn holds_code(dir: &Path) -> bool {
@@ -125,10 +161,12 @@ impl Server {
     fn program(&mut self, file: &Path) -> Option<&mut Program> {
         let mut root = file.parent()?;
         for up in root.ancestors().skip(1) {
-            if !self.top.as_ref().is_some_and(|t| up.starts_with(t)) || !holds_code(up) {
+            if !self.top.as_ref().is_some_and(|t| up.starts_with(t)) {
                 break;
             }
-            root = up;
+            if holds_code(up) {
+                root = up;
+            }
         }
         Some(self.programs.entry(root.into()).or_insert_with(|| Program {
             project: Project::open(&root.to_string_lossy(), false),

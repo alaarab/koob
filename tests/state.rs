@@ -55,6 +55,7 @@ function step(ref w: World, events: Event[]): Out[] {
 }
 function keeps(w: World, more: int): World { return { ...w, now: w.now + more } }
 function looks(w: World): int { return w.units.length + w.now }
+function receive(events: int[], ref w: World) { w.now += events.length }
 function moves(ref w: World) { w.now += 5 }
 function parts(ref w: World, ref n: int, by: int): string { n += by; w.now = n; return "n" + n }
 function units(w: World): Unit[] { return w.units }
@@ -183,6 +184,9 @@ fn state() {
 
         // Every way for a whole value to come and go, without and with a second one who holds it.
         let world = s.call("start", [2.into()]).unwrap();
+        let receive = s.quick::<(&[i64], Value), Value>("receive").unwrap();
+        assert_eq!(read(&receive.call((&[1, 2], world.clone())).unwrap()).now, 2);
+        assert_eq!(read(&receive.call((&[], world.clone())).unwrap()).now, 0);
         let keeps = s.quick::<(Value, i64), Value>("keeps").unwrap();
         assert_eq!(read(&keeps.call((world.clone(), 3)).unwrap()).now, 3);
         assert_eq!(s.quick::<Value, i64>("looks").unwrap().call(world.clone()).unwrap(), 2);
@@ -220,6 +224,8 @@ fn state() {
         // A value of the old code needs `adopt`, and the old function still takes it.
         std::fs::write(dir.join(format!("rules.{NAME}")), CODE.replace("w.now += 5", "w.now += 6 ")).unwrap();
         assert!(s.reload().unwrap());
+        let receive = s.quick::<(&[i64], Value), Value>("receive").unwrap();
+        assert!(receive.call((&[], world.clone())).err().unwrap().contains("another version"));
         let moves = s.quick::<Value, Value>("moves").unwrap();
         assert!(moves.call(world.clone()).err().unwrap().contains("another version"));
         assert_eq!(read(&moves.call(s.adopt(&world).unwrap()).unwrap()).now, 6);

@@ -1,0 +1,339 @@
+// Cold Storage. Walk onto a switch to unlatch the gates.
+// Crates slide on ice until they reach dry ground or an obstacle.
+const WIDTH = 540
+const HEIGHT = 760
+const TITLE = "Cold Storage"
+const width = 9
+const rooms = 9
+type Board = {
+  man: int, boxes: int[], pushes: int, floor: string, open: boolean
+}
+
+function level(n: int): Board {
+  const maps = [
+    [
+      "#########",
+      "#       #",
+      "# @$  . #",
+      "#       #",
+      "#  $  . #",
+      "#       #",
+      "#########"
+    ],
+    [
+      "#########",
+      "#   #   #",
+      "# $~|  .#",
+      "# @ #   #",
+      "#  !#   #",
+      "#   #   #",
+      "#########"
+    ],
+    [
+      "#########",
+      "#    .  #",
+      "# # $ # #",
+      "#  @    #",
+      "#   $~~ #",
+      "#  .  # #",
+      "#########"
+    ],
+    [
+      "#########",
+      "# ! #   #",
+      "#  $|~ .#",
+      "# @ #   #",
+      "# $ |  .#",
+      "#   #   #",
+      "#########"
+    ],
+    [
+      "#########",
+      "#   .   #",
+      "# # # # #",
+      "# $ $ $ #",
+      "#  ~@~  #",
+      "# .   . #",
+      "#########"
+    ],
+    [
+      "#########",
+      "#  !#  .#",
+      "# $ |~  #",
+      "# @ # $ #",
+      "# $ |~ .#",
+      "# . #   #",
+      "#########"
+    ],
+    [
+      "#########",
+      "#.  #  .#",
+      "#   |~  #",
+      "# $ # $ #",
+      "#  $|~  #",
+      "#@ !# . #",
+      "#########"
+    ],
+    [
+      "#########",
+      "#.. #   #",
+      "#   |~$ #",
+      "# $ #   #",
+      "#   |~$ #",
+      "#@ !#  .#",
+      "#########"
+    ],
+    [
+      "#########",
+      "# ..# . #",
+      "#   |~  #",
+      "# $ # $ #",
+      "# $$|~  #",
+      "#@ !#  .#",
+      "#########"
+    ],
+  ]
+  const raw = maps[n].join("")
+  let boxes: int[] = []
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] == "$") boxes.push(i)
+  }
+  const floor = raw.replace("@", " ").replaceAll("$", " ")
+  return { man: raw.indexOf("@"), boxes, pushes: 0, floor, open: false }
+}
+
+function par(n: int): int {
+  const limits = [11, 11, 11, 19, 36, 18, 19, 23, 23]
+  return limits[n]
+}
+
+type Run = {
+  room: int, board: Board, past: Board[], future: Board[],
+  best: int[], pending: string, delay: number
+}
+
+function enter(n: int, best: int[]): Run {
+  return { room: n, board: level(n), past: [], future: [], best, pending: "", delay: 0 }
+}
+
+function start(): Run {
+  return enter(0, [0, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+function won(b: Board): boolean {
+  return b.boxes.every(i => b.floor[i] == ".")
+}
+
+function wall(b: Board, i: int): boolean {
+  return b.floor[i] == "#" || (b.floor[i] == "|" && !b.open)
+}
+
+function clearTile(b: Board, i: int): boolean {
+  return !wall(b, i) && !b.boxes.includes(i)
+}
+
+function stuck(b: Board): boolean {
+  for (const i of b.boxes) {
+    if (b.floor[i] == ".") continue
+    const vertical = b.floor[i - 9] == "#" || b.floor[i + 9] == "#"
+    const horizontal = b.floor[i - 1] == "#" || b.floor[i + 1] == "#"
+    if (vertical && horizontal) return true
+  }
+  return false
+}
+
+function move(ref b: Board, key: string): boolean {
+  const offsets: Record<string, int> = { l: -1, r: 1, u: -9, d: 9 }
+  if (!(key in offsets)) return false
+  const delta = offsets[key]
+  const next = b.man + delta
+  if (wall(b, next)) return false
+  const box = b.boxes.indexOf(next)
+  if (box >= 0) {
+    let dest = next + delta
+    if (!clearTile(b, dest)) return false
+    while (b.floor[dest] == "~" && clearTile(b, dest + delta)) dest += delta
+    if (b.floor[dest] == "!") b.open = true
+    b.boxes[box] = dest
+    b.pushes++
+  }
+  b.man = next
+  if (b.floor[next] == "!") b.open = true
+  return true
+}
+
+function command(ref w: Run, key: string) {
+  if (key == "z") {
+    if (w.past.length > 0) {
+      w.future.push(w.board)
+      w.board = w.past.pop()
+    }
+  } else if (key == "y") {
+    if (w.future.length > 0) {
+      w.past.push(w.board)
+      w.board = w.future.pop()
+    }
+  } else if (!won(w.board)) {
+    const old = w.board
+    if (move(w.board, key)) {
+      w.past.push(old)
+      w.future = []
+    }
+  }
+  if (won(w.board)) {
+    const prev = w.best[w.room]
+    if (prev == 0 || prev > w.past.length) w.best[w.room] = w.past.length
+  }
+}
+
+// Find a shortest walk without disturbing crates. The final step
+// may push a crate. A switch can only open additional paths.
+function walk(b: Board, goal: int): string {
+  let cells = [b.man]
+  let paths = [""]
+  const dirs = [-1, 1, -9, 9]
+  for (let i = 0; i < cells.length; i++) {
+    for (let j = 0; j < 4; j++) {
+      const next = cells[i] + dirs[j]
+      if (wall(b, next) || cells.includes(next)) continue
+      const path = paths[i] + "lrud"[j]
+      if (next == goal) {
+        if (!b.boxes.includes(next) || clearTile(b, next + dirs[j])) return path
+      }
+      if (!b.boxes.includes(next)) {
+        cells.push(next)
+        paths.push(path)
+      }
+    }
+  }
+  return ""
+}
+
+function update(w: Run, input: Input, seconds: number): Run {
+  if (input.tapped) {
+    w.pending = ""
+    if (input.y >= 630 && input.y <= 696) {
+      const i = Math.floor(input.x / 108)
+      if (i == 0) return enter((w.room + rooms - 1) % rooms, w.best)
+      if (i == 1) command(w, "z")
+      if (i == 2) command(w, "y")
+      if (i == 3) return enter(w.room, w.best)
+      if (i == 4) return enter((w.room + 1) % rooms, w.best)
+    } else if (input.y >= 144 && input.y < 564 && !won(w.board)) {
+      const cell = Math.floor(input.x / 60) + Math.floor((input.y - 144) / 60) * 9
+      w.pending = walk(w.board, cell)
+      w.delay = 0
+    }
+  }
+  w.delay -= seconds
+  if (w.pending != "" && w.delay <= 0) {
+    command(w, w.pending[0])
+    w.pending = w.pending.slice(1)
+    w.delay = 0.09
+  }
+  return w
+}
+
+function draw(w: Run) uses Canvas {
+  clear(0x101c2b)
+  const b = w.board
+  label(270, 37, 32, 0xf1f6fb, "C O L D   S T O R A G E")
+  label(270, 82, 20, 0x94dbef, `Room ${w.room + 1} / ${rooms}     Steps ${w.past.length}     Par ${par(w.room)}`)
+  for (let n = 0; n < rooms; n++) {
+    const best = w.best[n]
+    const color = best == 0 ? 0x35475c : (best <= par(n) ? 0xffca63 : 0x67dcba)
+    rect(18 + 56 * n, 112, 48, 7, color)
+    if (w.room == n) circle(42 + 56 * n, 129, 4, 0xffffff)
+  }
+  for (let i = 0; i < 63; i++) {
+    const x = (i % 9) * 60
+    const y = 144 + Math.floor(i / 9) * 60
+    const tile = b.floor[i]
+    rect(x + 1, y + 1, 58, 58, 0x203347)
+    if (tile == "#") {
+      rect(x + 1, y + 1, 58, 51, 0x41556e)
+      rect(x + 1, y + 1, 58, 5, 0x5a7188)
+    }
+    if (tile == "~") {
+      rect(x + 1, y + 1, 58, 58, 0x4088af)
+      for (let j = 0; j < 3; j++) line(x + 9 + 12*j, y + 44, x + 27 + 12*j, y + 16, 3, 0xa6edff)
+    }
+    if (tile == ".") {
+      circle(x + 30, y + 30, 21, 0x67dcba)
+      circle(x + 30, y + 30, 15, 0x203347)
+    }
+    if (tile == "!") {
+      circle(x + 30, y + 30, 19, b.open ? 0x67dcba : 0xff7885)
+      label(x + 30, y + 30, 24, 0x142234, "!")
+    }
+    if (tile == "|") {
+      for (let j = 0; j < 4; j++) rect(x + 6 + 14*j, y + 3, 6, b.open ? 5 : 54, b.open ? 0x67dcba : 0xff7885)
+    }
+    if (b.boxes.includes(i)) {
+      rect(x + 5, y + 5, 50, 50, tile == "." ? 0x67dcba : 0xffbf59)
+      line(x + 14, y + 14, x + 46, y + 46, 5, 0x61442f)
+      line(x + 46, y + 14, x + 14, y + 46, 5, 0x61442f)
+    }
+    if (i == b.man) {
+      circle(x + 30, y + 30, 22, 0xf2f5ff)
+      rect(x + 12, y + 21, 36, 16, 0x143456)
+      for (const dx of [23, 37]) circle(x + dx, y + 29, 4, 0x98f1ff)
+    }
+  }
+  const message = stuck(b) ? "Crate trapped in a corner. Undo!" : "Tap to walk. Tap a crate to push it."
+  const done = w.past.length <= par(w.room) ? "Perfect route!" : "Delivered!"
+  label(270, 600, 21, 0xffca63, won(b) ? done : message)
+  const controls = ["BACK", "UNDO", "REDO", "RESET", "NEXT"]
+  for (let i = 0; i < 5; i++) {
+    rect(i*108 + 4, 633, 100, 58, 0x35475c)
+    label(i*108 + 54, 662, 16, 0xffffff, controls[i])
+  }
+  label(270, 726, 16, 0x94dbef, "Fill green rings. Red switch opens gates. Ice slides crates.")
+}
+
+function play(n: int, keys: string): Run {
+  let w = enter(n, start().best)
+  for (const key of keys) command(w, key)
+  return w
+}
+
+test("every room can be cleared at par", () => {
+  const paths = ["rrrlllddrrr", "rdlluurrrrr", "rulurdddrdl", "uudrrlllddrrrrrluur", "lllurluurrddrdruuddrrulruullddlddlrr", "lururddldrrrruulur", "rruuldluurrrrrddruu", "rrurrrurduulllldluddluu", "rruuullddruuddrrrruurdd"]
+  for (let i = 0; i < rooms; i++) {
+    const w = play(i, paths[i])
+    expect(won(w.board))
+    expect(w.best[i]).toBe(par(i))
+  }
+})
+
+test("a switch latches and undo restores its gate", () => {
+  expect(play(1, "rd").board.open)
+  expect(!play(1, "rdz").board.open)
+  expect(play(1, "rdzy").board.open)
+})
+
+test("ice ends at a locked gate", () => {
+  const b = play(1, "lur").board
+  expect(b.boxes[0]).toBe(21)
+  expect(!b.open)
+  expect(play(1, "rdlluur").board.boxes[0]).toBe(22)
+})
+
+test("redo invalidated by new route", () => {
+  expect(play(0, "rzdy").board).toBe(play(0, "d").board)
+  expect(play(0, "llz").board).toBe(level(0))
+})
+
+test("tap routes never push through other crates", () => {
+  const b = level(0)
+  expect(walk(b, 21)).toBe("r")
+  expect(walk(b, 24).length).toBe(6)
+  expect(walk(b, 0)).toBe("")
+})
+
+test("corner warning ignores goals", () => {
+  let b = level(0)
+  b.boxes[0] = 10
+  expect(stuck(b))
+  expect(!stuck(play(0, "rrrlllddrrr").board))
+})

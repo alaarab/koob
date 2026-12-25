@@ -52,7 +52,7 @@ jobs:
         run: cargo run --release --features live --manifest-path tests/built/Cargo.toml --bin threads
       - name: Rust loads code
         if: success() || failure()
-        run: cargo test --release --no-fail-fast --test script --test engine --test single --test fields --test reload --test lists --test state --test save
+        run: cargo test --release --no-fail-fast --test script --test engine --test single --test fields --test reload --test lists --test state --test boundary --test border --test save
       - name: The command
         if: success() || failure()
         run: |
@@ -63,9 +63,15 @@ jobs:
           grep -q "integer overflow" fails.txt
           grep -q "ran out of stack" fails.txt
           grep -q "took too long" fails.txt
+      - name: Tests that run out of time or stack
+        if: success() || failure()
+        run: python3 tests/ends.py target/release/koob
       - name: Every check
         if: (success() || failure()) && runner.os != 'Windows' && matrix.os != 'macos-15-intel'
-        run: python3 tests/run.py 10
+        # gdb shows where a check hangs.
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q > /dev/null; sudo apt-get install -y -q gdb > /dev/null; fi
+          python3 tests/run.py 10
 
   browser:
     runs-on: ubuntu-24.04

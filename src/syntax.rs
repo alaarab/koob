@@ -42,6 +42,12 @@ impl Names {
         self.made_up += 1;
         self.intern(&format!("#in{}", self.made_up))
     }
+    /// A new name for a variable that has the same one as another. Errors show the old one.
+    fn apart(&mut self, s: Sym) -> Sym {
+        self.made_up += 1;
+        // Far from the numbers of files, and from those of `own_names`.
+        self.tagged(s, 1_000_000_000 + self.made_up as usize)
+    }
     pub fn get(&self, s: Sym) -> &str {
         &self.list[s as usize]
     }
@@ -146,8 +152,8 @@ pub enum Cast {
     None,
     /// An int where a number is needed.
     Float,
-    /// Something next to a string.
-    Text,
+    /// Something next to a string, with its type before conversion.
+    Text(Ty),
 }
 
 impl Expr {
@@ -169,7 +175,8 @@ pub enum Kind {
     /// `f<int>(x)`: a call that says what the type parameters are.
     With(Box<Expr>, Vec<TypeExpr>),
     Field(Box<Expr>, Sym),
-    Index(Box<Expr>, Box<Expr>),
+    /// The flag is set for `.at(i)`, where a negative index counts from the end.
+    Index(Box<Expr>, Box<Expr>, bool),
     List(Vec<Expr>),
     /// `...list` in a list.
     Spread(Box<Expr>),
@@ -452,6 +459,8 @@ struct Parser<'a, 'n> {
     height: u32,
     /// How many names were made up so far.
     hidden: u32,
+    /// The variables that `merge` puts sorted lists in.
+    merged: Vec<Sym>,
     /// Whether there was any HTML.
     page: bool,
     /// Whether a type can't have `|` after it.
@@ -505,7 +514,7 @@ pub fn parse(src: &str, names: &mut Names) -> Res<File> {
     }
     let toks = lex(src)?;
     let own_pop = toks.windows(2).any(|w| matches!((w[0].0, w[1].0), (Tok::Ident("function"), Tok::Ident("pop" | "shift"))));
-    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, page: false, alone: true, own_pop };
+    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own_pop };
     let mut file = File::default();
     loop {
         let line = p.line();
@@ -664,7 +673,7 @@ pub fn value_block(e: Expr) -> Block {
 pub fn root(e: &Expr) -> Option<Sym> {
     match &e.kind {
         Kind::Var(n) => Some(*n),
-        Kind::Field(x, _) | Kind::Index(x, _) => root(x),
+        Kind::Field(x, _) | Kind::Index(x, _, _) => root(x),
         _ => None,
     }
 }
@@ -686,7 +695,7 @@ impl Expr {
                 }
             }
             Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.each_mut(f),
-            Kind::Index(a, b) | Kind::Bin(_, a, b) => {
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
                 a.each_mut(f);
                 b.each_mut(f);
             }
@@ -721,7 +730,25 @@ impl Block {
         self.stmts.iter().any(|s| s.touches(n, whole)) || self.tail.as_ref().is_some_and(|e| e.touches(n, whole))
     }
 }
+impl Block {
+    fn breaks(&self) -> bool {
+        self.stmts.iter().any(|s| s.breaks()) || self.tail.as_ref().is_some_and(|e| e.breaks())
+    }
+}
 impl Expr {
+    fn breaks(&self) -> bool {
+        match &self.kind {
+            Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) | Kind::Handler(_) | Kind::Each(..) => false,
+            Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter().any(|e| e.breaks()),
+            Kind::Component(_, v) => v.iter().any(|e| e.1.breaks()),
+            Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.breaks()) || v.iter().any(|e| e.key.breaks() || e.value.breaks()),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => e.breaks(),
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.breaks() || b.breaks(),
+            Kind::If(c, a, b) => c.breaks() || a.breaks() || b.as_ref().is_some_and(|b| b.breaks()),
+            Kind::Block(b) => b.breaks(),
+            Kind::Match(x, arms) => x.breaks() || arms.iter().any(|a| a.body.breaks()),
+        }
+    }
     /// The same for an expression.
     pub fn changes(&self, n: Sym) -> bool {
         self.touches(n, true)
@@ -734,7 +761,7 @@ impl Expr {
             Kind::Handler(_) => false,
             Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.touches(n, whole)) || v.iter().any(|e| e.key.touches(n, whole) || e.value.touches(n, whole)),
             Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.touches(n, whole),
-            Kind::Index(a, b) | Kind::Bin(_, a, b) => a.touches(n, whole) || b.touches(n, whole),
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.touches(n, whole) || b.touches(n, whole),
             Kind::If(c, a, b) => c.touches(n, whole) || a.touches(n, whole) || b.as_ref().is_some_and(|b| b.touches(n, whole)),
             Kind::Block(b) => b.touches(n, whole),
             Kind::Match(x, arms) => x.touches(n, whole) || arms.iter().any(|a| a.body.touches(n, whole)),
@@ -744,21 +771,20 @@ impl Expr {
 impl Stmt {
     /// Whether a `break` in here ends the loop around it.
     fn breaks(&self) -> bool {
-        let block = |b: &Block| b.stmts.iter().any(|s| s.breaks());
         match &self.kind {
             StmtKind::Break => true,
-            StmtKind::Expr(e) => match &e.kind {
-                Kind::If(_, a, b) => block(a) || b.as_ref().is_some_and(block),
-                Kind::Block(b) => block(b),
-                Kind::Match(_, arms) => arms.iter().any(|a| block(&a.body)),
-                _ => false,
-            },
-            _ => false,
+            // One in their bodies ends these.
+            StmtKind::While(c, _, step) => c.breaks() || step.as_ref().is_some_and(|s| s.breaks()),
+            StmtKind::For(_, list, _) => list.breaks(),
+            StmtKind::Let { value: e, .. } | StmtKind::Return(Some(e)) | StmtKind::Expect(e) | StmtKind::Expr(e) => e.breaks(),
+            StmtKind::Assign(a, _, b) => a.breaks() || b.breaks(),
+            StmtKind::Mutate(a, _, b) => a.breaks() || b.as_ref().is_some_and(|b| b.breaks()),
+            StmtKind::Return(None) | StmtKind::Continue => false,
         }
     }
     /// Whether this is a loop that only a `return` can end.
     pub fn forever(&self) -> bool {
-        matches!(&self.kind, StmtKind::While(Expr { kind: Kind::Bool(true), .. }, b, _) if !b.stmts.iter().any(|s| s.breaks()))
+        matches!(&self.kind, StmtKind::While(Expr { kind: Kind::Bool(true), .. }, b, _) if !b.breaks())
     }
     fn each_mut(&mut self, f: &mut impl FnMut(&mut Expr)) {
         match &mut self.kind {
@@ -856,19 +882,114 @@ fn can_change(list: &Expr, name: Sym) -> bool {
     list.clone().each_mut(&mut |e| again |= matches!(e.kind, Kind::Var(n) if n == name));
     root(list).is_some() && !again
 }
+/// `i < 0 ? back : i`
+fn from_end(i: Expr, back: Expr) -> Expr {
+    let line = i.line;
+    let below = Expr::new(line, Kind::Bin(Op::Lt, Box::new(i.clone()), Box::new(Expr::new(line, Kind::Int(0)))));
+    Expr::new(line, Kind::If(Box::new(below), value_block(back), Some(value_block(i))))
+}
+/// Whether code can do more than give a value, as far as the syntax says.
+fn acts(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |k| found |= match k {
+        Kind::Call(..) | Kind::Method(..) | Kind::Component(..) => true,
+        Kind::Block(b) => !b.stmts.is_empty(),
+        Kind::If(_, a, b) => !a.stmts.is_empty() || b.as_ref().is_some_and(|b| !b.stmts.is_empty()),
+        Kind::Match(_, arms) => arms.iter().any(|a| !a.body.stmts.is_empty()),
+        _ => false,
+    });
+    found
+}
+/// Whether an index in this place does.
+fn acting_place(place: &Expr) -> bool {
+    match &place.kind {
+        Kind::Field(x, _) => acting_place(x),
+        Kind::Index(x, i, _) => acting_place(x) || acts(i),
+        _ => false,
+    }
+}
+/// `place = value` and the like. The indices come first, from left to right, and then the value. Where neither can do anything, nobody can
+/// tell, and the code stays simple.
+fn in_order(line: u32, mut kind: StmtKind, names: &mut Names) -> StmtKind {
+    let (StmtKind::Assign(place, _, _) | StmtKind::Mutate(place, _, _)) = &mut kind else { return kind };
+    let mut place = std::mem::replace(place, Expr::new(line, Kind::Int(0)));
+    let value = match &kind {
+        StmtKind::Assign(_, _, v) | StmtKind::Mutate(_, _, Some(v)) => acts(v),
+        _ => false,
+    };
+    let mut stmts = vec![];
+    if root(&place).is_some() && (value || acting_place(&place)) {
+        pin(&mut place, true, &mut stmts, names);
+    }
+    if let StmtKind::Assign(p, ..) | StmtKind::Mutate(p, ..) = &mut kind {
+        *p = place;
+    }
+    if stmts.is_empty() {
+        return kind;
+    }
+    stmts.push(Stmt { line, kind });
+    StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None })))
+}
+/// Gives each index in a place that calls something a name, in `out`, so that the place can be named several times. With `all`, also each
+/// that isn't a constant, and what counts from the end counts from the start then, because the list can grow.
+fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, names: &mut Names) {
+    match &mut place.kind {
+        Kind::Field(x, _) => pin(x, all, out, names),
+        Kind::Index(x, i, relative) => {
+            pin(x, all, out, names);
+            let mut calls = all && !matches!(i.kind, Kind::Int(0..) | Kind::Text(_));
+            i.each_mut(&mut |e| calls |= !matches!(e.kind, Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) | Kind::Field(..) | Kind::Index(..) | Kind::Bin(..) | Kind::Neg(_) | Kind::Not(_)));
+            if calls {
+                let line = i.line;
+                let mut named = |value| {
+                    let name = names.made_up();
+                    out.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    Expr::new(line, Kind::Var(name))
+                };
+                let mut at = named(std::mem::replace(&mut **i, Expr::new(line, Kind::Int(0))));
+                if all && std::mem::take(relative) {
+                    let name = names.made_up();
+                    let length = Expr::new(line, Kind::Field(x.clone(), names.intern("length")));
+                    let value = from_end(at.clone(), Expr::new(line, Kind::Bin(Op::Add, Box::new(length), Box::new(at))));
+                    out.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    at = Expr::new(line, Kind::Var(name));
+                }
+                **i = at;
+            }
+        }
+        _ => {}
+    }
+}
 /// A loop whose body changes the item changes the item in the list. So `name` stands for
 /// `list[i]` in it.
-fn through(name: Sym, list: Expr, mut body: Block, i: Sym, length: Sym) -> StmtKind {
+fn through(name: Sym, mut list: Expr, mut body: Block, names: &mut Names) -> StmtKind {
     let line = list.line;
     let new = |k| Expr::new(line, k);
-    let item = Kind::Index(Box::new(list.clone()), Box::new(new(Kind::Var(i))));
-    replace(&mut body, name, &item);
-    let cond = Kind::Bin(Op::Lt, Box::new(new(Kind::Var(i))), Box::new(new(Kind::Field(Box::new(list), length))));
+    let (i, length) = (names.made_up(), names.intern("length"));
+    // The body can change what the list's place depends on, such as `k` in `rows[k]`.
+    let mut stmts = vec![];
+    pin(&mut list, true, &mut stmts, names);
+    // Items that the body adds are not gone through, the same as in other loops.
+    let whole = root(&list).unwrap_or(name);
+    let mut grows = body.changes(whole);
+    walk_block(&body, &mut |k| if let Kind::Call(n, v) | Kind::Method(n, v) = k {
+        grows |= !names.get(*n).starts_with("Math.") && v.iter().any(|a| root(a) == Some(whole));
+    });
+    let size = || Box::new(new(Kind::Field(Box::new(list.clone()), length)));
+    let end = grows.then(|| names.made_up());
+    stmts.extend(end.map(|n| Stmt { line, kind: StmtKind::Let { name: n, mutable: false, ty: None, value: *size() } }));
+    let item = Kind::Index(Box::new(list.clone()), Box::new(new(Kind::Var(i))), false);
+    let mut taken = vec![i];
+    list.clone().each_mut(&mut |e| if let Kind::Var(n) = e.kind { taken.push(n) });
+    Replace { seen: vec![(name, Some(item))], taken, names: Some(names) }.block(&mut body);
+    let before = |end| Kind::Bin(Op::Lt, Box::new(new(Kind::Var(i))), end);
+    let mut cond = before(size());
+    if let Some(n) = end {
+        cond = Kind::Bin(Op::And, Box::new(new(before(Box::new(new(Kind::Var(n)))))), Box::new(new(cond)));
+    }
     let step = StmtKind::Assign(new(Kind::Var(i)), Some(Op::Add), new(Kind::Int(1)));
-    let stmts = vec![
-        Stmt { line, kind: StmtKind::Let { name: i, mutable: true, ty: None, value: new(Kind::Int(0)) } },
-        Stmt { line, kind: StmtKind::While(new(cond), body, Some(Box::new(Stmt { line, kind: step }))) },
-    ];
+    stmts.push(Stmt { line, kind: StmtKind::Let { name: i, mutable: true, ty: None, value: new(Kind::Int(0)) } });
+    stmts.push(Stmt { line, kind: StmtKind::While(new(cond), body, Some(Box::new(Stmt { line, kind: step }))) });
     StmtKind::Expr(new(Kind::Block(Block { stmts, tail: None })))
 }
 
@@ -950,8 +1071,7 @@ impl Changing {
                     StmtKind::For(name, list, b) => {
                         each(c, b, names, some);
                         if can_change(list, *name) && c.passes(names, b, *name) {
-                            let i = names.made_up();
-                            s.kind = through(*name, list.clone(), std::mem::replace(b, NOTHING), i, names.intern("length"));
+                            s.kind = through(*name, list.clone(), std::mem::replace(b, NOTHING), names);
                             *some = true;
                         }
                     }
@@ -982,7 +1102,7 @@ fn same_but(a: &Expr, x: Sym, b: &Expr, y: Sym) -> bool {
     match (&a.kind, &b.kind) {
         (Kind::Var(p), Kind::Var(q)) => if *p == x { *q == y } else { p == q && *q != y },
         (Kind::Field(a, f), Kind::Field(b, g)) => f == g && same_but(a, x, b, y),
-        (Kind::Index(a, i), Kind::Index(b, k)) => same_but(a, x, b, y) && same_but(i, x, k, y),
+        (Kind::Index(a, i, u), Kind::Index(b, k, v)) => u == v && same_but(a, x, b, y) && same_but(i, x, k, y),
         (Kind::Call(f, v), Kind::Call(g, w)) | (Kind::Method(f, v), Kind::Method(g, w)) => f == g && all(v, w),
         (Kind::Bin(o, a, c), Kind::Bin(p, b, d)) => o == p && same_but(a, x, b, y) && same_but(c, x, d, y),
         (Kind::Int(a), Kind::Int(b)) => a == b,
@@ -994,7 +1114,7 @@ fn same_but(a: &Expr, x: Sym, b: &Expr, y: Sym) -> bool {
 
 impl<'a> Parser<'a, '_> {
     /// A block whose value nobody wants, so its last expression is a statement like the others.
-    fn discard(&self, mut b: Block) -> Block {
+    fn discard(&mut self, mut b: Block) -> Block {
         if let Some(e) = b.tail.take() {
             let line = e.line;
             b.stmts.push(Stmt { line, kind: self.discard_expr(*e) });
@@ -1037,22 +1157,51 @@ impl<'a> Parser<'a, '_> {
             let line = e.line;
             let name = self.made_up();
             let call = std::mem::replace(e, Expr::new(line, Kind::Int(0)));
-            let Ok((value, Some(then))) = self.taken(call) else { unreachable!() };
+            let (mut stmts, value, then) = self.taken(call);
             let first = Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } };
             let tail = Some(Box::new(Expr::new(line, Kind::Var(name))));
-            e.kind = Kind::Block(Block { stmts: vec![first, then], tail });
+            stmts.push(first);
+            stmts.extend(then);
+            e.kind = Kind::Block(Block { stmts, tail });
         });
     }
-    fn discard_expr(&self, mut e: Expr) -> StmtKind {
+    fn discard_expr(&mut self, mut e: Expr) -> StmtKind {
         e.kind = match e.kind {
             Kind::If(c, a, b) => Kind::If(c, self.discard(a), b.map(|b| self.discard(b))),
+            // The same for a list that `merge` sorts. It starts with `let from = list`.
+            Kind::Block(mut b) if matches!(b.tail.as_deref(), Some(Expr { kind: Kind::Var(n), .. }) if self.merged.contains(n)) => {
+                let StmtKind::Let { value, .. } = &mut b.stmts[0].kind else { unreachable!() };
+                if root(value).is_none() {
+                    return StmtKind::Expr(Expr { kind: Kind::Block(b), ..e });
+                }
+                let line = e.line;
+                let (mut stmts, place) = self.pinned(value.clone());
+                *value = place.clone();
+                stmts.push(Stmt { line, kind: StmtKind::Assign(place, None, Expr { kind: Kind::Block(b), ..e }) });
+                return StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None })));
+            }
             Kind::Block(b) => Kind::Block(self.discard(b)),
             Kind::Match(x, arms) => Kind::Match(x, arms.into_iter().map(|a| Arm { body: self.discard(a.body), ..a }).collect()),
-            // `[3, 1].sort()` is a value, and `list.sort()` on its own changes the list.
             Kind::Method(f, args) => {
-                let kind = Kind::Method(f, args);
+                let mut kind = Kind::Method(f, args);
                 if let Some(place) = self.sorted(&kind) {
-                    return StmtKind::Assign(place.clone(), None, Expr { kind, ..e });
+                    let place = place.clone();
+                    let (mut stmts, place) = self.pinned(place);
+                    if stmts.is_empty() {
+                        return StmtKind::Assign(place, None, Expr { kind, ..e });
+                    }
+                    // The list is the first argument of the innermost call.
+                    let mut at = &mut kind;
+                    while let Kind::Method(_, args) = at {
+                        if root(&args[0]).is_some() {
+                            args[0] = place.clone();
+                            break;
+                        }
+                        at = &mut args[0].kind;
+                    }
+                    let line = e.line;
+                    stmts.push(Stmt { line, kind: StmtKind::Assign(place, None, Expr { kind, ..e }) });
+                    return StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None })));
                 }
                 if let Some((place, first)) = self.taking(&kind) {
                     let zero = first.then(|| Expr::new(e.line, Kind::Int(0)));
@@ -1099,6 +1248,11 @@ impl<'a> Parser<'a, '_> {
             // Whether a statement ends in front of these depends on the line break.
             if k > start && matches!(t, Tok::P("(" | "[" | "+" | "-")) && (self.toks[k - 1].0 == Tok::P(";") || self.toks[k - 1].1 != self.toks[k].1) {
                 bytes.push(8);
+            }
+            // `return` and `f()` on the next line are two statements.
+            let before = if k > start && self.toks[k - 1].0 == Tok::P(";") { k - 1 } else { k };
+            if before > start && self.toks[before - 1].0 == Tok::Ident("return") && t != Tok::P("}") && (before < k || self.toks[k - 1].1 != self.toks[k].1) {
+                bytes.push(15);
             }
             bytes.push(tag);
             bytes.extend((text.len() as u32).to_le_bytes());
@@ -1198,14 +1352,48 @@ impl<'a> Parser<'a, '_> {
         self.pos += 1;
         Ok(s)
     }
-    /// A name that no program can write.
+    /// `place.splice(i, 1)`, which needs no new list. Otherwise it is the same as `splice`.
+    fn remove(&mut self, place: Expr, i: Expr) -> Expr {
+        let line = place.line;
+        let new = |k| Expr::new(line, k);
+        let (mut stmts, place) = self.pinned_for(place, acts(&i));
+        let length = new(Kind::Field(Box::new(place.clone()), self.names.intern("length")));
+        let (from, at) = (self.made_up(), self.made_up());
+        let max = self.names.intern("Math.max");
+        let back = new(Kind::Bin(Op::Add, Box::new(new(Kind::Var(from))), Box::new(length.clone())));
+        let back = new(Kind::Call(max, vec![back, new(Kind::Int(0))]));
+        let first = from_end(new(Kind::Var(from)), back);
+        stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
+        stmts.push(Stmt { line, kind: StmtKind::Let { name: at, mutable: false, ty: None, value: first } });
+        let there = new(Kind::Bin(Op::Lt, Box::new(new(Kind::Var(at))), Box::new(length)));
+        let out = Stmt { line, kind: StmtKind::Mutate(place, Method::Remove, Some(new(Kind::Var(at)))) };
+        stmts.push(Stmt { line, kind: StmtKind::Expr(new(Kind::If(Box::new(there), Block { stmts: vec![out], tail: None }, None))) });
+        new(Kind::Block(Block { stmts, tail: None }))
+    }
     /// `place.splice(i, count, ...items)`, which is
     /// `place = [...place.slice(0, i), ...items, ...place.slice(i).slice(count)]`.
     fn splice(&mut self, place: Expr, i: Expr, count: Option<Expr>, items: Vec<Expr>) -> Expr {
         let line = place.line;
         let new = |k| Expr::new(line, k);
+        let act = items.iter().any(acts) || count.as_ref().is_some_and(acts);
+        let (mut stmts, place) = self.pinned_for(place, act || acts(&i));
         let (from, slice, max) = (self.made_up(), self.names.intern("slice"), self.names.intern("Math.max"));
         let at = || new(Kind::Var(from));
+        stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
+        let (mut count, mut items) = (count, items);
+        if act {
+            // These come before the list is read. One without a type of its own, such as `{ x: 1 }`, stays where it is.
+            let mut first = |e: &mut Expr| {
+                let e = if let Kind::Spread(x) = &mut e.kind { x } else { e };
+                if !matches!(e.kind, Kind::Object(..) | Kind::List(_) | Kind::Text(_) | Kind::Int(_) | Kind::Float(_) | Kind::Bool(_)) {
+                    let name = self.made_up();
+                    let value = std::mem::replace(e, Expr::new(line, Kind::Var(name)));
+                    stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                }
+            };
+            count.iter_mut().for_each(&mut first);
+            items.iter_mut().for_each(&mut first);
+        }
         let mut all = vec![new(Kind::Spread(Box::new(new(Kind::Method(slice, vec![place.clone(), new(Kind::Int(0)), at()])))))];
         all.extend(items);
         if let Some(count) = count {
@@ -1213,12 +1401,10 @@ impl<'a> Parser<'a, '_> {
             let count = new(Kind::Call(max, vec![count, new(Kind::Int(0))]));
             all.push(new(Kind::Spread(Box::new(new(Kind::Method(slice, vec![after, count]))))));
         }
-        let stmts = vec![
-            Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } },
-            Stmt { line, kind: StmtKind::Assign(place, None, new(Kind::List(all))) },
-        ];
+        stmts.push(Stmt { line, kind: StmtKind::Assign(place, None, new(Kind::List(all))) });
         new(Kind::Block(Block { stmts, tail: None }))
     }
+    /// A name that no program can write.
     fn made_up(&mut self) -> Sym {
         self.hidden += 1;
         self.names.intern(&format!("#{}", self.hidden))
@@ -1587,7 +1773,8 @@ impl<'a> Parser<'a, '_> {
             self.need("=")?;
             let value = self.expr()?;
             self.end()?;
-            let (value, then) = self.taken(value)?;
+            let (before, value, then) = self.taken(value);
+            b.stmts.extend(before);
             b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } });
             b.stmts.extend(then);
             return Ok(());
@@ -1631,8 +1818,8 @@ impl<'a> Parser<'a, '_> {
         } else if self.word("delete") {
             let e = self.unary()?;
             self.end()?;
-            let Kind::Index(m, k) = e.kind else { return Err(Error { line, msg: "`delete` needs something like `map[key]`".into() }) };
-            StmtKind::Mutate(*m, Method::Delete, Some(*k))
+            let Kind::Index(m, k, _) = e.kind else { return Err(Error { line, msg: "`delete` needs something like `map[key]`".into() }) };
+            in_order(line, StmtKind::Mutate(*m, Method::Delete, Some(*k)), self.names)
         } else if self.at("{") {
             StmtKind::Expr(Expr::new(line, Kind::Block(self.action()?)))
         } else {
@@ -1682,7 +1869,7 @@ impl<'a> Parser<'a, '_> {
         name(whole, false, value);
         for (i, (field, own)) in parts.into_iter().enumerate() {
             let from = Box::new(Expr::new(line, Kind::Var(whole)));
-            let part = if list { Kind::Index(from, Box::new(Expr::new(line, Kind::Int(i as i64)))) } else { Kind::Field(from, field) };
+            let part = if list { Kind::Index(from, Box::new(Expr::new(line, Kind::Int(i as i64))), false) } else { Kind::Field(from, field) };
             name(own, mutable, Expr::new(line, part));
         }
         Ok(())
@@ -1696,12 +1883,12 @@ impl<'a> Parser<'a, '_> {
         if let Some(&(_, op)) = assign.iter().find(|a| self.at(a.0)) {
             self.pos += 1;
             let v = self.expr()?;
-            return Ok((StmtKind::Assign(e, op, v), false));
+            return Ok((in_order(line, StmtKind::Assign(e, op, v), self.names), false));
         }
         if self.at(">") && self.after() == Tok::P(">=") {
             self.pos += 2;
             let v = self.expr()?;
-            return Ok((StmtKind::Assign(e, Some(Op::Right), v), false));
+            return Ok((in_order(line, StmtKind::Assign(e, Some(Op::Right), v), self.names), false));
         }
         for (p, op) in [("++", Op::Add), ("--", Op::Sub)] {
             if self.at(p) && !self.new_line() {
@@ -1721,8 +1908,8 @@ impl<'a> Parser<'a, '_> {
         let rest: Vec<Expr> = args.collect();
         let more = !rest.is_empty();
         Ok((match (&*f, one, two) {
-            ("push", Some(x), None) => StmtKind::Mutate(place, Method::Push, Some(x)),
-            ("splice", Some(i), Some(Expr { kind: Kind::Int(1), .. })) if !more => StmtKind::Mutate(place, Method::Remove, Some(i)),
+            ("push", Some(x), None) => in_order(line, StmtKind::Mutate(place, Method::Push, Some(x)), self.names),
+            ("splice", Some(i), Some(Expr { kind: Kind::Int(1), .. })) if !more => StmtKind::Expr(self.remove(place, i)),
             ("splice", Some(i), count) => StmtKind::Expr(self.splice(place, i, count, rest)),
             ("forEach", Some(f @ Expr { kind: Kind::Var(_) | Kind::Field(..), .. }), None) => {
                 let x = self.made_up();
@@ -1734,7 +1921,9 @@ impl<'a> Parser<'a, '_> {
                     Kind::Block(b) => b,
                     _ => value_block(*body),
                 };
-                return Ok((self.for_each(names[0], place, self.discard(body)), false));
+                let mut body = self.discard(body);
+                self.rounds_end(&mut body);
+                return Ok((self.for_each(names[0], place, body), false));
             }
             _ => return Err(Error { line, msg: format!("`{f}` is used in another way, such as `{}`", match &*f {
                 "push" => "list.push(item)",
@@ -1743,11 +1932,104 @@ impl<'a> Parser<'a, '_> {
             }) }),
         }, false))
     }
-    /// `const x = list.pop()` reads the item first, and then takes it out.
-    fn taken(&mut self, e: Expr) -> Res<(Expr, Option<Stmt>)> {
+    /// The body of a `forEach` becomes that of a loop, so each `return` that belongs to it goes on with the next round. Inside of another
+    /// loop, it ends that one first.
+    fn rounds_end(&mut self, body: &mut Block) {
+        /// `left` says whether a `return` ended the loops, and is known if this is inside of one. Returns whether there was any.
+        fn block(p: &mut Parser, b: &mut Block, left: Option<Sym>) -> bool {
+            let mut any = false;
+            let mut out = Vec::with_capacity(b.stmts.len());
+            for mut s in std::mem::take(&mut b.stmts) {
+                let line = s.line;
+                let new = |k| Expr::new(line, k);
+                let ends = |left: Option<Sym>| if left.is_some() { StmtKind::Break } else { StmtKind::Continue };
+                match &mut s.kind {
+                    StmtKind::Return(e) => {
+                        any = true;
+                        if let Some(mut e) = e.take() {
+                            expr(p, &mut e, left);
+                            let kind = p.discard_expr(e);
+                            out.push(Stmt { line, kind });
+                        }
+                        if let Some(n) = left {
+                            out.push(Stmt { line, kind: StmtKind::Assign(new(Kind::Var(n)), None, new(Kind::Bool(true))) });
+                        }
+                        out.push(Stmt { line, kind: ends(left) });
+                    }
+                    StmtKind::While(_, inner, _) | StmtKind::For(_, _, inner) => {
+                        let n = left.unwrap_or_else(|| p.made_up());
+                        let some = block(p, inner, Some(n));
+                        any |= some;
+                        if some && left.is_none() {
+                            out.push(Stmt { line, kind: StmtKind::Let { name: n, mutable: true, ty: None, value: new(Kind::Bool(false)) } });
+                        }
+                        out.push(s);
+                        if some {
+                            let then = Block { stmts: vec![Stmt { line, kind: ends(left) }], tail: None };
+                            out.push(Stmt { line, kind: StmtKind::Expr(new(Kind::If(Box::new(new(Kind::Var(n))), then, None))) });
+                        }
+                    }
+                    StmtKind::Let { value: e, .. } | StmtKind::Expect(e) | StmtKind::Expr(e) => {
+                        any |= expr(p, e, left);
+                        out.push(s);
+                    }
+                    StmtKind::Assign(a, _, b) => {
+                        any |= expr(p, a, left) | expr(p, b, left);
+                        out.push(s);
+                    }
+                    StmtKind::Mutate(a, _, b) => {
+                        any |= expr(p, a, left) | b.as_mut().is_some_and(|b| expr(p, b, left));
+                        out.push(s);
+                    }
+                    StmtKind::Break | StmtKind::Continue => out.push(s),
+                }
+            }
+            b.stmts = out;
+            any | b.tail.as_mut().is_some_and(|e| expr(p, e, left))
+        }
+        fn expr(p: &mut Parser, e: &mut Expr, left: Option<Sym>) -> bool {
+            let mut any = false;
+            match &mut e.kind {
+                // In these, a `return` belongs to them.
+                Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) | Kind::Handler(_) | Kind::Each(..) => {}
+                Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter_mut().for_each(|e| any |= expr(p, e, left)),
+                Kind::Component(_, v) => v.iter_mut().for_each(|e| any |= expr(p, &mut e.1, left)),
+                Kind::Object(x, v) => {
+                    x.iter_mut().for_each(|x| any |= expr(p, x, left));
+                    v.iter_mut().for_each(|e| any |= expr(p, &mut e.key, left) | expr(p, &mut e.value, left));
+                }
+                Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => any |= expr(p, e, left),
+                Kind::Index(a, b, _) | Kind::Bin(_, a, b) => any |= expr(p, a, left) | expr(p, b, left),
+                Kind::If(c, a, b) => {
+                    any |= expr(p, c, left) | block(p, a, left);
+                    b.iter_mut().for_each(|b| any |= block(p, b, left));
+                }
+                Kind::Block(b) => any |= block(p, b, left),
+                Kind::Match(x, arms) => {
+                    any |= expr(p, x, left);
+                    arms.iter_mut().for_each(|a| any |= block(p, &mut a.body, left));
+                }
+            }
+            any
+        }
+        block(self, body, None);
+    }
+    /// The same as the function `pin`, for a place that the program names once.
+    fn pinned(&mut self, place: Expr) -> (Vec<Stmt>, Expr) {
+        self.pinned_for(place, false)
+    }
+    /// With `all`, what comes next could change any index.
+    fn pinned_for(&mut self, mut place: Expr, all: bool) -> (Vec<Stmt>, Expr) {
+        let mut before = vec![];
+        pin(&mut place, all, &mut before, self.names);
+        (before, place)
+    }
+    /// `const x = list.pop()` reads the item first, and then takes it out. What comes first here goes in front of both.
+    fn taken(&mut self, e: Expr) -> (Vec<Stmt>, Expr, Option<Stmt>) {
         let line = e.line;
-        let Some((place, first)) = self.taking(&e.kind) else { return Ok((e, None)) };
+        let Some((place, first)) = self.taking(&e.kind) else { return (vec![], e, None) };
         let place = place.clone();
+        let (before, place) = self.pinned(place);
         let new = |k| Box::new(Expr::new(line, k));
         let length = self.names.intern("length");
         let at = if first {
@@ -1755,10 +2037,10 @@ impl<'a> Parser<'a, '_> {
         } else {
             new(Kind::Bin(Op::Sub, new(Kind::Field(Box::new(place.clone()), length)), new(Kind::Int(1))))
         };
-        let item = Expr::new(line, Kind::Index(Box::new(place.clone()), at));
+        let item = Expr::new(line, Kind::Index(Box::new(place.clone()), at, false));
         let zero = first.then(|| Expr::new(line, Kind::Int(0)));
         let m = if first { Method::Remove } else { Method::Pop };
-        Ok((item, Some(Stmt { line, kind: StmtKind::Mutate(place, m, zero) })))
+        (before, item, Some(Stmt { line, kind: StmtKind::Mutate(place, m, zero) }))
     }
     /// A loop from its condition on. Without one it goes on forever.
     fn rounds(&mut self, line: u32) -> Res<Stmt> {
@@ -1805,8 +2087,7 @@ impl<'a> Parser<'a, '_> {
     }
     fn for_each(&mut self, name: Sym, list: Expr, mut body: Block) -> StmtKind {
         if body.changes(name) && can_change(&list, name) {
-            let i = self.made_up();
-            return through(name, list, std::mem::replace(&mut body, NOTHING), i, self.names.intern("length"));
+            return through(name, list, std::mem::replace(&mut body, NOTHING), self.names);
         }
         StmtKind::For(name, list, body)
     }
@@ -1899,7 +2180,7 @@ impl<'a> Parser<'a, '_> {
                 (Tok::P("**"), _) => Kind::Call(self.names.intern("Math.pow"), vec![left, right]),
                 (Tok::Ident(_), _) => Kind::Call(self.names.intern("has"), vec![right, left]),
                 _ => {
-                    let Kind::Index(m, k) = left.kind else {
+                    let Kind::Index(m, k, _) = left.kind else {
                         return Err(Error { line, msg: "`??` needs something like `map[key]` on its left".into() });
                     };
                     Kind::Call(self.names.intern("get"), vec![*m, *k, right])
@@ -1969,7 +2250,7 @@ impl<'a> Parser<'a, '_> {
                     self.pos += 1;
                     let i = self.expr()?;
                     self.need("]")?;
-                    e = Expr::new(line, Kind::Index(Box::new(e), Box::new(i)));
+                    e = Expr::new(line, Kind::Index(Box::new(e), Box::new(i), false));
                 } else {
                     break;
                 }
@@ -2005,40 +2286,43 @@ impl<'a> Parser<'a, '_> {
             _ => Ok(Kind::Call(name, args)),
         }
     }
-    /// Turns `list.at(-1)` into `{ const all = list; all[all.length - 1] }`.
+    /// Turns `list.at(i)` into `list[i]` with a mark, because only the running program knows whether `i` counts from the end.
     fn from_end(&mut self, e: &mut Expr) {
-        let line = e.line;
         let Kind::Method(name, args) = &mut e.kind else { return };
-        let ([_, i], "at") = (&mut args[..], self.names.get(*name)) else { return };
+        if args.len() != 2 || self.names.get(*name) != "at" {
+            return;
+        }
         // A program can have its own function with this name.
         if self.toks.windows(2).any(|w| w[0].0 == Tok::Ident("function") && w[1].0 == Tok::Ident("at")) {
             return;
         }
-        let new = |k| Expr::new(line, k);
-        let back = match &mut i.kind {
-            Kind::Neg(n) => std::mem::replace(&mut **n, new(Kind::Int(0))),
-            Kind::Int(n) if *n < 0 => new(Kind::Int(n.wrapping_neg())),
-            _ => {
-                let i = args.pop().unwrap();
-                e.kind = Kind::Index(Box::new(args.pop().unwrap()), Box::new(i));
-                return;
-            }
-        };
-        args.pop();
-        let value = args.pop().unwrap();
-        let (all, length) = (self.made_up(), self.names.intern("length"));
-        let of = || Box::new(new(Kind::Var(all)));
-        let i = new(Kind::Bin(Op::Sub, Box::new(new(Kind::Field(of(), length))), Box::new(back)));
-        let first = Stmt { line, kind: StmtKind::Let { name: all, mutable: false, ty: None, value } };
-        e.kind = Kind::Block(Block { stmts: vec![first], tail: Some(Box::new(new(Kind::Index(of(), Box::new(i))))) });
+        let i = args.pop().unwrap();
+        let back = !matches!(i.kind, Kind::Int(0..));
+        e.kind = Kind::Index(Box::new(args.pop().unwrap()), Box::new(i), back);
     }
     /// `list.sort((a, b) => compare)` as code.
     fn merge(&mut self, line: u32, list: Expr, a: Sym, b: Sym, compare: &Expr) -> Expr {
-        // With the names that the comparison has for the two.
-        let text = MERGE.replace("sortA", self.names.get(a)).replace("sortB", self.names.get(b));
-        let mut code = parse(&text, self.names).expect("MERGE is fine").funcs.remove(0).body;
-        let name = |p: &mut Self, n| p.names.intern(n);
-        let (these, comparison) = (name(self, "sortThese"), name(self, "sortCompare"));
+        struct Own<'n> {
+            names: &'n mut Names,
+            new: HashMap<Sym, Sym>,
+        }
+        impl rewrite::Rewrite for Own<'_> {
+            fn name(&mut self, n: &mut Sym) {
+                if self.names.get(*n).starts_with("sort") {
+                    let names = &mut *self.names;
+                    *n = *self.new.entry(*n).or_insert_with(|| names.made_up());
+                }
+            }
+        }
+        let mut code = parse(MERGE, self.names).expect("MERGE is fine").funcs.remove(0).body;
+        let [these, comparison, from] = ["sortThese", "sortCompare", "sortFrom"].map(|n| self.names.intern(n));
+        code.tail = Some(Box::new(Expr::new(line, Kind::Var(from))));
+        // The two items have the names from the comparison, and all else a new one, so that the comparison can use any name.
+        let new = [("sortA", a), ("sortB", b)].map(|(n, own)| (self.names.intern(n), own));
+        let mut own = Own { names: self.names, new: new.into_iter().chain([(these, these), (comparison, comparison)]).collect() };
+        rewrite::Rewrite::block(&mut own, &mut code);
+        let from = own.new[&from];
+        self.merged.push(from);
         code.each_mut(&mut |e| {
             e.line = line;
             match e.kind {
@@ -2047,7 +2331,6 @@ impl<'a> Parser<'a, '_> {
                 _ => {}
             }
         });
-        code.tail = Some(Box::new(Expr::new(line, Kind::Var(name(self, "sortFrom")))));
         Expr::new(line, Kind::Block(code))
     }
     /// Turns `list.sort((a, b) => a.x - b.x)` into sorting by `x`.
@@ -2071,30 +2354,69 @@ impl<'a> Parser<'a, '_> {
         while let Kind::Bin(Op::Or, x, y) = &parts[0].kind {
             parts.splice(0..1, [&**x, &**y]);
         }
+        // Sorting once per key would run calls and index lookups even when
+        // earlier keys differ. Compare those keys in order during the merge.
+        fn field(e: &Expr) -> bool {
+            match &e.kind {
+                Kind::Var(_) => true,
+                Kind::Field(x, _) => field(x),
+                _ => false,
+            }
+        }
         let mut keys = vec![];
-        let other = |p: &mut Self| p.merge(line, args[0].clone(), a, b, body);
-        for part in parts {
+        let mut lazy = false;
+        for part in &parts {
             let (x, y, text) = match &part.kind {
                 Kind::Bin(Op::Sub, x, y) => (&**x, &**y, false),
                 Kind::Method(f, v) if v.len() == 2 && self.names.get(*f) == "localeCompare" => (&v[0], &v[1], true),
                 _ => {
-                    *e = other(self);
+                    *e = self.merge(line, args[0].clone(), a, b, body);
                     return Ok(());
                 }
             };
-            keys.push(if same_but(x, a, y, b) {
-                Kind::Each(vec![a], Box::new(x.clone()))
-            } else if same_but(x, b, y, a) && !text {
-                Kind::Each(vec![b], new(Kind::Neg(Box::new(x.clone()))))
-            } else {
-                *e = other(self);
+            let desc = !same_but(x, a, y, b);
+            if desc && (text || !same_but(x, b, y, a)) {
+                *e = self.merge(line, args[0].clone(), a, b, body);
                 return Ok(());
-            });
+            }
+            lazy |= !field(x);
+            keys.push((x, y, desc));
+        }
+        if lazy && keys.len() > 1 {
+            let order = self.made_up();
+            let mut stmts = vec![Stmt { line, kind: StmtKind::Let {
+                name: order, mutable: true, ty: None, value: *new(Kind::Int(0)),
+            } }];
+            for (x, y, _) in keys {
+                let [l, r] = [self.made_up(), self.made_up()];
+                let mut compare = vec![];
+                for (name, value) in [(l, x), (r, y)] {
+                    let kind = StmtKind::Let { name, mutable: false, ty: None, value: value.clone() };
+                    compare.push(Stmt { line: value.line, kind });
+                }
+                let choose = |op, n, rest| {
+                    let test = new(Kind::Bin(op, new(Kind::Var(l)), new(Kind::Var(r))));
+                    *new(Kind::If(test, value_block(*new(Kind::Int(n))), Some(value_block(rest))))
+                };
+                let sign = choose(Op::Lt, -1, choose(Op::Gt, 1, *new(Kind::Int(0))));
+                compare.push(Stmt { line, kind: StmtKind::Assign(*new(Kind::Var(order)), None, sign) });
+                let tied = new(Kind::Bin(Op::Eq, new(Kind::Var(order)), new(Kind::Int(0))));
+                let next = Kind::If(tied, Block { stmts: compare, tail: None }, None);
+                stmts.push(Stmt { line, kind: StmtKind::Expr(*new(next)) });
+            }
+            let result = new(Kind::Block(Block { stmts, tail: Some(new(Kind::Var(order))) }));
+            *e = self.merge(line, args[0].clone(), a, b, &result);
+            return Ok(());
         }
         // Sorting keeps the order of equal items, so what counts most comes last.
         let by = self.names.intern("sortBy");
         let mut list = args[0].clone();
-        for key in keys.into_iter().rev() {
+        for (x, _, desc) in keys.into_iter().rev() {
+            let key = if desc {
+                Kind::Each(vec![b], new(Kind::Neg(Box::new(x.clone()))))
+            } else {
+                Kind::Each(vec![a], Box::new(x.clone()))
+            };
             list = *new(Kind::Method(by, vec![list, *new(key)]));
         }
         *e = list;
@@ -2349,11 +2671,110 @@ impl<'a> Parser<'a, '_> {
     }
 }
 
-/// Puts `to` wherever the block names the variable `name`.
+/// Puts `to` wherever the block names the variable `name`. Where the block has another variable of that name, that one stays.
 fn replace(b: &mut Block, name: Sym, to: &Kind) {
-    b.each_mut(&mut |e| {
-        if matches!(e.kind, Kind::Var(n) if n == name) {
-            e.kind = to.clone();
+    Replace { seen: vec![(name, Some(to.clone()))], taken: vec![], names: None }.block(b);
+}
+/// Goes through a block with the variables that can be seen in each place.
+struct Replace<'n> {
+    /// What stands for each variable, the innermost last. `None` if it stands for itself.
+    seen: Vec<(Sym, Option<Kind>)>,
+    /// The variables that what goes in needs. Others of the same name get a new one, so that they don't come between.
+    taken: Vec<Sym>,
+    names: Option<&'n mut Names>,
+}
+impl Replace<'_> {
+    fn bind(&mut self, n: &mut Sym) {
+        let new = self.names.as_mut().filter(|_| self.taken.contains(n)).map(|names| names.apart(*n));
+        self.seen.push((*n, new.map(Kind::Var)));
+        *n = new.unwrap_or(*n);
+    }
+    fn block(&mut self, b: &mut Block) {
+        let outside = self.seen.len();
+        b.stmts.iter_mut().for_each(|s| self.stmt(s));
+        b.tail.iter_mut().for_each(|e| self.expr(e));
+        self.seen.truncate(outside);
+    }
+    fn stmt(&mut self, s: &mut Stmt) {
+        let outside = self.seen.len();
+        match &mut s.kind {
+            StmtKind::Let { name, value, .. } => {
+                self.expr(value);
+                self.bind(name);
+            }
+            StmtKind::Expect(e) | StmtKind::Expr(e) | StmtKind::Return(Some(e)) => self.expr(e),
+            StmtKind::Assign(a, _, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            StmtKind::Mutate(a, _, b) => {
+                self.expr(a);
+                b.iter_mut().for_each(|b| self.expr(b));
+            }
+            StmtKind::While(c, b, step) => {
+                self.expr(c);
+                self.block(b);
+                step.iter_mut().for_each(|s| self.stmt(s));
+            }
+            StmtKind::For(n, list, b) => {
+                self.expr(list);
+                self.bind(n);
+                self.block(b);
+                self.seen.truncate(outside);
+            }
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
         }
-    });
+    }
+    fn expr(&mut self, e: &mut Expr) {
+        let outside = self.seen.len();
+        match &mut e.kind {
+            Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) => {}
+            Kind::Var(n) => {
+                if let Some((_, Some(to))) = self.seen.iter().rev().find(|x| x.0 == *n) {
+                    e.kind = to.clone();
+                }
+            }
+            Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter_mut().for_each(|e| self.expr(e)),
+            Kind::Component(_, v) => v.iter_mut().for_each(|a| self.expr(&mut a.1)),
+            // Its body only sees what it captures.
+            Kind::Handler(h) => h.captures.iter_mut().for_each(|c| self.expr(&mut c.1)),
+            Kind::Object(x, v) => {
+                x.iter_mut().for_each(|x| self.expr(x));
+                for x in v {
+                    self.expr(&mut x.key);
+                    self.expr(&mut x.value);
+                }
+            }
+            Kind::Each(names, body) => {
+                names.iter_mut().for_each(|n| self.bind(n));
+                self.expr(body);
+            }
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => self.expr(e),
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            Kind::If(c, a, b) => {
+                self.expr(c);
+                self.block(a);
+                b.iter_mut().for_each(|b| self.block(b));
+            }
+            Kind::Block(b) => self.block(b),
+            Kind::Match(x, arms) => {
+                self.expr(x);
+                for a in arms {
+                    for p in &mut a.patterns {
+                        match p {
+                            Pattern::Any(Some(n)) => self.bind(n),
+                            Pattern::Case(_, Some(names)) => names.iter_mut().flatten().for_each(|n| self.bind(n)),
+                            _ => {}
+                        }
+                    }
+                    self.block(&mut a.body);
+                    self.seen.truncate(outside);
+                }
+            }
+        }
+        self.seen.truncate(outside);
+    }
 }

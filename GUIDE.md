@@ -30,10 +30,11 @@ and in folders inside it, is one program without imports (or [with them](#generi
   `history.push(state)`. To return two things, return an object.
 - **A function that changes what it is given says `ref`**, in its definition only: `function next(ref p: Parser): string { p.at++; return ... }`, and the call
   is just `next(p)` or `p.next()`. The argument is a `let` variable, a `ref` parameter, or a part of one: `hurt(w.enemies[i], 5)`. Without `ref`, a function has its own copy.
-- `===` and `==` are the same, and compare contents. `const` freezes everything inside, so use `let` for what changes.
+- `===` and `==` are the same, and compare contents. A NaN is unequal to itself, even inside a list. `const` freezes everything inside, so use `let` for what changes.
 - `for (const x of xs) x.n += 1` changes the items in the list, and so does `for (const x of xs) hurt(x)`. `for (const c of text)` goes over the characters of a string. Outside of such a head, `of` is a name like any other. So are `type` and `test`, but `match` is reserved.
 - **`int` and `number`** are two types. `let x = 0` is an int with 64 bits. `/` always gives a number, so divide ints with `Math.trunc(a / b)`
-  or `Math.floor(a / b)`, which are exact for all ints. `%` has the sign of the left side. Overflow and division by zero stop the program.
+  or `Math.floor(a / b)` for an exact integer quotient. `%` has the sign of the left side. Integer overflow and a zero divisor in these integer
+  operations stop the program. With ordinary division, `1 / 0` gives `Infinity`, `-1 / 0` gives `-Infinity`, and `0 / 0` gives `NaN`.
 - **Bit operations** `& | ^ ~ << >>` work on all 64 bits, so mask 32-bit arithmetic: `h = Math.imul(h ^ c, 16777619) & 0xffffffff`. There is no `>>>`: with the mask, `>>` is enough.
 - **No null, undefined, exceptions, classes, regular expressions, `switch` or stored functions.** A missing key or a bad index stops
   the program, so check first (`key in map`, `i < xs.length`) or use `map[key] ?? 0`. For something that may fail, return an object
@@ -42,9 +43,56 @@ and in folders inside it, is one program without imports (or [with them](#generi
 - **Effects are declared**: `function save(): string uses Files, Console`. Every function that calls such a function needs them too.
 - A `const` outside of a function can only be a number, a string, `true` or `false`.
 - One `let` for each variable. No `for ... in`, `do`, or destructuring of lists.
-- Strings are UTF-8 and **count bytes**. `s[i]` is the character that starts at byte i, or `""` in the middle of one. `s.split("")` gives the
-  characters, so `s.split("").length` counts them. Strings compare with `<` in byte order.
+- Strings are UTF-8 and **count bytes**. `s[i]` is the character that starts at byte i, or `""` in the middle of one. A slice takes the characters
+  that start in its byte range, so `"é".slice(0, 1)` is `"é"`. `String.fromCodePoint` gives `"�"` for an invalid Unicode scalar.
+  `s.split("")` gives the characters, so `s.split("").length` counts them. Strings compare with `<` in byte order.
 - Any function can be called with a dot: `xs.add(1)` is `add(xs, 1)`.
+
+## Evaluation order
+
+A call to a function you define evaluates its arguments once each, from left to right. In `a.f(b)`, `a` comes first.
+In `rows[f()] = g()`, and with `+=`, `push` and `splice`, the place comes first and then the value. The place is checked when the value is stored in it.
+`&&` and `||` skip the right side when the left side decides the result. A conditional `c ? a : b` evaluates only the chosen branch.
+
+```js
+function next(ref i: int): int { const at = i; i++; return at }
+function pair(a: int, b: int): int[] { return [a, b] }
+
+test("reading in order", () => {
+  const ids = [10, 20, 30]
+  let i = 0
+  expect(ids[next(i)].pair(ids[next(i)])).toBe([10, 20])
+  expect(i == 2 || next(i) == 0)
+  expect(!(i < 2 && next(i) == 1))
+  const last = i == 2 ? ids[i] : ids[next(i)]
+  expect(last == 30 && i == 2)
+})
+```
+
+## Numbers and identifiers
+
+Keep both sides of an ID comparison as `int`. Comparing an `int` with a `number` first converts the `int` to a `number`.
+Every integer from −2⁵³ through 2⁵³ fits exactly by default. With `const FLOAT_BITS = 32` that range shrinks to −2²⁴ through 2²⁴.
+Outside it, adjacent IDs can compare equal.
+
+`int(x)` truncates a `number` toward zero, clamps overflow to the nearest signed 64-bit limit and gives zero for NaN.
+Check the range before converting if you need an exact integer. For a wrapping 32-bit sum, mask both inputs and the result.
+
+```js
+const FLOAT_BITS = 32
+function fitsInt(x: number): boolean {
+  return x >= -9223372036854775808.0 && x < 9223372036854775808.0 && int(x) == x
+}
+function add32(a: int, b: int): int { return ((a & 0xffffffff) + (b & 0xffffffff)) & 0xffffffff }
+
+test("integer precision", () => {
+  const id = 16777217
+  expect(id != 16777216 && id == 16777216.0)
+  expect(fitsInt(-3.0) && !fitsInt(1.5) && !fitsInt(9223372036854775808.0))
+  expect(int(-2.9) == -2 && int(0 / 0) == 0)
+  expect(add32(0xffffffff, 2) == 1)
+})
+```
 
 ## Enums and match
 
@@ -64,7 +112,8 @@ function example(): number { return area(Shape.Group([Shape.Dot, Shape.Box(2, 3)
 
 - An enum can hold itself, as in `enum Expr { Num(number), Add(Expr, Expr) }`. A type can hold itself only through an enum, a list or a map:
   `type Node = { key: int, left: Tree, right: Tree }` and `enum Tree { Leaf, Branch(Node) }`.
-- `match` also takes numbers and strings: `match (word) { "a" | "b" => 1` then `_ => 0 }`. It covers every case, or has `_`. No patterns inside patterns.
+- `match` also takes numbers and strings: `match (word) { "a" | "b" => 1` then `_ => 0 }`. It covers every case, or has `_`. No patterns inside patterns. A name in a
+  pattern fits every value, so one that is also a case of the enum, such as `win =>` with a case `win`, is an error. Write `Outcome.win`.
 
 ## Generics and modules
 
@@ -118,17 +167,19 @@ test("find", () => {
 
 Everything there is. A name from JavaScript that isn't here doesn't exist. Your own function can have the name of one of these functions, and then takes its place.
 
-- **Lists**: `length`, `push(x)`, `pop()`, `shift()`, `splice(i, count, ...items)` (a statement; `splice(i, 0, x)` inserts), `slice(from, to)`, `at(-1)` (the last item), `map`, `filter`, `some`, `every`,
+- **Lists**: `length`, `push(x)`, `pop()`, `shift()`, `splice(i, count, ...items)` (a statement; `splice(i, 0, x)` inserts, and past the end nothing is left to remove), `slice(from, to)`, `at(-1)` (the last item), `map`, `filter`, `some`, `every`,
   `findIndex(x => ...)` (or -1), `indexOf(x)`, `includes(x)`, `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
   `join(",")`. The functions in them take one value, never the index.
 - **Sorting** gives a new list and keeps the order of equal items. `sortBy(x => key)`, where the key is a number or a string; `-key` for high to low.
   `sort()` for numbers and strings. For several keys: `ps.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))`. Any other comparison works too.
+  In `splice`, `slice` and `at`, a negative place counts from the end, as in TypeScript, also if it is in a variable.
 - **Maps**, `Record<string, T>` or `Record<int, T>`: `m[k]`, `m[k] = v`, `m[k] ?? other`, `k in m`, `delete m[k]`, `m.length`, `Object.keys(m)` and
   `Object.values(m)`, both ordered by key from low to high.
 - **Strings**: `length`, `slice(from, to)`, `substring`, `charAt(i)`, `indexOf(part, from)`, `includes`, `startsWith`, `endsWith`, `split(by)`, `lines()`, `words()` (split at white space),
   `trim()`, `replace` (the first), `replaceAll`, `repeat(n)`, `padStart(n, " ")`, `padEnd`, `toLowerCase`, `toUpperCase`, `charCodeAt(i)`,
   `String.fromCodePoint(n)`, and for one character `isDigit(c)`, `isLetter(c)` (a to z), `isSpace(c)`.
-- **Numbers**: `isInt(s)` and `isNumber(s)` say if a string is one, then `parseInt(s)` and `parseFloat(s)` read it (they stop the program if it isn't).
+- **Numbers**: `isInt(s)` and `isNumber(s)` say if a string is one, then `parseInt(s)` and `parseFloat(s)` read it.
+  Both stop the program at a string that is none. For one, `Number("bad")` gives `NaN` instead.
   `String(x)`, `x.toFixed(2)`, `int(x)`, `Math.floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `atan2`, `exp`, `log`, `hypot`, `sign`, `imul`, `PI`,
   `clamp(x, low, high)`, `remainder(a, b)` (never negative).
 - **Console**: `console.log(a, b)`, `console.error(s)`, `readInput()` (all of standard input as a string), `args()`.

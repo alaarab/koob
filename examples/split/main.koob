@@ -1,0 +1,103 @@
+// Split shared expenses exactly in cents. Each line is a payer,
+// positive cents, then one or more beneficiaries, possibly the payer.
+// Earlier names get the extra cents on uneven divisions.
+type Book = { balances: Record<string, int>, error: string }
+type Payment = { from: string, to: string, cents: int }
+
+function post(ref book: Book, row: string): string {
+  const a = row.words()
+  if (a.length == 0) return ""
+  if (a.length < 3 || !isInt(a[1])) return "expected payer cents names"
+  const cents = parseInt(a[1])
+  if (cents <= 0 || cents > 1000000000) return "invalid amount"
+  const people = a.slice(2)
+  let seen: Record<string, int> = {}
+  for (const person of people) {
+    if (person in seen) return "duplicate beneficiary"
+    seen[person] = 1
+  }
+  const payer = a[0]
+  book.balances[payer] = (book.balances[payer] ?? 0) + cents
+  const share = Math.floor(cents / people.length)
+  const extra = cents % people.length
+  for (let i = 0; i < people.length; i++) {
+    const name = people[i]
+    const debit = share + (i < extra ? 1 : 0)
+    book.balances[name] = (book.balances[name] ?? 0) - debit
+  }
+  return ""
+}
+
+function ledger(text: string): Book {
+  let book: Book = { balances: {}, error: "" }
+  let n = 0
+  for (const row of text.lines()) {
+    n++
+    const why = post(book, row)
+    if (why != "") {
+      book.error = `line ${n}: ${why}`
+      return book
+    }
+  }
+  return book
+}
+
+function transfers(original: Record<string, int>): Payment[] {
+  let b = original
+  const names = Object.keys(b)
+  const owe = names.filter(k => b[k] < 0)
+  const due = names.filter(k => b[k] > 0)
+  let payments: Payment[] = []
+  let i = 0
+  let j = 0
+  while (i < owe.length && j < due.length) {
+    const from = owe[i]
+    const to = due[j]
+    const cents = Math.min(-b[from], b[to])
+    payments.push({ from, to, cents })
+    b[from] += cents
+    b[to] -= cents
+    if (b[from] == 0) i++
+    if (b[to] == 0) j++
+  }
+  return payments
+}
+
+function main() uses Console {
+  const book = ledger(readInput())
+  if (book.error != "") {
+    console.error(book.error)
+    return
+  }
+  const payments = transfers(book.balances)
+  if (payments.length == 0) console.log("settled")
+  for (const p of payments) {
+    console.log(`${p.from} pays ${p.to} ${p.cents} cents`)
+  }
+}
+
+test("remainder assigned in order", () => {
+  const b = ledger("A 101 A B C").balances
+  expect(b["A"]).toBe(67)
+  expect(b["B"]).toBe(-34)
+  expect(b["C"]).toBe(-33)
+})
+
+test("net across purchases", () => {
+  const b = ledger("A 100 A B\nB 60 A B").balances
+  const p = transfers(b)
+  expect(p.length).toBe(1)
+  expect(p[0].cents).toBe(20)
+  expect(p[0].from).toBe("B")
+  expect(b["A"]).toBe(20)
+})
+
+test("one debtor pays two creditors", () => {
+  const p = transfers(ledger("A 4 C\nB 2 C").balances)
+  expect(p.map(x => x.cents)).toBe([4, 2])
+})
+
+test("reject duplicate and negative", () => {
+  expect(ledger("A 1 B B").error != "")
+  expect(ledger("A -1 B").error != "")
+})

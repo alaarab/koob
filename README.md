@@ -45,6 +45,9 @@ cargo run --release --example engine
 - `examples/todo` is a web page with a list of things to do.
 - `examples/count` counts the lines of code in a folder.
 - `examples/json` reads a JSON file and shows a part of it, neatly laid out.
+- `examples/four`, `examples/warehouse` and `examples/twentyone` are games to play in a browser or with arguments.
+- `calendar`, `csv`, `diff`, `index`, `life`, `queue`, `routes`, `runoff`, `schedule`, `split`, `stack` and `wrap`, also in `examples`, are small programs for
+  the command line, each with tests.
 - `examples/engine` is a program in Rust that runs Koob rules, takes snapshots, goes back in
   time, and takes over new rules while it runs.
 
@@ -274,12 +277,24 @@ end in `.koob`.
 
 ## From Rust
 
+Use `Script::load` and `Script::load_with` only for trusted code. Rules can read and write files, wait for
+input or sleep with the permissions of the host program. The step limit cannot interrupt those operations.
+`Script::load_restricted` rejects rules that declare effects, including in imports and on reload.
+It still compiles native code, follows imports and shares the host's memory. Run untrusted rules in a
+separate process with its own file permissions and resource limits.
+
 `Script` in `src/script.rs` loads a file or folder, calls its functions, and reads and changes
 their values by path. A `Vec` becomes a list. `reload` compiles again after a save, and `adopt` carries the running
-state over to the new code. `limit` stops a script that never returns, after the same number of
+state over to the new code. After a mistake each `reload` compiles again, so ask a few times each second, not for every picture.
+In a path, `keys` and `values` are the lists of a map, which can only be read, so Rust can't reach entries with these two names. `limit` stops a script that never returns, after the same number of
 steps on every machine. `save` turns a value into bytes for a file or another computer, and `Script::restore` reads them, also
 after the code has changed. Each `Script` has memory of its own, so a server can run one for each match, all
 at once on several threads.
+
+A shared tree can have many more paths than nodes. Adoption copies each shared list once.
+Hashing visits every path, and each item of a list counts as a step of `limit`, as does each
+eight bytes of a text in one. In Rust,
+`value.try_hash(limit)` returns `None` if the budget runs out. `value.hash()` has no limit.
 
 `declare function raycast(from: Vec3, length: number): number { return -1 }` is a function that the
 program around the code can put its own in place of, with `Engine::give` and `Script::load_with`. Calling it

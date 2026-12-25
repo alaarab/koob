@@ -93,6 +93,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup component add rust-src
       - run: tests/built/tsan.sh 1 16
+      # Finds memory that is used after it was given back.
+      - run: tests/built/asan.sh 1 3000
 
   android:
     runs-on: ubuntu-24.04

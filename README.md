@@ -332,7 +332,7 @@ each change on:
 ## Checks
 
 `python3 tests/run.py` runs everything in half a minute: the tests, random programs compared
-with Python, random edits with and without the cache, saves at random moments under `watch`,
+with Python, copies that have to stay copies in checked memory, random edits with and without the cache, saves at random moments under `watch`,
 12,000 steps of the game compared between the compiler, an executable and WebAssembly, and, with
 PLAYWRIGHT set, a real browser that plays while the code changes.
 

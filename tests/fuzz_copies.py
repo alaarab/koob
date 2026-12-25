@@ -69,8 +69,23 @@ class Types:
         self.code.append(f"function own{n}(x: {name}, n: int): string {{ let own = x; {self.edit(t, 'own')}; return show{n}(own) }}")
         self.code.append(f"function both{n}(x: {name}, y: {name}, n: int): {name} {{ let own = x; {self.edit(t, 'own')}; return n % 2 == 0 ? y : own }}")
         self.code.append(f"function matched{n}(x: {name}, two: boolean): {name} {{ const m: Maybe<{name}> = two ? Maybe.Two(1, x) : Maybe.Some(x); const o = m; return match (o) {{ Two(_, y) => y, Some(y) => y, None => x }} }}")
+        self.code.append(f"function valued{n}(x: {name}): {name} {{ const m: Record<string, {name}> = {{ k: x, l: x }}; return Object.values(m)[1] }}")
+        self.code.append(f"function looked{n}(x: {name}): {name} {{ let m: Record<string, {name}> = {{}}; m[\"k\"] = x; return m[\"k\"] ?? x }}")
+        self.code.append(f"function beside{n}(ref to: {name}, from: {name}, n: int): string {{ {self.edit(t, 'to')}; return show{n}(from) + show{n}(to) }}")
+        self.code.append(f"function changed{n}(ref x: {name}, n: int): {name} {{ {self.edit(t, 'x')}; return x }}")
+        self.code.append(f"function arm{n}(x: {name}, n: int): string {{ let m = Maybe.Some(x); return match (m) {{ Some(y) => {{ m = Maybe.Two(1, both{n}(y, y, 1)); let own = y; {self.edit(t, 'own')}; show{n}(y) + show{n}(own) }}, _ => \"\" }} }}")
+        self.code.append(f"function pair{n}(x: {name}, n: int): {name}[] {{ let own = x; {self.edit(t, 'own')}; return [own, own] }}")
+        self.code.append(f"function two{n}(x: {name}, n: int): string {{ let t = pair{n}(x, n); edit{n}(t[n % 2], n); return show{n}(t[0]) + show{n}(t[1]) }}")
         if kind == "list":
             self.code.append(f"function built{n}(x: {name}): {name} {{ let out: {name} = []; for (const y of x) out.push(y); return out }}")
+            # These make something new out of a list, and then show the list as well.
+            self.code.append(f"function turned{n}(x: {name}): string {{ const y = x.reverse(); return show{n}(y) + show{n}(x) }}")
+            if t[1] in (INT, TEXT):
+                self.code.append(f"function sorted{n}(x: {name}): string {{ const y = x.sort(); return show{n}(y) + show{n}(x) }}")
+            if t[1] == INT:
+                self.code.append(f"function longer{n}(x: {name}, n: int): string {{ let y = x; for (let i = 0; i < n; i++) y.push(i * 2); return show{n}(y) + show{n}(x) }}")
+                self.code.append(f"function fewer{n}(x: {name}): {name} {{ let y = x; for (let i = 0; i < 100; i++) y.push(i); return y.filter(z => z == 7) }}")
+                self.code.append(f"function doubled{n}(x: {name}): string {{ const own = x; const y = own.map(z => z * 2); return show{n}(y) + show{n}(own) + show{n}(x) }}")
         return n
 
     def edit(self, t, x):
@@ -210,12 +225,12 @@ class Body:
         ways = {
             "assigned": c, "returned": f"pass({c})", "matched": f"matched{n}({c}, {rnd.choice(['true', 'false'])})",
             "chosen": f"(given[1] > 5 ? {c} : {c})", "through a function that changes the other one": f"both{n}({c}, {c}, 2)",
-            "from a function in a call": f"gives(() => {c})", "in a list and out": f"[{c}, {c}][given[1]]", "reduced": f"[{c}].reduce((s, y) => y, {c})",
+            "among a map's values": f"valued{n}({c})", "looked up": f"looked{n}({c})", "from a function in a call": f"gives(() => {c})", "in a list and out": f"[{c}, {c}][given[1]]", "reduced": f"[{c}].reduce((s, y) => y, {c})",
         }
         if t[0] == "list":
             ways.update({
                 "slice": f"{c}.slice(0)", "spread": f"[...{c}]", "filter": f"{c}.filter(y => true)", "map": f"{c}.map(y => y)", "sort": f"{c}.sort((a, b) => 0)",
-                "sortBy": f"{c}.sortBy(y => 1)", "reverse": f"{c}.reverse().reverse()", "pushed one by one": f"built{n}({c})", "joined": f"[...{c}, ...{c}].slice(0, {c}.length)",
+                "sortBy": f"{c}.sortBy(y => 1)", "pushed one by one": f"built{n}({c})", "joined": f"[...{c}, ...{c}].slice(0, {c}.length)",
             })
         if t[0] == "text":
             ways = {k: ways[k] for k in ("assigned", "returned", "chosen", "matched")}
@@ -223,7 +238,7 @@ class Body:
             ways["object spread"] = f"{{ ...{c}, {t[2][0][0]}: {c}.{t[2][0][0]} }}"
         how = "object spread" if t[0] == "struct" and rnd.random() < 0.3 else rnd.choice(sorted(ways))
         if t[0] == "list" and rnd.random() < 0.5:
-            how = rnd.choice(["slice", "spread", "filter", "map", "sort", "sortBy", "reverse", "pushed one by one", "joined"])
+            how = rnd.choice(["slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "joined"])
         shapes["shared: " + how] += 1
         return ways[how]
 
@@ -296,9 +311,11 @@ class Body:
             shapes["changed: pop or splice"] += 1
             return self.do(f"{c}.pop()" if how == "pop" else f"{c}.splice(0, 1)", lambda e: p.get(e).pop() if how == "pop" else p.get(e).pop(0))
         key = rnd.choice("abcd")
+        # One that is made while the program runs has a count.
+        named = f'"{key}"' if rnd.random() < 0.5 else f'"{key}" + given[0].toFixed(0).slice(1)'
         if how == "delete":
             shapes["changed: key deleted"] += 1
-            return self.do(f'delete {c}["{key}"]', lambda e: p.get(e).pop(key, None))
+            return self.do(f"delete {c}[{named}]", lambda e: p.get(e).pop(key, None))
         q = self.places(lambda q: q.t == t[1])
         q = rnd.choice(q) if q and rnd.random() < 0.7 else None
         new = None if q else value(t[1], 2)
@@ -307,7 +324,7 @@ class Body:
         def put(e):
             x = copy.deepcopy(q.get(e) if q else new)
             p.get(e)[key] = x
-        self.do(f'{c}["{key}"] = {self.share(q) if q else literal(t[1], new)}', put)
+        self.do(f'{c}[{named}] = {self.share(q) if q else literal(t[1], new)}', put)
 
     def say(self, p):
         self.do(f"console.log(show{self.types.functions(p.t)}({p.code}))", lambda e: e["say"].append(show(p.t, p.get(e))))
@@ -384,8 +401,97 @@ class Body:
         for q in (whole, to):
             self.say(q)
 
+    def meets(self):
+        """A value that is still in use while the variable that it came from changes."""
+        how = rnd.choice(["loop", "loop", "arm", "beside", "operand"])
+        lists = self.places(lambda p: p.t[0] == "list" and 0 < len(p.get(self.env)) < 5)
+        if how == "loop" and not lists:
+            how = "arm"
+        p, (nc, n) = rnd.choice(lists if how == "loop" else self.places(lambda p: p.t not in (INT, TEXT))), self.number()
+        k, t = self.types.functions(p.t), p.t
+        shapes["changed while in use: " + how] += 1
+        old = lambda e: copy.deepcopy(p.get(e))
+        if how == "loop":
+            y, i = self.name(), self.types.functions(t[1])
+
+            def loop(e):
+                if len(p.get(e)) > 12:
+                    raise IndexError
+                for x in old(e):
+                    p.set(e, edited(t, p.get(e), n))
+                    p.get(e).append(copy.deepcopy(x))
+                    e["say"].append(show(t[1], x))
+            self.do(f"for (const {y} of {p.code}) {{ edit{k}({p.code}, {nc}); {p.code}.push({y}); console.log(show{i}({y})) }}", loop)
+            return self.say(p)
+        if how == "arm":
+            return self.do(f"console.log(arm{k}({p.code}, {nc}))", lambda e: e["say"].append(show(t, p.get(e)) + show(t, edited(t, old(e), n))))
+        if how == "beside":
+            def beside(e):
+                had = show(t, p.get(e))
+                p.set(e, edited(t, p.get(e), n))
+                e["say"].append(had + show(t, p.get(e)))
+            return self.do(f"console.log(beside{k}({p.code}, {p.code}, {nc}))", beside)
+
+        def operand(e):
+            first = edited(t, old(e), 1)
+            p.set(e, edited(t, p.get(e), n))
+            e["say"].append(show(t, first) + show(t, p.get(e)))
+        self.do(f"console.log(show{k}(both{k}({p.code}, changed{k}({p.code}, {nc}), 1)) + show{k}({p.code}))", operand)
+
+    def twice(self):
+        """A variable that is named twice where its value could move out."""
+        p, (nc, n) = rnd.choice(self.places(lambda p: p.t not in (INT, TEXT))), self.number()
+        k, t = self.types.functions(p.t), p.t
+        short = [q for q in self.places(lambda q: q.t[0] == "list" and "[" not in q.code) if 0 < len(q.get(self.env)) < 4]
+        if not short or rnd.random() < 0.4:
+            shapes["named twice in a return"] += 1
+
+            def two(e):
+                a = edited(t, copy.deepcopy(p.get(e)), n)
+                b = edited(t, copy.deepcopy(a), n)
+                e["say"].append(show(t, b) + show(t, a) if n % 2 == 0 else show(t, a) + show(t, b))
+            return self.do(f"console.log(two{k}({p.code}, {nc}))", two)
+        q = rnd.choice(short)
+        times = rnd.choice([1, 2])
+        shapes["named twice in its own new value"] += 1
+
+        def grow(e):
+            if len(q.get(e)) > 9:
+                raise IndexError
+            q.set(e, [copy.deepcopy(x) for _ in range(2**times) for x in q.get(e)])
+        self.do(f"{q.code} = [...{q.code}, ...{q.code}]" if times == 1 else f"{q.code} = [1, 2].reduce((s, y) => [...s, ...s], {q.code})", grow)
+        # Items that are the same can still change one by one.
+        self.change(q.inside(self.env)[0], "ref")
+        self.say(q)
+
+    def makes(self):
+        """A list made from another one, which has to stay what it is."""
+        p = self.places(lambda p: p.t[0] == "list")
+        flat = [x for x in p if x.t[1] in (INT, TEXT)]
+        if not p:
+            return self.probe()
+        p = rnd.choice(flat if flat and rnd.random() < 0.7 else p)
+        k, t, (nc, n) = self.types.functions(p.t), p.t, self.number()
+        new = {"turned": lambda v: v[::-1]}
+        if t[1] in (INT, TEXT):
+            new["sorted"] = sorted
+        if t[1] == INT:
+            new.update(fewer=lambda v: [x for x in v + [7] if x == 7], longer=lambda v: v + [i * 2 for i in range(n)], doubled=lambda v: [x * 2 for x in v])
+        how = rnd.choice(sorted(new))
+        shapes["a list " + how] += 1
+        more = f", {nc}" if how == "longer" else ""
+        say = lambda e: e["say"].append(show(t, new[how](p.get(e))) + show(t, p.get(e)) * (2 if how == "doubled" else 1))
+        call = f"{how}{k}({p.code}{more})"
+        self.do(f"console.log(show{k}({call}) + show{k}({p.code}))" if how == "fewer" else f"console.log({call})", say)
+
     def stmt(self, depth=0):
         r = rnd.random()
+        if r > 0.85:
+            return self.makes()
+        if r > 0.75:
+            return self.twice()
+        if r > 0.65:
+            return self.meets()
         if depth < 2 and r < 0.35:
             return self.loop(depth)
         if depth < 2 and r < 0.45:
@@ -513,8 +619,11 @@ def main():
     assert count < 50 or not rare, f"these shapes got rare: {rare}"
 
 
-ALL = ["shared: " + s for s in ("assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "in a list and out", "reduced",
-    "slice", "spread", "filter", "map", "sort", "sortBy", "reverse", "pushed one by one", "joined", "object spread", "into a part of something", "with a function that changes its own",
+ALL = ["shared: " + s for s in ("assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "among a map's values", "looked up", "in a list and out", "reduced",
+    "slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "joined", "object spread", "into a part of something", "with a function that changes its own",
     "given back through ref", "into a new variable")] + ["changed: " + s for s in ("in place", "through ref", "to another part", "to something new", "in a loop over it", "push", "insert",
-    "pop or splice", "key deleted", "key set", "the first one", "the copy", "inside of a part that is shared")] + ["changed three deep or more", "shared in loops", "a list of its own that goes into another one"]
+    "pop or splice", "key deleted", "key set", "the first one", "the copy", "inside of a part that is shared")] + ["changed three deep or more", "shared in loops", "a list of its own that goes into another one",
+    "a list turned", "a list sorted", "a list longer", "a list doubled", "a list fewer",
+    "named twice in a return", "named twice in its own new value",
+    "changed while in use: loop", "changed while in use: arm", "changed while in use: beside", "changed while in use: operand"]
 main()

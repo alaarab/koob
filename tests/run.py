@@ -188,6 +188,8 @@ def built_in():
     plain = subprocess.Popen(check, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "SKIP_OPTIMIZER": "1", "CARGO_TARGET_DIR": str(root / "tests/built/target/plain")})
     try:
         out = run(*check, "--features", "live").strip()
+        # The same build has the test of values that Rust holds.
+        out += ". " + run(*check[:-1], "copies", "--features", "live", "--", str(seed), "3000").splitlines()[0].split(" moved")[0] + " moved"
     finally:
         text = "".join(plain.communicate())
     assert plain.returncode == 0, "without the optimizer: " + text[-1500:]
@@ -211,6 +213,8 @@ jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()
 jobs[f"programs split into files {seed}"] = lambda: run(sys.executable, "tests/fuzz_modules.py", compiler, seed, seconds).strip()
 jobs[f"watch {seed}"] = lambda: run(sys.executable, "tests/fuzz_watch.py", compiler, seed, seconds).strip()
+for s in (seed, seed + 1):
+    jobs[f"copies stay copies {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_copies.py", compiler, s, seconds).splitlines()[0]
 jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()

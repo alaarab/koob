@@ -321,7 +321,7 @@ def errors():
 
 
 def guide():
-    """The programs in the guide work."""
+    """Run the guide and the complete examples in the README, including their assertions."""
     text = run(compiler, "guide")
     blocks = re.findall(r"```js\n(.*?)```", text, re.S)
     # Check the non-finite results as written next to the operators and library calls.
@@ -329,11 +329,17 @@ def guide():
     assert {"1 / 0", "-1 / 0", "0 / 0", 'parseFloat("bad")'} <= {expr for expr, _ in examples}
     checks = "".join(f'  expect(String({expr})).toBe("{value}")\n' for expr, value in examples)
     blocks.append('test("non-finite numbers", () => {\n' + checks + '})\n')
-    for b in blocks:
+    # The other README snippets are signatures or fragments of a larger program.
+    readme = (root / "README.md").read_text()
+    programs = [b for b in re.findall(r"```js\n(.*?)```", readme, re.S) if re.search(r"^test\(", b, re.M)]
+    assert len(programs) >= 2
+    for b in blocks + programs:
         with tempfile.TemporaryDirectory() as d:
             (pathlib.Path(d) / f"main.{name}").write_text(b)
-            run(compiler, "test", d)
-    return f"{len(blocks)} programs"
+            out = run(compiler, "test", d, "--no-cache", timeout=15)
+            if b in programs:
+                assert re.search(r"0 failed, [1-9]\d* passed", out), out
+    return f"{len(blocks)} guide programs and {len(programs)} README examples"
 
 
 def speed():

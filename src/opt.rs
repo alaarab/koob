@@ -1068,6 +1068,28 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
     }
 
+    /// Repeat a side-effect-free loop condition in fresh registers before the loop.
+    /// A call, a checked operation or a more complicated condition stays in the loop.
+    fn entry(&mut self, out: &mut Vec<Inst>, code: &[Inst]) -> Option<R> {
+        let at = code.iter().position(|i| !matches!(i, Inst::Int(..) | Inst::Len(..) | Inst::Copy(..)
+            | Inst::Bin(Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge | Bin::Eq | Bin::Ne, ..)))?;
+        let Inst::If(c, yes, no) = &code[at] else { return None };
+        if !yes.is_empty() || !matches!(no[..], [Inst::Break]) {
+            return None;
+        }
+        let mut names = Map::default();
+        for mut i in code[..at].iter().cloned() {
+            registers(&mut i, &mut |r, written| {
+                if written {
+                    names.insert(*r, self.reg(self.regs[*r as usize]));
+                }
+                *r = names.get(r).copied().unwrap_or(*r);
+            });
+            self.inst(i, out);
+        }
+        Some(names.get(c).copied().unwrap_or(*c))
+    }
+
     fn repeat(&mut self, out: &mut Vec<Inst>, code: Vec<Inst>) {
         let watch = written(&code);
         let mut defs: Map<R, Vec<Def>> = Map::default();
@@ -1107,19 +1129,26 @@ impl<'p, 'a> Opt<'p, 'a> {
         // Those that hold other lists come first, since copying one shares what is in it.
         let order = |r: &R| !first_unique(&code, *r).is_some_and(|d| self.desc_of(d, &defs).is_none_or(|l| self.holds_refs(l)));
         stable.sort_by_key(order);
+        let mut entry = None;
+        let mut guarded = vec![];
         stable.retain(|&r| {
             if self.is_unique(self.get(r)) {
                 return true;
             }
             let Some(d) = first_unique(&code, r).filter(|_| always_unique(&code, r)) else { return false };
             let Some(l) = self.desc_of(d, &defs) else { return false };
+            let Some(c) = *entry.get_or_insert_with(|| self.entry(out, &code)) else { return false };
+            if self.known(self.get(c)) == Some(0) {
+                return false;
+            }
             let (d, u) = (self.reg(false), self.reg(false));
             self.inst(Inst::Desc(d, l), out);
-            self.inst(Inst::Runtime(Some(u), "unique", vec![r, d]), out);
-            self.inst(Inst::Copy(r, u), out);
+            let make = vec![Inst::Runtime(Some(u), "unique", vec![r, d]), Inst::Copy(r, u)];
+            self.branch(out, c, make, vec![]);
+            guarded.push(r);
             true
         });
-        let kept: Vec<R> = stable.into_iter().filter(|&r| self.is_unique(self.get(r))).collect();
+        let kept: Vec<R> = stable.into_iter().filter(|&r| guarded.contains(&r) || self.is_unique(self.get(r))).collect();
         if shares {
             self.shares += 1;
         }
@@ -1138,7 +1167,13 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             if !again {
                 let code = code.clone();
-                let (code, ..) = self.aside(&[], |o| o.block(code));
+                let (code, ..) = self.aside(&[], |o| {
+                    // Only the loop body knows the entry test succeeded.
+                    for &r in &guarded {
+                        o.make_unique(o.get(r));
+                    }
+                    o.block(code)
+                });
                 out.push(Inst::Loop(code));
             }
         }
@@ -1302,11 +1337,7 @@ fn first_unique(code: &[Inst], r: R) -> Option<R> {
     });
     found
 }
-/// Whether each round, or each round of a loop inside, makes the list in `r` unique.
+/// An inner loop might never start, even if the outer loop does.
 fn always_unique(code: &[Inst], r: R) -> bool {
-    code.iter().any(|i| match i {
-        Inst::Runtime(_, "unique", v) => v[0] == r,
-        Inst::Loop(x) => always_unique(x, r),
-        _ => false,
-    })
+    code.iter().any(|i| matches!(i, Inst::Runtime(_, "unique", v) if v[0] == r))
 }

@@ -77,6 +77,7 @@ fn pick(items: &[Item], me: &Item, had: i64) -> i64 {
 fn lists() {
     push_range();
     nested_lists();
+    empty_update();
     right_lists();
     wrong_lists();
 }
@@ -122,6 +123,22 @@ fn nested_lists() {
             assert_eq!(s.call("digest", [a.clone()]).unwrap().int(), a.hash());
         }
     }
+}
+
+fn empty_update() {
+    let s = load("update", "function start(): int[] { return [1, 2, 3] }
+        function update(ref xs: int[], n: int, after: boolean) {
+            for (let i = 0; i < n; i++) xs[i] += 1
+            if (after) xs[0] = 9
+        }");
+    let xs = s.call("start", []).unwrap();
+    let before = Script::live();
+    let update = |n: i64, after: bool| s.call("update", [xs.clone(), n.into(), after.into()]).unwrap();
+    let unchanged = update(0, false);
+    assert_eq!(Script::live(), before);
+    assert_eq!(update(0, true).read::<i64>("", "").unwrap(), [9, 2, 3]);
+    assert_eq!(update(2, false).read::<i64>("", "").unwrap(), [2, 3, 3]);
+    assert_eq!(unchanged.read::<i64>("", "").unwrap(), [1, 2, 3]);
 }
 
 fn right_lists() {

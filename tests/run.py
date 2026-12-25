@@ -2,6 +2,7 @@
 
 With a word, only the checks with that in their name run."""
 import concurrent.futures, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+import fuzz_output
 
 root = pathlib.Path(__file__).resolve().parent.parent
 name = re.search(r'^name = "(.+)"', (root / "Cargo.toml").read_text(), re.M)[1]
@@ -335,6 +336,7 @@ jobs[f"cached results {seed}"] = lambda: run(sys.executable, "tests/fuzz_cache.p
 for s in (seed, seed + 1):
     jobs[f"broken source {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_source.py", compiler, s, seconds).strip()
 jobs[f"random maps {seed}"] = lambda: run(sys.executable, "tests/fuzz_maps.py", compiler, seed, seconds).strip()
+jobs["comparing fuzz results"] = fuzz_output.check
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()

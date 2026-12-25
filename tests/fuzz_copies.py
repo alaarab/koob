@@ -599,7 +599,7 @@ def checking(d):
         clang.write_text(f'#!/bin/sh\nexec "{real}" "$@" {FLAGS}\n')
         clang.chmod(0o755)
         try:
-            if subprocess.run([clang, d / "empty.c", "-o", d / "empty"], capture_output=True).returncode == 0 and subprocess.run([d / "empty"], timeout=20).returncode == 0:
+            if subprocess.run([clang, d / "empty.c", "-o", d / "empty"], capture_output=True).returncode == 0 and subprocess.run([d / "empty"], timeout=10).returncode == 0:
                 return clang
         except subprocess.TimeoutExpired:
             pass
@@ -607,10 +607,12 @@ def checking(d):
 
 
 def main():
-    end, count, checked = time.time() + seconds, 0, 0
+    count, checked = 0, 0
     name = pathlib.Path(compiler).name
     with tempfile.TemporaryDirectory() as d:
         clang = checking(pathlib.Path(d))
+        # Looking for one can take longer than all the rest.
+        end = time.time() + seconds
         path = pathlib.Path(d) / f"p.{name}"
         while time.time() < end:
             code, want = program()
@@ -634,6 +636,7 @@ def main():
                     sys.exit(f"{keep} is wrong {also}. Line {k + 1} is\n{chr(10).join(got[k:k + 1])}\nand should be\n{want[k:k + 1]}")
     print(f"seed {seed}: in {count} programs, no copy changed with what it was made from. {checked} ran with checked memory")
     print("  " + ", ".join(f"{v} {k}" for k, v in shapes.most_common()))
+    assert count, "there was no time for any program"
     rare = [k for k in ALL if shapes[k] < count / 10]
     assert count < 50 or not rare, f"these shapes got rare: {rare}"
 

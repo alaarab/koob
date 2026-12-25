@@ -710,6 +710,7 @@ def main():
                     sys.exit(f"{keep} is wrong {also}. Line {k + 1} is\n{got[0][k:k + 1]} {got[1]}\nand should be\n{want[0][k:k + 1]} {want[1]}")
     print(f"seed {seed}: {count} programs did what they do in Python, with and without the optimizer. {failed} stopped with a failure, {built} were also built with clang, and {slow} took too long")
     print("  " + ", ".join(f"{v} {k}" for k, v in shapes.most_common()))
+    assert count, "there was no time for any program"
     rare = [k for k in ALL if shapes[k] < count / 10]
     assert count < 50 or not rare, f"these shapes got rare: {rare}"
 

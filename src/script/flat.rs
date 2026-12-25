@@ -393,7 +393,7 @@ pub struct Quick<A, R> {
     params: usize,
     ret: Vec<Slot>,
     limit: i64,
-    stamps: Vec<(PathBuf, SystemTime, u64)>,
+    stamps: Vec<Stamp>,
     types: std::marker::PhantomData<fn(A) -> R>,
 }
 

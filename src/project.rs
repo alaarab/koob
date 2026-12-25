@@ -66,6 +66,12 @@ pub fn find(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether a file's time is old enough for the next save to get another one. Some file systems only
+/// count in steps of two seconds. A time in the future says nothing.
+pub fn settled(time: SystemTime) -> bool {
+    time.elapsed().is_ok_and(|d| d > Duration::from_millis(2500))
+}
+
 impl Project {
     pub fn open(dir: &str, cached: bool) -> Project {
         let mut names = Names::default();
@@ -130,8 +136,7 @@ impl Project {
             std::thread::sleep(Duration::from_millis(2));
             text = std::fs::read_to_string(p)?;
         }
-        let settled = stamp.0.elapsed().is_ok_and(|d| d > Duration::from_millis(100));
-        let stamp = settled.then_some(stamp);
+        let stamp = settled(stamp.0).then_some(stamp);
         let content = blake3::hash(text.as_bytes());
         Ok(match old {
             Some(s) if s.content == content => (Source { stamp, ..s }, false),
@@ -166,9 +171,13 @@ impl Project {
 
     /// The files that it imports from somewhere else than its folder.
     pub fn outside(&self) -> Vec<PathBuf> {
+        self.outside_read().into_iter().map(|f| f.0).collect()
+    }
+    /// The same, with the hash of what was read.
+    pub fn outside_read(&self) -> Vec<(PathBuf, [u8; 32])> {
         let dir = modules::normal(&self.dir);
         let own = |p: &Path| modules::normal(p).starts_with(&dir) || dir.as_os_str().is_empty() && !matches!(p.components().next(), Some(std::path::Component::ParentDir));
-        self.files.iter().filter(|(p, s)| !s.added && !own(p)).map(|f| f.0.clone()).collect()
+        self.files.iter().filter(|(p, s)| !s.added && !own(p)).map(|f| (f.0.clone(), *f.1.content.as_bytes())).collect()
     }
     /// The name of a file as errors show it. The first one is the prelude.
     pub fn file_names(&self) -> Vec<String> {

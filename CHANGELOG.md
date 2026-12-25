@@ -3,6 +3,8 @@
 ## Since 0.1.1
 
 - **New: a state can be saved.** `Value::save` makes bytes for a file or another computer, and `Script::restore` reads them, also after the code has changed: fields and cases are matched by name. Damaged bytes are an error.
+- When a `bot` itself fails, `koob test` says in which game and turn, and with which seed.
+- `FIELD-TEST.md` tells what building the 15 programs in `examples/` was like, and what they missed.
 
 ## 0.1.1
 

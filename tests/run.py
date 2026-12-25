@@ -223,6 +223,12 @@ def bots():
         out = fixed(2)
         assert "0 failed, 2 passed" in out, out
         assert "0 failed, 0 passed, 2 cached" in call("test", d)
+        # A bot that fails itself has given no input to play again, but its seed.
+        with tempfile.TemporaryDirectory() as own:
+            bot = pathlib.Path(own) / f"main.{name}"
+            bot.write_text('function start(): int { return 0 }\nfunction bot(s: int, seed: int): int { return [1][s] }\nfunction step(s: int, by: int): int { return s + by }\nnever("negative", (s: int) => s < 0)\n')
+            out = call("test", own, code=1)
+            assert f"{bot}:2: there is no item 1 in a list or string of 1, on turn 2 of game 1, with the seed 1000067" in out and not (bot.parent / "replays").exists(), out
         # A rule about two states.
         write("s.at = Math.min(s.at, 20)", far + '\nnever("back by three", (a: State, b: State) => b.at == a.at - 3)')
         assert "this was true after 1 step\n    before: { at: 0, held: 0 }\n    after:  { at: -3, held: 0 }" in call("test", d, code=1)

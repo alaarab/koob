@@ -529,7 +529,11 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
             Err(e) => {
                 // Reconstructing the moves calls start and the bot again. Report the original failure.
                 let Fault::Crash(at, why) = &fault else { return Err(e) };
-                out.found = Some(crash(at, why, count, None));
+                let mut found = crash(at, why, count, None);
+                // The seed is what such a bot can be called with again, in a test.
+                let seed = if game.bot == Some(true) { format!(", with the seed {}", out.games * 1000003 + (count - 1) * 64) } else { String::new() };
+                found.text = format!("{why}, on turn {count} of game {}{seed}", out.games);
+                out.found = Some(found);
                 break;
             }
         };

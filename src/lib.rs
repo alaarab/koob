@@ -16,6 +16,8 @@ modules!(feature = "build": cgen check cores grow hash ir modules opt page proje
 modules!(live: bots drive editor jit live picture);
 #[cfg(live)]
 pub mod cli;
+#[cfg(all(live, feature = "gpu"))]
+mod gpu;
 
 pub use built::Built;
 pub use script::{Case, Engine, Flat, Object, Quick, Script, Value};

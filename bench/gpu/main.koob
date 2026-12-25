@@ -1,0 +1,164 @@
+// The same loops on all cores and on the graphics card: see gpu.rs.
+// The card only takes programs with 32-bit numbers.
+const FLOAT_BITS = 32
+
+type Particle = { x: number, y: number, z: number, vx: number, vy: number, vz: number, left: number, kind: int }
+
+// Little work for each item, so most of the time goes to moving them to the card and back.
+function particles(ps: Particle[], seconds: number): Particle[] {
+  for (const p of ps) {
+    p.vy -= 9.8 * seconds
+    p.vx *= 0.99
+    p.vz *= 0.99
+    p.x += p.vx * seconds
+    p.y += p.vy * seconds
+    p.z += p.vz * seconds
+    if (p.y < 0) { p.y = -p.y * 0.5; p.vy = -p.vy * 0.5 }
+    p.left -= seconds
+  }
+  return ps
+}
+function newParticles(n: int): Particle[] {
+  let out: Particle[] = []
+  for (let i = 0; i < n; i++) {
+    out.push({
+      x: noise(i * 7) * 100, y: noise(i * 7 + 1) * 50, z: noise(i * 7 + 2) * 100,
+      vx: noise(i * 7 + 3) * 10 - 5, vy: noise(i * 7 + 4) * 10, vz: noise(i * 7 + 5) * 10 - 5, left: noise(i * 7 + 6) * 9, kind: i % 5,
+    })
+  }
+  return out
+}
+
+// Enemies that walk to the player and keep away from their neighbours, like examples/swarm.
+type Enemy = { x: number, y: number, vx: number, vy: number, health: number, hit: number, kind: int }
+const CELL = 12.0
+
+function cellOf(x: number, y: number, side: int): int {
+  const cx = Math.floor(clamp(x / CELL + 1, 0, side - 1))
+  const cy = Math.floor(clamp(y / CELL + 1, 0, side - 1))
+  return cy * side + cx
+}
+type Grid = { side: int, first: int[], order: int[] }
+function sortIntoCells(enemies: Enemy[], side: int): Grid {
+  const cells = enemies.map(b => cellOf(b.x, b.y, side))
+  let first: int[] = []
+  for (let c = 0; c < side * side + 1; c++) first.push(0)
+  for (const c of cells) first[c + 1] += 1
+  for (let c = 0; c < side * side; c++) first[c + 1] += first[c]
+  let next = first
+  let order = cells
+  for (let i = 0; i < cells.length; i++) {
+    order[next[cells[i]]] = i
+    next[cells[i]] += 1
+  }
+  return { side, first, order }
+}
+function moveEnemy(b: Enemy, i: int, enemies: Enemy[], grid: Grid, x: number, y: number, seconds: number): Enemy {
+  let px = 0.0
+  let py = 0.0
+  const side = grid.side
+  const cx = Math.max(Math.min(Math.floor(b.x / CELL), side - 3), 0)
+  const cy = Math.max(Math.min(Math.floor(b.y / CELL), side - 3), 0)
+  for (let row = cy; row < cy + 3; row++) {
+    const from = grid.first[row * side + cx]
+    const to = Math.min(grid.first[row * side + cx + 3], from + 12)
+    for (let k = from; k < to; k++) {
+      const j = grid.order[k]
+      if (j != i) {
+        const dx = b.x - enemies[j].x
+        const dy = b.y - enemies[j].y
+        const d = dx * dx + dy * dy
+        if (d < 64) {
+          const push = (64 - d) / (d + 1)
+          px += dx * push
+          py += dy * push
+        }
+      }
+    }
+  }
+  const [tx, ty] = [x - b.x, y - b.y]
+  const far = Math.sqrt(tx * tx + ty * ty) + 0.001
+  const speed = 26.0 + b.kind * 9
+  const [vx, vy] = [b.vx * 0.9 + (tx / far * speed + clamp(px, -60, 60)) * 0.1, b.vy * 0.9 + (ty / far * speed + clamp(py, -60, 60)) * 0.1]
+  return { x: b.x + vx * seconds, y: b.y + vy * seconds, vx, vy, health: b.health, hit: Math.max(b.hit - seconds, 0), kind: b.kind }
+}
+function moveEnemies(enemies: Enemy[], grid: Grid, x: number, y: number, seconds: number): Enemy[] {
+  let out: Enemy[] = []
+  for (let i = 0; i < enemies.length; i++) out.push(moveEnemy(enemies[i], i, enemies, grid, x, y, seconds))
+  return out
+}
+// As close together as the bugs of examples/swarm, whatever their number.
+function newEnemies(n: int, side: int): Enemy[] {
+  let out: Enemy[] = []
+  const size = (side - 2) * CELL
+  for (let i = 0; i < n; i++) {
+    const kind = Math.floor(noise(i * 3 + 2) * 3)
+    out.push({ x: noise(i * 3) * size, y: noise(i * 3 + 1) * size, vx: 0, vy: 0, health: 1.0 + kind, hit: 0, kind })
+  }
+  return out
+}
+
+// Much work for each item: every star pulls every other one.
+type Star = { x: number, y: number, z: number, vx: number, vy: number, vz: number, mass: number }
+function gravity(stars: Star[], seconds: number): Star[] {
+  let out: Star[] = []
+  for (let i = 0; i < stars.length; i++) out.push(pulled(stars[i], stars, seconds))
+  return out
+}
+function pulled(a: Star, stars: Star[], seconds: number): Star {
+  let [ax, ay, az] = [0.0, 0.0, 0.0]
+  for (let i = 0; i < stars.length; i++) {
+    const b = stars[i]
+    const [dx, dy, dz] = [b.x - a.x, b.y - a.y, b.z - a.z]
+    const d = dx * dx + dy * dy + dz * dz + 0.01
+    const f = b.mass / (d * Math.sqrt(d))
+    ax += dx * f
+    ay += dy * f
+    az += dz * f
+  }
+  const [vx, vy, vz] = [a.vx + ax * seconds, a.vy + ay * seconds, a.vz + az * seconds]
+  return { x: a.x + vx * seconds, y: a.y + vy * seconds, z: a.z + vz * seconds, vx, vy, vz, mass: a.mass }
+}
+function newStars(n: int): Star[] {
+  let out: Star[] = []
+  for (let i = 0; i < n; i++) out.push({ x: noise(i * 4) * 50, y: noise(i * 4 + 1) * 50, z: noise(i * 4 + 2) * 50, vx: 0, vy: 0, vz: 0, mass: noise(i * 4 + 3) })
+  return out
+}
+
+function main() uses Console, Clock {
+  const what = args()[0]
+  const n = parseInt(args()[1])
+  const steps = parseInt(args()[2])
+  // Some steps before the clock starts, so the shader is ready and all threads are awake.
+  const warm = 3
+  let t = 0.0
+  let h = 0
+  if (what == "particles") {
+    let ps = newParticles(n)
+    for (let k = 0; k < steps + warm; k++) {
+      const from = Date.now()
+      ps = particles(ps, 1 / 60)
+      if (k >= warm) t += Date.now() - from
+    }
+    h = hash(ps)
+  } else if (what == "enemies") {
+    const side = Math.max(Math.ceil(Math.sqrt(n / 5.3)), 3) + 2
+    let es = newEnemies(n, side)
+    for (let k = 0; k < steps + warm; k++) {
+      const grid = sortIntoCells(es, side)
+      const from = Date.now()
+      es = moveEnemies(es, grid, 300, 300, 1 / 60)
+      if (k >= warm) t += Date.now() - from
+    }
+    h = hash(es)
+  } else {
+    let stars = newStars(n)
+    for (let k = 0; k < steps + warm; k++) {
+      const from = Date.now()
+      stars = gravity(stars, 1 / 60)
+      if (k >= warm) t += Date.now() - from
+    }
+    h = hash(stars)
+  }
+  console.log(`${t / steps} ${h}`)
+}

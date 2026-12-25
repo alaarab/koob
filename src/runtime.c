@@ -1484,7 +1484,14 @@ static COLD void start_helpers(void) {
     while (helper_count < n - 1 && helper_count < MAX_HELPERS && !pthread_create(&helpers[helper_count], &attr, helper, NULL)) helper_count++;
 #endif
 }
+#ifdef JIT
+// Does the rounds on the graphics card, or returns 0. See gpu.rs.
+int (*jit_gpu)(uintptr_t, const int64_t *, int64_t, int64_t, int64_t);
+#endif
 RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to) {
+#ifdef JIT
+    if (jit_gpu && m == 0 && !in_rounds && jit_gpu(f, (const int64_t *)(uintptr_t)at, n, from, to)) return;
+#endif
     Rounds rounds = (Rounds)(uintptr_t)f;
     Slot *args = (Slot *)(uintptr_t)at, sums[m + 1];
     if (helper_count < 0) start_helpers();

@@ -142,6 +142,8 @@ impl Code {
     }
     /// The functions must not be used after this.
     pub fn free(self) {
+        #[cfg(feature = "gpu")]
+        crate::gpu::clear();
         unsafe { self.module.free_memory() }
     }
     pub fn run(&self, f: Entry, fakes: &[(u8, i64)], timeout_ms: i64, memory: i64) -> Outcome {
@@ -340,6 +342,20 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
         sources.push((id, bytes.len() as u32, spans));
     }
     module.finalize_definitions().unwrap();
+    #[cfg(feature = "gpu")]
+    if !callable && crate::gpu::wanted() {
+        let all: HashMap<usize, &Body> = funcs.iter().copied().zip(&bodies).collect();
+        // The loops come after the program's own functions.
+        for &i in all.keys().filter(|&&i| i >= p.funcs.len()) {
+            let shader = crate::gpu::shader(i, &all);
+            if std::env::var_os("KOOB_GPU_TIMES").is_some() {
+                eprintln!("gpu: loop {i} {}", if shader.is_some() { "can go to the card" } else { "stays on the processor" });
+            }
+            if let Some(s) = shader {
+                crate::gpu::add(module.get_finalized_function(ids.funcs[&i]), s);
+            }
+        }
+    }
     if callable {
         for l in 0..p.types.list_count() {
             data.desc(p, l);

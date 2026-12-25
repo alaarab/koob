@@ -1,6 +1,8 @@
 """Runs random loops with their rounds shared between cores, and compares them with one core.
 
-usage: fuzz_cores.py COMPILER SEED SECONDS"""
+usage: fuzz_cores.py COMPILER SEED SECONDS [gpu]
+
+With `gpu`, the loops go to the graphics card instead. That needs a compiler with the feature `gpu`."""
 import os, pathlib, random, subprocess, sys, tempfile, time
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
@@ -18,6 +20,11 @@ function mass(v: int[], k: int): int { return v.reduce((s, x) => (s * 3 + x * k)
 function rows(v: int[][], k: int): int { let t = 0; for (const row of v) { for (const x of row) { if (x % 7 == k) break; t += x } }; return t % 1000 }
 function first(v: int[], k: int): int { for (const x of v) { if (x % 11 == k % 11) return x }; return v.some(x => x > k) ? 1 : v.findIndex(x => x == k) }
 """
+
+
+gpu = sys.argv[4:] == ["gpu"]
+if gpu:
+    HEAD = "const FLOAT_BITS = 32\n" + HEAD.replace("Math.sin(y)", "Math.sqrt(y * y)")
 
 
 def number(ints, floats, depth=2):
@@ -100,11 +107,11 @@ def run(*cmd, **env):
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env={**os.environ, **env})
     except subprocess.TimeoutExpired:
         return "slow", ""
-    return r.stdout + "".join(l for l in r.stderr.splitlines(True) if "f3" != l[:2]) + str(r.returncode), r.stderr
+    return r.stdout + "".join(l for l in r.stderr.splitlines(True) if "f3" != l[:2] and "gpu:" != l[:4]) + str(r.returncode), r.stderr
 
 
 end = time.time() + seconds
-count = failed = shared = built = 0
+count = failed = shared = built = on_card = back = 0
 with tempfile.TemporaryDirectory() as d:
     ext = pathlib.Path(compiler).name
     path = pathlib.Path(d) / f"p.{ext}"
@@ -139,8 +146,14 @@ function main() uses Console {{
         assert " error" not in want or f"{path}:" not in want.split(" error")[0][-400:], want
         failed += not want.endswith("0")
         got = {"shared": run(compiler, "run", path, SHARE_ALL="1", MAX_CORES="4")[0], "one core": run(compiler, "run", path)[0]}
+        if gpu:
+            text, log = run(compiler, "run", path, SHARE_ALL="1", KOOB_GPU="1", KOOB_GPU_TIMES="1")
+            assert "there is no graphics card" not in log, log
+            got = {"the card": text}
+            on_card += log.count(" ms, busy")
+            back += log.count("gpu: gave")
         shared += "Cores {" in run(compiler, "run", path, SHOW_CODE="1")[1]
-        if rnd.random() < 0.1:
+        if not gpu and rnd.random() < 0.1:
             built += 1
             env = {"SHARE_ALL": "1", "MAX_CORES": "4"}
             log = run(compiler, "build", path, "-o", f"{d}/built", **env)[0][:-1]
@@ -153,4 +166,6 @@ function main() uses Console {{
                 keep.write_text(path.read_text())
                 sys.exit(f"{how} differs for {keep}\none core, no optimizer:\n{want[-500:]}\n{how}:\n{text[-500:]}")
 print(f"seed {seed}: {count} programs did the same on several cores. {shared} shared loops, {failed} stopped with a failure, and {built} were also built with clang")
+if gpu:
+    print(f"{on_card} loops ran on the card, and {back} came back from it to be done by the processor")
 assert shared > count / 3

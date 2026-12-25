@@ -2102,6 +2102,7 @@ RT void rt_print_error(int64_t s) { rt_print(s); }
 static int arg_count;
 static char **arg_list;
 static LOCAL uint64_t seed;
+static LOCAL int seeded;
 #ifdef JIT
 // One entry for each effect: whether it is faked, and the fake's state.
 static int fake[8];
@@ -2162,8 +2163,11 @@ RT void rt_sleep(int64_t ms) {
 }
 // A number from 0 up to but not including n, or 0 if n isn't positive.
 RT int64_t rt_random(int64_t n) {
-    // Two threads can start at the same moment.
-    if (!seed) seed = real_now() * 1000003 ^ process_id() ^ (int64_t)(uintptr_t)&seed << 20;
+    if (!seeded) {
+        // Two threads can start at the same moment.
+        seed = real_now() * 1000003 ^ process_id() ^ (uint64_t)(uintptr_t)&seed << 20;
+        seeded = 1;
+    }
     seed += 0x9e3779b97f4a7c15;
     return n > 0 ? (uint64_t)rt_hash_int(0, seed) % n : 0;
 }
@@ -2364,6 +2368,7 @@ static void drawn(int64_t kind, double a, double b, double c, double d, double e
 RT void rt_play_game(int64_t game) {
     jit_played.game = game, jit_played.step = 0;
     seed = (uint64_t)game ^ 0x5bd1e995;
+    seeded = 1;
     fake_state[0] = 0;
     step_start = nanoseconds();
 }
@@ -2669,7 +2674,8 @@ Run *jit_first(void) { return &first.run; }
 int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out) {
     for (int i = 0; i < 8; i++) fake[i] = fakes[2 * i], fake_state[i] = fakes[2 * i + 1];
     fake_file_count = 0;
-    seed = fake[1] ? (uint64_t)fake_state[1] ^ 0x5bd1e995 : 0;
+    seeded = fake[1];
+    if (seeded) seed = (uint64_t)fake_state[1] ^ 0x5bd1e995;
     region_limit = memory;
     empty_heap();
     first.run.steps = INT64_MAX;

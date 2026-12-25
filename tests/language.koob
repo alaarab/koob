@@ -194,6 +194,10 @@ test("fake luck", { Random: 7 }, () => {
   for (let i = 0; i < 300; i++) { seen[randomInt(3)]++ }
   expect(seen[0] > 60 && seen[1] > 60 && seen[2] > 60)
 })
+test("fake luck can start with a zero state", { Random: 0x5bd1e995 }, () => {
+  expect(randomInt(1_000_000_000) == 194355700)
+  expect(randomInt(1_000_000_000) == 471545679)
+})
 test("math", () => {
   expect(Math.abs(Math.sin(1) - 0.8414709848078965) < 1e-15 && Math.abs(Math.cos(1) - 0.5403023058681398) < 1e-15)
   expect(Math.abs(Math.atan2(-1, -1) + 2.356194490192345) < 1e-15 && Math.abs(Math.exp(1) - 2.718281828459045) < 1e-15)

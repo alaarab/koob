@@ -231,6 +231,8 @@ class Gen:
                 skip = rnd.choice(["", f"if ({x}.x < {self.expr('number', 0)}) continue; "])
                 self.put(pad, f"for (const {x} of {l}) {{ {skip}const a = {x}.x - {self.expr('number', 0)}; {s} += a / Math.sqrt(a * a + {rnd.choice(['0.01', '1', x + '.x'])}) }}")
                 return self.vars.append((s, "number", True))
+            if rnd.random() < 0.12:
+                return self.relay(pad)
             i = self.name("i")
             lists = [t for t in ("int[]", "S[]", "boolean[]") if self.pick(t)]
             r = rnd.random()
@@ -260,6 +262,36 @@ class Gen:
             self.put(pad, f"if ({self.expr('boolean')}) {rnd.choice(['break', 'continue'])}")
         elif self.ret:
             self.put(pad, f"if ({self.expr('boolean')}) return {self.expr(self.ret, 1)}")
+
+    def relay(self, pad):
+        """Ints that get their values from each other, in this round or an earlier one, or keep what they had before the loop."""
+        vs = [self.name("r") for _ in range(rnd.randrange(2, 5))]
+        for v in vs:
+            self.put(pad, f"let {v} = {rnd.choice(['0', '1', '3', '-5', self.expr('int', 0)])}")
+        i = self.name("i")
+        self.put(pad, f"for (let {i} = 0; {i} < {rnd.randrange(6)}; {i}++) {{")
+        some = list(vs)
+        for _ in range(rnd.randrange(2, 7)):
+            value = rnd.choice(some) + rnd.choice(["", "", " + 1", " - 1", f" + ({rnd.choice(some)} & 3)"])
+            r = rnd.random()
+            if r < 0.25:
+                some.append(self.name("c"))
+                self.put(pad + 1, f"const {some[-1]} = {value}")
+            elif r < 0.6:
+                self.put(pad + 1, f"{rnd.choice(vs)} = {value}")
+            elif r < 0.85:
+                test = rnd.choice([f"{i} > {rnd.randrange(7)}", f"{rnd.choice(some)} < {rnd.randrange(-6, 6)}", self.expr("boolean", 1)])
+                self.put(pad + 1, f"if ({test}) {rnd.choice([f'{rnd.choice(vs)} = {value}'] * 4 + ['continue', 'break'])}")
+            else:
+                j = self.name("i")
+                self.put(pad + 1, f"for (let {j} = {rnd.randrange(3)}; {j} < 2; {j}++) {{ {rnd.choice(vs)} = {value} }}")
+        self.put(pad, "}")
+        # What the optimizer thinks it knows about them decides these.
+        for v in vs:
+            self.vars.append((v, "int", True))
+            b = self.name("b")
+            self.put(pad, f"const {b} = [{', '.join(f'{v} {op} {rnd.randrange(-6, 6)}' for op in ('<', '==', '>='))}]")
+            self.vars.append((b, "boolean[]", False))
 
     def func(self, main=False):
         params = [(self.name("p"), rnd.choice(TYPES), rnd.random() < 0.5) for _ in range(0 if main else rnd.randrange(4))]

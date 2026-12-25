@@ -951,7 +951,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 self.mine.remove(&vals[0]);
             }
             _ if COPIES.contains(&name) && self.descs.get(&vals[1]).is_none_or(|&l| self.holds_refs(l)) => self.shares += 1,
-            "sort_by" => self.shares += 1,
+            "sort_by" | "sort" => self.shares += 1,
             _ => {}
         }
         let Some(r) = r else { return };
@@ -1195,7 +1195,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 shares = true;
                 held.push(v[0]);
             }
-            Inst::Runtime(_, "sort_by", _) => shares = true,
+            Inst::Runtime(_, "sort_by" | "sort", _) => shares = true,
             Inst::Runtime(_, name, v) if COPIES.contains(name) => {
                 shares |= !stable.contains(&v[0]) && self.desc_of(v[1], defs).is_none_or(|l| self.holds_refs(l));
             }

@@ -2273,10 +2273,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn special(&mut self, s: Special, es: &[&'p Expr], line: u32) -> Val {
         if s == Special::Sort {
             let v = self.owned(es[0], Ty::Unit);
-            let Ty::List(l) = v.ty else { unreachable!() };
-            let d = self.desc(l);
-            let u = self.runtime("unique", vec![v.regs[0], d], false);
-            let r = self.runtime("sort", vec![u], false);
+            let r = self.runtime("sort", vec![v.regs[0]], false);
             return Val { ty: v.ty, regs: vec![r], owned: true };
         }
         let want = es[0].ty.get();

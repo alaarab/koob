@@ -42,7 +42,35 @@ static void searches(void) {
     rt_put(t);
 }
 
+static void retained_sort(void) {
+    const SlotKind number[] = {{0, 0, {NULL}}};
+    const Desc ints = {1, 0, 8, number};
+    const SlotKind fields[] = {{0, 0, {NULL}}, {3, 8, {&ints}}};
+    const Desc rows = {2, 1, 16, fields};
+    Obj *input = OBJ(rt_list(VAL(&rows), 3)), *keys = OBJ(rt_list(VAL(&ints), 3));
+    for (int i = 0; i < 3; i++) {
+        SLOTS(keys)[i] = i == 0;
+        SLOTS(input)[2*i] = i;
+        SLOTS(input)[2*i+1] = rt_list(VAL(&ints), 1);
+    }
+    rt_retain(VAL(input));
+    char *before = first.region_next;
+    Obj *sorted = OBJ(rt_sort_by(VAL(input), VAL(&rows), VAL(keys)));
+    // One block for the pairs and one for the result, each rounded up to 128 bytes.
+    assert(first.region_next - before == 256);
+    for (int i = 0; i < 3; i++) {
+        int j = (i + 1) % 3;
+        assert(SLOTS(input)[2*i] == i && SLOTS(sorted)[2*i] == j);
+        assert(SLOTS(sorted)[2*i+1] == SLOTS(input)[2*j+1]);
+        assert(OBJ(SLOTS(input)[2*i+1])->count == 2);
+    }
+    rt_release(VAL(input));
+    rt_release(VAL(keys));
+    rt_release(VAL(sorted));
+}
+
 int main(void) {
+    retained_sort();
     searches();
     assert(first.live == 0);
     puts("runtime work stays bounded");

@@ -1351,28 +1351,33 @@ RT int64_t rt_sort_by(int64_t x, int64_t desc, int64_t keys) {
     if (n < 2) return x;
     const Desc *d = (const Desc *)(uintptr_t)desc, *kd = OBJ(keys)->desc;
     int64_t kind = kd->kinds[0].kind;
-    if (x != keys) x = rt_unique(x, desc);
     Obj *o = OBJ(x), *temp = rt_alloc(n * 2 * sizeof(Pair), NULL, 1);
     Pair *a = (Pair *)(temp + 1);
     for (int64_t i = 0; i < n; i++) a[i].key = order_key(kind, cell_get(ITEM(OBJ(keys), kd, i), kind)), a[i].at = i;
     if (kind == 2 || n < FEW) merge_sort(a, a + n, n, kind == 2 ? SLOTS(OBJ(keys)) : NULL);
     else radix_sort((uint64_t *)a, (uint64_t *)(a + n), n, 2);
-    // The items move, so nothing has to be counted.
-    Obj *out = OBJ(rt_list(desc, n));
-    if (d->size == 8) for (int64_t i = 0; i < n; i++) SLOTS(out)[i] = SLOTS(o)[a[i].at];
-    else for (int64_t i = 0; i < n; i++) memcpy(ITEM(out, d, i), ITEM(o, d, a[i].at), d->size);
+    // Move unique items. Only a shared source needs another count of each nested value.
+    Obj *out = rt_alloc(n * d->size, d, d->size);
+    if (o->count != 1 && d->refs) {
+        for (int64_t i = 0; i < n; i++) copy_items(out, o, d, a[i].at, 1);
+    } else {
+        out->len = n;
+        if (d->size == 8) for (int64_t i = 0; i < n; i++) SLOTS(out)[i] = SLOTS(o)[a[i].at];
+        else for (int64_t i = 0; i < n; i++) memcpy(ITEM(out, d, i), ITEM(o, d, a[i].at), d->size);
+    }
     rt_put(temp);
-    rt_put(o);
+    if (let_go(o)) rt_put(o);
     return VAL(out);
 }
-// Sorts a list of numbers or texts, which is unique.
+// Sorts a list of numbers or texts. Only the in-place radix sort needs a unique list.
 RT int64_t rt_sort(int64_t x) {
     Obj *o = OBJ(x);
     int64_t n = o->len;
     if (n < 2) return x;
     if (o->desc->kinds[0].kind || n < FEW) return rt_sort_by(x, VAL(o->desc), x);
+    x = rt_unique(x, VAL(o->desc));
     Obj *spare = rt_alloc(n * 8, NULL, 1);
-    uint64_t *a = (uint64_t *)SLOTS(o);
+    uint64_t *a = (uint64_t *)SLOTS(OBJ(x));
     for (int64_t i = 0; i < n; i++) a[i] ^= (uint64_t)1 << 63;
     radix_sort(a, (uint64_t *)SLOTS(spare), n, 1);
     for (int64_t i = 0; i < n; i++) a[i] ^= (uint64_t)1 << 63;

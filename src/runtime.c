@@ -366,6 +366,7 @@ typedef struct Full Full;
 struct Full { Full *next; char *end; size_t size; };
 enum { NOTE = 64 };
 static COLD void add_region(Heap *h, size_t need) {
+    if (need > (size_t)-1 - NOTE) rt_fail(MEMORY, -1);
     need += NOTE;
     size_t size = h->next_region > need ? h->next_region : need;
     char *at = host_memory(size);
@@ -411,13 +412,16 @@ static int memcmp(const void *a, const void *b, size_t n) {
 }
 static COLD void region_grow(size_t need) {
     if (!first.region) first.region = first.region_next = (char *)(((uintptr_t)&__heap_base + 63) & ~(uintptr_t)63);
-    size_t have = __builtin_wasm_memory_size(0) << 16, want = (size_t)first.region_next + need;
+    uint64_t have = (uint64_t)__builtin_wasm_memory_size(0) << 16;
+    uint64_t want = (uint64_t)(uintptr_t)first.region_next + need;
+    if (want > (size_t)-1) rt_fail(MEMORY, -1);
     if (want > have) {
-        size_t more = ((want - have) >> 16) + 1, extra = have >> 17;
+        size_t more = (want - have + 65535) >> 16, extra = have >> 17;
         if (__builtin_wasm_memory_grow(0, more + extra) == (size_t)-1 && __builtin_wasm_memory_grow(0, more) == (size_t)-1)
             rt_fail(MEMORY, -1);
     }
-    first.region_end = (char *)(__builtin_wasm_memory_size(0) << 16);
+    have = (uint64_t)__builtin_wasm_memory_size(0) << 16;
+    first.region_end = (char *)(uintptr_t)(have > (size_t)-1 ? (size_t)-1 : have);
 }
 #else
 static size_t region_limit = (size_t)1 << 36;
@@ -459,10 +463,12 @@ static COLD void region_grow(size_t need) {
 #endif
 #endif
 
-static inline Obj *rt_alloc(size_t payload, const Desc *d, int64_t unit) {
-    size_t size = payload + sizeof(Obj);
-    if ((uint64_t)payload >> 40) rt_fail(MEMORY, -1);
-    int k = size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
+// The entire block, rounded up to a power of two, must fit in size_t.
+static inline Obj *rt_alloc(uint64_t payload, const Desc *d, int64_t unit) {
+    if (payload > (INT64_C(1) << 40) - sizeof(Obj)) rt_fail(MEMORY, -1);
+    uint64_t size = payload + sizeof(Obj);
+    int k = size <= 64 ? 6 : 64 - __builtin_clzll(size - 1);
+    if (k >= 8 * sizeof(size_t)) rt_fail(MEMORY, -1);
     Heap *h = HEAP;
     Free *f = h->free_lists[k];
     if (f) h->free_lists[k] = f->next;
@@ -584,16 +590,21 @@ void jit_sweep(void) {
 
 // ---- Lists ----
 
+static inline Obj *list_alloc(const Desc *d, int64_t len) {
+    uint64_t bytes;
+    if (len < 0 || __builtin_mul_overflow((uint64_t)len, (uint64_t)d->size, &bytes)) rt_fail(MEMORY, -1);
+    return rt_alloc(bytes, d, d->size);
+}
 RT int64_t rt_list(int64_t d, int64_t len) {
     const Desc *desc = (const Desc *)(uintptr_t)d;
     if (len == 0) return VAL(&rt_empty);
-    Obj *o = rt_alloc(len * desc->size, desc, desc->size);
+    Obj *o = list_alloc(desc, len);
     o->len = len;
     return VAL(o);
 }
 static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
     int64_t unit = d->size;
-    Obj *n = rt_alloc((o->len + room) * unit, d, unit);
+    Obj *n = list_alloc(d, o->len + room);
     n->len = o->len;
     memcpy(SLOTS(n), SLOTS(o), o->len * unit);
     if (o->count == 1) {
@@ -695,7 +706,7 @@ RT int64_t rt_slice_list(int64_t x, int64_t desc, int64_t from, int64_t to) {
     Obj *o = OBJ(x);
     from = place(from, o->len), to = place(to, o->len);
     if (from >= to) return VAL(&rt_empty);
-    Obj *n = rt_alloc((to - from) * d->size, d, d->size);
+    Obj *n = list_alloc(d, to - from);
     copy_items(n, o, d, from, to - from);
     return VAL(n);
 }

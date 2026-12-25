@@ -5,15 +5,16 @@ version kept beside it.** Rendering, sound, network and everything else that tal
 
 First checked with Koob 0.1.0 and Amper at `21744b6`, on a Linux computer with 4 cores. Three things that were missing then have
 been fixed since, and their numbers here are new: failing rules lost memory, all rules in a process shared one lock, and
-loops with 32-bit decimals were slow. The new numbers come from an Apple M4.
+loops with 32-bit decimals were slow. The new numbers come from an Apple M4 and from a Linux computer with an i7-12700K.
 
-**The four real games were not looked at.** The only Amper game with Koob in it is the practice game, and only its
-movement: 72 lines, tests included. Whatever this file says about real games is drawn from that and from made-up programs.
+**Two small rules of one real game ran beside their Rust versions, and gave the same bits.** See "The first trial" below. No whole
+game has been tried. The only Amper game with Koob in it is the practice game, and only its movement: 72 lines, tests included.
 
 ## 1. What is ready
 
 - **Test**: a check passed. "Here" is one of the two computers above. "GitHub" is this repository's
   checks on Linux, Windows, Macs, browsers, Android and the iPhone simulator, which have to pass before each change.
+- **Trial**: reported by those who ran the first trial, not repeated here.
 - **Measured**: a number from this check. `bench/host` and `bench/suite.py` give them again.
 - **Code**: read in the source, not tried.
 - **Guess**: neither.
@@ -23,7 +24,7 @@ movement: 72 lines, tests included. Whatever this file says about real games is 
 | Language | Partly | Enough for rules: types, enums, lists, maps, generics, modules, and functions that take functions. No stored functions, no bytes or other small ints, no threads, and one size of decimals for a whole program. | Test, here. The last three are new. |
 | Compiler | Partly | It has computed wrong results without an error in two cases, see "Two wrong results without an error" below. Both are fixed, and random programs are now also compared with the same ones in Python. NIGHT | Test, here and GitHub |
 | Speed, 64-bit decimals | Ready | `koob build` on one core takes from 0.3 to 2.9 times as long as plain Rust in 11 programs. Maps of words and recursion are the slow ones. | Measured |
-| Speed inside Amper | Partly | A tick of 2,000 made-up units takes 0.05 ms, which is plenty. A heavy loop with 32-bit decimals takes 3.4 ms built in, the same as in Rust. Preliminary, on Linux with an x86 processor and gcc: 5.9 ms built in, 10.1 ms live and 7.7 ms in Rust, so 0.77 and 1.3 times as long as Rust. That computer was very busy, and Rust's own time moved by over 10 percent between two runs, so this has to be measured again on a quiet one. On the M4, loaded live it takes 6.4 ms, 1.9 times as long, because the compiler for live code doesn't use vector instructions. Live loading is for development, so that is left as it is. Rules inside a Rust program never use more than one core. | Measured on the M4, one core. On Linux it was only measured before the change: 25 ms built in, 72 ms live, 7.4 ms in Rust. And code |
+| Speed inside Amper | Partly | A tick of 2,000 made-up units takes 0.05 ms, which is plenty. A heavy loop with 32-bit decimals, built in, takes 0.79 times as long as in Rust on Linux (4.6 ms against 5.8) and the same on the M4 (3.4 ms). Loaded live it takes 1.22 times as long on Linux (7.1 ms), and 1.9 times on the M4 (6.4 ms), because the compiler for live code doesn't use vector instructions. Live loading is for development, so that is left as it is. **Small calls are slow next to Rust, see "Calls from Rust".** Rules inside a Rust program never use more than one core. | Measured on one core, on Linux with gcc 13.3 on a quiet computer, in turns with Rust, the fastest of ten |
 | Memory | Ready | An hour of play stayed level, and the slowest tick took about 1 ms. A tick that fails gives back all the memory it used: 600 failed ticks leave nothing behind. | Test and measured |
 | Graphics card | Missing | Rules can't use it. An experiment on the branch `graphics-card` gave exactly the same results as the processor on an NVIDIA RTX 3080 and an Apple M4, and in 236 random programs on a simulated card. Data doesn't stay on the card between two loops yet, and that is the open point. It isn't in Amper. | Test and measured |
 | 3D | Missing in Koob | Amper draws in 3D, and Koob only says where things are. Koob has no shaders, meshes or cameras. | Test: the practice game's 3D arena drew in a browser |
@@ -34,10 +35,24 @@ movement: 72 lines, tests included. Whatever this file says about real games is 
 | Android | Partly | Rules give the same bits in the emulator (x86). For ARM phones they are only built. No Amper game with Koob was built for Android. | Test, GitHub |
 | iPhone | Partly | The same: the simulator on an Intel Mac, and only built for real iPhones. | Test, GitHub |
 | Windows | Partly | Rules and the compiler pass on Windows, without the random tests, which run only on Linux and Apple Macs. The practice game with Koob was built for Windows and never started there. | Test, GitHub. The build was reported, not repeated. |
-| Calls from Rust | Ready | 22 to 29 ns for a quick call and about 90 ns for a normal one. Each `Script` has memory and a lock of its own: four matches on four threads do three times as many ticks as one alone, the same as four separate processes on that computer. | Test, also with a thread sanitizer, and measured |
+| Calls from Rust | Ready, but slow for small rules | **A small call costs about ten times as much as in Rust.** In the trial, a damage rule took 48 ns built in and 51 live, against 4 in Rust, and a rule that takes lists 77 and 76, against 9. That is little for some thousand calls in a tick, and too much for millions. One call that does the work of a whole tick avoids it. In a small benchmark on the M4, a quick call took 22 to 29 ns and a normal one about 90. Each `Script` has memory and a lock of its own: four matches on four threads do three times as many ticks as one alone, the same as four separate processes on that computer. | Trial, test, also with a thread sanitizer, and measured |
 | Calls to Rust | Partly | Rules can call functions that the game offers, with numbers and texts. A panic there becomes an error with a line. Where Rust can't catch panics, as in browsers, it ends the game. Such a function must not use Koob itself. | Test, here |
 | Tools | Partly | Tests, live reload, bots that look for broken rules, playing without a window, and marks for errors in the editor. No debugger, profiler, packages, renaming or completion. Amper's script panel only knows Rhai. | Test for what is there, and code |
-| Error messages | Ready, with one gap | File, line and a hint. 104 typical mistakes are tested. A failure at run time gives one line, not the calls that led there. | Test, here |
+| Error messages | Ready, with one gap | File, line and a hint. 113 programs with a mistake are tested. In the trial, rules were broken in 18 ways: 9 were refused before the first call, 8 gave an error, and one was harmless. A failure at run time gives one line, not the calls that led there. | Test, here, and trial |
+
+### The first trial
+
+Two small rules of one real game, one for damage and one that chooses a target from lists, ran in Koob beside the Rust version, built in
+and loaded live. With the compiler at `796293a`, every result had the same bits:
+
+| | Compared with Rust |
+|---|---|
+| Recorded matches | 139,473 hits and 3,339,662 choices of a target |
+| Made up | a million hits and 250,000 armies |
+| Ten minutes of new fights | 10.6 million hits and 255 million choices |
+
+In those ten minutes, the memory of the program was between 13.0 and 14.3 MB. **What this doesn't show:** neither rule uses lists inside of
+lists, which the second fault below needed. Nobody played with them, and they are two rules, not a game.
 
 ### Two wrong results without an error
 
@@ -102,7 +117,8 @@ compare Koob with itself.
 
 **Safe to try,** if the Rust version stays and can be switched back on:
 
-- Small rules that turn numbers into numbers: movement, damage, cooldowns, scores, waves, prices.
+- Small rules that turn numbers into numbers: movement, damage, cooldowns, scores, waves, prices. If one is called very often in
+  a tick, give it all the work in one call.
 - Rules on the player's computer or on a server, also with several matches in one process. Each needs its own `Script`.
 - Heavy loops with 32-bit decimals on one core, if they are built in.
 - Tests, bots and `never` rules for game logic, even if the logic that ships stays in Rust.
@@ -123,7 +139,7 @@ design of its own. These sizes are guesses.
 
 | | Step | Size |
 |---|---|---|
-| 1 | Pick one small rule of one real game. Write it in Koob, run both versions on recorded matches, and compare after every tick. This is the first real evidence, so do it before the bigger steps. | Medium |
+| 1 | Started, see "The first trial": two small rules gave the same bits as in Rust. Next is a rule with lists in lists that goes on over several ticks, compared after every tick. | Medium |
 | 2 | Run the check for exact results on a real Android phone, a real iPhone and a Windows computer. Then start the practice game with Koob on each, and make that a regular check in Amper. | Medium |
 | 3 | Decide what a game does when a tick fails. The state from before it is still there, and no memory is lost. | Small |
 | 4 | Give a Koob state a file format with a version, for saves, replays and joining a match. | Medium |
@@ -153,11 +169,11 @@ it again when two real games have shipped with Koob rules.
 
 ## 5. The five biggest risks
 
-1. **It is new, and it has computed wrong results.** No player has used it, and everything known about it comes from tests
-   written along with it. Four compiler bugs were found in the first days, two of them silent. Expect more.
+1. **It is new, and it has computed wrong results.** No player has used it. What is known about it comes from tests written along
+   with it and from two small rules in a trial. Four compiler bugs were found in the first days, two of them silent. Expect more.
 2. **A difference between two devices would break online matches and replays.** Results were the same on every system
    that was tried, but no real phone has run it, and nothing has played between two different computers.
-3. **Koob and Amper only know each other from one small game.** A real game may need something that is missing, or that is
+3. **Koob and Amper only know each other from one small game and two rules.** A real game may need something that is missing, or that is
    too slow.
 4. **The newest parts are in the middle of everything.** Memory for each match, what happens after a failure, and 32-bit
    arithmetic all changed at once. Random tests cover each of them, but no server has run for days with them.
@@ -224,11 +240,11 @@ the branch `graphics-card`.
 
 ## What was not tested
 
-- Any of the four real games, their rules, their size or their speed.
+- A whole real game. Only two small rules of one were tried.
 - A real phone, Safari itself, and graphics cards other than the two above.
 - Amper with Koob on Windows, on a Mac, on Android or on an iPhone.
 - An online match between two computers, or between two kinds of systems.
-- A replay from a real game, or an old replay with newer rules.
+- A whole replay from a real game, or an old replay with newer rules.
 - Sound started by Koob rules.
 - More than an hour of play, and memory and battery on phones.
 - Steam, consoles, and whether app stores accept a game with Koob in it. Rules become ordinary machine code in the game, so

@@ -460,8 +460,9 @@ struct Parser<'a, 'n> {
     own_pop: bool,
 }
 
-const KEYWORDS: [&str; 24] = [
-    "function", "test", "type", "interface", "enum", "const", "let", "while", "for", "in", "of", "if", "else", "match", "return",
+/// Words that can't be names. `of` isn't one, because it only means something in the head of a loop.
+const KEYWORDS: [&str; 23] = [
+    "function", "test", "type", "interface", "enum", "const", "let", "while", "for", "in", "if", "else", "match", "return",
     "break", "continue", "expect", "uses", "true", "false", "export", "import", "delete",
 ];
 

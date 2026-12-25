@@ -41,3 +41,39 @@ fn map_views_are_read_only_even_when_their_names_are_keys() {
     assert!(lists.set("values.0", Value::List(vec![])).is_err());
     assert_eq!(lists.read::<i64>("values.0", "").unwrap(), [1, 2]);
 }
+
+#[test]
+fn recursive_children_are_values_and_ordinary_lists_stay_lists() {
+    let source = r#"
+        enum Expr { Neg(Expr), Num(int), Sum(Expr[]) }
+        type Root = { expr: Expr }
+        function neg(): Expr { return Expr.Neg(Expr.Num(7)) }
+        function terms(): Expr { return Expr.Sum([neg()]) }
+        function roots(): Root[] { return [] }
+        function eval(e: Expr): int {
+            return match (e) { Neg(x) => -eval(x), Num(n) => n, Sum(xs) => xs.sum(x => eval(x)) }
+        }
+    "#;
+    let rules = Rules::new("children", source);
+    let mut s = rules.load();
+    let mut expr = s.call("neg", []).unwrap();
+    let snapshot = expr.clone();
+    assert!(expr.arrange("0", &[]).is_err());
+    assert!(expr.set("0", Value::List(vec![])).is_err());
+    assert!(expr.write("0", "", vec![1i64]).is_err());
+    expr.set("0.0", 8).unwrap();
+    assert_eq!(s.call("eval", [snapshot]).unwrap().int(), -7);
+    assert_eq!(s.call("eval", [expr.clone()]).unwrap().int(), -8);
+    let neg = |x| Value::Case("Neg".into(), vec![x]);
+    assert_eq!(s.call("eval", [neg(expr.clone())]).unwrap().int(), 8);
+    assert!(s.call("eval", [neg(Value::List(vec![]))]).is_err());
+    let mut sum = s.call("terms", []).unwrap();
+    sum.arrange("0", &[]).unwrap();
+    assert_eq!(s.call("eval", [sum]).unwrap().int(), 0);
+    assert!(s.make("Root").is_err());
+    assert!(s.call("roots", []).unwrap().arrange("", &[None]).is_err());
+
+    rules.write("enum Expr { Neg(Expr, Expr), Num(int) }");
+    assert!(s.reload().unwrap());
+    assert!(s.adopt(&expr).is_err());
+}

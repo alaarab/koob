@@ -204,12 +204,12 @@ impl About {
     /// `build::describe` writes this, in the same order.
     fn read(r: &mut Reader, built: Built) -> About {
         let name = |r: &mut Reader| Name { path: r.text(), cases: r.list(|r| r.text()), number: false };
-        About {
+        let mut about = About {
             single: r.int() != 0,
             files: r.list(|r| r.text()),
             locs: r.list(|r| (r.int(), r.int() as u32)),
             structs: r.list(|r| Struct { name: r.text(), fields: r.list(|r| (r.text(), r.ty(), r.int())), slots: r.list(|r| r.slot()) }),
-            enums: r.list(|r| Enum { name: r.text(), cases: r.list(|r| (r.text(), r.list(|r| (r.ty(), r.int())))), slots: r.list(|r| r.slot()) }),
+            enums: r.list(|r| Enum { name: r.text(), cases: r.list(|r| (r.text(), r.list(|r| (r.ty(), r.int(), false)))), slots: r.list(|r| r.slot()) }),
             lists: r.list(|r| r.ty()),
             maps: r.list(|r| ([r.ty(), r.ty()], [r.int() as u32, r.int() as u32])),
             functions: r.list(|r| {
@@ -217,6 +217,16 @@ impl About {
                 (r.text(), Function { call, params: r.list(|r| (r.ty(), r.int() != 0)), gives: r.list(|r| r.ty()) })
             }).into_iter().collect(),
             wanted: r.list(|r| Wanted { name: r.text(), line: r.int() as u32, params: r.list(|r| r.slot()), ret: r.list(|r| r.slot()), names: [r.list(name), r.list(name)] }),
+        };
+        if !r.0.is_empty() {
+            for e in &mut about.enums {
+                for (_, fields) in &mut e.cases {
+                    for f in fields {
+                        f.2 = r.int() != 0;
+                    }
+                }
+            }
         }
+        about
     }
 }

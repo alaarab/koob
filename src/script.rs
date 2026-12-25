@@ -225,8 +225,8 @@ pub(crate) struct Struct {
 }
 pub(crate) struct Enum {
     pub name: String,
-    /// Each case's name, and the type and first slot of each value that it holds.
-    pub cases: Vec<(String, Vec<(Ty, usize)>)>,
+    /// Each case's name and the storage type, first slot and boxing of each payload.
+    pub cases: Vec<(String, Vec<(Ty, usize, bool)>)>,
     pub slots: Vec<Slot>,
 }
 impl Enum {
@@ -343,7 +343,7 @@ impl Version {
             }).collect(),
             enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
                 name: p.shown(e.name, crate::check::Global::Enum(i)),
-                cases: e.cases.iter().map(|c| (name(c.name), c.fields.clone())).collect(),
+                cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
                 slots: e.slots.to_vec(),
             }).collect(),
             maps: (0..p.types.map_count()).map(|m| (p.types.map(m).into(), p.types.map_lists(m))).collect(),
@@ -405,6 +405,24 @@ impl Version {
             Ty::Text => "string".into(),
             Ty::Never | Ty::Empty => unreachable!(),
         }
+    }
+    /// A zeroed value or a partially migrated case can lack a required recursive child.
+    /// Check inline fields here. Lists are checked when their items are made.
+    unsafe fn complete(&self, t: Ty, at: Place) -> bool {
+        match t {
+            Ty::Struct(s) => self.structs[s as usize].fields.iter().all(|f| self.complete(f.1, at.part(f.2))),
+            Ty::Enum(e) => self.enums[e as usize].cases[at.get(0) as usize].1.iter().all(|&(t, i, boxed)| {
+                if boxed { len_of(at.get(i)) == 1 } else { self.complete(t, at.part(i)) }
+            }),
+            _ => true,
+        }
+    }
+    fn default_slots(&self, t: Ty) -> Result<Vec<i64>, String> {
+        let slots = self.empty(t);
+        if !unsafe { self.complete(t, Place::new(slots.as_ptr(), slots.len())) } {
+            return Err(format!("{} needs a value for a recursive case", self.show(t)));
+        }
+        Ok(slots)
     }
     /// What `[]`, 0, false and "" are for each type.
     fn empty(&self, t: Ty) -> Vec<i64> {
@@ -647,6 +665,14 @@ impl Object {
                     let f = part.parse().ok().and_then(|i: usize| fields.get(i));
                     let f = f.ok_or_else(|| format!("`{name}` holds no value `{part}`"))?;
                     (ty, at) = (f.0, at.part(f.1));
+                    if f.2 {
+                        let Ty::List(l) = ty else { unreachable!() };
+                        if access == Access::Write {
+                            at.set(0, rt_unique(at.get(0), v.code().desc(l)));
+                        }
+                        ty = v.lists[l as usize];
+                        at = v.items(at.get(0), ty)(0);
+                    }
                 }
                 Ty::List(l) => {
                     let len = len_of(at.get(0));
@@ -761,8 +787,10 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value, later: &mut Vec<Object>) -> 
             };
             let mut slots = v.empty(ty);
             slots[0] = i as i64;
-            for (k, &(t, at)) in e.cases[i].1.iter().enumerate() {
-                match lower(v, t, std::mem::replace(&mut items[k], Value::Unit), later) {
+            for (k, &(t, at, boxed)) in e.cases[i].1.iter().enumerate() {
+                let field = std::mem::replace(&mut items[k], Value::Unit);
+                let stored = if boxed { Value::List(vec![field]) } else { field };
+                match lower(v, t, stored, later) {
                     Ok(x) => {
                         release(&v.slots(t), &slots[at..at + x.len()]);
                         slots[at..at + x.len()].copy_from_slice(&x);
@@ -1167,7 +1195,7 @@ impl Script {
         let i = self.version.structs.iter().position(|s| s.name == name);
         let ty = Ty::Struct(i.ok_or_else(|| format!("there is no struct `{name}`"))? as u32);
         let _heap = self.version.heap.lock();
-        Ok(Value::Object(unsafe { Object::with(&self.version, ty, self.version.empty(ty)) }))
+        Ok(Value::Object(unsafe { Object::with(&self.version, ty, self.version.default_slots(ty)?) }))
     }
 
     /// Carries a value over from an earlier version of the code. Fields are matched by name.
@@ -1194,7 +1222,11 @@ impl Script {
             Some(x) => unsafe { lower(&self.version, ty, x, &mut later)? },
         };
         unsafe {
-            carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, Place::new(slots.as_mut_ptr(), slots.len()));
+            let dest = Place::new(slots.as_mut_ptr(), slots.len());
+            if !carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, dest.clone()) || !to.complete(ty, dest) {
+                release(&to.slots(ty), &slots);
+                return Err("a recursive case is missing its child after reload".into());
+            }
             Ok(Value::Object(Object::with(&self.version, ty, slots)))
         }
     }
@@ -1224,15 +1256,16 @@ impl Version {
 }
 
 /// Fills in what it can at `to`, which holds an empty value.
-unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) {
+unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
     if a.show(ta) != b.show(tb) {
-        return;
+        return true;
     }
+    let mut complete = true;
     match (ta, tb) {
         (Ty::Struct(x), Ty::Struct(y)) => {
             for (name, t, at) in &b.structs[y as usize].fields {
                 if let Some(f) = a.structs[x as usize].fields.iter().find(|f| f.0 == *name) {
-                    carry(a, f.1, from.part(f.2), b, *t, to.part(*at));
+                    complete &= carry(a, f.1, from.part(f.2), b, *t, to.part(*at));
                 }
             }
         }
@@ -1243,7 +1276,8 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
             let (old_at, new_at) = (a.items(from.get(0), x), b.items(new, item));
             for i in 0..len {
                 new_at(i).set_all(&b.empty(item));
-                carry(a, x, old_at(i), b, item, new_at(i));
+                complete &= carry(a, x, old_at(i), b, item, new_at(i));
+                complete &= b.complete(item, new_at(i));
             }
             rt_release(to.get(0));
             to.set(0, new);
@@ -1254,19 +1288,21 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
             let cases = |v: &Version, t: Ty| if let Ty::Enum(e) = t { v.enums[e as usize].cases.iter().map(|c| c.0.clone()).collect() } else { vec![] };
             if cases(b, to_key[0]).starts_with(&cases(a, from_key[0])) {
                 for k in 0..2 {
-                    carry(a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
+                    complete &= carry(a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
                 }
             }
         }
         (Ty::Enum(x), Ty::Enum(y)) => {
             let (name, had) = &a.enums[x as usize].cases[from.get(0) as usize];
-            let Some(i) = b.enums[y as usize].find(name) else { return };
+            let Some(i) = b.enums[y as usize].find(name) else { return true };
             let kinds = b.slots(tb);
             release(&kinds, &to.all(kinds.len()));
             to.set_all(&b.empty(tb));
             to.set(0, i as i64);
             for (f, t) in had.iter().zip(&b.enums[y as usize].cases[i].1) {
-                carry(a, f.0, from.part(f.1), b, t.0, to.part(t.1));
+                if f.2 == t.2 {
+                    complete &= carry(a, f.0, from.part(f.1), b, t.0, to.part(t.1));
+                }
             }
         }
         // A text may be a literal in the old code, so this makes a new one.
@@ -1278,4 +1314,5 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
         (Ty::Float, Ty::Float) if b.single => to.set(0, (f64::from_bits(from.get(0) as u64) as f32 as f64).to_bits() as i64),
         _ => to.set(0, from.get(0)),
     }
+    complete
 }

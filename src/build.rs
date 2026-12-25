@@ -136,5 +136,13 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String]) -> Vec<u8
             w.list(&n.cases, |w, c| w.text(c));
         }));
     });
+    // Optional tail so older readers still see the same fields and offsets.
+    for e in p.types.enums.iter() {
+        for c in e.cases.iter() {
+            for &boxed in &c.boxed {
+                w.int(boxed as usize);
+            }
+        }
+    }
     w.0
 }

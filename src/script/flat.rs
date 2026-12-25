@@ -731,6 +731,7 @@ impl Value {
             if let Some(i) = rows.iter().flatten().find(|&&i| i >= len_of(old)) {
                 return Err(format!("there is no item `{i}` in a list of {}", len_of(old)));
             }
+            let empty = if rows.contains(&None) { v.default_slots(item)? } else { vec![] };
             let new = rt_list(v.code().desc(l), rows.len() as i64);
             let (from, to, kinds) = (v.items(old, item), v.items(new, item), v.slots(item));
             for (k, row) in rows.iter().enumerate() {
@@ -740,7 +741,7 @@ impl Value {
                         retain(&kinds, &slots);
                         slots
                     }
-                    None => v.empty(item),
+                    None => empty.clone(),
                 };
                 to(k).set_all(&slots);
             }

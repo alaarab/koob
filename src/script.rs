@@ -1242,14 +1242,24 @@ impl Script {
 }
 
 impl Version {
-    /// This version's type with the same name as another version's.
+    /// A name can stay the same when an enum becomes a struct, also inside a list or map.
+    fn compatible(&self, t: Ty, other: &Version, u: Ty) -> bool {
+        match (t, u) {
+            (Ty::Struct(_), Ty::Struct(_)) | (Ty::Enum(_), Ty::Enum(_)) => self.show(t) == other.show(u),
+            (Ty::List(x), Ty::List(y)) => self.compatible(self.lists[x as usize], other, other.lists[y as usize]),
+            (Ty::Map(x), Ty::Map(y)) => self.maps[x as usize].0.into_iter().zip(other.maps[y as usize].0)
+                .all(|(k, l)| self.compatible(k, other, l)),
+            _ => t == u,
+        }
+    }
+    /// This version's type with the same name and kind as another version's.
     fn like(&self, other: &Version, t: Ty) -> Option<Ty> {
         let name = other.show(t);
         match t {
             Ty::Struct(_) => self.structs.iter().position(|s| s.name == name).map(|i| Ty::Struct(i as u32)),
             Ty::Enum(_) => self.enums.iter().position(|e| e.name == name).map(|i| Ty::Enum(i as u32)),
-            Ty::List(_) => (0..self.lists.len() as u32).map(Ty::List).find(|&l| self.show(l) == name),
-            Ty::Map(_) => (0..self.maps.len() as u32).map(Ty::Map).find(|&m| self.show(m) == name),
+            Ty::List(_) => (0..self.lists.len() as u32).map(Ty::List).find(|&l| self.compatible(l, other, t)),
+            Ty::Map(_) => (0..self.maps.len() as u32).map(Ty::Map).find(|&m| self.compatible(m, other, t)),
             _ => Some(t),
         }
     }
@@ -1257,7 +1267,7 @@ impl Version {
 
 /// Fills in what it can at `to`, which holds an empty value.
 unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
-    if a.show(ta) != b.show(tb) {
+    if !a.compatible(ta, b, tb) {
         return true;
     }
     let mut complete = true;
@@ -1312,7 +1322,8 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
             to.set(0, jit_text((x as usize + HEADER) as *const u8, len_of(x) as i64));
         }
         (Ty::Float, Ty::Float) if b.single => to.set(0, (f64::from_bits(from.get(0) as u64) as f32 as f64).to_bits() as i64),
-        _ => to.set(0, from.get(0)),
+        (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Float, Ty::Float) => to.set(0, from.get(0)),
+        _ => {}
     }
     complete
 }

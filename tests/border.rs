@@ -77,3 +77,24 @@ fn recursive_children_are_values_and_ordinary_lists_stay_lists() {
     assert!(s.reload().unwrap());
     assert!(s.adopt(&expr).is_err());
 }
+
+#[test]
+fn changing_an_enum_to_a_struct_preserves_the_new_defaults() {
+    let rules = Rules::new("kinds", r#"
+        enum Item { First, Second }
+        type World = { item: Item, more: Item[] }
+        function start(): World { return { item: Item.Second, more: [Item.First] } }
+    "#);
+    let mut s = rules.load();
+    let old = s.call("start", []).unwrap();
+    rules.write(r#"
+        type Item = { score: int, label: string }
+        type World = { item: Item, more: Item[] }
+        function start(): World { return { item: { score: 42, label: "new" }, more: [] } }
+    "#);
+    assert!(s.reload().unwrap());
+    assert_eq!(s.adopt(&old).unwrap().get("item.score").unwrap().int(), 0);
+    let base = s.call("start", []).unwrap();
+    assert_eq!(s.adopt_into(&old, Some(base.clone())).unwrap(), base);
+    assert!(s.adopt(&old.get("more").unwrap()).is_err());
+}

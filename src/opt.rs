@@ -33,6 +33,9 @@ const SAME_AGAIN: [&str; 18] = [
     "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "to_int", "text_eq", "text_cmp", "is_int", "is_float", "hash_int",
     "hash_float", "hash_text", "empty_list", "find_int", "find_text",
 ];
+/// The ones that can copy the items of a list, so that two lists hold what is in them. The list's
+/// description is their second argument.
+const COPIES: [&str; 7] = ["unique", "push", "insert", "reverse", "append", "extend", "slice_list"];
 /// The ones that can go if nothing needs their result, besides those.
 const NO_EFFECT: [&str; 3] = ["list_eq", "hash_list", "last"];
 
@@ -905,8 +908,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 self.shares += 1;
                 self.mine.remove(&vals[0]);
             }
-            // Copying a list shares what is in it.
-            "unique" | "push" | "insert" if self.descs.get(&vals[1]).is_none_or(|&l| self.holds_refs(l)) => self.shares += 1,
+            _ if COPIES.contains(&name) && self.descs.get(&vals[1]).is_none_or(|&l| self.holds_refs(l)) => self.shares += 1,
             "sort_by" => self.shares += 1,
             _ => {}
         }
@@ -933,8 +935,10 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
         self.set(r, v);
     }
+    /// Also what it changes for its caller.
     fn returns_refs(&self, f: usize) -> bool {
-        self.p.types.slots(self.p.signatures[f].ret).iter().any(|s| s.is_ref())
+        let s = &self.p.signatures[f];
+        s.refs.iter().map(|&i| s.params[i].1).chain([s.ret]).any(|t| self.p.types.slots(t).iter().any(|s| s.is_ref()))
     }
     fn holds_refs(&self, list: u32) -> bool {
         self.p.types.slots(self.p.types.item(list)).iter().any(|s| s.is_ref())
@@ -1115,7 +1119,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 held.push(v[0]);
             }
             Inst::Runtime(_, "sort_by", _) => shares = true,
-            Inst::Runtime(_, "unique" | "push" | "insert", v) => {
+            Inst::Runtime(_, name, v) if COPIES.contains(name) => {
                 shares |= !stable.contains(&v[0]) && self.desc_of(v[1], defs).is_none_or(|l| self.holds_refs(l));
             }
             Inst::Call(_, f, args) if self.returns_refs(*f) => {

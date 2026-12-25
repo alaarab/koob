@@ -289,7 +289,13 @@ def errors():
 
 def guide():
     """The programs in the guide work."""
-    blocks = re.findall(r"```js\n(.*?)```", run(compiler, "guide"), re.S)
+    text = run(compiler, "guide")
+    blocks = re.findall(r"```js\n(.*?)```", text, re.S)
+    # Check the non-finite results as written next to the operators and library calls.
+    examples = re.findall(r"`([^`\n]+)` gives `(NaN|-?Infinity)`", text)
+    assert {"1 / 0", "-1 / 0", "0 / 0", 'parseFloat("bad")'} <= {expr for expr, _ in examples}
+    checks = "".join(f'  expect(String({expr})).toBe("{value}")\n' for expr, value in examples)
+    blocks.append('test("non-finite numbers", () => {\n' + checks + '})\n')
     for b in blocks:
         with tempfile.TemporaryDirectory() as d:
             (pathlib.Path(d) / f"main.{name}").write_text(b)

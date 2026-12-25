@@ -1,0 +1,41 @@
+type Player = { name: string, score: int, bag: string[] }
+function players(): Player[] {
+  let out: Player[] = []
+  for (let i = 0; i < 60; i++) { out.push({ name: "p" + i, score: i * 7 % 10, bag: ["b" + i] }) }
+  return out
+}
+function after(xs: int[], from: int): int[] { return xs.filter(x => x > from) }
+
+test("functions over lists", () => {
+  const all = players()
+  const top = all.sortBy(p => -p.score)
+  expect(all == players())
+  expect(top.length == 60 && top[0].name == "p7" && top[1].name == "p17" && top[6].name == "p4" && top[59].bag == ["b50"])
+  expect(top.sortBy(p => p.name).map(p => p.name) == all.map(p => p.name).sort())
+  expect(all.filter(p => p.score == 9).map(p => p.name + "!") == ["p7!", "p17!", "p27!", "p37!", "p47!", "p57!"])
+  expect(all.some(p => p.score > 8) && !all.some(p => p.score > 9))
+  expect(all.every(p => p.bag.length == 1))
+  expect(all.findIndex(p => p.name == "p12") == 12 && all.findIndex(p => p.bag == []) == -1)
+  let none: int[] = []
+  expect(!none.some(x => true) && none.sum(x => x) == 0 && none.map(x => String(x)) == [])
+  expect([1, 2, 3].map(x => { const y = x * 2; y + 1 }).sum(x => x) == 15)
+  expect([[1, 2], [], [5]].map(xs => xs.map(x => x * 10)) == [[10, 20], [], [50]])
+  let kept = after([5, 1, 9, 7], 4)
+  kept.sortBy(x => 0 - x)
+  expect(kept == [9, 7, 5])
+  let same: Player[] = players()
+  same = same.filter(p => p.score > 3)
+  same = same.map(p => ({ ...p, score: 0 }))
+  expect(same.length == 36 && same[0].bag == ["b1"])
+  const nested: int[][] = [1, 2].map(x => [])
+  expect(nested == [[], []])
+})
+
+test("a map can be written out", () => {
+  const m = { "b": [1], ["a" + "c"]: [], "b": [2, 3] }
+  expect(m.length == 2 && m["b"] == [2, 3] && m["ac"] == [] && Object.keys(m) == ["ac", "b"])
+  let deep: Record<int, Record<string, Player>> = { 3: {}, 1: { "x": players()[2] } }
+  deep[3]["y"] = deep[1]["x"]
+  expect(deep[3]["y"].name == "p2" && deep[1].length == 1)
+  expect(Object.values({ "x": 1, "y": 2 }).map(v => v * 2) == [2, 4])
+})

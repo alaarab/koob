@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>
+{{STYLE}}
+#error { position: fixed; inset: auto 12px 12px; padding: 12px; background: #5a1420; color: #fff; font: 14px/1.4 system-ui; border-radius: 8px; white-space: pre-wrap; }
+</style>
+<div id="page"></div>
+<div id="error" role="alert" hidden></div>
+<script>
+const LOCS = {{LOCS}}, FILES = {{FILES}}, PICTURES = {{PICTURES}};
+let wasm, stopped = false;
+{{HOST}}
+function guarded(f) {
+  try { f(); } catch (e) {
+    stopped = true;
+    problem("The page stopped. " + e.message);
+    console.error(e);
+  }
+}
+function problem(text) {
+  const box = document.getElementById("error");
+  box.textContent = text;
+  box.hidden = !text;
+}
+{{DOM}}
+env.page = show;
+{{LIVE}}
+WebAssembly.instantiate(Uint8Array.from(atob("{{WASM}}"), c => c.charCodeAt(0)), { env }).then(w => {
+  wasm = w.instance.exports;
+  guarded(() => wasm.open());
+  opened();
+});
+</script>
+</html>

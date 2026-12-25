@@ -1,0 +1,30 @@
+function fib(n: int): int { return n < 2 ? n : fib(n - 1) + fib(n - 2) }
+function collatz(limit: int): int {
+  let best = 0
+  let i = 1
+  while (i < limit) {
+    let n = i
+    let steps = 0
+    while (n != 1) {
+      n = n % 2 == 0 ? Math.floor(n / 2) : 3 * n + 1
+      steps++
+    }
+    if (steps > best) best = steps
+    i++
+  }
+  return best
+}
+function main() uses Clock, Console {
+  const a = Date.now()
+  console.log(fib(40))
+  const b = Date.now()
+  console.log(b - a)
+  console.log(collatz(3_000_000))
+  const c = Date.now()
+  console.log(c - b)
+  console.log(enemies(1000, 20000))
+  const d = Date.now()
+  console.log(d - c)
+  console.log(rollback(1000, 1000))
+  console.log(Date.now() - d)
+}

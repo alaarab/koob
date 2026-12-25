@@ -1,0 +1,194 @@
+// What every program with HTML in it can use. The rest is made for each page: `Handler`, which
+// has a case for each `onClick={...}` and the like, and the functions that need the page's state.
+
+// A piece of a page. The compiler makes these from `<p>...</p>`.
+type Html = { template: string, key: int, parts: HtmlPart[] }
+enum HtmlPart { Nothing, Words(string), Digits(int), Switch(int), Nodes(Html[]), On(Handler[]) }
+// What a handler such as `e => app.text = e.value` gets. `value` and `checked` are the field's.
+type Event = { value: string, checked: boolean, key: string, x: number, y: number }
+
+function noEvent(): Event { return { value: "", checked: false, key: "", x: 0, y: 0 } }
+
+// An element or a text, for tests. `up` is the one that it is in.
+type HtmlNode = {
+  tag: string, up: int, words: string, names: string[], values: string[]
+  events: string[], handlers: Handler[]
+}
+
+// All elements and texts of a page, in order.
+function Page.nodes(h: Html): HtmlNode[] { return addNodes([], h, -1) }
+
+function addNodes(out: HtmlNode[], h: Html, up: int): HtmlNode[] {
+  const s = h.template
+  let at = up
+  let i = 0
+  let part = 0
+  while (i < s.length) {
+    if (s.slice(i, i + 3) == "</>") {
+      at = out[at].up
+      i += 3
+    } else if (s[i] == "<") {
+      let end = i + 1
+      while (s[end] != " " && s[end] != ">") end++
+      out.push({ tag: s.slice(i + 1, end), up: at, words: "", names: [], values: [], events: [], handlers: [] })
+      at = out.length - 1
+      i = end
+    } else if (s[i] == " " && s[i + 1] == "{" && inTag(s, i)) {
+      const end = s.indexOf("}", i)
+      const name = s.slice(i + 2, end)
+      match (h.parts[part]) {
+        Words(w) => { out[at].names.push(name); out[at].values.push(w) }
+        Digits(n) => { out[at].names.push(name); out[at].values.push(String(n)) }
+        Switch(on) => if (on == 1) { out[at].names.push(name); out[at].values.push("") }
+        On(f) => { out[at].events.push(name); out[at].handlers.push(f[0]) }
+        _ => {}
+      }
+      part++
+      i = end + 1
+    } else if (s[i] == " " && inTag(s, i)) {
+      const equals = s.indexOf("=", i)
+      const end = s.indexOf("\"", equals + 2)
+      out[at].names.push(s.slice(i + 1, equals))
+      out[at].values.push(plain(s.slice(equals + 2, end)))
+      i = end + 1
+    } else if (s[i] == ">") {
+      i++
+    } else if (s[i] == "{") {
+      match (h.parts[part]) {
+        Words(w) => out.push(textNode(w, at))
+        Digits(n) => out.push(textNode(String(n), at))
+        Nodes(all) => for (const x of all) out = addNodes(out, x, at)
+        _ => {}
+      }
+      part++
+      i += 2
+    } else {
+      let end = i
+      while (s[end] != "<" && s[end] != "{") end++
+      out.push(textNode(plain(s.slice(i, end)), at))
+      i = end
+    }
+  }
+  return out
+}
+function textNode(words: string, up: int): HtmlNode {
+  return { tag: "", up, words, names: [], values: [], events: [], handlers: [] }
+}
+// Whether a place in a template is inside `<...>`. Quotes, `<` and `>` are only written there.
+function inTag(s: string, i: int): boolean {
+  let k = i - 1
+  while (k >= 0 && s[k] != ">" && s[k] != "<") k--
+  return k >= 0 && s[k] == "<"
+}
+function plain(s: string): string {
+  return s.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", "\"").replaceAll("&#123;", "{").replaceAll("&amp;", "&")
+}
+
+// What an element shows.
+function nodeText(all: HtmlNode[], i: int): string {
+  let out = all[i].words
+  for (let k = i + 1; k < all.length && all[k].up >= i; k++) out += all[k].words
+  return out
+}
+function nodeValue(n: HtmlNode, name: string): string {
+  const i = n.names.indexOf(name)
+  return i < 0 ? "" : n.values[i]
+}
+// Whether this is what a person would call the element: by its text, or by what describes it.
+function isCalled(all: HtmlNode[], i: int, name: string): boolean {
+  const n = all[i]
+  if (n.tag == "") return false
+  for (const a of ["aria-label", "placeholder", "title", "name", "id", "alt"]) {
+    if (nodeValue(n, a) == name) return true
+  }
+  return nodeText(all, i).trim() == name
+}
+// The position of the handler that an event reaches, and of its element. The position is -1 if there is none.
+type Hit = { node: int, at: int }
+
+// The element itself, or the nearest one around it, that listens for the event.
+function upward(all: HtmlNode[], from: int, event: string): Hit {
+  for (let i = from; i >= 0; i = all[i].up) {
+    const at = all[i].events.indexOf(event)
+    if (at >= 0) return { node: i, at }
+  }
+  return { node: from, at: -1 }
+}
+function findHit(all: HtmlNode[], what: string, event: string): Hit {
+  let known: string[] = []
+  for (let i = 0; i < all.length; i++) {
+    if (!isCalled(all, i, what)) continue
+    const hit = upward(all, i, event)
+    if (hit.at >= 0) return hit
+    if (event == "click") {
+      const box = checkbox(all, i)
+      if (box.at >= 0) return box
+      if (all[i].tag == "button") {
+        const form = upward(all, i, "submit")
+        if (form.at >= 0) return form
+      }
+    }
+    if (event == "keydown") {
+      const form = upward(all, i, "submit")
+      if (form.at >= 0) return form
+    }
+  }
+  for (let i = 0; i < all.length; i++) {
+    if (all[i].tag != "" && (upward(all, i, event).node == i && all[i].events.includes(event))) known.push(nodeName(all, i))
+  }
+  // Nothing has that name, so this fails and shows what there is.
+  expect(what).toBe(known.join(" or "))
+  return { node: 0, at: -1 }
+}
+function nodeName(all: HtmlNode[], i: int): string {
+  for (const a of ["aria-label", "placeholder", "title", "name", "id"]) {
+    if (nodeValue(all[i], a) != "") return nodeValue(all[i], a)
+  }
+  const s = nodeText(all, i).trim()
+  return s == "" ? `<${all[i].tag}>` : s
+}
+// A click on a checkbox, or on the label around it.
+function checkbox(all: HtmlNode[], i: int): Hit {
+  for (let k = i; k < all.length && (k == i || all[k].up >= i); k++) {
+    if (all[k].tag == "input" && nodeValue(all[k], "type") == "checkbox") return { node: k, at: all[k].events.indexOf("input") }
+  }
+  return { node: i, at: -1 }
+}
+
+// The page as HTML.
+function Page.html(h: Html): string {
+  const all = Page.nodes(h)
+  let out = ""
+  let open: int[] = []
+  for (let i = 0; i <= all.length; i++) {
+    const up = i < all.length ? all[i].up : -1
+    while (open.length > 0 && open[open.length - 1] != up) {
+      const tag = all[open[open.length - 1]].tag
+      if (!["input", "br", "img", "hr"].includes(tag)) out += `</${tag}>`
+      open.pop()
+    }
+    if (i == all.length) break
+    const n = all[i]
+    if (n.tag == "") {
+      out += escapeHtml(n.words)
+      continue
+    }
+    out += "<" + n.tag
+    for (let k = 0; k < n.names.length; k++) out += n.values[k] == "" ? " " + n.names[k] : ` ${n.names[k]}="${escapeHtml(n.values[k])}"`
+    out += ">"
+    open.push(i)
+  }
+  return out
+}
+function escapeHtml(s: string): string {
+  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll("\"", "&quot;")
+}
+// What a person can read on the page.
+function Page.text(h: Html): string {
+  let out = ""
+  for (const n of Page.nodes(h)) {
+    if (out != "" && !["", "b", "i", "em", "strong", "span", "a", "code"].includes(n.tag)) out += " "
+    out += n.words
+  }
+  return out.words().join(" ")
+}

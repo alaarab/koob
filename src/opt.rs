@@ -1,0 +1,1194 @@
+//! Makes a program faster before either backend sees it, so tests, `run`, executables and
+//! games in the browser all gain. It never changes what a program does, and that includes
+//! where and why it fails.
+//!
+//! Small functions are first copied into their callers. Then one walk over each function
+//! gives every value a number, such that two registers with the same number hold the same
+//! value. That finds work that was already done. The walk also knows the range of each Int,
+//! and which lists nothing else holds, which makes many checks unnecessary.
+use crate::check::{Cell, Program};
+use crate::cores;
+use crate::ir::{Bin, Body, Inst, Spot, Un, R};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
+
+/// The number of a value.
+type V = u32;
+type Range = (i64, i64);
+const ANY: Range = (i64::MIN, i64::MAX);
+/// No list or text is longer than this.
+const LONGEST: i64 = 1 << 48;
+
+/// The runtime's number for overflow and division by zero.
+const ARITHMETIC: i64 = 2;
+
+/// How many instructions a function may have to be copied into its callers.
+const SMALL: usize = 60;
+/// How many a function may grow to by that.
+const LARGE: usize = 6000;
+
+/// Runtime functions whose result depends on nothing but their arguments.
+const SAME_AGAIN: [&str; 18] = [
+    "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "to_int", "text_eq", "text_cmp", "is_int", "is_float", "hash_int",
+    "hash_float", "hash_text", "empty_list", "find_int", "find_text",
+];
+/// The ones that can go if nothing needs their result, besides those.
+const NO_EFFECT: [&str; 3] = ["list_eq", "hash_list", "last"];
+
+/// Optimizes all of a program's functions, and leaves out the ones that no code calls any
+/// more. `needed` says which have to stay.
+pub fn program(p: &Program, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body], needed: impl Fn(usize) -> bool, share: bool) -> (Vec<Body>, Vec<usize>) {
+    // The tests compare each random program with what it does without this.
+    if std::env::var_os("SKIP_OPTIMIZER").is_some() {
+        return (bodies, funcs.to_vec());
+    }
+    let at: HashMap<usize, usize> = funcs.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    let mut bodies: Vec<Option<Body>> = bodies.into_iter().map(Some).collect();
+    let mut done: Vec<Option<Body>> = bodies.iter().map(|_| None).collect();
+    let mut in_order = vec![];
+    // What a function calls comes before it, except in a circle.
+    for start in 0..bodies.len() {
+        let mut todo = vec![(start, false)];
+        while let Some((k, ready)) = todo.pop() {
+            if ready {
+                let mut b = bodies[k].take().unwrap();
+                inline(&mut b, &|f| at.get(&f).and_then(|&k| done[k].as_ref()));
+                body(p, &mut b);
+                done[k] = Some(b);
+                in_order.push(k);
+            } else if bodies[k].is_some() && !todo.contains(&(k, true)) {
+                todo.push((k, true));
+                calls(&bodies[k].as_ref().unwrap().code, &mut |f| todo.extend(at.get(&f).map(|&k| (k, false))));
+            }
+        }
+    }
+    let mut keep = HashSet::new();
+    let mut todo: Vec<usize> = funcs.iter().copied().filter(|&i| needed(i)).collect();
+    for t in tests.iter_mut() {
+        inline(t, &|f| at.get(&f).and_then(|&k| done[k].as_ref()));
+        body(p, t);
+        calls(&t.code, &mut |f| todo.push(f));
+    }
+    while let Some(f) = todo.pop() {
+        if keep.insert(f) {
+            calls(&done[at[&f]].as_ref().unwrap().code, &mut |f| todo.push(f));
+        }
+    }
+    // Loops change last, because the walk above doesn't know the instructions this adds.
+    let order: Vec<usize> = in_order.iter().copied().filter(|&k| keep.contains(&funcs[k])).collect();
+    let plain = if share { cores::plain(order.iter().map(|&k| (funcs[k], done[k].as_ref().unwrap()))) } else { Default::default() };
+    let first = p.funcs.len();
+    let mut chunks = vec![];
+    for &k in &order {
+        cores::body(done[k].as_mut().unwrap(), &plain, share.then_some(first), &mut chunks);
+    }
+    for t in tests {
+        cores::body(t, &plain, share.then_some(first), &mut chunks);
+    }
+    if std::env::var_os("SHOW_CODE").is_some() {
+        for (b, i) in done.iter().zip(funcs) {
+            eprintln!("f{i} {:#?}", b.as_ref().unwrap().code);
+        }
+    }
+    let kept = done.into_iter().map(Option::unwrap).zip(funcs.iter().copied()).filter(|(_, i)| keep.contains(i));
+    kept.chain(chunks.into_iter().zip(first..)).unzip()
+}
+
+fn body(p: &Program, b: &mut Body) {
+    let code = std::mem::take(&mut b.code);
+    let mut o = Opt::new(p, std::mem::take(&mut b.regs), b.params);
+    b.code = o.block(code);
+    b.regs = o.regs;
+    remove_unused(b);
+}
+
+// ---- Walking over instructions ----
+
+/// Calls `f` with each instruction, also those inside others.
+pub fn each(code: &[Inst], f: &mut impl FnMut(&Inst)) {
+    for i in code {
+        f(i);
+        match i {
+            Inst::If(_, x, y) => {
+                each(x, f);
+                each(y, f);
+            }
+            Inst::Loop(x) => each(x, f),
+            _ => {}
+        }
+    }
+}
+fn calls(code: &[Inst], f: &mut impl FnMut(usize)) {
+    each(code, &mut |i| {
+        if let Inst::Call(_, g, _) = i {
+            f(*g);
+        }
+    });
+}
+/// Whether the code calls another function of the program.
+pub fn has_calls(code: &[Inst]) -> bool {
+    let mut any = false;
+    calls(code, &mut |_| any = true);
+    any
+}
+fn size(code: &[Inst]) -> usize {
+    let mut n = 0;
+    each(code, &mut |_| n += 1);
+    n
+}
+/// Calls `f` with each register of an instruction, and whether it is written. Those of the
+/// instructions inside it don't count.
+pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
+    match i {
+        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) => f(r, true),
+        Inst::Copy(r, a) | Inst::Un(_, r, a) | Inst::Load(r, a, _) | Inst::Len(r, a) => {
+            f(a, false);
+            f(r, true);
+        }
+        Inst::Bin(_, r, a, b, _) | Inst::Item(r, a, b, ..) | Inst::KnownItem(r, a, b, _) => {
+            f(a, false);
+            f(b, false);
+            f(r, true);
+        }
+        Inst::Store(a, _, b) => {
+            f(a, false);
+            f(b, false);
+        }
+        Inst::Call(outs, _, args) | Inst::Given(outs, _, args) => {
+            args.iter_mut().for_each(|r| f(r, false));
+            outs.iter_mut().for_each(|r| f(r, true));
+        }
+        Inst::Runtime(out, _, args) => {
+            args.iter_mut().for_each(|r| f(r, false));
+            out.iter_mut().for_each(|r| f(r, true));
+        }
+        Inst::Cores { args, from, to, outs, .. } => {
+            args.iter_mut().chain([from, to]).for_each(|r| f(r, false));
+            outs.iter_mut().for_each(|r| f(r, true));
+        }
+        Inst::If(c, ..) => f(c, false),
+        Inst::Return(v) => v.iter_mut().for_each(|r| f(r, false)),
+        Inst::Loop(_) | Inst::Break | Inst::Continue => {}
+    }
+}
+/// Whether the code never gets to its end.
+fn leaves(code: &[Inst]) -> bool {
+    match code.last() {
+        Some(Inst::Return(_) | Inst::Break | Inst::Continue) => true,
+        Some(Inst::If(_, x, y)) => leaves(x) && leaves(y),
+        _ => false,
+    }
+}
+
+// ---- Copying functions into their callers ----
+
+fn inline<'b>(b: &mut Body, find: &impl Fn(usize) -> Option<&'b Body>) {
+    let mut has_calls = false;
+    calls(&b.code, &mut |f| has_calls |= find(f).is_some());
+    if has_calls {
+        let mut total = size(&b.code);
+        let code = std::mem::take(&mut b.code);
+        b.code = inline_block(code, &mut b.regs, &mut total, find);
+    }
+}
+fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, total: &mut usize, find: &impl Fn(usize) -> Option<&'b Body>) -> Vec<Inst> {
+    let mut out = Vec::with_capacity(code.len());
+    for i in code {
+        match i {
+            Inst::If(c, x, y) => {
+                let x = inline_block(x, regs, total, find);
+                out.push(Inst::If(c, x, inline_block(y, regs, total, find)));
+            }
+            Inst::Loop(x) => out.push(Inst::Loop(inline_block(x, regs, total, find))),
+            Inst::Call(outs, f, args) => {
+                let copy = find(f).filter(|g| {
+                    let n = size(&g.code);
+                    n <= SMALL && *total + n <= LARGE
+                });
+                let first = regs.len() as R;
+                let Some(code) = copy.and_then(|g| without_return(&g.code, &outs, first)) else {
+                    out.push(Inst::Call(outs, f, args));
+                    continue;
+                };
+                *total += size(&code);
+                regs.extend(&copy.unwrap().regs);
+                out.extend(args.iter().enumerate().map(|(k, &a)| Inst::Copy(first + k as R, a)));
+                out.extend(code);
+            }
+            i => out.push(i),
+        }
+    }
+    out
+}
+/// The code with its registers moved up by `first`, and with the results in `outs` instead of
+/// returned. `None` if it returns from inside a loop.
+fn without_return(code: &[Inst], outs: &[R], first: R) -> Option<Vec<Inst>> {
+    let mut out = Vec::with_capacity(code.len() + outs.len());
+    for (k, i) in code.iter().enumerate() {
+        match i {
+            Inst::Return(v) => {
+                // The results can't be among the function's own registers, so the order is free.
+                out.extend(outs.iter().zip(v).map(|(&a, &b)| Inst::Copy(a, b + first)));
+                return Some(out);
+            }
+            Inst::If(c, x, y) => {
+                let mut returns = false;
+                each(x, &mut |i| returns |= matches!(i, Inst::Return(_)));
+                each(y, &mut |i| returns |= matches!(i, Inst::Return(_)));
+                if !returns {
+                    out.push(Inst::If(c + first, without_return(x, outs, first)?, without_return(y, outs, first)?));
+                    continue;
+                }
+                // What follows goes into the branch that gets there.
+                let rest = &code[k + 1..];
+                let (x, y) = match (leaves(x), leaves(y)) {
+                    (true, true) => (x.clone(), y.clone()),
+                    (true, false) => (x.clone(), [y, rest].concat()),
+                    (false, true) => ([x, rest].concat(), y.clone()),
+                    (false, false) => return None,
+                };
+                out.push(Inst::If(c + first, without_return(&x, outs, first)?, without_return(&y, outs, first)?));
+                return Some(out);
+            }
+            Inst::Loop(x) => {
+                let mut returns = false;
+                each(x, &mut |i| returns |= matches!(i, Inst::Return(_)));
+                if returns {
+                    return None;
+                }
+                out.push(Inst::Loop(without_return(x, outs, first)?));
+            }
+            i => {
+                let mut i = i.clone();
+                registers(&mut i, &mut |r, _| *r += first);
+                out.push(i);
+            }
+        }
+    }
+    Some(out)
+}
+
+// ---- Leaving out what nothing needs ----
+
+fn remove_unused(b: &mut Body) {
+    let mut uses = vec![0u32; b.regs.len()];
+    count(&mut b.code, &mut uses);
+    while sweep(&mut b.code, &mut uses) {}
+}
+fn count(code: &mut [Inst], uses: &mut [u32]) {
+    for i in code {
+        registers(i, &mut |r, written| uses[*r as usize] += !written as u32);
+        match i {
+            Inst::If(_, x, y) => {
+                count(x, uses);
+                count(y, uses);
+            }
+            Inst::Loop(x) => count(x, uses),
+            _ => {}
+        }
+    }
+}
+/// Goes backwards, so one round finds most chains.
+fn sweep(code: &mut Vec<Inst>, uses: &mut [u32]) -> bool {
+    let mut gone = vec![false; code.len()];
+    let mut any = false;
+    for (k, i) in code.iter_mut().enumerate().rev() {
+        let unused = match i {
+            Inst::If(_, x, y) => {
+                any |= sweep(x, uses);
+                any |= sweep(y, uses);
+                x.is_empty() && y.is_empty()
+            }
+            Inst::Loop(x) => {
+                any |= sweep(x, uses);
+                false
+            }
+            Inst::Copy(a, b) if a == b => true,
+            Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..) | Inst::Item(..) => false,
+            Inst::Runtime(Some(r), name, _) => uses[*r as usize] == 0 && (SAME_AGAIN.contains(name) || NO_EFFECT.contains(name)),
+            Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _)
+            | Inst::Load(r, ..) | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::KnownItem(r, ..) => uses[*r as usize] == 0,
+            _ => false,
+        };
+        if unused {
+            registers(i, &mut |r, written| uses[*r as usize] -= !written as u32);
+            gone[k] = true;
+            any = true;
+        }
+    }
+    let mut k = 0;
+    code.retain(|_| {
+        k += 1;
+        !gone[k - 1]
+    });
+    any
+}
+
+// ---- Values and what is known about them ----
+
+/// A quick hash for small keys.
+#[derive(Default)]
+struct Mix(u64);
+impl Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 29
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(b as u64));
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(x as u64);
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+}
+type Map<K, T> = HashMap<K, T, BuildHasherDefault<Mix>>;
+
+/// How a value is made. The same way always gives the same value.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Key {
+    Int(i64),
+    Float(u64),
+    Text(Rc<str>),
+    Desc(u32),
+    Bin(Bin, V, V),
+    Un(Un, V),
+    Len(V),
+    Item(V, V, u32),
+    /// The last part is the state of memory.
+    Load(V, Spot, u32),
+    Runtime(&'static str, Vec<V>),
+}
+
+/// What a truth value says about others.
+#[derive(Clone, Copy)]
+enum Says {
+    Nothing,
+    Not(V),
+    Compare(Bin, V, V),
+    Both(V, V),
+    Either(V, V),
+}
+
+enum Fact {
+    Range(V, Range),
+    Less(V, V),
+    Unique(V),
+}
+
+struct Opt<'p, 'a> {
+    p: &'p Program<'a>,
+    regs: Vec<bool>,
+    /// The value in each register.
+    now: Vec<V>,
+    /// Which registers changed since the outermost branch began, with what they held.
+    changed: Vec<(R, V)>,
+    made: Map<Key, V>,
+    // For each value: a register that may still hold it, its range, and what it says.
+    holder: Vec<R>,
+    range: Vec<Range>,
+    says: Vec<Says>,
+    /// For the description of a list type.
+    descs: Map<V, u32>,
+    /// Pairs where the first is known to be less than the second.
+    less: HashSet<(V, V), BuildHasherDefault<Mix>>,
+    /// Lists that only one register holds.
+    mine: HashSet<V, BuildHasherDefault<Mix>>,
+    /// Lists that only one item of another list holds, as long as `shares` is still the same.
+    unique: Map<V, u32>,
+    shares: u32,
+    /// What to forget at the end of a branch.
+    facts: Vec<Fact>,
+    /// A number for the state of each spot. A write changes it, and what was read before is
+    /// not what a read finds afterwards.
+    memory: Map<Spot, u32>,
+    states: u32,
+}
+
+/// What a register gets inside a loop.
+#[derive(Clone, Copy)]
+enum Def {
+    Int(i64),
+    Desc(u32),
+    Copy(R),
+    Add(R, R),
+    Sub(R, R),
+    Unique(R),
+    Load,
+    Other,
+}
+
+const NOWHERE: R = R::MAX;
+
+impl<'p, 'a> Opt<'p, 'a> {
+    fn new(p: &'p Program<'a>, regs: Vec<bool>, params: usize) -> Self {
+        let mut o = Opt {
+            p, now: vec![0; regs.len()], regs, changed: vec![], made: Map::default(), holder: vec![], range: vec![], says: vec![],
+            descs: Map::default(), less: HashSet::default(), mine: HashSet::default(), unique: Map::default(), shares: 0,
+            facts: vec![], memory: Map::default(), states: 0,
+        };
+        // The first value stands for a register that holds nothing yet.
+        o.value();
+        for r in 0..params as R {
+            let v = o.value();
+            o.set(r, v);
+        }
+        o
+    }
+
+    fn value(&mut self) -> V {
+        self.holder.push(NOWHERE);
+        self.range.push(ANY);
+        self.says.push(Says::Nothing);
+        self.holder.len() as V - 1
+    }
+    fn reg(&mut self, float: bool) -> R {
+        self.regs.push(float);
+        self.now.push(0);
+        self.regs.len() as R - 1
+    }
+    fn set(&mut self, r: R, v: V) {
+        let old = self.now[r as usize];
+        if old != v {
+            self.changed.push((r, old));
+            self.now[r as usize] = v;
+        }
+        if v != 0 && self.held(v).is_none() {
+            self.holder[v as usize] = r;
+        }
+    }
+    fn held(&self, v: V) -> Option<R> {
+        let r = self.holder[v as usize];
+        (r != NOWHERE && self.now[r as usize] == v).then_some(r)
+    }
+    fn get(&self, r: R) -> V {
+        self.now[r as usize]
+    }
+    /// The best register to read a value from.
+    fn best(&self, r: R) -> R {
+        self.held(self.get(r)).unwrap_or(r)
+    }
+    /// The number of a value that is made in this way.
+    fn number(&mut self, k: Key) -> V {
+        if let Some(&v) = self.made.get(&k) {
+            return v;
+        }
+        let v = self.value();
+        self.made.insert(k, v);
+        v
+    }
+
+    // ---- Facts ----
+
+    fn narrow(&mut self, v: V, low: i64, high: i64) {
+        let old = self.range[v as usize];
+        let new = (old.0.max(low), old.1.min(high));
+        // Code that can't be reached may contradict itself.
+        if new != old && new.0 <= new.1 {
+            self.facts.push(Fact::Range(v, old));
+            self.range[v as usize] = new;
+        }
+    }
+    fn known(&self, v: V) -> Option<i64> {
+        let (a, b) = self.range[v as usize];
+        (a == b).then_some(a)
+    }
+    fn add_less(&mut self, a: V, b: V) {
+        if self.less.insert((a, b)) {
+            self.facts.push(Fact::Less(a, b));
+        }
+        let ((low, _), (_, high)) = (self.range[a as usize], self.range[b as usize]);
+        self.narrow(a, i64::MIN, high.saturating_sub(1));
+        self.narrow(b, low.saturating_add(1), i64::MAX);
+    }
+    fn is_less(&self, a: V, b: V) -> bool {
+        self.less.contains(&(a, b)) || self.range[a as usize].1 < self.range[b as usize].0
+    }
+    fn is_unique(&self, v: V) -> bool {
+        self.mine.contains(&v) || self.unique.get(&v) == Some(&self.shares)
+    }
+    fn make_unique(&mut self, v: V) {
+        if self.mine.insert(v) {
+            self.facts.push(Fact::Unique(v));
+        }
+    }
+    /// Learns from a condition that turned out to be true or false.
+    fn assume(&mut self, v: V, yes: bool) {
+        self.narrow(v, yes as i64, yes as i64);
+        match self.says[v as usize] {
+            Says::Nothing => {}
+            Says::Not(a) => self.assume(a, !yes),
+            Says::Both(a, b) if yes => {
+                self.assume(a, true);
+                self.assume(b, true);
+            }
+            Says::Either(a, b) if !yes => {
+                self.assume(a, false);
+                self.assume(b, false);
+            }
+            Says::Both(..) | Says::Either(..) => {}
+            Says::Compare(op, a, b) => {
+                let ((al, ah), (bl, bh)) = (self.range[a as usize], self.range[b as usize]);
+                match (op, yes) {
+                    (Bin::Lt, true) | (Bin::Ge, false) => self.add_less(a, b),
+                    (Bin::Gt, true) | (Bin::Le, false) => self.add_less(b, a),
+                    (Bin::Le, true) | (Bin::Gt, false) => {
+                        self.narrow(a, i64::MIN, bh);
+                        self.narrow(b, al, i64::MAX);
+                    }
+                    (Bin::Ge, true) | (Bin::Lt, false) => {
+                        self.narrow(a, bl, i64::MAX);
+                        self.narrow(b, i64::MIN, ah);
+                    }
+                    (Bin::Eq, true) | (Bin::Ne, false) => {
+                        self.narrow(a, bl, bh);
+                        self.narrow(b, al, ah);
+                    }
+                    (Bin::Ne, true) | (Bin::Eq, false) => {
+                        // Only an end of a range can go.
+                        for (x, y) in [(a, b), (b, a)] {
+                            if let Some(n) = self.known(y) {
+                                let (l, h) = self.range[x as usize];
+                                self.narrow(x, l.saturating_add((l == n) as i64), h.saturating_sub((h == n) as i64));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    fn forget_from(&mut self, n: usize) {
+        for f in self.facts.drain(n..).rev() {
+            match f {
+                Fact::Range(v, old) => self.range[v as usize] = old,
+                Fact::Less(a, b) => drop(self.less.remove(&(a, b))),
+                Fact::Unique(v) => {
+                    self.mine.remove(&v);
+                    self.unique.remove(&v);
+                }
+            }
+        }
+    }
+    fn state(&self, s: Spot) -> u32 {
+        self.memory.get(&s).copied().unwrap_or(0)
+    }
+    fn write_spot(&mut self, s: Spot) -> u32 {
+        self.states += 1;
+        self.memory.insert(s, self.states);
+        self.states
+    }
+
+    // ---- Code ----
+
+    fn block(&mut self, code: Vec<Inst>) -> Vec<Inst> {
+        let mut out = Vec::with_capacity(code.len());
+        for i in code {
+            self.inst(i, &mut out);
+            if leaves(&out) {
+                break;
+            }
+        }
+        out
+    }
+    /// Makes sure that `r` holds the value `v`, which `make` computes if no register has it.
+    fn give(&mut self, out: &mut Vec<Inst>, r: R, v: V, make: Inst) {
+        if let Some(from) = self.held(v) {
+            if from != r {
+                out.push(Inst::Copy(r, from));
+            }
+        } else if let (Some(n), false) = (self.known(v), self.regs[r as usize]) {
+            out.push(Inst::Int(r, n));
+        } else {
+            out.push(make);
+        }
+        self.set(r, v);
+    }
+    fn inst(&mut self, i: Inst, out: &mut Vec<Inst>) {
+        match i {
+            Inst::Int(r, n) => {
+                let v = self.int(n);
+                self.give(out, r, v, i);
+            }
+            Inst::Float(r, n) => {
+                let v = self.number(Key::Float(n.to_bits()));
+                self.give(out, r, v, i);
+            }
+            Inst::Text(r, ref s) => {
+                let v = self.number(Key::Text(s.clone()));
+                self.give(out, r, v, i);
+            }
+            Inst::Desc(r, l) => {
+                let v = self.number(Key::Desc(l));
+                self.descs.insert(v, l);
+                self.give(out, r, v, i);
+            }
+            Inst::Copy(r, a) => {
+                let v = self.get(a);
+                if self.get(r) != v || v == 0 {
+                    out.push(Inst::Copy(r, self.best(a)));
+                    self.set(r, v);
+                }
+            }
+            Inst::Bin(op, r, a, b, loc) => self.bin(out, op, r, a, b, loc),
+            Inst::Un(op, r, a) => {
+                let (a, x) = (self.best(a), self.get(a));
+                let v = self.number(Key::Un(op, x));
+                if op == Un::Not {
+                    self.says[v as usize] = Says::Not(x);
+                    let k = self.known(x).map(|n| 1 - n);
+                    self.narrow(v, k.unwrap_or(0), k.unwrap_or(1));
+                }
+                self.give(out, r, v, Inst::Un(op, r, a));
+            }
+            Inst::Len(r, a) => {
+                let v = self.len(self.get(a));
+                self.give(out, r, v, Inst::Len(r, self.best(a)));
+            }
+            Inst::Item(r, l, i, n, loc) => {
+                let (list, index) = (self.get(l), self.get(i));
+                let v = self.number(Key::Item(list, index, n));
+                let len = self.len(list);
+                let sure = self.range[index as usize].0 >= 0 && self.is_less(index, len);
+                let (l, i) = (self.best(l), self.best(i));
+                self.give(out, r, v, if sure { Inst::KnownItem(r, l, i, n) } else { Inst::Item(r, l, i, n, loc) });
+                self.narrow(index, 0, LONGEST);
+                self.add_less(index, len);
+            }
+            Inst::KnownItem(r, l, i, n) => {
+                let v = self.number(Key::Item(self.get(l), self.get(i), n));
+                self.give(out, r, v, Inst::KnownItem(r, self.best(l), self.best(i), n));
+            }
+            Inst::Load(r, a, s) => {
+                let state = self.state(s);
+                let v = self.number(Key::Load(self.get(a), s, state));
+                if s.cell == Cell::Byte {
+                    self.narrow(v, 0, 255);
+                }
+                self.give(out, r, v, Inst::Load(r, self.best(a), s));
+            }
+            Inst::Store(a, s, r) => {
+                let (at, v) = (self.get(a), self.get(r));
+                let state = self.state(s);
+                // Nothing changes if the same value is there already.
+                if self.made.get(&Key::Load(at, s, state)) == Some(&v) {
+                    return;
+                }
+                out.push(Inst::Store(self.best(a), s, self.best(r)));
+                let state = self.write_spot(s);
+                self.made.insert(Key::Load(at, s, state), v);
+                // From now on the item holds the list.
+                if self.mine.remove(&v) {
+                    self.unique.insert(v, self.shares);
+                }
+            }
+            Inst::Call(outs, f, args) => {
+                // What a function returns can be, or contain, what it was given.
+                if self.returns_refs(f) {
+                    self.shares += 1;
+                    for &a in &args {
+                        self.mine.remove(&self.get(a));
+                    }
+                }
+                let args = args.into_iter().map(|a| self.best(a)).collect();
+                for &r in &outs {
+                    let v = self.value();
+                    self.set(r, v);
+                }
+                out.push(Inst::Call(outs, f, args));
+            }
+            Inst::Runtime(r, name, args) => self.runtime(out, r, name, args),
+            Inst::If(c, x, y) => self.branch(out, c, x, y),
+            Inst::Loop(code) => self.repeat(out, code),
+            Inst::Break | Inst::Continue => out.push(i),
+            Inst::Given(outs, f, args) => {
+                let args = args.into_iter().map(|a| self.best(a)).collect();
+                for &r in &outs {
+                    let v = self.value();
+                    self.set(r, v);
+                }
+                out.push(Inst::Given(outs, f, args));
+            }
+            // These come after this walk.
+            Inst::Cores { .. } => unreachable!(),
+            Inst::Return(v) => out.push(Inst::Return(v.into_iter().map(|r| self.best(r)).collect())),
+        }
+    }
+    fn int(&mut self, n: i64) -> V {
+        let v = self.number(Key::Int(n));
+        self.range[v as usize] = (n, n);
+        v
+    }
+    fn len(&mut self, list: V) -> V {
+        let v = self.number(Key::Len(list));
+        let (a, b) = self.range[v as usize];
+        // This is always true, so nothing has to forget it.
+        self.range[v as usize] = (a.max(0), b.min(LONGEST));
+        v
+    }
+
+    fn bin(&mut self, out: &mut Vec<Inst>, op: Bin, r: R, a: R, b: R, loc: u32) {
+        let (x, y) = (self.get(a), self.get(b));
+        let (a, b) = (self.best(a), self.best(b));
+        if self.regs[a as usize] {
+            let v = self.number(Key::Bin(op, x, y));
+            if !self.regs[r as usize] {
+                self.narrow(v, 0, 1);
+            }
+            return self.give(out, r, v, Inst::Bin(op, r, a, b, loc));
+        }
+        let ((al, ah), (bl, bh)) = (self.range[x as usize], self.range[y as usize]);
+        if matches!(op, Bin::Eq | Bin::Ne | Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge) {
+            let less = |a: V, b: V| self.is_less(a, b);
+            // Whether a < b and whether a == b, if that is known.
+            let lt = if less(x, y) { Some(true) } else if x == y || less(y, x) || al >= bh { Some(false) } else { None };
+            let gt = if less(y, x) { Some(true) } else if x == y || less(x, y) || ah <= bl { Some(false) } else { None };
+            let eq = if x == y || al == ah && (al, ah) == (bl, bh) { Some(true) } else if lt == Some(true) || gt == Some(true) { Some(false) } else { None };
+            let answer = match op {
+                Bin::Eq => eq,
+                Bin::Ne => eq.map(|e| !e),
+                Bin::Lt => lt,
+                Bin::Ge => lt.map(|l| !l),
+                Bin::Gt => gt,
+                _ => gt.map(|g| !g),
+            };
+            if let Some(yes) = answer {
+                let v = self.int(yes as i64);
+                return self.give(out, r, v, Inst::Int(r, yes as i64));
+            }
+            let v = self.number(Key::Bin(op, x, y));
+            self.says[v as usize] = Says::Compare(op, x, y);
+            self.narrow(v, 0, 1);
+            return self.give(out, r, v, Inst::Bin(op, r, a, b, loc));
+        }
+        // The smallest and the largest result, if every one fits.
+        let wide = |f: fn(i128, i128) -> i128| {
+            let all = [f(al as i128, bl as i128), f(al as i128, bh as i128), f(ah as i128, bl as i128), f(ah as i128, bh as i128)];
+            let (low, high) = (*all.iter().min().unwrap(), *all.iter().max().unwrap());
+            (low >= i64::MIN as i128 && high <= i64::MAX as i128).then_some((low as i64, high as i64))
+        };
+        // Neither backend should have to find out that something always fails.
+        let checked = [i64::checked_add, i64::checked_sub, i64::checked_mul, i64::checked_div, i64::checked_rem];
+        let by_zero = matches!(op, Bin::Div | Bin::Rem) && (bl, bh) == (0, 0);
+        if by_zero || al == ah && bl == bh && checked.get(op as usize).is_some_and(|f| f(al, bl).is_none()) {
+            let (code, at) = (self.reg(false), self.reg(false));
+            out.push(Inst::Int(code, ARITHMETIC));
+            out.push(Inst::Int(at, loc as i64));
+            out.push(Inst::Runtime(None, "fail", vec![code, at]));
+        }
+        let small = |low: i128, high: i128| (low.max(i64::MIN as i128) as i64, high.min(i64::MAX as i128) as i64);
+        let same = |s: &mut Self, out: &mut Vec<Inst>, a: R, v: V| s.give(out, r, v, Inst::Copy(r, a));
+        let (key, fast, range) = match op {
+            Bin::Add if (al, ah) == (0, 0) => return same(self, out, b, y),
+            Bin::Add | Bin::Sub if (bl, bh) == (0, 0) => return same(self, out, a, x),
+            Bin::Mul | Bin::Div if (bl, bh) == (1, 1) => return same(self, out, a, x),
+            Bin::Mul if (al, ah) == (1, 1) => return same(self, out, b, y),
+            Bin::Add => match wide(|a, b| a + b) {
+                Some(range) => (Bin::Add, Bin::AddFast, range),
+                None => (Bin::Add, Bin::Add, small(al as i128 + bl as i128, ah as i128 + bh as i128)),
+            },
+            Bin::Sub => match wide(|a, b| a - b) {
+                Some(range) => (Bin::Sub, Bin::SubFast, range),
+                // A smaller number that isn't negative can always be taken away.
+                None if bl >= 0 && self.is_less(y, x) => (Bin::Sub, Bin::SubFast, (1, ah)),
+                None => (Bin::Sub, Bin::Sub, small(al as i128 - bh as i128, ah as i128 - bl as i128)),
+            },
+            Bin::Mul => match wide(|a, b| a * b) {
+                Some(range) => (Bin::Mul, Bin::MulFast, range),
+                None => (Bin::Mul, Bin::Mul, if al >= 0 && bl >= 0 { (al.saturating_mul(bl), i64::MAX) } else { ANY }),
+            },
+            Bin::Div | Bin::Rem => {
+                let safe = (bl > 0 || bh < 0) && (al > i64::MIN || bl > -1 || bh < -1);
+                let range = match op {
+                    Bin::Div if bl > 0 => wide(|a, b| a / b.max(1)).map(|(l, h)| if al >= 0 { (l.max(0), h) } else { (l, h) }).unwrap_or(ANY),
+                    Bin::Rem if bl > 0 => (if al >= 0 { 0 } else { al.max(-(bh - 1)) }, if ah <= 0 { 0 } else { ah.min(bh - 1) }),
+                    _ => ANY,
+                };
+                let power = (bl == bh && bl > 1 && bl.count_ones() == 1 && al >= 0).then_some(bl);
+                if let (Some(n), true) = (power, op == Bin::Div && ah < i64::MAX || op == Bin::Rem) {
+                    // Not negative, and divided by a power of two.
+                    let v = self.number(Key::Bin(op, x, y));
+                    self.narrow(v, range.0, range.1);
+                    if self.held(v).is_none() {
+                        let (op, n) = if op == Bin::Rem { (Bin::And, n - 1) } else { (Bin::Right, n.trailing_zeros() as i64) };
+                        let (k, by) = (self.reg(false), self.int(n));
+                        self.give(out, k, by, Inst::Int(k, n));
+                        return self.give(out, r, v, Inst::Bin(op, r, a, k, loc));
+                    }
+                    return self.give(out, r, v, Inst::Copy(r, a));
+                }
+                let fast = if op == Bin::Div { Bin::DivFast } else { Bin::RemFast };
+                (op, if safe { fast } else { op }, range)
+            }
+            Bin::And if (bl, bh) == (-1, -1) || al >= 0 && bl == bh && bl.count_ones() == bl.trailing_ones() && ah <= bl => return same(self, out, a, x),
+            Bin::Or | Bin::Xor | Bin::Left | Bin::Right if (bl, bh) == (0, 0) => return same(self, out, a, x),
+            Bin::Or | Bin::Xor if (al, ah) == (0, 0) => return same(self, out, b, y),
+            Bin::And | Bin::Or | Bin::Xor | Bin::Left | Bin::Right => {
+                // All of the bits that a number up to `n` can have.
+                let bits = |n: i64| if n == 0 { 0 } else { i64::MAX >> (n.leading_zeros() - 1) };
+                let one = |f: fn(i64, i64) -> i64| Some((f(al, bl), f(al, bl)));
+                let range = match op {
+                    Bin::And if (al, bl) == (ah, bh) => one(|a, b| a & b),
+                    Bin::Or if (al, bl) == (ah, bh) => one(|a, b| a | b),
+                    Bin::Xor if (al, bl) == (ah, bh) => one(|a, b| a ^ b),
+                    Bin::Left if (al, bl) == (ah, bh) => one(|a, b| a << (b & 63)),
+                    Bin::And if al >= 0 && bl >= 0 => Some((0, ah.min(bh))),
+                    Bin::And if al >= 0 => Some((0, ah)),
+                    Bin::And if bl >= 0 => Some((0, bh)),
+                    Bin::Or if al >= 0 && bl >= 0 => Some((al.max(bl), bits(ah | bh))),
+                    Bin::Xor if al >= 0 && bl >= 0 => Some((0, bits(ah | bh))),
+                    Bin::Left if al >= 0 && bl >= 0 && bh < ah.leading_zeros() as i64 => Some((al << bl, ah << bh)),
+                    Bin::Right if bl >= 0 && bh <= 63 => Some((if al >= 0 { al >> bh } else { al >> bl }, if ah >= 0 { ah >> bl } else { ah >> bh })),
+                    _ => None,
+                };
+                (op, op, range.unwrap_or(ANY))
+            }
+            op => (op, op, ANY),
+        };
+        let (k1, k2) = if matches!(key, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor) && x > y { (y, x) } else { (x, y) };
+        let v = self.number(Key::Bin(key, k1, k2));
+        self.narrow(v, range.0, range.1);
+        if self.held(v).is_none() && matches!(fast, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem) {
+            // It can fail, so it has to run even if only one result is possible.
+            out.push(Inst::Bin(fast, r, a, b, loc));
+            self.set(r, v);
+        } else {
+            self.give(out, r, v, Inst::Bin(fast, r, a, b, loc));
+        }
+        // A sum with something positive is more than the other part.
+        if key == Bin::Add {
+            for (small, by) in [(x, bl), (y, al)] {
+                if by > 0 {
+                    self.add_less(small, v);
+                }
+            }
+        }
+        if key == Bin::Sub && bl > 0 {
+            self.add_less(v, x);
+        }
+    }
+
+    fn runtime(&mut self, out: &mut Vec<Inst>, r: Option<R>, name: &'static str, args: Vec<R>) {
+        let vals: Vec<V> = args.iter().map(|&a| self.get(a)).collect();
+        let args: Vec<R> = args.iter().map(|&a| self.best(a)).collect();
+        if name == "unique" && self.is_unique(vals[0]) {
+            let r = r.unwrap();
+            return self.inst(Inst::Copy(r, args[0]), out);
+        }
+        if let (Some(r), true) = (r, SAME_AGAIN.contains(&name)) {
+            let v = self.number(Key::Runtime(name, vals));
+            if matches!(name, "text_eq" | "is_int" | "is_float") {
+                self.narrow(v, 0, 1);
+            }
+            return self.give(out, r, v, Inst::Runtime(Some(r), name, args));
+        }
+        out.push(Inst::Runtime(r, name, args.clone()));
+        match name {
+            "retain" => {
+                self.shares += 1;
+                self.mine.remove(&vals[0]);
+            }
+            // Copying a list shares what is in it.
+            "unique" | "push" | "insert" if self.descs.get(&vals[1]).is_none_or(|&l| self.holds_refs(l)) => self.shares += 1,
+            "sort_by" => self.shares += 1,
+            _ => {}
+        }
+        let Some(r) = r else { return };
+        let v = self.value();
+        match name {
+            "unique" => {
+                let len = self.len(vals[0]);
+                self.made.insert(Key::Len(v), len);
+                self.make_unique(v);
+            }
+            "list" => {
+                self.made.insert(Key::Len(v), vals[1]);
+                self.make_unique(v);
+            }
+            "reuse" => {
+                let len = self.len(vals[0]);
+                self.made.insert(Key::Len(v), len);
+                self.make_unique(v);
+            }
+            "push" | "insert" | "remove" | "cut" => self.make_unique(v),
+            "last" => self.narrow(v, -1, LONGEST),
+            _ => {}
+        }
+        self.set(r, v);
+    }
+    fn returns_refs(&self, f: usize) -> bool {
+        self.p.types.slots(self.p.signatures[f].ret).iter().any(|s| s.is_ref())
+    }
+    fn holds_refs(&self, list: u32) -> bool {
+        self.p.types.slots(self.p.types.item(list)).iter().any(|s| s.is_ref())
+    }
+
+    // ---- Branches and loops ----
+
+    /// Runs `f` for a part that may not run, and then goes back to before it. Returns the
+    /// code, and what the registers in `watch` and memory were at its end.
+    fn aside(&mut self, watch: &[R], f: impl FnOnce(&mut Self) -> Vec<Inst>) -> (Vec<Inst>, Vec<(V, Range)>, Map<Spot, u32>) {
+        let facts = self.facts.len();
+        let before = std::mem::take(&mut self.changed);
+        let old = self.memory.clone();
+        let code = f(self);
+        let last = watch.iter().map(|&r| (self.get(r), self.range[self.get(r) as usize])).collect();
+        let memory = std::mem::replace(&mut self.memory, old);
+        self.forget_from(facts);
+        for (r, v) in std::mem::replace(&mut self.changed, before).into_iter().rev() {
+            self.now[r as usize] = v;
+        }
+        (code, last, memory)
+    }
+    fn branch(&mut self, out: &mut Vec<Inst>, c: R, x: Vec<Inst>, y: Vec<Inst>) {
+        let cond = self.get(c);
+        if let Some(n) = self.known(cond) {
+            for i in if n != 0 { x } else { y } {
+                self.inst(i, out);
+                if leaves(out) {
+                    break;
+                }
+            }
+            return;
+        }
+        let c = self.best(c);
+        // If one branch leaves, what the other one finds out is still true afterwards.
+        if leaves(&x) || leaves(&y) {
+            let first = leaves(&x);
+            let (gone, stays) = if first { (x, y) } else { (y, x) };
+            let (gone, ..) = self.aside(&[], |o| {
+                o.assume(cond, first);
+                o.block(gone)
+            });
+            self.assume(cond, !first);
+            let stays = self.block(stays);
+            out.push(if first { Inst::If(c, gone, stays) } else { Inst::If(c, stays, gone) });
+            return;
+        }
+        let mut watch = written(&x);
+        watch.extend(written(&y));
+        watch.sort_unstable();
+        watch.dedup();
+        let (x, xs, mx) = self.aside(&watch, |o| {
+            o.assume(cond, true);
+            o.block(x)
+        });
+        let (y, ys, my) = self.aside(&watch, |o| {
+            o.assume(cond, false);
+            o.block(y)
+        });
+        out.push(Inst::If(c, x, y));
+        for (s, state) in mx.into_iter().chain(my) {
+            if self.state(s) != state {
+                self.write_spot(s);
+            }
+        }
+        for ((r, (vx, rx)), (vy, ry)) in watch.into_iter().zip(xs).zip(ys) {
+            let v = if vx == vy {
+                vx
+            } else if self.regs[r as usize] || vx == 0 || vy == 0 {
+                self.value()
+            } else if (rx, ry) == ((1, 1), (0, 0)) {
+                cond
+            } else {
+                let v = self.value();
+                self.range[v as usize] = (rx.0.min(ry.0), rx.1.max(ry.1));
+                self.says[v as usize] = match (rx, ry) {
+                    ((0, 0), (1, 1)) => Says::Not(cond),
+                    (_, (0, 0)) if (0, 1) == self.range[v as usize] => Says::Both(cond, vx),
+                    ((1, 1), _) if (0, 1) == self.range[v as usize] => Says::Either(cond, vy),
+                    _ => Says::Nothing,
+                };
+                v
+            };
+            self.set(r, v);
+        }
+    }
+
+    fn repeat(&mut self, out: &mut Vec<Inst>, code: Vec<Inst>) {
+        let watch = written(&code);
+        let mut defs: Map<R, Vec<Def>> = Map::default();
+        let mut spots: HashSet<Spot, BuildHasherDefault<Mix>> = HashSet::default();
+        each(&code, &mut |i| {
+            let (r, def) = match *i {
+                Inst::Int(r, n) => (r, Def::Int(n)),
+                Inst::Desc(r, l) => (r, Def::Desc(l)),
+                Inst::Copy(r, a) => (r, Def::Copy(a)),
+                Inst::Bin(Bin::Add | Bin::AddFast, r, a, b, _) => (r, Def::Add(a, b)),
+                Inst::Bin(Bin::Sub | Bin::SubFast, r, a, b, _) => (r, Def::Sub(a, b)),
+                Inst::Load(r, ..) => (r, Def::Load),
+                Inst::Runtime(Some(r), "unique", ref v) => (r, Def::Unique(v[0])),
+                Inst::Store(_, s, _) => {
+                    spots.insert(s);
+                    return;
+                }
+                ref i => return registers(&mut i.clone(), &mut |r, w| if w { defs.entry(*r).or_default().push(Def::Other) }),
+            };
+            defs.entry(r).or_default().push(def);
+        });
+
+        // A list that is only changed in place stays the same list, once nothing else holds it.
+        let mut stable: Vec<R> = vec![];
+        for &r in &watch {
+            let one = |a: R| defs.get(&a).filter(|d| d.len() == 1).map(|d| d[0]);
+            let same = |d: &Def| matches!(d, Def::Copy(u) if matches!(one(*u), Some(Def::Unique(l)) if l == r));
+            if self.get(r) != 0 && defs[&r].iter().all(same) {
+                stable.push(r);
+            }
+        }
+        let shares = self.sharing(&code, &defs, &mut stable);
+        // Those that hold other lists come first, since copying one shares what is in it.
+        let order = |r: &R| !first_unique(&code, *r).is_some_and(|d| self.desc_of(d, &defs).is_none_or(|l| self.holds_refs(l)));
+        stable.sort_by_key(order);
+        stable.retain(|&r| {
+            if self.is_unique(self.get(r)) {
+                return true;
+            }
+            let Some(d) = first_unique(&code, r).filter(|_| always_unique(&code, r)) else { return false };
+            let Some(l) = self.desc_of(d, &defs) else { return false };
+            let (d, u) = (self.reg(false), self.reg(false));
+            self.inst(Inst::Desc(d, l), out);
+            self.inst(Inst::Runtime(Some(u), "unique", vec![r, d]), out);
+            self.inst(Inst::Copy(r, u), out);
+            true
+        });
+        let kept: Vec<R> = stable.into_iter().filter(|&r| self.is_unique(self.get(r))).collect();
+        if shares {
+            self.shares += 1;
+        }
+
+        let ranges: Vec<Range> = watch.iter().map(|&r| if self.regs[r as usize] { ANY } else { self.bounds(r, &defs) }).collect();
+        for again in [false, true] {
+            for &s in &spots {
+                self.write_spot(s);
+            }
+            for (&r, &range) in watch.iter().zip(&ranges) {
+                if !kept.contains(&r) {
+                    let v = self.value();
+                    self.range[v as usize] = range;
+                    self.set(r, v);
+                }
+            }
+            if !again {
+                let code = code.clone();
+                let (code, ..) = self.aside(&[], |o| o.block(code));
+                out.push(Inst::Loop(code));
+            }
+        }
+    }
+    fn desc_of(&self, d: R, defs: &Map<R, Vec<Def>>) -> Option<u32> {
+        match defs.get(&d).map(|d| &d[..]) {
+            Some(&[Def::Desc(l)]) => Some(l),
+            Some(_) => None,
+            None => self.descs.get(&self.get(d)).copied(),
+        }
+    }
+    /// Forgets that lists are unique if a loop shares them, and takes them out of `stable`.
+    /// Returns whether it could share a list that is an item of another one.
+    fn sharing(&mut self, code: &[Inst], defs: &Map<R, Vec<Def>>, stable: &mut Vec<R>) -> bool {
+        let mut shares = false;
+        let mut held = vec![];
+        each(code, &mut |i| match i {
+            Inst::Runtime(_, "retain", v) => {
+                shares = true;
+                held.push(v[0]);
+            }
+            Inst::Runtime(_, "sort_by", _) => shares = true,
+            Inst::Runtime(_, "unique" | "push" | "insert", v) => {
+                shares |= !stable.contains(&v[0]) && self.desc_of(v[1], defs).is_none_or(|l| self.holds_refs(l));
+            }
+            Inst::Call(_, f, args) if self.returns_refs(*f) => {
+                shares = true;
+                held.extend(args);
+            }
+            Inst::Store(_, _, r) if !self.regs[*r as usize] => held.push(*r),
+            _ => {}
+        });
+        for mut r in held {
+            // Follow copies to where the value comes from.
+            for _ in 0..16 {
+                match defs.get(&r).map(|d| &d[..]) {
+                    Some(&[Def::Copy(a) | Def::Unique(a)]) => r = a,
+                    _ => break,
+                }
+            }
+            if !matches!(defs.get(&r).map(|d| &d[..]), Some([Def::Load])) {
+                stable.retain(|&s| s != r);
+                self.mine.remove(&self.get(r));
+            }
+        }
+        shares
+    }
+    /// The range of an Int in a loop that only ever adds to it, or takes away from it.
+    fn bounds(&self, r: R, defs: &Map<R, Vec<Def>>) -> Range {
+        let (low, high) = if self.get(r) == 0 { return ANY } else { self.range[self.get(r) as usize] };
+        // The smallest and the largest number that a register can add.
+        fn step(o: &Opt, r: R, defs: &Map<R, Vec<Def>>, depth: u32) -> Range {
+            match defs.get(&r).map(|d| &d[..]) {
+                None => o.range[o.get(r) as usize],
+                Some(&[Def::Int(n)]) => (n, n),
+                Some(&[Def::Copy(a)]) if depth < 8 => step(o, a, defs, depth + 1),
+                _ => ANY,
+            }
+        }
+        /// Whether `a` is the value of `r` plus something that isn't negative, or the opposite.
+        fn moves(o: &Opt, a: R, r: R, up: bool, defs: &Map<R, Vec<Def>>, depth: u32) -> bool {
+            if a == r {
+                return true;
+            }
+            let fine = |by: R, up: bool| {
+                let (l, h) = step(o, by, defs, 0);
+                if up { l >= 0 } else { h <= 0 }
+            };
+            match defs.get(&a).map(|d| &d[..]) {
+                Some(&[Def::Copy(b)]) if depth < 8 => moves(o, b, r, up, defs, depth + 1),
+                Some(&[Def::Add(x, y)]) if depth < 8 => {
+                    moves(o, x, r, up, defs, depth + 1) && fine(y, up) || moves(o, y, r, up, defs, depth + 1) && fine(x, up)
+                }
+                Some(&[Def::Sub(x, y)]) if depth < 8 => moves(o, x, r, up, defs, depth + 1) && fine(y, !up),
+                _ => false,
+            }
+        }
+        let all = |up: bool| defs[&r].iter().all(|d| match *d {
+            Def::Copy(a) => moves(self, a, r, up, defs, 0),
+            _ => false,
+        });
+        (if all(true) { low } else { i64::MIN }, if all(false) { high } else { i64::MAX })
+    }
+}
+
+/// The registers that the code writes.
+pub fn written(code: &[Inst]) -> Vec<R> {
+    let mut v = vec![];
+    each(code, &mut |i| match i {
+        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
+        | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
+        Inst::Call(outs, ..) | Inst::Given(outs, ..) => v.extend(outs),
+        _ => {}
+    });
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+/// The register with the description of the list that is made unique in `r`.
+fn first_unique(code: &[Inst], r: R) -> Option<R> {
+    let mut found = None;
+    each(code, &mut |i| match i {
+        Inst::Runtime(_, "unique", v) if v[0] == r && found.is_none() => found = Some(v[1]),
+        _ => {}
+    });
+    found
+}
+/// Whether each round, or each round of a loop inside, makes the list in `r` unique.
+fn always_unique(code: &[Inst], r: R) -> bool {
+    code.iter().any(|i| match i {
+        Inst::Runtime(_, "unique", v) => v[0] == r,
+        Inst::Loop(x) => always_unique(x, r),
+        _ => false,
+    })
+}

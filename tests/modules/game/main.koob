@@ -1,0 +1,22 @@
+import { Enemy, update as updateEnemy, hurt } from "./enemies"
+import { Vec, type Shape, area } from "./sub/geo"
+import { clamp, first } from "../shared/util.koob";
+type World = { enemies: Enemy[], at: Vec, title: string }
+function start(): World { return { enemies: [{ hp: 10, at: { x: 1, y: 2 } }], at: Vec.add({ x: 1, y: 1 }, { x: 2, y: 3 }), title: "w" } }
+function update(ref w: World) {
+  for (const e of w.enemies) hurt(e, 3)
+  for (const e of w.enemies) updateEnemy(e)
+  w.at = Vec.add(w.at, { x: 1, y: 1 })
+}
+function helper(): string { return "main" }
+function main() uses Console {
+  let w = start()
+  update(w)
+  const s: Shape = Shape.Box(2, 3)
+  console.log(w, area(s), clamp(5), first([1, 2]), helper())
+}
+test("main", () => {
+  let w = start()
+  update(w)
+  expect(w.enemies[0].hp).toBe(8)
+})

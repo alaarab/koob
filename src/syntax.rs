@@ -1,0 +1,2344 @@
+//! Lexer, parser and syntax tree.
+use crate::check::Ty;
+use crate::ir::{walk, walk_block};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+pub mod html;
+pub mod rewrite;
+mod lexer;
+use lexer::{lex, Lexer, Tok};
+
+pub type Sym = u32;
+
+#[derive(Default, Clone)]
+pub struct Names {
+    map: HashMap<Rc<str>, Sym>,
+    list: Vec<Rc<str>>,
+    /// How many handlers have a name so far.
+    handlers: u32,
+    /// How many variables the compiler made up outside of the parser.
+    made_up: u32,
+}
+
+impl Names {
+    pub fn intern(&mut self, s: &str) -> Sym {
+        if let Some(&i) = self.map.get(s) {
+            return i;
+        }
+        let i = self.list.len() as Sym;
+        let s: Rc<str> = s.into();
+        self.list.push(s.clone());
+        self.map.insert(s, i);
+        i
+    }
+    /// A name for one more handler.
+    pub fn handler(&mut self) -> Sym {
+        self.handlers += 1;
+        self.intern(&format!("On{}", self.handlers))
+    }
+    fn made_up(&mut self) -> Sym {
+        self.made_up += 1;
+        self.intern(&format!("#in{}", self.made_up))
+    }
+    pub fn get(&self, s: Sym) -> &str {
+        &self.list[s as usize]
+    }
+    /// What comes between a name and the number of the file that it is in, if several files have
+    /// one. No program can write this.
+    pub const TAG: char = '\u{1}';
+    /// The name `s` of file `file`.
+    pub fn tagged(&mut self, s: Sym, file: usize) -> Sym {
+        self.intern(&format!("{}{}{file}", self.get(s), Self::TAG))
+    }
+    /// The name as it is written in the program.
+    pub fn plain(&self, s: Sym) -> String {
+        Self::without_tags(self.get(s))
+    }
+    pub fn without_tags(s: &str) -> String {
+        let mut parts = s.split(Self::TAG);
+        let first = parts.next().unwrap().to_string();
+        parts.fold(first, |a, p| a + p.trim_start_matches(|c: char| c.is_ascii_digit()))
+    }
+    pub fn find(&self, s: &str) -> Option<Sym> {
+        self.map.get(s).copied()
+    }
+}
+
+/// The number of a name that a file uses, but can't see.
+pub const HIDDEN: usize = 0;
+
+pub const EFFECTS: [&str; 7] = ["Clock", "Random", "Files", "Console", "Canvas", "Sound", "Engine"];
+/// What a function that the program around this one gives uses.
+pub const ENGINE: Effects = 1 << 6;
+
+/// A set of effects, one bit for each entry of `EFFECTS`.
+pub type Effects = u8;
+
+pub fn effect_names(e: Effects) -> String {
+    let v: Vec<_> = (0..EFFECTS.len()).filter(|i| e & (1 << i) != 0).map(|i| EFFECTS[i]).collect();
+    v.join(", ")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or, BitAnd, BitOr, BitXor, Left, Right }
+
+impl Op {
+    pub fn compares(self) -> bool {
+        matches!(self, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge)
+    }
+    /// Whether this works on the bits of an int.
+    pub fn bits(self) -> bool {
+        matches!(self, Op::BitAnd | Op::BitOr | Op::BitXor | Op::Left | Op::Right)
+    }
+}
+
+#[derive(Clone)]
+pub enum TypeExpr {
+    Name(Sym),
+    List(Box<TypeExpr>),
+    /// `Record<K, V>`.
+    Map(Box<TypeExpr>, Box<TypeExpr>),
+    /// A type that has parameters of its own, as in `Pair<int, string>`.
+    With(Sym, Vec<TypeExpr>),
+    /// `(ref x: World, n: int) => string`: whether each parameter is the caller's variable, and what
+    /// the function returns, if anything.
+    Func(Vec<(bool, TypeExpr)>, Option<Box<TypeExpr>>),
+    /// What the checker puts in the place of a type parameter or a function.
+    Known(Ty),
+}
+
+/// `T` in `function first<T>(list: T[]): T`.
+#[derive(Clone)]
+pub struct TypeParam {
+    pub name: Sym,
+    pub limit: Limit,
+}
+/// Which types can take the place of a type parameter.
+#[derive(Clone)]
+pub enum Limit {
+    Any,
+    /// `T extends { hp: int }`: every type with these fields.
+    Fields(Vec<(Sym, TypeExpr)>),
+    /// `T extends int | string`: one of these or, if it is a type with fields, one that has them too.
+    Types(Vec<TypeExpr>),
+}
+
+#[derive(Clone)]
+pub struct Expr {
+    pub line: u32,
+    pub kind: Kind,
+    /// Filled in by the checker: the type, and how the value becomes that.
+    pub ty: Cell<Ty>,
+    pub cast: Cell<Cast>,
+    /// Which one this uses of the functions or enums that the checker made out of one with type
+    /// parameters.
+    pub made: Cell<u32>,
+    /// Which program `written` counts for, if `made` is a place in that. The tree of a file that didn't
+    /// change stays from one program to the next.
+    pub by: Cell<u32>,
+}
+
+/// What happens to a value by itself, because of where it is used.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cast {
+    None,
+    /// An int where a number is needed.
+    Float,
+    /// Something next to a string.
+    Text,
+}
+
+impl Expr {
+    pub fn new(line: u32, kind: Kind) -> Expr {
+        Expr { line, kind, ty: Cell::new(Ty::Unit), cast: Cell::new(Cast::None), made: Cell::new(0), by: Cell::new(0) }
+    }
+}
+
+#[derive(Clone)]
+pub enum Kind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(Rc<str>),
+    Var(Sym),
+    Call(Sym, Vec<Expr>),
+    /// `x.f(y)`, which is `f(x, y)`, unless `x` is an enum and `f` one of its cases.
+    Method(Sym, Vec<Expr>),
+    /// `f<int>(x)`: a call that says what the type parameters are.
+    With(Box<Expr>, Vec<TypeExpr>),
+    Field(Box<Expr>, Sym),
+    Index(Box<Expr>, Box<Expr>),
+    List(Vec<Expr>),
+    /// `...list` in a list.
+    Spread(Box<Expr>),
+    /// `{ name: value }`, for a struct or a map. `...x` gives what the names leave out.
+    Object(Option<Box<Expr>>, Vec<Entry>),
+    Bin(Op, Box<Expr>, Box<Expr>),
+    Neg(Box<Expr>),
+    Not(Box<Expr>),
+    If(Box<Expr>, Block, Option<Block>),
+    Block(Block),
+    Match(Box<Expr>, Vec<Arm>),
+    /// `x => value`, which only works as an argument of `map` and the like.
+    Each(Vec<Sym>, Box<Expr>),
+    /// `<Name a={x} />`, which calls the function with its arguments by name.
+    Component(Sym, Vec<(Sym, Expr)>),
+    /// What a value becomes in the place that it has in a page.
+    Part(Place, Box<Expr>),
+    /// `() => { ... }` as something that a page does later.
+    Handler(Box<Handler>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place { Child, Attribute, Event, Key }
+
+#[derive(Clone)]
+pub struct Handler {
+    pub name: Sym,
+    pub event: Option<Sym>,
+    /// What the body takes from around it, and the name that this has in the body. Some of these
+    /// can turn out to be the page's state or something global.
+    pub captures: Vec<(Sym, Expr)>,
+    pub body: Block,
+    pub print: Print,
+}
+
+#[derive(Clone)]
+pub struct Entry {
+    /// `None` for `"text": value` and `[key]: value`, which only maps have.
+    pub name: Option<Sym>,
+    pub key: Expr,
+    pub value: Expr,
+}
+
+#[derive(Clone)]
+pub struct Arm {
+    pub line: u32,
+    /// Any of these leads here.
+    pub patterns: Vec<Pattern>,
+    pub body: Block,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Pattern {
+    /// `_`, or a name for whatever it is, which starts with a small letter.
+    Any(Option<Sym>),
+    Int(i64),
+    Bool(bool),
+    Text(Rc<str>),
+    /// A case, and the names for its values, where `_` names nothing. Without the
+    /// parentheses, none of them get a name.
+    Case(Sym, Option<Vec<Option<Sym>>>),
+}
+
+#[derive(Clone)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+}
+
+#[derive(Clone)]
+pub struct Stmt {
+    pub line: u32,
+    pub kind: StmtKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Push,
+    Pop,
+    /// Takes an item out of a list.
+    Remove,
+    /// Takes a key out of a map.
+    Delete,
+}
+
+#[derive(Clone)]
+pub enum StmtKind {
+    Let { name: Sym, mutable: bool, ty: Option<TypeExpr>, value: Expr },
+    /// `place = value`, or `place op= value`.
+    Assign(Expr, Option<Op>, Expr),
+    /// A change to a list in place, such as `place.push(value)`.
+    Mutate(Expr, Method, Option<Expr>),
+    /// The last part runs after each round, also after `continue`.
+    While(Expr, Block, Option<Box<Stmt>>),
+    /// `for (const name of list)`.
+    For(Sym, Expr, Block),
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Expect(Expr),
+    Expr(Expr),
+}
+
+/// What hashing needs to know about a definition. Neither part mentions lines, spaces or
+/// comments, so reformatting reruns nothing.
+#[derive(Clone)]
+pub struct Print {
+    pub tokens: [u8; 32],
+    /// Each name in it, once. Some of them are other definitions.
+    pub names: Vec<Sym>,
+}
+
+#[derive(Clone)]
+pub struct Param {
+    pub name: Sym,
+    pub ty: TypeExpr,
+    /// Whether the function changes it. It has its own copy then.
+    pub mutable: bool,
+    /// Whether it is the caller's variable that changes: `ref world: World`.
+    pub by_ref: bool,
+    /// What it is if a call leaves it out.
+    pub default: Option<Expr>,
+}
+
+#[derive(Clone)]
+pub struct Func {
+    pub name: Sym,
+    pub line: u32,
+    pub types: Vec<TypeParam>,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub uses: Effects,
+    pub body: Block,
+    /// Whether TypeScript can import it.
+    pub export: bool,
+    /// Whether a program in Rust can put its own function in place of this one.
+    pub declared: bool,
+    pub print: Print,
+}
+
+impl Func {
+    pub fn takes_functions(&self) -> bool {
+        self.params.iter().any(|q| matches!(q.ty, TypeExpr::Func(..)))
+    }
+}
+
+#[derive(Clone)]
+pub struct Test {
+    pub name: String,
+    pub line: u32,
+    /// Effects that reach the real world, so the result can't be cached.
+    pub uses: Effects,
+    /// Effects replaced by a deterministic fake, with its starting value.
+    pub fakes: Vec<(u8, i64)>,
+    pub body: Block,
+    pub print: Print,
+}
+
+/// `never("the score goes down", (before: World, world: World) => ...)`: what must not be true
+/// after any step of a game. The condition is a function like any other.
+#[derive(Clone)]
+pub struct Rule {
+    pub title: String,
+    pub line: u32,
+    pub func: Sym,
+}
+/// How the functions behind rules start. The rest comes from the rule's title.
+pub const RULE: &str = "Never.";
+
+#[derive(Clone)]
+pub struct Struct {
+    pub name: Sym,
+    pub line: u32,
+    pub types: Vec<TypeParam>,
+    pub fields: Vec<(Sym, TypeExpr)>,
+    pub print: Print,
+}
+
+#[derive(Clone)]
+pub struct Enum {
+    pub name: Sym,
+    pub line: u32,
+    pub types: Vec<TypeParam>,
+    /// Each case, and the types of the values that it holds.
+    pub cases: Vec<(Sym, Vec<TypeExpr>)>,
+    /// Whether it was written as `"a" | "b"`.
+    pub strings: bool,
+    pub print: Print,
+}
+
+#[derive(Clone)]
+pub struct Const {
+    pub name: Sym,
+    pub line: u32,
+    pub value: Expr,
+    pub print: Print,
+}
+
+/// `import { hurt, Enemy as Foe } from "./enemies"`.
+#[derive(Clone)]
+pub struct Import {
+    pub line: u32,
+    /// Each name there, and what it is called here.
+    pub names: Vec<(Sym, Sym)>,
+    pub from: String,
+}
+
+#[derive(Default, Clone)]
+pub struct File {
+    pub imports: Vec<Import>,
+    /// The names that other files can import.
+    pub exports: Vec<Sym>,
+    pub funcs: Vec<Func>,
+    pub tests: Vec<Test>,
+    pub rules: Vec<Rule>,
+    pub structs: Vec<Struct>,
+    pub enums: Vec<Enum>,
+    pub consts: Vec<Const>,
+    /// Whether there is any HTML in here.
+    pub page: bool,
+    /// Whose file this counts as, if the compiler wrote it.
+    pub file: Option<usize>,
+}
+
+#[derive(Debug)]
+pub struct Error {
+    pub line: u32,
+    pub msg: String,
+}
+
+pub type Res<T> = Result<T, Error>;
+
+fn unescape(s: &str, line: u32) -> Res<Rc<str>> {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        out.push(match c {
+            '\\' => match it.next() {
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some('r') => '\r',
+                Some(c @ ('"' | '\'' | '`' | '$' | '\\')) => c,
+                Some('0') => '\0',
+                Some('b') => '\u{8}',
+                Some('f') => '\u{c}',
+                Some('v') => '\u{b}',
+                // `\x41`, `\u0041` and `\u{1f600}`.
+                Some(kind @ ('x' | 'u')) => {
+                    let rest = it.as_str();
+                    let end = rest.find('}').filter(|_| kind == 'u' && rest.starts_with('{'));
+                    let (digits, all) = match end {
+                        Some(e) => (&rest[1..e], e + 1),
+                        None => (rest.get(..if kind == 'x' { 2 } else { 4 }).unwrap_or(""), if kind == 'x' { 2 } else { 4 }),
+                    };
+                    let code = u32::from_str_radix(digits, 16).ok().and_then(char::from_u32);
+                    let Some(c) = code.filter(|_| !digits.starts_with('+')) else {
+                        return Err(Error { line, msg: format!("`\\{kind}` needs the number of a character, as in `\\x41`, `\\u0041` or `\\u{{1f600}}`") });
+                    };
+                    it = rest[all..].chars();
+                    c
+                }
+                c => {
+                    let msg = format!("unknown escape `\\{}`", c.unwrap_or(' '));
+                    return Err(Error { line, msg });
+                }
+            },
+            c => c,
+        });
+    }
+    Ok(out.into())
+}
+
+struct Parser<'a, 'n> {
+    toks: Vec<(Tok<'a>, u32)>,
+    pos: usize,
+    names: &'n mut Names,
+    depth: u32,
+    /// How many expressions are inside of each other in what was read, at most. In `a + b + c`, that
+    /// is three, while `depth` stays the same.
+    height: u32,
+    /// How many names were made up so far.
+    hidden: u32,
+    /// Whether there was any HTML.
+    page: bool,
+    /// Whether a type can't have `|` after it.
+    alone: bool,
+    /// Whether the file has its own function `pop` or `shift`.
+    own_pop: bool,
+}
+
+const KEYWORDS: [&str; 24] = [
+    "function", "test", "type", "interface", "enum", "const", "let", "while", "for", "in", "of", "if", "else", "match", "return",
+    "break", "continue", "expect", "uses", "true", "false", "export", "import", "delete",
+];
+
+/// What to write instead of the parts of JavaScript that aren't here.
+const INSTEAD: [(&str, &str); 19] = [
+    ("var", "use `let`"),
+    ("switch", "use `match (x) { \"a\" => ..., _ => ... }`"),
+    ("class", "use `type Name = { ... }` for the data, and functions for the rest"),
+    ("this", "give the function what it needs as a parameter"),
+    ("new", "write the value itself, such as `[]` or `{ x: 1 }`"),
+    ("null", "use an `enum` with a case for nothing, such as `enum Target { None, At(number, number) }`"),
+    ("undefined", "use an `enum` with a case for nothing, such as `enum Target { None, At(number, number) }`"),
+    ("async", "every call waits for its result"),
+    ("await", "every call waits for its result"),
+    ("do", "use `while`"),
+    ("try", "check first, as in `if (key in map)`"),
+    ("throw", "return an `enum` with a case for each way that it can go wrong"),
+    ("typeof", "every type is known before the program runs"),
+    ("instanceof", "use `match`"),
+    ("void", "leave the return type out"),
+    ("any", "say which type it is"),
+    ("unknown", "say which type it is"),
+    ("fn", "use `function`"),
+    ("struct", "use `type Name = { ... }`"),
+];
+
+/// Names in front of a dot that aren't values.
+pub const SPACES: [&str; 8] = ["Math", "console", "Date", "Object", "String", "Number", "Play", "Page"];
+/// What is a statement, and has no value.
+const CHANGES: [&str; 5] = ["push", "pop", "shift", "splice", "forEach"];
+
+/// The names of the parameters of functions that the checker makes up.
+pub const MADE_UP: [&str; 8] = ["#0", "#1", "#2", "#3", "#4", "#5", "#6", "#7"];
+
+pub fn parse(src: &str, names: &mut Names) -> Res<File> {
+    for n in MADE_UP.into_iter().chain(["function"]) {
+        names.intern(n);
+    }
+    let toks = lex(src)?;
+    let own_pop = toks.windows(2).any(|w| matches!((w[0].0, w[1].0), (Tok::Ident("function"), Tok::Ident("pop" | "shift"))));
+    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, page: false, alone: true, own_pop };
+    let mut file = File::default();
+    loop {
+        let line = p.line();
+        let start = p.pos;
+        if p.peek() == Tok::End {
+            file.page = p.page;
+            return Ok(file);
+        }
+        if p.word("import") {
+            let i = p.import(line)?;
+            file.imports.push(i);
+            continue;
+        }
+        let export = p.word("export");
+        if export {
+            p.exported()?;
+        }
+        // This isn't a keyword, so a program can still have a variable with that name.
+        let declared = p.after() == Tok::Ident("function") && p.word("declare");
+        if p.word("function") {
+            let mut name = p.name()?;
+            if p.eat(".") {
+                let part = p.member()?;
+                let full = format!("{}.{part}", p.names.get(name));
+                name = p.names.intern(&full);
+            }
+            let mut f = p.func(name, line, false)?;
+            f.export = export;
+            file.exports.extend(export.then_some(name));
+            if declared {
+                if !f.types.is_empty() {
+                    return Err(Error { line, msg: "a declared function can't have type parameters, because the program around this one has no types to give it".into() });
+                }
+                f.declared = true;
+                f.uses |= ENGINE;
+            }
+            f.print = p.print(start);
+            file.funcs.push(f);
+        } else if p.word("test") {
+            let mut t = p.test(line)?;
+            t.print = p.print(start);
+            file.tests.push(t);
+        } else if p.at_rule() {
+            p.pos += 2;
+            let Tok::Str(title) = p.peek() else { return p.fail("expected a few words for what must never be true") };
+            let title = unescape(title, line)?.to_string();
+            p.pos += 1;
+            p.need(",")?;
+            let name = format!("{RULE}r{}", &blake3::hash(title.as_bytes()).to_hex()[..12]);
+            let name = p.names.intern(&name);
+            let boolean = TypeExpr::Name(p.names.intern("boolean"));
+            let mut f = p.func_with(name, line, true, Some(boolean))?;
+            p.eat(",");
+            p.need(")")?;
+            p.end()?;
+            f.print = p.print(start);
+            file.rules.push(Rule { title, line, func: name });
+            file.funcs.push(f);
+        } else if p.word("interface") {
+            let name = p.name()?;
+            file.exports.extend(export.then_some(name));
+            let types = p.type_params()?;
+            p.need("{")?;
+            let fields = p.fields()?;
+            file.structs.push(Struct { name, line, types, fields, print: p.print(start) });
+        } else if p.word("type") {
+            let name = p.name()?;
+            file.exports.extend(export.then_some(name));
+            let types = p.type_params()?;
+            p.need("=")?;
+            if p.eat("{") {
+                let fields = p.fields()?;
+                p.end()?;
+                file.structs.push(Struct { name, line, types, fields, print: p.print(start) });
+                continue;
+            }
+            p.eat("|");
+            let mut cases = vec![];
+            while let Tok::Str(s) = p.peek() {
+                let s = unescape(s, p.line())?;
+                p.pos += 1;
+                cases.push((p.names.intern(&s), vec![]));
+                if !p.eat("|") {
+                    break;
+                }
+            }
+            if cases.is_empty() {
+                return p.fail("a type is `{ field: type }`, or strings such as `\"idle\" | \"busy\"`");
+            }
+            p.end()?;
+            file.enums.push(Enum { name, line, types, strings: true, cases, print: p.print(start) });
+        } else if p.word("enum") {
+            let name = p.name()?;
+            file.exports.extend(export.then_some(name));
+            let types = p.type_params()?;
+            p.need("{")?;
+            let cases = p.list("}", |p| {
+                let n = p.name()?;
+                let one = |p: &mut Self_| {
+                    // A value can have a name, which only tells the reader what it is.
+                    if matches!(p.ahead(1), Tok::P(":")) {
+                        p.name()?;
+                        p.need(":")?;
+                    }
+                    p.ty()
+                };
+                Ok((n, if p.eat("(") { p.list(")", one)? } else { vec![] }))
+            })?;
+            file.enums.push(Enum { name, line, types, strings: false, cases, print: p.print(start) });
+        } else if p.word("const") {
+            let mut name = p.name()?;
+            if p.eat(".") {
+                let part = p.member()?;
+                let full = format!("{}.{part}", p.names.get(name));
+                name = p.names.intern(&full);
+            }
+            file.exports.extend(export.then_some(name));
+            p.need("=")?;
+            // `const double = (x: int): int => x * 2` is a function like any other.
+            if p.at("(") && (p.after() == Tok::P(")") || matches!(p.ahead(2), Tok::P(":"))) {
+                let mut f = p.func(name, line, true)?;
+                p.end()?;
+                f.export = export;
+                f.print = p.print(start);
+                file.funcs.push(f);
+                continue;
+            }
+            let value = p.expr()?;
+            p.end()?;
+            file.consts.push(Const { name, line, value, print: p.print(start) });
+        } else {
+            return p.fail("expected `function`, `test`, `never`, `type`, `enum` or `const`");
+        }
+    }
+}
+type Self_<'a, 'n> = Parser<'a, 'n>;
+
+pub const NO_PRINT: Print = Print { tokens: [0; 32], names: vec![] };
+
+/// A value in the place of a block.
+/// A call of the function that `f` names, as in `double` or `Math.sqrt`.
+pub fn called(f: &Expr, mut args: Vec<Expr>) -> Option<Kind> {
+    match &f.kind {
+        Kind::Var(n) => Some(Kind::Call(*n, args)),
+        Kind::Field(x, n) if matches!(x.kind, Kind::Var(_)) => {
+            args.insert(0, Expr::new(f.line, x.kind.clone()));
+            Some(Kind::Method(*n, args))
+        }
+        _ => None,
+    }
+}
+pub fn value_block(e: Expr) -> Block {
+    Block { stmts: vec![], tail: Some(Box::new(e)) }
+}
+/// The variable that a place is a part of.
+pub fn root(e: &Expr) -> Option<Sym> {
+    match &e.kind {
+        Kind::Var(n) => Some(*n),
+        Kind::Field(x, _) | Kind::Index(x, _) => root(x),
+        _ => None,
+    }
+}
+
+impl Expr {
+    /// Calls `f` with each part, and each part's parts.
+    pub fn each_mut(&mut self, f: &mut impl FnMut(&mut Expr)) {
+        f(self);
+        match &mut self.kind {
+            Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) => {}
+            Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter_mut().for_each(|e| e.each_mut(f)),
+            Kind::Component(_, v) => v.iter_mut().for_each(|e| e.1.each_mut(f)),
+            Kind::Handler(h) => h.captures.iter_mut().for_each(|c| c.1.each_mut(f)),
+            Kind::Object(x, v) => {
+                x.iter_mut().for_each(|x| x.each_mut(f));
+                for e in v {
+                    e.key.each_mut(f);
+                    e.value.each_mut(f);
+                }
+            }
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.each_mut(f),
+            Kind::Index(a, b) | Kind::Bin(_, a, b) => {
+                a.each_mut(f);
+                b.each_mut(f);
+            }
+            Kind::If(c, a, b) => {
+                c.each_mut(f);
+                a.each_mut(f);
+                b.iter_mut().for_each(|b| b.each_mut(f));
+            }
+            Kind::Block(b) => b.each_mut(f),
+            Kind::Match(x, arms) => {
+                x.each_mut(f);
+                arms.iter_mut().for_each(|a| a.body.each_mut(f));
+            }
+        }
+    }
+}
+impl Block {
+    pub fn each_mut(&mut self, f: &mut impl FnMut(&mut Expr)) {
+        self.stmts.iter_mut().for_each(|s| s.each_mut(f));
+        self.tail.iter_mut().for_each(|e| e.each_mut(f));
+    }
+    /// Whether anything in here changes a part of the variable `n`, other than by giving all of
+    /// it a new value.
+    pub fn changes_part(&self, n: Sym) -> bool {
+        self.touches(n, false)
+    }
+    /// Whether anything in here changes the variable `n`, or a part of it.
+    pub fn changes(&self, n: Sym) -> bool {
+        self.touches(n, true)
+    }
+    fn touches(&self, n: Sym, whole: bool) -> bool {
+        self.stmts.iter().any(|s| s.touches(n, whole)) || self.tail.as_ref().is_some_and(|e| e.touches(n, whole))
+    }
+}
+impl Expr {
+    /// The same for an expression.
+    pub fn changes(&self, n: Sym) -> bool {
+        self.touches(n, true)
+    }
+    fn touches(&self, n: Sym, whole: bool) -> bool {
+        match &self.kind {
+            Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) => false,
+            Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter().any(|e| e.touches(n, whole)),
+            Kind::Component(_, v) => v.iter().any(|e| e.1.touches(n, whole)),
+            Kind::Handler(_) => false,
+            Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.touches(n, whole)) || v.iter().any(|e| e.key.touches(n, whole) || e.value.touches(n, whole)),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.touches(n, whole),
+            Kind::Index(a, b) | Kind::Bin(_, a, b) => a.touches(n, whole) || b.touches(n, whole),
+            Kind::If(c, a, b) => c.touches(n, whole) || a.touches(n, whole) || b.as_ref().is_some_and(|b| b.touches(n, whole)),
+            Kind::Block(b) => b.touches(n, whole),
+            Kind::Match(x, arms) => x.touches(n, whole) || arms.iter().any(|a| a.body.touches(n, whole)),
+        }
+    }
+}
+impl Stmt {
+    /// Whether a `break` in here ends the loop around it.
+    fn breaks(&self) -> bool {
+        let block = |b: &Block| b.stmts.iter().any(|s| s.breaks());
+        match &self.kind {
+            StmtKind::Break => true,
+            StmtKind::Expr(e) => match &e.kind {
+                Kind::If(_, a, b) => block(a) || b.as_ref().is_some_and(block),
+                Kind::Block(b) => block(b),
+                Kind::Match(_, arms) => arms.iter().any(|a| block(&a.body)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    /// Whether this is a loop that only a `return` can end.
+    pub fn forever(&self) -> bool {
+        matches!(&self.kind, StmtKind::While(Expr { kind: Kind::Bool(true), .. }, b, _) if !b.stmts.iter().any(|s| s.breaks()))
+    }
+    fn each_mut(&mut self, f: &mut impl FnMut(&mut Expr)) {
+        match &mut self.kind {
+            StmtKind::Let { value: e, .. } | StmtKind::Expect(e) | StmtKind::Expr(e) | StmtKind::Return(Some(e)) => e.each_mut(f),
+            StmtKind::Assign(a, _, b) => {
+                a.each_mut(f);
+                b.each_mut(f);
+            }
+            StmtKind::Mutate(a, _, b) => {
+                a.each_mut(f);
+                b.iter_mut().for_each(|b| b.each_mut(f));
+            }
+            StmtKind::While(c, b, step) => {
+                c.each_mut(f);
+                b.each_mut(f);
+                step.iter_mut().for_each(|x| x.each_mut(f));
+            }
+            StmtKind::For(_, a, b) => {
+                a.each_mut(f);
+                b.each_mut(f);
+            }
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+    fn touches(&self, n: Sym, whole: bool) -> bool {
+        match &self.kind {
+            StmtKind::Assign(p, _, e) => root(p) == Some(n) && (whole || !matches!(p.kind, Kind::Var(_))) || p.touches(n, whole) || e.touches(n, whole),
+            StmtKind::Mutate(p, _, e) => root(p) == Some(n) || p.touches(n, whole) || e.as_ref().is_some_and(|e| e.touches(n, whole)),
+            StmtKind::While(c, b, step) => c.touches(n, whole) || b.touches(n, whole) || step.as_ref().is_some_and(|s| s.touches(n, whole)),
+            StmtKind::For(_, list, b) => list.touches(n, whole) || b.touches(n, whole),
+            StmtKind::Let { value: e, .. } | StmtKind::Return(Some(e)) | StmtKind::Expect(e) | StmtKind::Expr(e) => e.touches(n, whole),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
+        }
+    }
+}
+/// The body of an `x => { ... }`, with the values that it returns as values of the block. What
+/// comes after `if (a) return b` becomes its `else`. A `return` in a loop stays.
+fn returned(mut b: Block) -> Block {
+    let leaves = |b: &Block| b.tail.is_none() && matches!(b.stmts.last(), Some(Stmt { kind: StmtKind::Return(Some(_)), .. }));
+    let early = b.stmts.iter().position(|s| matches!(&s.kind, StmtKind::Expr(Expr { kind: Kind::If(_, a, _), .. }) if leaves(a)));
+    if let Some(k) = early {
+        let rest = b.stmts.split_off(k + 1);
+        let Some(Stmt { line, kind: StmtKind::Expr(Expr { kind: Kind::If(c, a, other), .. }) }) = b.stmts.pop() else { unreachable!() };
+        let mut other = other.unwrap_or(NOTHING);
+        if !leaves(&other) {
+            other.stmts.extend(rest);
+            other.tail = b.tail.take().or(other.tail);
+        }
+        b.tail = Some(Box::new(Expr::new(line, Kind::If(c, returned(a), Some(returned(other))))));
+    } else if leaves(&b) {
+        let Some(Stmt { kind: StmtKind::Return(Some(e)), .. }) = b.stmts.pop() else { unreachable!() };
+        b.tail = Some(Box::new(e));
+    }
+    b
+}
+/// Sorts `sortThese` by any comparison. Like the other ways to sort, it keeps the order of equal items.
+const MERGE: &str = "function f() {
+  let sortFrom = sortThese
+  let sortTo = sortFrom
+  const sortCount = sortFrom.length
+  let sortWidth = 1
+  while (sortWidth < sortCount) {
+    for (let sortStart = 0; sortStart < sortCount; sortStart += sortWidth * 2) {
+      const sortMiddle = Math.min(sortStart + sortWidth, sortCount)
+      const sortEnd = Math.min(sortMiddle + sortWidth, sortCount)
+      let sortI = sortStart
+      let sortJ = sortMiddle
+      for (let sortK = sortStart; sortK < sortEnd; sortK++) {
+        let sortFirst = sortJ >= sortEnd
+        if (sortI < sortMiddle && sortJ < sortEnd) {
+          const sortA = sortFrom[sortI]
+          const sortB = sortFrom[sortJ]
+          sortFirst = sortCompare <= 0
+        }
+        if (sortFirst) {
+          sortTo[sortK] = sortFrom[sortI]
+          sortI++
+        } else {
+          sortTo[sortK] = sortFrom[sortJ]
+          sortJ++
+        }
+      }
+    }
+    const sortSwap = sortFrom
+    sortFrom = sortTo
+    sortTo = sortSwap
+    sortWidth *= 2
+  }
+}";
+const NOTHING: Block = Block { stmts: vec![], tail: None };
+/// Whether the items of this list can change in a loop that calls them `name`.
+fn can_change(list: &Expr, name: Sym) -> bool {
+    // A list that depends on another variable of this name would lead in a circle.
+    let mut again = false;
+    list.clone().each_mut(&mut |e| again |= matches!(e.kind, Kind::Var(n) if n == name));
+    root(list).is_some() && !again
+}
+/// A loop whose body changes the item changes the item in the list. So `name` stands for
+/// `list[i]` in it.
+fn through(name: Sym, list: Expr, mut body: Block, i: Sym, length: Sym) -> StmtKind {
+    let line = list.line;
+    let new = |k| Expr::new(line, k);
+    let item = Kind::Index(Box::new(list.clone()), Box::new(new(Kind::Var(i))));
+    replace(&mut body, name, &item);
+    let cond = Kind::Bin(Op::Lt, Box::new(new(Kind::Var(i))), Box::new(new(Kind::Field(Box::new(list), length))));
+    let step = StmtKind::Assign(new(Kind::Var(i)), Some(Op::Add), new(Kind::Int(1)));
+    let stmts = vec![
+        Stmt { line, kind: StmtKind::Let { name: i, mutable: true, ty: None, value: new(Kind::Int(0)) } },
+        Stmt { line, kind: StmtKind::While(new(cond), body, Some(Box::new(Stmt { line, kind: step }))) },
+    ];
+    StmtKind::Expr(new(Kind::Block(Block { stmts, tail: None })))
+}
+
+/// Which functions have `ref` parameters, and which of them those are.
+#[derive(Default, Clone)]
+pub struct Changing(HashMap<Sym, Vec<usize>>);
+
+impl Changing {
+    pub fn new(files: &[&File]) -> Changing {
+        let refs = |f: &Func| (0..f.params.len()).filter(|&k| f.params[k].by_ref).collect::<Vec<_>>();
+        let funcs = files.iter().flat_map(|f| &f.funcs);
+        // A parameter that is a function has a name of its own, thanks to `own_names`.
+        let given = funcs.clone().flat_map(|f| &f.params).filter_map(|q| match &q.ty {
+            TypeExpr::Func(v, _) => Some((q.name, (0..v.len()).filter(|&k| v[k].0).collect())),
+            _ => None,
+        });
+        Changing(funcs.map(|f| (f.name, refs(f))).chain(given).filter(|f| !f.1.is_empty()).collect())
+    }
+    pub fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+    /// The arguments that a call changes. `None` if it isn't a call, or changes none.
+    pub fn args<'e>(&self, names: &Names, e: &'e Kind) -> Option<Vec<&'e Expr>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let (refs, args) = match e {
+            Kind::Call(n, args) => (self.0.get(n)?, &args[..]),
+            Kind::Method(n, args) => {
+                let spaced = match args[0].kind {
+                    Kind::Var(v) => names.find(&format!("{}.{}", names.get(v), names.get(*n))).and_then(|f| self.0.get(&f)),
+                    _ => None,
+                };
+                match spaced {
+                    Some(refs) => (refs, &args[1..]),
+                    None => (self.0.get(n)?, &args[..]),
+                }
+            }
+            _ => return None,
+        };
+        Some(refs.iter().filter_map(|&k| args.get(k)).collect())
+    }
+    /// Whether anything in `b` gives the variable `n`, or a part of it, to a function that changes it.
+    pub fn passes(&self, names: &Names, b: &Block, n: Sym) -> bool {
+        let mut found = false;
+        if !self.0.is_empty() {
+            walk_block(b, &mut |k| found |= self.args(names, k).is_some_and(|v| v.iter().any(|a| root(a) == Some(n))));
+        }
+        found
+    }
+    /// The same for an expression.
+    pub fn passes_in(&self, names: &Names, e: &Expr, n: Sym) -> bool {
+        let mut found = false;
+        if !self.0.is_empty() {
+            walk(e, &mut |k| found |= self.args(names, k).is_some_and(|v| v.iter().any(|a| root(a) == Some(n))));
+        }
+        found
+    }
+    /// The files in which a loop gives its item to such a function, with loops that go through
+    /// the list itself. The parser can't know this, because the function can be in another file.
+    pub fn loops(&self, files: &[&File], names: &mut Names) -> Vec<Option<File>> {
+        let last = |n: &Sym| names.get(*n).rsplit('.').next().and_then(|n| names.find(n));
+        let plain = |n: &Sym| names.find(&names.plain(*n));
+        let called: Vec<Sym> = self.0.keys().filter_map(last).chain(self.0.keys().filter_map(plain)).collect();
+        let calls = |p: &Print| p.names.iter().any(|n| called.contains(n));
+        let some: Vec<bool> = files.iter().map(|f| f.funcs.iter().any(|f| calls(&f.print)) || f.tests.iter().any(|t| calls(&t.print))).collect();
+        files.iter().zip(some).map(|(f, some)| {
+            let mut f = if some { File::clone(f) } else { return None };
+            f.funcs.iter_mut().map(|f| &mut f.body).chain(f.tests.iter_mut().map(|t| &mut t.body)).for_each(|b| self.loops_in(b, names));
+            Some(f)
+        }).collect()
+    }
+    /// The same for one block.
+    pub fn loops_in(&self, b: &mut Block, names: &mut Names) {
+        fn each(c: &Changing, b: &mut Block, names: &mut Names, some: &mut bool) {
+            for s in &mut b.stmts {
+                match &mut s.kind {
+                    StmtKind::While(_, b, _) => each(c, b, names, some),
+                    StmtKind::For(name, list, b) => {
+                        each(c, b, names, some);
+                        if can_change(list, *name) && c.passes(names, b, *name) {
+                            let i = names.made_up();
+                            s.kind = through(*name, list.clone(), std::mem::replace(b, NOTHING), i, names.intern("length"));
+                            *some = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // A loop that changed can be inside of another one, which then changes its item too.
+        let mut some = true;
+        while std::mem::take(&mut some) {
+            each(self, b, names, &mut some);
+            b.each_mut(&mut |e| match &mut e.kind {
+                Kind::Block(b) => each(self, b, names, &mut some),
+                Kind::If(_, a, b) => {
+                    each(self, a, names, &mut some);
+                    b.iter_mut().for_each(|b| each(self, b, names, &mut some));
+                }
+                Kind::Match(_, arms) => arms.iter_mut().for_each(|a| each(self, &mut a.body, names, &mut some)),
+                _ => {}
+            });
+        }
+    }
+}
+
+/// Whether `a` says about `x` what `b` says about `y`.
+fn same_but(a: &Expr, x: Sym, b: &Expr, y: Sym) -> bool {
+    let all = |v: &[Expr], w: &[Expr]| v.len() == w.len() && v.iter().zip(w).all(|(a, b)| same_but(a, x, b, y));
+    match (&a.kind, &b.kind) {
+        (Kind::Var(p), Kind::Var(q)) => if *p == x { *q == y } else { p == q && *q != y },
+        (Kind::Field(a, f), Kind::Field(b, g)) => f == g && same_but(a, x, b, y),
+        (Kind::Index(a, i), Kind::Index(b, k)) => same_but(a, x, b, y) && same_but(i, x, k, y),
+        (Kind::Call(f, v), Kind::Call(g, w)) | (Kind::Method(f, v), Kind::Method(g, w)) => f == g && all(v, w),
+        (Kind::Bin(o, a, c), Kind::Bin(p, b, d)) => o == p && same_but(a, x, b, y) && same_but(c, x, d, y),
+        (Kind::Int(a), Kind::Int(b)) => a == b,
+        (Kind::Float(a), Kind::Float(b)) => a == b,
+        (Kind::Text(a), Kind::Text(b)) => a == b,
+        _ => false,
+    }
+}
+
+impl<'a> Parser<'a, '_> {
+    /// A block whose value nobody wants, so its last expression is a statement like the others.
+    fn discard(&self, mut b: Block) -> Block {
+        if let Some(e) = b.tail.take() {
+            let line = e.line;
+            b.stmts.push(Stmt { line, kind: self.discard_expr(*e) });
+        }
+        b
+    }
+    /// `{ ... }` or a single statement, without a value.
+    fn action(&mut self) -> Res<Block> {
+        let b = self.body()?;
+        Ok(self.discard(b))
+    }
+    /// The list that `list.sort(...)`, or several of these in a row, are about.
+    fn sorted<'e>(&self, e: &'e Kind) -> Option<&'e Expr> {
+        let Kind::Method(f, args) = e else { return None };
+        if !matches!(self.names.get(*f), "sort" | "sortBy" | "reverse") {
+            return None;
+        }
+        if root(&args[0]).is_some() { Some(&args[0]) } else { self.sorted(&args[0].kind) }
+    }
+    /// The list that `list.pop()` or `list.shift()` takes an item out of, and whether it's the first.
+    fn taking<'e>(&self, e: &'e Kind) -> Option<(&'e Expr, bool)> {
+        let Kind::Method(f, args) = e else { return None };
+        let first = match self.names.get(*f) {
+            "pop" => false,
+            "shift" => true,
+            _ => return None,
+        };
+        (args.len() == 1 && root(&args[0]).is_some()).then_some((&args[0], first))
+    }
+    /// Turns each `list.pop()` whose item is used into a block that reads it and takes it out.
+    fn take_out(&mut self, b: &mut Block) {
+        // A program can have its own function with this name.
+        if self.own_pop {
+            return;
+        }
+        b.each_mut(&mut |e| {
+            if self.taking(&e.kind).is_none() {
+                return;
+            }
+            let line = e.line;
+            let name = self.made_up();
+            let call = std::mem::replace(e, Expr::new(line, Kind::Int(0)));
+            let Ok((value, Some(then))) = self.taken(call) else { unreachable!() };
+            let first = Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } };
+            let tail = Some(Box::new(Expr::new(line, Kind::Var(name))));
+            e.kind = Kind::Block(Block { stmts: vec![first, then], tail });
+        });
+    }
+    fn discard_expr(&self, mut e: Expr) -> StmtKind {
+        e.kind = match e.kind {
+            Kind::If(c, a, b) => Kind::If(c, self.discard(a), b.map(|b| self.discard(b))),
+            Kind::Block(b) => Kind::Block(self.discard(b)),
+            Kind::Match(x, arms) => Kind::Match(x, arms.into_iter().map(|a| Arm { body: self.discard(a.body), ..a }).collect()),
+            // `[3, 1].sort()` is a value, and `list.sort()` on its own changes the list.
+            Kind::Method(f, args) => {
+                let kind = Kind::Method(f, args);
+                if let Some(place) = self.sorted(&kind) {
+                    return StmtKind::Assign(place.clone(), None, Expr { kind, ..e });
+                }
+                if let Some((place, first)) = self.taking(&kind) {
+                    let zero = first.then(|| Expr::new(e.line, Kind::Int(0)));
+                    return StmtKind::Mutate(place.clone(), if first { Method::Remove } else { Method::Pop }, zero);
+                }
+                kind
+            }
+            k => k,
+        };
+        StmtKind::Expr(e)
+    }
+    fn print(&mut self, start: usize) -> Print {
+        let mut bytes = Vec::with_capacity((self.pos - start) * 8);
+        let mut names = vec![];
+        for k in start..self.pos {
+            let t = self.toks[k].0;
+            let (tag, text): (u8, &[u8]) = match &t {
+                Tok::Ident(s) => {
+                    names.extend(self.names.find(s));
+                    if let (true, Some(space)) = (k > start + 1 && self.toks[k - 1].0 == Tok::P("."), k.checked_sub(2).map(|k| self.toks[k].0)) {
+                        if let Tok::Ident(space) = space {
+                            names.extend(self.names.find(&format!("{space}.{s}")));
+                        }
+                    }
+                    (1, s.as_bytes())
+                }
+                Tok::Int(n) => (2, &n.to_le_bytes()),
+                Tok::Float(n) => (3, &n.to_bits().to_le_bytes()),
+                Tok::Str(s) => (4, s.as_bytes()),
+                Tok::Tick => (7, &[]),
+                Tok::Piece(s) => (13, s.as_bytes()),
+                Tok::Tock => (14, &[]),
+                Tok::Open(s) => {
+                    names.extend(self.names.find(s));
+                    (9, s.as_bytes())
+                }
+                Tok::Attr(s) => (10, s.as_bytes()),
+                Tok::Words(s) => (11, s.as_bytes()),
+                Tok::Close => (12, &[]),
+                Tok::P(";") => continue,
+                Tok::P(s) => (5, s.as_bytes()),
+                Tok::End => (6, &[]),
+            };
+            // Whether a statement ends in front of these depends on the line break.
+            if k > start && matches!(t, Tok::P("(" | "[" | "+" | "-")) && (self.toks[k - 1].0 == Tok::P(";") || self.toks[k - 1].1 != self.toks[k].1) {
+                bytes.push(8);
+            }
+            bytes.push(tag);
+            bytes.extend((text.len() as u32).to_le_bytes());
+            bytes.extend(text);
+        }
+        names.sort();
+        names.dedup();
+        // The order must not depend on when a name was first seen.
+        names.sort_by(|&a, &b| self.names.get(a).cmp(self.names.get(b)));
+        Print { tokens: *blake3::hash(&bytes).as_bytes(), names }
+    }
+    fn peek(&self) -> Tok<'a> {
+        self.toks[self.pos].0
+    }
+    fn after(&self) -> Tok<'a> {
+        self.ahead(1)
+    }
+    fn ahead(&self, n: usize) -> Tok<'a> {
+        self.toks.get(self.pos + n).map_or(Tok::End, |t| t.0)
+    }
+    fn line(&self) -> u32 {
+        self.toks[self.pos].1
+    }
+    /// Whether a line break comes before the next token.
+    fn new_line(&self) -> bool {
+        self.pos > 0 && self.toks[self.pos - 1].1 != self.line()
+    }
+    fn fail<T>(&self, msg: &str) -> Res<T> {
+        let found = match self.peek() {
+            Tok::Ident(s) | Tok::P(s) => {
+                if let Some((_, how)) = INSTEAD.iter().find(|i| i.0 == s) {
+                    return Err(Error { line: self.line(), msg: format!("there is no `{s}` here: {how}") });
+                }
+                format!("`{s}`")
+            }
+            Tok::Int(n) => format!("`{n}`"),
+            Tok::Float(n) => format!("`{n}`"),
+            Tok::Str(s) => format!("\"{s}\""),
+            Tok::Tick => "a text in backticks".into(),
+            Tok::Piece(s) => format!("`{s}`"),
+            Tok::Tock => "the end of a text in backticks".into(),
+            Tok::Open(s) => format!("`<{s}>`"),
+            Tok::Attr(s) => format!("`{s}`"),
+            Tok::Words(s) => format!("`{}`", s.trim()),
+            Tok::Close => "a closing tag".into(),
+            Tok::End => "the end of the file".into(),
+        };
+        Err(Error { line: self.line(), msg: format!("{msg}, found {found}") })
+    }
+    fn at(&self, p: &str) -> bool {
+        matches!(self.peek(), Tok::P(q) if q == p)
+    }
+    fn eat(&mut self, p: &str) -> bool {
+        let hit = self.at(p);
+        self.pos += hit as usize;
+        hit
+    }
+    fn at_word(&self, w: &str) -> bool {
+        matches!(self.peek(), Tok::Ident(q) if q == w)
+    }
+    fn word(&mut self, w: &str) -> bool {
+        let hit = self.at_word(w);
+        self.pos += hit as usize;
+        hit
+    }
+    fn need(&mut self, p: &str) -> Res<()> {
+        if self.eat(p) { Ok(()) } else { self.fail(&format!("expected `{p}`")) }
+    }
+    /// The end of a statement: a line break, `;`, or the end of the block.
+    fn end(&mut self) -> Res<()> {
+        if self.eat(";") || self.at("}") || self.at(")") || self.new_line() || self.peek() == Tok::End {
+            return Ok(());
+        }
+        self.fail("expected a line break or `;`")
+    }
+    fn name(&mut self) -> Res<Sym> {
+        match self.peek() {
+            Tok::Ident(s) if !KEYWORDS.contains(&s) && !INSTEAD.iter().any(|i| i.0 == s) => {
+                self.pos += 1;
+                Ok(self.names.intern(s))
+            }
+            _ => self.fail("expected a name"),
+        }
+    }
+    /// A name after a dot, where every word is fine.
+    fn member(&mut self) -> Res<&'a str> {
+        let Tok::Ident(s) = self.peek() else { return self.fail("expected a name") };
+        self.pos += 1;
+        Ok(s)
+    }
+    /// A name that no program can write.
+    /// `place.splice(i, count, ...items)`, which is
+    /// `place = [...place.slice(0, i), ...items, ...place.slice(i).slice(count)]`.
+    fn splice(&mut self, place: Expr, i: Expr, count: Option<Expr>, items: Vec<Expr>) -> Expr {
+        let line = place.line;
+        let new = |k| Expr::new(line, k);
+        let (from, slice, max) = (self.made_up(), self.names.intern("slice"), self.names.intern("Math.max"));
+        let at = || new(Kind::Var(from));
+        let mut all = vec![new(Kind::Spread(Box::new(new(Kind::Method(slice, vec![place.clone(), new(Kind::Int(0)), at()])))))];
+        all.extend(items);
+        if let Some(count) = count {
+            let after = new(Kind::Method(slice, vec![place.clone(), at()]));
+            let count = new(Kind::Call(max, vec![count, new(Kind::Int(0))]));
+            all.push(new(Kind::Spread(Box::new(new(Kind::Method(slice, vec![after, count]))))));
+        }
+        let stmts = vec![
+            Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } },
+            Stmt { line, kind: StmtKind::Assign(place, None, new(Kind::List(all))) },
+        ];
+        new(Kind::Block(Block { stmts, tail: None }))
+    }
+    fn made_up(&mut self) -> Sym {
+        self.hidden += 1;
+        self.names.intern(&format!("#{}", self.hidden))
+    }
+    /// Items with commas between them, up to and including `end`.
+    fn list<T>(&mut self, end: &str, mut item: impl FnMut(&mut Self) -> Res<T>) -> Res<Vec<T>> {
+        let mut v = vec![];
+        while !self.eat(end) {
+            v.push(item(self)?);
+            if !self.eat(",") {
+                self.need(end)?;
+                break;
+            }
+        }
+        Ok(v)
+    }
+    /// The fields of a type, with commas, semicolons or line breaks between them.
+    fn fields(&mut self) -> Res<Vec<(Sym, TypeExpr)>> {
+        let mut v = vec![];
+        while !self.eat("}") {
+            let s = self.member()?;
+            let n = self.names.intern(s);
+            self.need(":")?;
+            v.push((n, self.ty()?));
+            if !self.eat(",") {
+                self.end()?;
+            }
+        }
+        Ok(v)
+    }
+    fn deeper(&mut self) -> Res<()> {
+        self.depth += 1;
+        if self.depth > 200 { self.fail("this is nested too deeply") } else { Ok(()) }
+    }
+    /// One more expression around those that were just read. The rest of the compiler calls itself
+    /// for each one that is inside of another, and must not run out of stack.
+    fn higher(&mut self) -> Res<()> {
+        self.height += 1;
+        if self.height > 1000 {
+            return Err(Error { line: self.line(), msg: "this expression is too long. Split it into several variables".into() });
+        }
+        Ok(())
+    }
+    /// Reads something that isn't around what was read before, but next to it.
+    fn beside<T>(&mut self, read: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let before = std::mem::take(&mut self.height);
+        let v = read(self)?;
+        self.height = self.height.max(before);
+        Ok(v)
+    }
+    fn ty(&mut self) -> Res<TypeExpr> {
+        self.beside(Self::one_type)
+    }
+    fn one_type(&mut self) -> Res<TypeExpr> {
+        self.deeper()?;
+        let list = |t| TypeExpr::List(Box::new(t));
+        let mut t = if self.at("(") && matches!((self.after(), self.ahead(2)), (Tok::P(")"), _) | (Tok::Ident("ref"), Tok::Ident(_)) | (Tok::Ident(_), Tok::P(":"))) {
+            let t = self.func_type()?;
+            self.depth -= 1;
+            return Ok(t);
+        } else if self.eat("(") {
+            let t = self.ty()?;
+            self.need(")")?;
+            if self.at("=>") || self.at(",") {
+                return self.fail("a function's type has a name for each parameter, as in `(x: int) => string`");
+            }
+            t
+        } else if matches!((self.peek(), self.after()), (Tok::Ident("Record"), Tok::P("<"))) {
+            self.pos += 2;
+            let k = self.ty()?;
+            self.need(",")?;
+            let v = self.ty()?;
+            self.need(">")?;
+            TypeExpr::Map(Box::new(k), Box::new(v))
+        } else if matches!((self.peek(), self.after()), (Tok::Ident("Array"), Tok::P("<"))) {
+            self.pos += 2;
+            let t = self.ty()?;
+            self.need(">")?;
+            list(t)
+        } else {
+            let n = self.name()?;
+            if self.eat("<") { TypeExpr::With(n, self.list(">", Self::ty)?) } else { TypeExpr::Name(n) }
+        };
+        while self.at("[") && !self.new_line() {
+            self.higher()?;
+            self.pos += 1;
+            self.need("]")?;
+            t = list(t);
+        }
+        if self.at("|") && self.alone {
+            return self.fail("a value has one type. For one of several, use an enum, such as `enum Found { None, At(int) }`. Expected the end of the type");
+        }
+        self.depth -= 1;
+        Ok(t)
+    }
+    /// What comes after `import`.
+    fn import(&mut self, line: u32) -> Res<Import> {
+        let wrong = |msg: &str| Err(Error { line, msg: msg.into() });
+        self.word("type");
+        if self.at("*") {
+            return wrong("say which names you want, as in `import { hurt, Enemy } from \"./enemies\"`");
+        }
+        if !self.eat("{") {
+            return wrong("an import has braces, as in `import { hurt, Enemy } from \"./enemies\"`");
+        }
+        let names = self.list("}", |p| {
+            if matches!(p.after(), Tok::Ident(n) if n != "as") {
+                p.word("type");
+            }
+            let n = p.name()?;
+            Ok((n, if p.word("as") { p.name()? } else { n }))
+        })?;
+        if !self.word("from") {
+            return self.fail("expected `from` and a file, as in `from \"./enemies\"`");
+        }
+        let Tok::Str(from) = self.peek() else { return self.fail("expected a file, as in `from \"./enemies\"`") };
+        self.pos += 1;
+        let from = unescape(from, line)?.to_string();
+        if !from.starts_with("./") && !from.starts_with("../") {
+            return Err(Error { line, msg: format!("`{from}` has to start with `./` or `../`, because an import is always from a file. There are no packages") });
+        }
+        if from.ends_with(".ts") || from.ends_with(".js") {
+            return Err(Error { line, msg: format!("an import is from a .{} file. Leave out the end, as in `from \"./enemies\"`", crate::NAME) });
+        }
+        self.end()?;
+        Ok(Import { line, names, from })
+    }
+    /// Makes sure that a definition comes after `export`.
+    fn exported(&mut self) -> Res<()> {
+        match self.peek() {
+            Tok::Ident("default") => self.fail("leave out `default`, and import it by its name. Expected a definition"),
+            Tok::P("{" | "*") => self.fail("write `export` in front of each definition, as in `export function hurt() { ... }`. Expected one"),
+            Tok::Ident("test" | "never") => self.fail("a test isn't something to import. Expected a function, a type or a constant"),
+            _ => Ok(()),
+        }
+    }
+    /// `(x: int, ref w: World) => string`
+    fn func_type(&mut self) -> Res<TypeExpr> {
+        self.need("(")?;
+        let params = self.list(")", |p| {
+            let by_ref = p.peek() == Tok::Ident("ref") && matches!(p.after(), Tok::Ident(_)) && p.word("ref");
+            p.name()?;
+            p.need(":")?;
+            Ok((by_ref, p.ty()?))
+        })?;
+        if params.len() > MADE_UP.len() {
+            return self.fail("a function that is given to another one can have at most 8 parameters. Expected fewer");
+        }
+        self.need("=>")?;
+        let ret = if self.word("void") { None } else { Some(Box::new(self.ty()?)) };
+        Ok(TypeExpr::Func(params, ret))
+    }
+    /// `<T, K extends int | string>` after a name, if there is one.
+    fn type_params(&mut self) -> Res<Vec<TypeParam>> {
+        if !self.eat("<") {
+            return Ok(vec![]);
+        }
+        let line = self.line();
+        let all = self.list(">", |p| {
+            let name = p.name()?;
+            let limit = if !p.word("extends") {
+                Limit::Any
+            } else if p.eat("{") {
+                Limit::Fields(p.fields()?)
+            } else {
+                p.eat("|");
+                let mut all = vec![p.limit_type()?];
+                while p.eat("|") {
+                    all.push(p.limit_type()?);
+                }
+                Limit::Types(all)
+            };
+            if p.at("=") {
+                return p.fail("a type parameter has no default. Expected `,` or `>`");
+            }
+            Ok(TypeParam { name, limit })
+        })?;
+        if all.is_empty() {
+            return Err(Error { line, msg: "expected the name of a type parameter, as in `first<T>`".into() });
+        }
+        if let Some(k) = (1..all.len()).find(|&k| all[..k].iter().any(|t| t.name == all[k].name)) {
+            return Err(Error { line, msg: format!("there are two type parameters `{}`", self.names.get(all[k].name)) });
+        }
+        Ok(all)
+    }
+    /// One of the types in `T extends int | string`.
+    fn limit_type(&mut self) -> Res<TypeExpr> {
+        self.alone = false;
+        let t = self.ty();
+        self.alone = true;
+        t
+    }
+    /// `<int>` between a function's name and its arguments. `None` if the `<` compares two values.
+    fn type_args(&mut self) -> Option<Vec<TypeExpr>> {
+        if !self.at("<") || !matches!(self.after(), Tok::Ident(_) | Tok::P("(")) || self.new_line() {
+            return None;
+        }
+        let (pos, depth, height) = (self.pos, self.depth, self.height);
+        self.pos += 1;
+        if let Ok(all) = self.list(">", Self::ty) {
+            if self.at("(") && !self.new_line() {
+                return Some(all);
+            }
+        }
+        (self.pos, self.depth, self.height) = (pos, depth, height);
+        None
+    }
+    fn effect(&mut self) -> Res<u8> {
+        for (i, e) in EFFECTS.iter().enumerate() {
+            if self.word(e) {
+                return Ok(i as u8);
+            }
+        }
+        self.fail(&format!("expected an effect ({})", EFFECTS.join(", ")))
+    }
+    fn uses(&mut self) -> Res<Effects> {
+        let mut e = 0;
+        if self.word("uses") {
+            loop {
+                e |= 1 << self.effect()?;
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        Ok(e)
+    }
+    /// What comes after a function's name. If `arrow` is set, there is `=>` in front of the body,
+    /// which can also be just a value.
+    fn func(&mut self, name: Sym, line: u32, arrow: bool) -> Res<Func> {
+        self.func_with(name, line, arrow, None)
+    }
+    fn at_rule(&self) -> bool {
+        (self.peek(), self.after()) == (Tok::Ident("never"), Tok::P("("))
+    }
+    /// The same, with what it returns if it doesn't say.
+    fn func_with(&mut self, name: Sym, line: u32, arrow: bool, ret: Option<TypeExpr>) -> Res<Func> {
+        let types = self.type_params()?;
+        self.need("(")?;
+        let mut params = self.list(")", |p| {
+            let by_ref = p.peek() == Tok::Ident("ref") && matches!(p.after(), Tok::Ident(_)) && p.word("ref");
+            let name = p.name()?;
+            if !p.eat(":") {
+                let n = p.names.get(name);
+                return p.fail(&format!("say which type `{n}` is, as in `{n}: int`"));
+            }
+            let ty = p.ty()?;
+            let default = if p.eat("=") { Some(p.expr()?) } else { None };
+            if by_ref && default.is_some() {
+                return Err(Error { line: p.line(), msg: "a `ref` parameter is the caller's variable, so it can't have a default".into() });
+            }
+            Ok(Param { name, ty, mutable: false, by_ref, default })
+        })?;
+        if self.at("-") && self.after() == Tok::P(">") {
+            return self.fail("the type that a function returns comes after `:`, as in `function f(x: int): int`. Expected `:`");
+        }
+        let ret = if self.eat(":") {
+            if self.word("void") { None } else { Some(self.ty()?) }
+        } else {
+            ret
+        };
+        let uses = self.uses()?;
+        if arrow {
+            self.need("=>")?;
+        }
+        let mut body = if arrow && !self.at("{") {
+            let e = self.expr()?;
+            if ret.is_none() {
+                return Err(Error { line, msg: "say what this returns, as in `(x: int): int => x * 2`".into() });
+            }
+            value_block(e)
+        } else {
+            self.block()?
+        };
+        if ret.is_none() {
+            body = self.discard(body);
+        }
+        self.take_out(&mut body);
+        for p in &mut params {
+            p.mutable = p.by_ref || body.changes(p.name);
+        }
+        Ok(Func { name, line, types, params, ret, uses, body, export: false, declared: false, print: NO_PRINT })
+    }
+    /// `test("name", { Clock: 5 }, () => { ... })`, where the middle part can be left out.
+    fn test(&mut self, line: u32) -> Res<Test> {
+        self.need("(")?;
+        let Tok::Str(name) = self.peek() else { return self.fail("expected the test's name") };
+        self.pos += 1;
+        self.need(",")?;
+        let mut fakes: Vec<(u8, i64)> = vec![];
+        let mut uses = 0;
+        if self.eat("{") {
+            self.list("}", |p| {
+                let e = p.effect()?;
+                if fakes.iter().any(|f| f.0 == e) || uses & 1 << e != 0 {
+                    return p.fail("this effect is already here");
+                }
+                p.need(":")?;
+                match p.peek() {
+                    Tok::Int(n) => fakes.push((e, n)),
+                    Tok::Ident("fake") => fakes.push((e, 0)),
+                    Tok::Ident("real") => uses |= 1 << e,
+                    _ => return p.fail("expected `fake`, `real`, or a number for the fake to start with"),
+                }
+                p.pos += 1;
+                Ok(())
+            })?;
+            self.need(",")?;
+        }
+        self.need("(")?;
+        self.need(")")?;
+        self.need("=>")?;
+        let mut body = self.action()?;
+        self.take_out(&mut body);
+        self.eat(",");
+        self.need(")")?;
+        self.end()?;
+        Ok(Test { name: unescape(name, line)?.to_string(), line, uses, fakes, body, print: NO_PRINT })
+    }
+    /// A condition in parentheses.
+    fn condition(&mut self) -> Res<Expr> {
+        self.need("(")?;
+        let e = self.expr()?;
+        self.need(")")?;
+        Ok(e)
+    }
+    /// `{ ... }`, or a single statement.
+    fn body(&mut self) -> Res<Block> {
+        if self.at("{") {
+            return self.block();
+        }
+        self.deeper()?;
+        let mut b = Block { stmts: vec![], tail: None };
+        self.stmt(&mut b)?;
+        self.depth -= 1;
+        Ok(b)
+    }
+    fn block(&mut self) -> Res<Block> {
+        self.need("{")?;
+        self.deeper()?;
+        let mut b = Block { stmts: vec![], tail: None };
+        while !self.eat("}") {
+            if self.eat(";") {
+                continue;
+            }
+            // An expression is only the block's value if nothing comes after it.
+            b = self.discard(b);
+            self.stmt(&mut b)?;
+        }
+        self.depth -= 1;
+        Ok(b)
+    }
+    fn stmt(&mut self, b: &mut Block) -> Res<()> {
+        let line = self.line();
+        let kind = if self.at_word("let") || self.at_word("const") {
+            let mutable = self.word("let");
+            self.pos += !mutable as usize;
+            if self.at("{") || self.at("[") {
+                return self.take_apart(line, mutable, b);
+            }
+            if self.at_word("mut") && matches!(self.after(), Tok::Ident(_)) {
+                return self.fail("what `let` names can already change, so leave out `mut`. Expected a name");
+            }
+            let name = self.name()?;
+            let ty = if self.eat(":") { Some(self.ty()?) } else { None };
+            self.need("=")?;
+            let value = self.expr()?;
+            self.end()?;
+            let (value, then) = self.taken(value)?;
+            b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } });
+            b.stmts.extend(then);
+            return Ok(());
+        } else if self.word("if") {
+            let c = self.condition()?;
+            let then = self.body()?;
+            let other = if self.word("else") { Some(self.body()?) } else { None };
+            let has_value = other.as_ref().is_some_and(|o| o.tail.is_some()) && then.tail.is_some();
+            let e = Expr::new(line, Kind::If(Box::new(c), then, other));
+            if has_value {
+                b.tail = Some(Box::new(e));
+                return Ok(());
+            }
+            self.discard_expr(e)
+        } else if self.word("while") {
+            StmtKind::While(self.condition()?, self.action()?, None)
+        } else if self.word("for") {
+            return self.for_loop(line, b);
+        } else if self.word("return") {
+            let v = if self.eat(";") || self.at("}") || self.new_line() { None } else { Some(self.expr()?) };
+            if v.is_some() {
+                self.end()?;
+            }
+            StmtKind::Return(v)
+        } else if self.word("break") {
+            self.end()?;
+            StmtKind::Break
+        } else if self.word("continue") {
+            self.end()?;
+            StmtKind::Continue
+        } else if self.word("expect") {
+            let mut e = self.condition()?;
+            if self.eat(".") {
+                if !self.word("toBe") && !self.word("toEqual") {
+                    return self.fail("expected `toBe` or `toEqual`");
+                }
+                e = Expr::new(line, Kind::Bin(Op::Eq, Box::new(e), Box::new(self.condition()?)));
+            }
+            self.end()?;
+            StmtKind::Expect(e)
+        } else if self.word("delete") {
+            let e = self.unary()?;
+            self.end()?;
+            let Kind::Index(m, k) = e.kind else { return Err(Error { line, msg: "`delete` needs something like `map[key]`".into() }) };
+            StmtKind::Mutate(*m, Method::Delete, Some(*k))
+        } else if self.at("{") {
+            StmtKind::Expr(Expr::new(line, Kind::Block(self.action()?)))
+        } else {
+            let (kind, value) = self.simple(line)?;
+            self.end()?;
+            if value {
+                let StmtKind::Expr(e) = kind else { unreachable!() };
+                b.tail = Some(Box::new(e));
+                return Ok(());
+            }
+            kind
+        };
+        b.stmts.push(Stmt { line, kind });
+        Ok(())
+    }
+    /// `const { a, b: c } = value`, or `const [a, b] = list`.
+    fn take_apart(&mut self, line: u32, mutable: bool, b: &mut Block) -> Res<()> {
+        let list = self.eat("[");
+        self.pos += !list as usize;
+        let parts = self.list(if list { "]" } else { "}" }, |p| {
+            let field = p.member()?;
+            let field = p.names.intern(field);
+            Ok((field, if !list && p.eat(":") { p.name()? } else { field }))
+        })?;
+        self.need("=")?;
+        let value = self.expr()?;
+        self.end()?;
+        // `const [a, b] = [b, a]` needs no list. All values are there before the first name is.
+        let value = match value.kind {
+            Kind::List(items) if list && items.len() == parts.len() && !items.iter().any(|i| matches!(i.kind, Kind::Spread(_))) => {
+                let first = b.stmts.len();
+                for value in items {
+                    let name = self.made_up();
+                    b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                }
+                for (i, (_, own)) in parts.into_iter().enumerate() {
+                    let StmtKind::Let { name, .. } = b.stmts[first + i].kind else { unreachable!() };
+                    let value = Expr::new(line, Kind::Var(name));
+                    b.stmts.push(Stmt { line, kind: StmtKind::Let { name: own, mutable, ty: None, value } });
+                }
+                return Ok(());
+            }
+            kind => Expr { kind, ..value },
+        };
+        let whole = self.made_up();
+        let mut name = |name, mutable, value| b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty: None, value } });
+        name(whole, false, value);
+        for (i, (field, own)) in parts.into_iter().enumerate() {
+            let from = Box::new(Expr::new(line, Kind::Var(whole)));
+            let part = if list { Kind::Index(from, Box::new(Expr::new(line, Kind::Int(i as i64)))) } else { Kind::Field(from, field) };
+            name(own, mutable, Expr::new(line, part));
+        }
+        Ok(())
+    }
+    /// An expression, an assignment, or a change such as `list.push(x)`. Says whether it could
+    /// be the value of the block.
+    fn simple(&mut self, line: u32) -> Res<(StmtKind, bool)> {
+        let e = self.expr()?;
+        let assign = [("=", None), ("+=", Some(Op::Add)), ("-=", Some(Op::Sub)), ("*=", Some(Op::Mul)), ("/=", Some(Op::Div)), ("%=", Some(Op::Rem)),
+            ("&=", Some(Op::BitAnd)), ("|=", Some(Op::BitOr)), ("^=", Some(Op::BitXor)), ("<<=", Some(Op::Left))];
+        if let Some(&(_, op)) = assign.iter().find(|a| self.at(a.0)) {
+            self.pos += 1;
+            let v = self.expr()?;
+            return Ok((StmtKind::Assign(e, op, v), false));
+        }
+        if self.at(">") && self.after() == Tok::P(">=") {
+            self.pos += 2;
+            let v = self.expr()?;
+            return Ok((StmtKind::Assign(e, Some(Op::Right), v), false));
+        }
+        for (p, op) in [("++", Op::Add), ("--", Op::Sub)] {
+            if self.at(p) && !self.new_line() {
+                self.pos += 1;
+                return Ok((StmtKind::Assign(e, Some(op), Expr::new(line, Kind::Int(1))), false));
+            }
+        }
+        let Kind::Method(f, args) = &e.kind else { return Ok((StmtKind::Expr(e), true)) };
+        let f = self.names.get(*f).to_string();
+        if root(&args[0]).is_none() || !CHANGES.contains(&&*f) || self.taking(&e.kind).is_some() {
+            return Ok((StmtKind::Expr(e), true));
+        }
+        let Kind::Method(_, args) = e.kind else { unreachable!() };
+        let mut args = args.into_iter();
+        let place = args.next().unwrap();
+        let (one, two) = (args.next(), args.next());
+        let rest: Vec<Expr> = args.collect();
+        let more = !rest.is_empty();
+        Ok((match (&*f, one, two) {
+            ("push", Some(x), None) => StmtKind::Mutate(place, Method::Push, Some(x)),
+            ("splice", Some(i), Some(Expr { kind: Kind::Int(1), .. })) if !more => StmtKind::Mutate(place, Method::Remove, Some(i)),
+            ("splice", Some(i), count) => StmtKind::Expr(self.splice(place, i, count, rest)),
+            ("forEach", Some(f @ Expr { kind: Kind::Var(_) | Kind::Field(..), .. }), None) => {
+                let x = self.made_up();
+                let call = Expr::new(line, called(&f, vec![Expr::new(line, Kind::Var(x))]).unwrap_or(Kind::Int(0)));
+                return Ok((self.for_each(x, place, Block { stmts: vec![Stmt { line, kind: StmtKind::Expr(call) }], tail: None }), false));
+            }
+            ("forEach", Some(Expr { kind: Kind::Each(names, body), .. }), None) if names.len() == 1 => {
+                let body = match body.kind {
+                    Kind::Block(b) => b,
+                    _ => value_block(*body),
+                };
+                return Ok((self.for_each(names[0], place, self.discard(body)), false));
+            }
+            _ => return Err(Error { line, msg: format!("`{f}` is used in another way, such as `{}`", match &*f {
+                "push" => "list.push(item)",
+                "forEach" => "list.forEach(x => { ... })",
+                _ => "list.pop()",
+            }) }),
+        }, false))
+    }
+    /// `const x = list.pop()` reads the item first, and then takes it out.
+    fn taken(&mut self, e: Expr) -> Res<(Expr, Option<Stmt>)> {
+        let line = e.line;
+        let Some((place, first)) = self.taking(&e.kind) else { return Ok((e, None)) };
+        let place = place.clone();
+        let new = |k| Box::new(Expr::new(line, k));
+        let length = self.names.intern("length");
+        let at = if first {
+            new(Kind::Int(0))
+        } else {
+            new(Kind::Bin(Op::Sub, new(Kind::Field(Box::new(place.clone()), length)), new(Kind::Int(1))))
+        };
+        let item = Expr::new(line, Kind::Index(Box::new(place.clone()), at));
+        let zero = first.then(|| Expr::new(line, Kind::Int(0)));
+        let m = if first { Method::Remove } else { Method::Pop };
+        Ok((item, Some(Stmt { line, kind: StmtKind::Mutate(place, m, zero) })))
+    }
+    /// A loop from its condition on. Without one it goes on forever.
+    fn rounds(&mut self, line: u32) -> Res<Stmt> {
+        let cond = if self.at(";") { Expr::new(line, Kind::Bool(true)) } else { self.expr()? };
+        self.need(";")?;
+        let step = if self.at(")") { None } else { Some(Box::new(Stmt { line, kind: self.simple(line)?.0 })) };
+        self.need(")")?;
+        let body = self.action()?;
+        Ok(Stmt { line, kind: StmtKind::While(cond, body, step) })
+    }
+    fn for_loop(&mut self, line: u32, out: &mut Block) -> Res<()> {
+        const LIST: &str = "a loop over a list is `for (const x of list)`. Expected that";
+        if !self.eat("(") {
+            return self.fail(LIST);
+        }
+        if self.eat(";") {
+            let round = self.rounds(line)?;
+            out.stmts.push(round);
+            return Ok(());
+        }
+        let mutable = self.word("let");
+        if !mutable && !self.word("const") {
+            return self.fail(if matches!(self.after(), Tok::Ident("in" | "of")) { LIST } else { "expected `const` or `let`" });
+        }
+        let name = self.name()?;
+        if self.at_word("in") {
+            return self.fail("expected `of`. For the keys of a map, use `for (const key of Object.keys(map))`");
+        }
+        if self.word("of") {
+            let list = self.expr()?;
+            self.need(")")?;
+            let body = self.action()?;
+            let kind = self.for_each(name, list, body);
+            out.stmts.push(Stmt { line, kind });
+            return Ok(());
+        }
+        let ty = if self.eat(":") { Some(self.ty()?) } else { None };
+        self.need("=")?;
+        let value = self.expr()?;
+        self.need(";")?;
+        let stmts = vec![Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } }, self.rounds(line)?];
+        out.stmts.push(Stmt { line, kind: StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None }))) });
+        Ok(())
+    }
+    fn for_each(&mut self, name: Sym, list: Expr, mut body: Block) -> StmtKind {
+        if body.changes(name) && can_change(&list, name) {
+            let i = self.made_up();
+            return through(name, list, std::mem::replace(&mut body, NOTHING), i, self.names.intern("length"));
+        }
+        StmtKind::For(name, list, body)
+    }
+
+    // ---- Expressions ----
+
+    fn expr(&mut self) -> Res<Expr> {
+        self.beside(Self::choice)
+    }
+    /// `c ? a : b`, or only `c`.
+    fn choice(&mut self) -> Res<Expr> {
+        self.deeper()?;
+        let c = self.binary(0)?;
+        if !self.at("?") {
+            self.depth -= 1;
+            return Ok(c);
+        }
+        self.higher()?;
+        let line = self.line();
+        self.pos += 1;
+        let a = self.expr()?;
+        self.need(":")?;
+        let b = self.expr()?;
+        self.depth -= 1;
+        Ok(Expr::new(line, Kind::If(Box::new(c), value_block(a), Some(value_block(b)))))
+    }
+    fn binary(&mut self, min: u8) -> Res<Expr> {
+        self.beside(|p| p.binary_from(min))
+    }
+    fn binary_from(&mut self, min: u8) -> Res<Expr> {
+        let mut left = self.unary()?;
+        loop {
+            let (op, prec) = match self.peek() {
+                Tok::P(p) => match p {
+                    "??" => (None, 1),
+                    "||" => (Some(Op::Or), 1),
+                    "&&" => (Some(Op::And), 2),
+                    "|" => (Some(Op::BitOr), 3),
+                    "^" => (Some(Op::BitXor), 4),
+                    "&" => (Some(Op::BitAnd), 5),
+                    "==" | "===" => (Some(Op::Eq), 6),
+                    "!=" | "!==" => (Some(Op::Ne), 6),
+                    "<" => (Some(Op::Lt), 7),
+                    "<=" => (Some(Op::Le), 7),
+                    // `>>=`.
+                    ">" if self.after() == Tok::P(">=") => return Ok(left),
+                    ">" if self.after() == Tok::P(">") => (Some(Op::Right), 8),
+                    ">" => (Some(Op::Gt), 7),
+                    ">=" => (Some(Op::Ge), 7),
+                    "<<" => (Some(Op::Left), 8),
+                    "+" => (Some(Op::Add), 9),
+                    "-" => (Some(Op::Sub), 9),
+                    "*" => (Some(Op::Mul), 10),
+                    "/" => (Some(Op::Div), 10),
+                    "%" => (Some(Op::Rem), 10),
+                    "**" => (None, 11),
+                    _ => return Ok(left),
+                },
+                Tok::Ident("in") => (None, 7),
+                _ => return Ok(left),
+            };
+            if prec <= min {
+                return Ok(left);
+            }
+            // `-1` on a line of its own isn't a subtraction from the line before.
+            let line = self.line();
+            if self.new_line() && self.at("-") && matches!(self.after(), Tok::Int(_) | Tok::Float(_)) {
+                return Ok(left);
+            }
+            let t = self.peek();
+            self.pos += 1;
+            self.higher()?;
+            if op == Some(Op::Right) {
+                self.pos += 1;
+                if self.at(">") || self.at(">=") {
+                    return Err(Error { line, msg: "there is no `>>>`, because an int has 64 bits. For a 32-bit number, write `(x & 0xffffffff) >> n`".into() });
+                }
+            }
+            // `a ** b ** c` starts at the right.
+            let right = if t == Tok::P("**") {
+                self.deeper()?;
+                let right = self.binary(prec - 1)?;
+                self.depth -= 1;
+                right
+            } else {
+                self.binary(prec)?
+            };
+            left = Expr::new(line, match (t, op) {
+                (_, Some(op)) => Kind::Bin(op, Box::new(left), Box::new(right)),
+                (Tok::P("**"), _) => Kind::Call(self.names.intern("Math.pow"), vec![left, right]),
+                (Tok::Ident(_), _) => Kind::Call(self.names.intern("has"), vec![right, left]),
+                _ => {
+                    let Kind::Index(m, k) = left.kind else {
+                        return Err(Error { line, msg: "`??` needs something like `map[key]` on its left".into() });
+                    };
+                    Kind::Call(self.names.intern("get"), vec![*m, *k, right])
+                }
+            });
+        }
+    }
+    fn unary(&mut self) -> Res<Expr> {
+        self.beside(Self::operand)
+    }
+    /// A value with what is in front of it and behind it, as in `-a.b[0]`.
+    fn operand(&mut self) -> Res<Expr> {
+        self.deeper()?;
+        let line = self.line();
+        let e = if self.eat("-") {
+            let e = self.unary()?;
+            let kind = match e.kind {
+                Kind::Int(n) if n > 0 => Kind::Int(-n),
+                Kind::Float(n) => Kind::Float(-n),
+                _ => Kind::Neg(Box::new(e)),
+            };
+            Expr::new(line, kind)
+        } else if self.eat("!") {
+            Expr::new(line, Kind::Not(Box::new(self.unary()?)))
+        } else if self.eat("~") {
+            Expr::new(line, Kind::Bin(Op::BitXor, Box::new(self.unary()?), Box::new(Expr::new(line, Kind::Int(-1)))))
+        } else {
+            let mut e = self.primary()?;
+            loop {
+                self.higher()?;
+                let line = self.line();
+                if self.eat(".") {
+                    let f = self.member()?;
+                    let types = self.type_args();
+                    let call = self.at("(") && !self.new_line();
+                    let space = match &e.kind {
+                        Kind::Var(n) => SPACES.iter().find(|s| **s == self.names.get(*n)).copied(),
+                        _ => None,
+                    };
+                    let name = self.names.intern(&space.map_or(f.into(), |s| format!("{s}.{f}")));
+                    let kind = if !call {
+                        if space.is_some() { Kind::Var(name) } else { Kind::Field(Box::new(e), name) }
+                    } else {
+                        self.pos += 1;
+                        let mut args = self.list(")", Self::argument)?;
+                        if space.is_some() {
+                            self.known_call(name, args, line)?
+                        } else {
+                            // The function `Combat.hit`, which a file that comes later may have.
+                            if let Kind::Var(v) = e.kind {
+                                let full = format!("{}.{f}", self.names.get(v));
+                                if full.starts_with(|c: char| c.is_ascii_uppercase()) {
+                                    self.names.intern(&full);
+                                }
+                            }
+                            args.insert(0, e);
+                            Kind::Method(name, args)
+                        }
+                    };
+                    e = Expr::new(line, kind);
+                    self.comparator(&mut e)?;
+                    self.from_end(&mut e);
+                    if let Some(types) = types {
+                        e = Expr::new(line, Kind::With(Box::new(e), types));
+                    }
+                } else if self.at("[") && !self.new_line() {
+                    self.pos += 1;
+                    let i = self.expr()?;
+                    self.need("]")?;
+                    e = Expr::new(line, Kind::Index(Box::new(e), Box::new(i)));
+                } else {
+                    break;
+                }
+            }
+            e
+        };
+        self.depth -= 1;
+        Ok(e)
+    }
+    /// `Math.min(a, b, c)`, `console.log(a, b)` and the like, which take any number of values.
+    fn known_call(&mut self, name: Sym, mut args: Vec<Expr>, line: u32) -> Res<Kind> {
+        let new = |k| Expr::new(line, k);
+        match self.names.get(name) {
+            "Math.min" | "Math.max" if args.len() > 2 => {
+                let first = args.remove(0);
+                let rest = self.known_call(name, args, line)?;
+                Ok(Kind::Call(name, vec![first, new(rest)]))
+            }
+            "console.log" | "console.error" if args.len() > 1 => {
+                let mut all = args.into_iter();
+                let mut e = all.next().unwrap();
+                for a in all {
+                    let space = new(Kind::Text(" ".into()));
+                    e = new(Kind::Bin(Op::Add, Box::new(e), Box::new(space)));
+                    e = new(Kind::Bin(Op::Add, Box::new(e), Box::new(a)));
+                }
+                Ok(Kind::Call(name, vec![e]))
+            }
+            "Object.keys" | "Object.values" if args.len() == 1 => {
+                let f = self.names.get(name)[7..].to_string();
+                Ok(Kind::Field(Box::new(args.pop().unwrap()), self.names.intern(&f)))
+            }
+            _ => Ok(Kind::Call(name, args)),
+        }
+    }
+    /// Turns `list.at(-1)` into `{ const all = list; all[all.length - 1] }`.
+    fn from_end(&mut self, e: &mut Expr) {
+        let line = e.line;
+        let Kind::Method(name, args) = &mut e.kind else { return };
+        let ([_, i], "at") = (&mut args[..], self.names.get(*name)) else { return };
+        // A program can have its own function with this name.
+        if self.toks.windows(2).any(|w| w[0].0 == Tok::Ident("function") && w[1].0 == Tok::Ident("at")) {
+            return;
+        }
+        let new = |k| Expr::new(line, k);
+        let back = match &mut i.kind {
+            Kind::Neg(n) => std::mem::replace(&mut **n, new(Kind::Int(0))),
+            Kind::Int(n) if *n < 0 => new(Kind::Int(n.wrapping_neg())),
+            _ => {
+                let i = args.pop().unwrap();
+                e.kind = Kind::Index(Box::new(args.pop().unwrap()), Box::new(i));
+                return;
+            }
+        };
+        args.pop();
+        let value = args.pop().unwrap();
+        let (all, length) = (self.made_up(), self.names.intern("length"));
+        let of = || Box::new(new(Kind::Var(all)));
+        let i = new(Kind::Bin(Op::Sub, Box::new(new(Kind::Field(of(), length))), Box::new(back)));
+        let first = Stmt { line, kind: StmtKind::Let { name: all, mutable: false, ty: None, value } };
+        e.kind = Kind::Block(Block { stmts: vec![first], tail: Some(Box::new(new(Kind::Index(of(), Box::new(i))))) });
+    }
+    /// `list.sort((a, b) => compare)` as code.
+    fn merge(&mut self, line: u32, list: Expr, a: Sym, b: Sym, compare: &Expr) -> Expr {
+        // With the names that the comparison has for the two.
+        let text = MERGE.replace("sortA", self.names.get(a)).replace("sortB", self.names.get(b));
+        let mut code = parse(&text, self.names).expect("MERGE is fine").funcs.remove(0).body;
+        let name = |p: &mut Self, n| p.names.intern(n);
+        let (these, comparison) = (name(self, "sortThese"), name(self, "sortCompare"));
+        code.each_mut(&mut |e| {
+            e.line = line;
+            match e.kind {
+                Kind::Var(n) if n == these => *e = list.clone(),
+                Kind::Var(n) if n == comparison => *e = compare.clone(),
+                _ => {}
+            }
+        });
+        code.tail = Some(Box::new(Expr::new(line, Kind::Var(name(self, "sortFrom")))));
+        Expr::new(line, Kind::Block(code))
+    }
+    /// Turns `list.sort((a, b) => a.x - b.x)` into sorting by `x`.
+    fn comparator(&mut self, e: &mut Expr) -> Res<()> {
+        let Kind::Method(f, args) = &mut e.kind else { return Ok(()) };
+        if self.names.get(*f) != "sort" || args.len() != 2 {
+            return Ok(());
+        }
+        let bad = Err(Error { line: e.line, msg: "`sort` needs something like `(a, b) => a.x - b.x`. There is also `sortBy(a => a.x)`".into() });
+        let (a, b) = (self.made_up(), self.made_up());
+        let vars = [a, b].map(|n| Expr::new(args[1].line, Kind::Var(n)));
+        if let Some(call) = called(&args[1], vars.into()) {
+            args[1].kind = Kind::Each(vec![a, b], Box::new(Expr::new(args[1].line, call)));
+        }
+        let Kind::Each(names, body) = &args[1].kind else { return bad };
+        let [a, b] = names[..] else { return bad };
+        let line = e.line;
+        let new = |k| Box::new(Expr::new(line, k));
+        // `a.x - b.x || b.y - a.y`, from what counts most to what counts least.
+        let mut parts = vec![&**body];
+        while let Kind::Bin(Op::Or, x, y) = &parts[0].kind {
+            parts.splice(0..1, [&**x, &**y]);
+        }
+        let mut keys = vec![];
+        let other = |p: &mut Self| p.merge(line, args[0].clone(), a, b, body);
+        for part in parts {
+            let (x, y, text) = match &part.kind {
+                Kind::Bin(Op::Sub, x, y) => (&**x, &**y, false),
+                Kind::Method(f, v) if v.len() == 2 && self.names.get(*f) == "localeCompare" => (&v[0], &v[1], true),
+                _ => {
+                    *e = other(self);
+                    return Ok(());
+                }
+            };
+            keys.push(if same_but(x, a, y, b) {
+                Kind::Each(vec![a], Box::new(x.clone()))
+            } else if same_but(x, b, y, a) && !text {
+                Kind::Each(vec![b], new(Kind::Neg(Box::new(x.clone()))))
+            } else {
+                *e = other(self);
+                return Ok(());
+            });
+        }
+        // Sorting keeps the order of equal items, so what counts most comes last.
+        let by = self.names.intern("sortBy");
+        let mut list = args[0].clone();
+        for key in keys.into_iter().rev() {
+            list = *new(Kind::Method(by, vec![list, *new(key)]));
+        }
+        *e = list;
+        Ok(())
+    }
+    /// `pattern => value`, with a comma or a line break after it.
+    fn arm(&mut self) -> Res<Arm> {
+        let line = self.line();
+        let mut patterns = vec![self.pattern()?];
+        while self.eat("|") {
+            patterns.push(self.pattern()?);
+        }
+        self.need("=>")?;
+        let body = if self.at("{") && !self.object_next() {
+            self.block()?
+        } else if matches!(self.peek(), Tok::Ident("return" | "break" | "continue" | "if" | "for" | "while")) {
+            self.body()?
+        } else {
+            let line = self.line();
+            // An arm can also do something, such as `x += 1`.
+            let (kind, value) = self.simple(line)?;
+            match kind {
+                StmtKind::Expr(e) if value => value_block(e),
+                kind => Block { stmts: vec![Stmt { line, kind }], tail: None },
+            }
+        };
+        if !self.eat(",") {
+            self.end()?;
+        }
+        Ok(Arm { line, patterns, body })
+    }
+    /// Whether the `{` after an arrow starts an object, which then doesn't need parentheses.
+    fn object_next(&self) -> bool {
+        let third = Some(self.ahead(2));
+        matches!((self.after(), third), (Tok::P("..."), _) | (Tok::Ident(_) | Tok::Str(_), Some(Tok::P(":")))) || matches!((self.after(), third), (Tok::Ident(_), Some(Tok::P(","))))
+    }
+    fn pattern(&mut self) -> Res<Pattern> {
+        let minus = self.eat("-");
+        let p = match self.peek() {
+            Tok::Int(n) => Pattern::Int(if minus { -n } else { n }),
+            _ if minus => return self.fail("expected a whole number"),
+            Tok::Str(s) => Pattern::Text(unescape(s, self.line())?),
+            Tok::Ident("true") => Pattern::Bool(true),
+            Tok::Ident("false") => Pattern::Bool(false),
+            Tok::Ident("_") => Pattern::Any(None),
+            _ => {
+                let mut n = self.name()?;
+                // `Shape.Circle(r)` is the same as `Circle(r)`.
+                if self.eat(".") {
+                    n = self.name()?;
+                } else if self.names.get(n).starts_with(|c: char| c.is_ascii_lowercase()) && !self.at("(") {
+                    return Ok(Pattern::Any(Some(n)));
+                }
+                let one = |p: &mut Self| Ok(if p.word("_") { None } else { Some(p.name()?) });
+                return Ok(Pattern::Case(n, if self.eat("(") { Some(self.list(")", one)?) } else { None }));
+            }
+        };
+        self.pos += 1;
+        Ok(p)
+    }
+    /// Whether what follows is `x =>` or `(x, y) =>`.
+    fn arrow_next(&self) -> bool {
+        let t = |k| self.ahead(k);
+        if t(0) == Tok::P("(") && (t(1) == Tok::P(")") || matches!((t(1), t(2)), (Tok::Ident(_), Tok::P(":")))) {
+            return true;
+        }
+        if let Tok::Ident(_) = t(0) {
+            return t(1) == Tok::P("=>");
+        }
+        let mut k = 1;
+        while let (Tok::Ident(_), true) = (t(k), t(0) == Tok::P("(")) {
+            match (t(k + 1), t(k + 2)) {
+                (Tok::P(","), _) => k += 2,
+                (Tok::P(")"), Tok::P("=>")) => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+    fn arrow(&mut self) -> Res<Kind> {
+        let names = if self.eat("(") {
+            self.list(")", |p| {
+                let n = p.name()?;
+                if p.at(":") {
+                    return p.fail("leave out the types here, as in `(a, b) => a + b`. They come from the function that gets this one. Expected `,` or `)`");
+                }
+                Ok(n)
+            })?
+        } else {
+            vec![self.name()?]
+        };
+        self.need("=>")?;
+        let line = self.line();
+        let body = if self.at("{") && !self.object_next() {
+            let b = self.block()?;
+            Expr::new(line, Kind::Block(returned(b)))
+        } else {
+            // `x => total += x`
+            match self.simple(line)?.0 {
+                StmtKind::Expr(e) => e,
+                kind => Expr::new(line, Kind::Block(Block { stmts: vec![Stmt { line, kind }], tail: None })),
+            }
+        };
+        Ok(Kind::Each(names, Box::new(body)))
+    }
+    fn object(&mut self) -> Res<Kind> {
+        let mut rest = None;
+        let mut entries = vec![];
+        while !self.eat("}") {
+            let line = self.line();
+            if self.eat("...") {
+                if rest.is_some() || !entries.is_empty() {
+                    return Err(Error { line, msg: "`...` has to come first, and only once".into() });
+                }
+                rest = Some(Box::new(self.expr()?));
+            } else {
+                let (name, key) = if self.eat("[") {
+                    let k = self.expr()?;
+                    self.need("]")?;
+                    (None, k)
+                } else if let Tok::Str(s) = self.peek() {
+                    self.pos += 1;
+                    (None, Expr::new(line, Kind::Text(unescape(s, line)?)))
+                } else if let Tok::Int(n) = self.peek() {
+                    self.pos += 1;
+                    (None, Expr::new(line, Kind::Int(n)))
+                } else {
+                    let s = self.member()?;
+                    (Some(self.names.intern(s)), Expr::new(line, Kind::Text(s.into())))
+                };
+                let value = match name {
+                    Some(n) if !self.at(":") => Expr::new(line, Kind::Var(n)),
+                    _ => {
+                        self.need(":")?;
+                        self.expr()?
+                    }
+                };
+                entries.push(Entry { name, key, value });
+            }
+            if !self.eat(",") {
+                self.need("}")?;
+                break;
+            }
+        }
+        Ok(Kind::Object(rest, entries))
+    }
+    /// A text in backticks, as a sum of texts.
+    fn template(&mut self) -> Res<Expr> {
+        let line = self.line();
+        let new = |k| Expr::new(line, k);
+        self.pos += 1;
+        // It is a text, even if a number comes first.
+        let mut all = if let Tok::Piece(_) = self.peek() { None } else { Some(new(Kind::Text("".into()))) };
+        loop {
+            let (tok, line) = (self.peek(), self.line());
+            self.pos += 1;
+            self.higher()?;
+            let part = match tok {
+                // As in JavaScript, a file with the line breaks of Windows has the same texts.
+                Tok::Piece(s) => Expr::new(line, Kind::Text(unescape(&s.replace("\r\n", "\n"), line)?)),
+                Tok::Tock => return Ok(all.unwrap()),
+                _ => {
+                    let e = self.expr()?;
+                    self.need("}")?;
+                    e
+                }
+            };
+            all = Some(match all {
+                Some(a) => new(Kind::Bin(Op::Add, Box::new(a), Box::new(part))),
+                None => part,
+            });
+        }
+    }
+    /// A value for a function, which can be `() => ...`. Elsewhere, that is something that a page does later.
+    fn argument(&mut self) -> Res<Expr> {
+        if !(self.at("(") && self.after() == Tok::P(")")) {
+            return self.expr();
+        }
+        self.deeper()?;
+        let e = Expr::new(self.line(), self.arrow()?);
+        self.depth -= 1;
+        Ok(e)
+    }
+    fn primary(&mut self) -> Res<Expr> {
+        let line = self.line();
+        if let Tok::Open(_) = self.peek() {
+            return self.element();
+        }
+        if let (Tok::Ident("ref"), Tok::Ident(n)) = (self.peek(), self.after()) {
+            if !self.new_line() {
+                return Err(Error { line, msg: format!("leave out `ref` here. Only the function itself says it, and a call is just `f({n})`") });
+            }
+        }
+        // In a call, `argument` comes first.
+        if self.at("(") && self.after() == Tok::P(")") {
+            return self.handler();
+        }
+        let kind = if matches!(self.peek(), Tok::P("(") | Tok::Ident(_)) && self.arrow_next() {
+            self.arrow()?
+        } else if self.eat("(") {
+            let e = self.expr()?;
+            self.need(")")?;
+            return Ok(e);
+        } else if self.eat("[") {
+            Kind::List(self.list("]", |p| {
+                let line = p.line();
+                Ok(if p.eat("...") { Expr::new(line, Kind::Spread(Box::new(p.expr()?))) } else { p.expr()? })
+            })?)
+        } else if self.eat("{") {
+            self.object()?
+        } else if self.word("match") {
+            let x = self.condition()?;
+            self.need("{")?;
+            let mut arms = vec![];
+            while !self.eat("}") {
+                arms.push(self.arm()?);
+            }
+            Kind::Match(Box::new(x), arms)
+        } else if self.word("true") {
+            Kind::Bool(true)
+        } else if self.word("false") {
+            Kind::Bool(false)
+        } else if let Tok::Int(n) = self.peek() {
+            self.pos += 1;
+            Kind::Int(n)
+        } else if let Tok::Float(n) = self.peek() {
+            self.pos += 1;
+            Kind::Float(n)
+        } else if let Tok::Str(s) = self.peek() {
+            self.pos += 1;
+            Kind::Text(unescape(s, line)?)
+        } else if self.peek() == Tok::Tick {
+            return self.template();
+        } else {
+            let n = self.name()?;
+            let types = self.type_args();
+            if self.at("(") && !self.new_line() {
+                self.pos += 1;
+                let call = Kind::Call(n, self.list(")", Self::argument)?);
+                match types {
+                    Some(types) => Kind::With(Box::new(Expr::new(line, call)), types),
+                    None => call,
+                }
+            } else {
+                Kind::Var(n)
+            }
+        };
+        Ok(Expr::new(line, kind))
+    }
+}
+
+/// Puts `to` wherever the block names the variable `name`.
+fn replace(b: &mut Block, name: Sym, to: &Kind) {
+    b.each_mut(&mut |e| {
+        if matches!(e.kind, Kind::Var(n) if n == name) {
+            e.kind = to.clone();
+        }
+    });
+}

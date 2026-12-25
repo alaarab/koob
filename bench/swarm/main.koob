@@ -1,0 +1,8 @@
+// Copy this next to ../../examples/swarm/swarm.koob, to time what 20,000 bugs take in a step.
+function main() uses Console, Clock {
+  let w: World = { ...start(), mode: "show", time: 70 }
+  for (let i = 0; i < 600; i++) w = update(w, noInput(), 1 / 60)
+  const t = Date.now()
+  for (let i = 0; i < 600; i++) w = update(w, noInput(), 1 / 60)
+  console.log(`${((Date.now() - t) / 600).toFixed(2)} ms, ${w.bugs.length} bugs, ${w.killed} killed`)
+}

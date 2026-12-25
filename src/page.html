@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>{{TITLE}}</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0d12; overflow: hidden; }
+  body { display: grid; place-items: center; }
+  canvas { touch-action: none; display: block; outline: none; }
+  #error { position: fixed; inset: auto 12px 12px; padding: 12px; background: #5a1420; color: #fff; font: 14px/1.4 system-ui; border-radius: 8px; }
+</style>
+<canvas id="c" tabindex="0" aria-label="{{TITLE}}"></canvas>
+<div id="error" role="alert" hidden></div>
+<script>
+let WIDTH = {{WIDTH}}, HEIGHT = {{HEIGHT}}, LOCS = {{LOCS}}, FILES = {{FILES}};
+const STEP = 1 / 60;
+const canvas = document.getElementById("c");
+const pictures = new Map();
+let wasm, stopped = false;
+{{HOST}}// The top byte of a color says how see-through it is, so that plain colors are solid.
+const color = c => "#" + (c & 0xffffff).toString(16).padStart(6, "0") + (255 - (c >>> 24)).toString(16).padStart(2, "0");
+{{DRAW}}
+let margin = 0;
+function resize() {
+  const k = Math.min(innerWidth / WIDTH, (innerHeight - margin) / HEIGHT), d = devicePixelRatio || 1;
+  canvas.style.width = WIDTH * k + "px";
+  canvas.style.height = HEIGHT * k + "px";
+  canvas.width = Math.round(WIDTH * k * d);
+  canvas.height = Math.round(HEIGHT * k * d);
+  if (scale !== (scale = canvas.width / WIDTH)) forget();
+}
+
+// Browsers only allow sound once the player has done something.
+const unlock = () => { audio ??= new AudioContext(); audio.resume(); };
+const keys = new Set();
+let fired = false;
+const finger = () => ({ x: 0, y: 0, touching: false, tapped: false, id: null });
+const first = finger(), second = finger();
+const at = (f, e) => {
+  const r = canvas.getBoundingClientRect();
+  f.x = (e.clientX - r.left) / r.width * WIDTH;
+  f.y = (e.clientY - r.top) / r.height * HEIGHT;
+};
+const of = e => [first, second].find(f => f.id === e.pointerId);
+canvas.addEventListener("pointerdown", e => {
+  unlock();
+  const f = of(e) ?? [first, second].find(f => f.id === null);
+  if (!f) return;
+  f.id = e.pointerId;
+  at(f, e);
+  f.touching = f.tapped = true;
+  canvas.setPointerCapture(e.pointerId);
+  canvas.focus();
+});
+canvas.addEventListener("pointermove", e => {
+  // A mouse has a place without a press too.
+  const f = of(e) ?? (first.id === null && e.pointerType === "mouse" ? first : null);
+  if (f) at(f, e);
+});
+const lift = e => { const f = of(e); if (f) { f.touching = false; f.id = null; } };
+canvas.addEventListener("pointerup", e => { unlock(); const f = of(e); if (f) at(f, e); lift(e); });
+canvas.addEventListener("pointercancel", lift);
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  unlock();
+  if (e.code === "KeyM" && !e.repeat) muted = !muted;
+  if (e.code === "Space" && !e.repeat) fired = true;
+  if (/^(Arrow|Space)/.test(e.code)) e.preventDefault();
+  keys.add(e.code);
+});
+addEventListener("keyup", e => keys.delete(e.code));
+addEventListener("blur", () => { keys.clear(); first.touching = second.touching = false; first.id = second.id = null; });
+addEventListener("resize", resize);
+
+const any = (...k) => +k.some(c => keys.has(c));
+// Bits for keys that follow one another, such as KeyA to KeyZ.
+const held = (kind, first, count) => {
+  let bits = 0;
+  for (let i = 0; i < count; i++) bits |= keys.has(kind + String.fromCharCode(first.charCodeAt() + i)) << i;
+  return bits;
+};
+function input() {
+  const i = [first.x, first.y, +first.touching, +first.tapped, any("ArrowLeft", "KeyA"), any("ArrowRight", "KeyD"),
+    any("ArrowUp", "KeyW"), any("ArrowDown", "KeyS"), any("Space"), +fired,
+    second.x, second.y, +second.touching, +second.tapped, held("Key", "A", 26), held("Digit", "0", 10)];
+  first.tapped = second.tapped = fired = false;
+  return i;
+}
+let step = () => wasm.update(...input(), STEP);
+function guarded(f) {
+  try { f(); } catch (e) {
+    stopped = true;
+    const box = document.getElementById("error");
+    box.textContent = "The game stopped. " + e.message;
+    box.hidden = false;
+    console.error(e);
+  }
+}
+let last = 0, owed = 0;
+function frame(t) {
+  if (stopped) return;
+  // The game always moves in steps of the same length, so it plays alike on every screen.
+  owed = Math.min(owed + (t - last) / 1000, 0.1);
+  last = t;
+  guarded(() => {
+    while (owed >= STEP) { step(); owed -= STEP; }
+    wasm.draw();
+  });
+  requestAnimationFrame(frame);
+}
+const load = text => WebAssembly.instantiate(Uint8Array.from(atob(text), c => c.charCodeAt(0)), { env }).then(r => r.instance.exports);
+// Loads the pictures that are new or have changed.
+async function get(all) {
+  await Promise.all(Object.entries(all).map(async ([name, source]) => {
+    if (pictures.get(name)?.source === source) return;
+    const image = new Image();
+    image.src = source;
+    await image.decode().catch(() => { throw new Error(`the picture \`${name}\` can't be read`); });
+    pictures.set(name, { source, image });
+  }));
+  for (const name of pictures.keys()) if (!(name in all)) pictures.delete(name);
+  forget();
+}
+let begin = () => get({{PICTURES}}).then(() => load("{{WASM}}")).then(w => {
+  wasm = w;
+  resize();
+  guarded(() => wasm.start());
+  requestAnimationFrame(t => { last = t; frame(t); });
+}).catch(e => guarded(() => { throw e; }));
+{{LIVE}}
+begin();
+</script>
+</html>

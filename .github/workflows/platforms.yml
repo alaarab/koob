@@ -1,0 +1,130 @@
+# Runs the compiler, and code that was built into a program, on every kind of system.
+name: Platforms
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+# A newer push to a pull request takes the place of what still waits for the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  WASM_BINDGEN: 0.2.130
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: desktop-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'tests/built/Cargo.lock') }}
+      - name: A clang that can build for browsers
+        # Homebrew has no ready-made one for Intel, and building it takes longer than the job may.
+        if: matrix.os == 'macos-15'
+        run: |
+          brew install --quiet llvm lld
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+      - run: cargo build --release
+      - name: Code that is built in and code that is loaded live do the same
+        if: success() || failure()
+        run: cargo run --release --features live --manifest-path tests/built/Cargo.toml
+      - name: Without the compiler
+        if: success() || failure()
+        run: cargo run --release --manifest-path tests/built/Cargo.toml
+      - name: Rust loads code
+        if: success() || failure()
+        run: cargo test --release --no-fail-fast --test script --test engine --test single
+      - name: The command
+        if: success() || failure()
+        run: |
+          for f in tests/*.koob tests/modules examples/*/; do echo "$f"; target/release/koob test "$f" --no-cache | tail -3; done
+          target/release/koob drive examples/rocks --random 100
+          target/release/koob build examples/count -o count.exe && ./count.exe src
+          target/release/koob test tests/fails --no-cache | tee fails.txt || true
+          grep -q "integer overflow" fails.txt
+          grep -q "ran out of stack" fails.txt
+          grep -q "took too long" fails.txt
+      - name: Every check
+        if: (success() || failure()) && runner.os != 'Windows' && matrix.os != 'macos-15-intel'
+        run: python3 tests/run.py 10
+
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add wasm32-unknown-unknown
+      - run: |
+          mkdir bindgen
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$WASM_BINDGEN/wasm-bindgen-$WASM_BINDGEN-x86_64-unknown-linux-musl.tar.gz" | tar xz -C bindgen --strip 1
+          cargo build --release --lib --target wasm32-unknown-unknown --manifest-path tests/built/Cargo.toml
+          bindgen/wasm-bindgen --target nodejs --no-typescript --out-dir node target/wasm32-unknown-unknown/release/built_test.wasm
+          node tests/built/node.cjs node
+          bindgen/wasm-bindgen --target web --no-typescript --out-dir page target/wasm32-unknown-unknown/release/built_test.wasm
+      - run: |
+          npm install --no-save playwright@1
+          npx playwright install --with-deps chromium firefox webkit
+          node tests/built/browsers.cjs page
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-linux-android x86_64-linux-android
+      - name: Build
+        run: |
+          tools="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for abi in aarch64 x86_64; do
+            up=$(echo $abi | tr a-z A-Z)
+            export "CC_${abi}_linux_android=$tools/${abi}-linux-android26-clang" "AR_${abi}_linux_android=$tools/llvm-ar"
+            export "CARGO_TARGET_${up}_LINUX_ANDROID_LINKER=$tools/${abi}-linux-android26-clang"
+            cargo build --release --target $abi-linux-android --manifest-path tests/built/Cargo.toml
+          done
+      - name: Run on an emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$sdk/sdkmanager" emulator platform-tools 'system-images;android-35;default;x86_64' > /dev/null
+          echo no | "$sdk/avdmanager" create avd -n phone -k 'system-images;android-35;default;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          adb=$ANDROID_HOME/platform-tools/adb
+          timeout 300 $adb wait-for-device || { cat emulator.log; exit 1; }
+          timeout 300 bash -c "until [ \"\$($adb shell getprop sys.boot_completed | tr -d '\r')\" = 1 ]; do sleep 2; done"
+          $adb push target/x86_64-linux-android/release/check /data/local/tmp/
+          $adb shell 'getprop ro.build.version.release; uname -m; /data/local/tmp/check'
+
+  iphone:
+    # GitHub often has no free Mac with an Apple processor for this.
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-ios x86_64-apple-ios
+      - run: cargo build --release --target aarch64-apple-ios --manifest-path tests/built/Cargo.toml
+      - run: cargo build --release --target x86_64-apple-ios --manifest-path tests/built/Cargo.toml
+      - name: Run on a simulator
+        run: |
+          phone=$(xcrun simctl list devices available -j | python3 -c 'import json, sys; print(next(d["udid"] for k, v in json.load(sys.stdin)["devices"].items() if "iOS" in k for d in v if "iPhone" in d["name"]))')
+          xcrun simctl boot "$phone"
+          xcrun simctl bootstatus "$phone"
+          xcrun simctl spawn "$phone" "$PWD/target/x86_64-apple-ios/release/check"

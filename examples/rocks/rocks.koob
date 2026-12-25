@@ -1,0 +1,303 @@
+// Rocks: fly with one thumb, and shoot with the other.
+//
+// On a phone, the left half of the screen steers and the right half aims. With a keyboard, WASD
+// or the arrows steer, the mouse aims and shoots, and E throws everything away from the ship.
+const TITLE = "Rocks"
+const WIDTH = 800
+const HEIGHT = 500
+const W = 800
+const H = 500
+
+type Point = { x: number, y: number }
+type Rock = { at: Point, speed: Point, size: number, turn: number }
+type Shot = { at: Point, speed: Point, left: number }
+type Spark = { at: Point, speed: Point, left: number, color: int }
+
+// What happened in a step. Sounds and sparks follow from it.
+enum Event { Fired, Broke(at: Point, size: number), Pushed, Crashed(at: Point) }
+// `time` is how long it has been over.
+enum Stage { Playing, Over(time: number) }
+
+type World = {
+  stage: Stage
+  ship: Point
+  speed: Point
+  turn: number
+  rocks: Rock[]
+  shots: Shot[]
+  sparks: Spark[]
+  events: Event[]
+  reload: number
+  push: number      // Seconds until the next push.
+  time: number
+  score: int
+  seed: int
+  stick: Point      // Where the left thumb came down.
+}
+
+function point(x: number, y: number): Point { return { x, y } }
+function add(a: Point, b: Point): Point { return point(a.x + b.x, a.y + b.y) }
+function scale(a: Point, by: number): Point { return point(a.x * by, a.y * by) }
+function toward(turn: number, length: number): Point { return point(Math.cos(turn) * length, Math.sin(turn) * length) }
+function far(a: Point, b: Point): number { return distance(a.x, a.y, b.x, b.y) }
+function turnTo(from: Point, to: Point): number { return Math.atan2(to.y - from.y, to.x - from.x) }
+// Things that leave on one side come back on the other.
+function wrap(p: Point, edge: number): Point {
+  return point(
+    p.x < -edge ? W + edge : p.x > W + edge ? -edge : p.x,
+    p.y < -edge ? H + edge : p.y > H + edge ? -edge : p.y)
+}
+
+function start(): World {
+  return {
+    stage: Stage.Playing, ship: point(W / 2, H / 2), speed: point(0, 0), turn: -1.57,
+    rocks: [], shots: [], sparks: [], events: [], reload: 0, push: 0, time: 0, score: 0, seed: 1,
+    stick: point(0, 0),
+  }
+}
+
+function rock(seed: int, ship: Point): Rock {
+  const turn = noise(seed) * 6.28
+  // It comes in from the edge that is far from the ship.
+  const x = ship.x < W / 2 ? W + 40 : -40
+  return { at: point(x, noise(seed + 1) * H), speed: toward(turn, 40 + noise(seed + 2) * 70), size: 42, turn }
+}
+
+type Controls = { move: Point, aim: number, shoot: boolean, push: boolean, stick: Point }
+function controls(w: World, input: Input): Controls {
+  let c: Controls = { move: point(0, 0), aim: w.turn, shoot: false, push: input.keyDown("E"), stick: w.stick }
+  const keys = input.left || input.right || input.up || input.down
+  if (keys) {
+    c.move = point(int(input.right) - int(input.left), int(input.down) - int(input.up))
+  }
+  for (const f of [{ x: input.x, y: input.y, touching: input.touching, tapped: input.tapped }, input.second]) {
+    if (!f.touching && !f.tapped) continue
+    const at = point(f.x, f.y)
+    // With a keyboard in use, the whole screen is for aiming.
+    if (f.x < W / 2 && !keys && !(input.second.touching && f == input.second)) {
+      if (f.tapped) c.stick = at
+      const pull = Math.min(far(c.stick, at) / 50, 1)
+      c.move = toward(turnTo(c.stick, at), pull)
+    } else {
+      c.aim = turnTo(w.ship, at)
+      c.shoot = true
+    }
+  }
+  if (input.fire) c.shoot = true
+  return c
+}
+
+function update(ref w: World, input: Input, seconds: number) {
+  w.events = []
+  w.sparks = w.sparks.map(s => ({ ...s, at: add(s.at, scale(s.speed, seconds)), left: s.left - seconds })).filter(s => s.left > 0)
+  match (w.stage) {
+    Over(time) => {
+      w.stage = Stage.Over(time + seconds)
+      if (time > 1 && (input.tapped || input.fired)) {
+        const seed = w.seed
+        w = start()
+        w.seed = seed
+      }
+      return
+    }
+    Playing => {}
+  }
+  w.time += seconds
+  const c = controls(w, input)
+  w.stick = c.stick
+  w.turn = c.aim
+  w.speed = scale(add(w.speed, scale(c.move, 900 * seconds)), 1 - 2.5 * seconds)
+  w.ship = wrap(add(w.ship, scale(w.speed, seconds)), 10)
+
+  w.reload = Math.max(w.reload - seconds, 0)
+  if (c.shoot && w.reload == 0) {
+    w.shots.push({ at: add(w.ship, toward(w.turn, 24)), speed: toward(w.turn, 620), left: 0.9 })
+    w.events.push(Event.Fired)
+    w.reload = 0.16
+  }
+  w.push = Math.max(w.push - seconds, 0)
+  if (c.push && w.push == 0) {
+    const ship = w.ship
+    for (const r of w.rocks) {
+      if (far(r.at, ship) < 220) r.speed = toward(turnTo(ship, r.at), 260)
+    }
+    w.events.push(Event.Pushed)
+    w.push = 5
+  }
+
+  w.shots = w.shots.map(s => ({ ...s, at: add(s.at, scale(s.speed, seconds)), left: s.left - seconds })).filter(s => s.left > 0)
+  w.rocks = w.rocks.map(r => ({ ...r, at: wrap(add(r.at, scale(r.speed, seconds)), r.size), turn: r.turn + seconds }))
+  hits(w)
+  if (w.rocks.length < 3 + Math.floor(w.time / 12)) {
+    w.rocks.push(rock(w.seed, w.ship))
+    w.seed += 3
+  }
+  const ship = w.ship
+  if (w.rocks.some(r => far(r.at, ship) < r.size + 11)) {
+    w.events.push(Event.Crashed(ship))
+    w.stage = Stage.Over(0)
+  }
+  for (const e of w.events) sparks(w, e)
+}
+// Each shot breaks the first rock that it touches.
+function hits(ref w: World) {
+  let i = 0
+  while (i < w.shots.length) {
+    const at = w.shots[i].at
+    const k = w.rocks.findIndex(r => far(r.at, at) < r.size)
+    if (k < 0) {
+      i++
+      continue
+    }
+    const r = w.rocks[k]
+    w.shots.splice(i, 1)
+    w.rocks.splice(k, 1)
+    w.score += Math.floor(60 - r.size)
+    w.events.push(Event.Broke(r.at, r.size))
+    if (r.size > 16) {
+      for (const side of [-1, 1]) {
+        const turn = Math.atan2(r.speed.y, r.speed.x) + side * (0.4 + noise(w.seed))
+        w.seed++
+        w.rocks.push({ at: r.at, speed: toward(turn, 80 + noise(w.seed) * 90), size: r.size * 0.6, turn: r.turn })
+      }
+    }
+  }
+}
+function sparks(ref w: World, e: Event) {
+  match (e) {
+    Broke(at, size) => burst(w, at, Math.floor(size / 3), 0xa89e90)
+    Crashed(at) => burst(w, at, 50, 0xff9f43)
+    Fired | Pushed => {}
+  }
+}
+function burst(ref w: World, at: Point, count: int, color: int) {
+  for (let i = 0; i < count; i++) {
+    const speed = toward(noise(w.seed) * 6.28, 40 + noise(w.seed + 1) * 160)
+    w.sparks.push({ at, speed, left: 0.3 + noise(w.seed + 2) * 0.5, color })
+    w.seed += 3
+  }
+}
+
+function draw(w: World) uses Canvas {
+  clear(rgb(13, 16, 28))
+  for (let i = 0; i < 70; i++) {
+    circle(noise(i) * W, noise(i + 500) * H, 0.6 + noise(i + 900), rgb(90, 100, 140))
+  }
+  for (const s of w.sparks) circle(s.at.x, s.at.y, 2.5, fade(s.color, Math.min(s.left * 3, 1)))
+  for (const s of w.shots) {
+    const tail = add(s.at, scale(s.speed, -0.02))
+    line(tail.x, tail.y, s.at.x, s.at.y, 3, rgb(255, 214, 102))
+  }
+  for (const r of w.rocks) picture("rock.svg", r.at.x, r.at.y, r.size * 2, r.size * 2, r.turn)
+  if (w.push > 4.6) circle(w.ship.x, w.ship.y, (5 - w.push) * 550, fade(rgb(120, 170, 255), 0.25))
+  if (isPlaying(w)) picture("ship.svg", w.ship.x, w.ship.y, 44, 44, w.turn)
+  label(W / 2, 34, 28, rgb(255, 255, 255), String(w.score))
+  match (w.stage) {
+    Over(time) => {
+      if (time > 0.6) {
+        label(W / 2, H / 2 - 16, 44, rgb(255, 255, 255), "Crashed")
+        label(W / 2, H / 2 + 30, 20, rgb(170, 180, 210), "Tap to fly again")
+      }
+    }
+    Playing => {
+      if (w.time < 4) label(W / 2, H - 30, 17, rgb(170, 180, 210), "Left thumb or WASD to fly. Right thumb or mouse to shoot. E to push")
+    }
+  }
+}
+function isPlaying(w: World): boolean { return w.stage == Stage.Playing }
+
+function sound(w: World) uses Sound {
+  for (const e of w.events) {
+    match (e) {
+      Fired => tone(700, 260, 0.08, 0.15)
+      Broke(_, size) => tone(260 - size * 3, 50, 0.22, 0.5)
+      Pushed => tone(120, 500, 0.35, 0.4)
+      Crashed => tone(300, 35, 0.9, 0.8)
+    }
+  }
+}
+
+// ---- What must never happen ----
+
+never("a point is lost during a game", (before: World, w: World) => isPlaying(before) && w.score < before.score)
+never("the ship leaves the screen", (w: World) => w.ship.x < -10 || w.ship.x > W + 10 || w.ship.y < -10 || w.ship.y > H + 10)
+never("a rock is too small to see", (w: World) => w.rocks.some(r => r.size < 5))
+
+// ---- Tests ----
+
+const TICK = 0.016666666666666666
+
+// A player who shoots at the nearest rock, and flies away from it when it's close.
+function bot(w: World): Input {
+  let i = noInput()
+  if (!isPlaying(w) || w.rocks.length == 0) return i
+  const ship = w.ship
+  const near = w.rocks.sortBy(r => far(r.at, ship) - r.size)[0]
+  // It aims at where the rock will be.
+  const goal = add(near.at, scale(near.speed, far(near.at, ship) / 620))
+  i.second = { x: goal.x, y: goal.y, touching: true, tapped: false }
+  if (far(near.at, ship) - near.size < 70) {
+    i.letters = 16
+    i.right = near.at.x < ship.x
+    i.left = !i.right
+    i.down = near.at.y < ship.y
+    i.up = !i.down
+  }
+  return i
+}
+function play(seed: int, steps: int): World {
+  let w = start()
+  w.seed = seed
+  for (let i = 0; i < steps; i++) update(w, bot(w), TICK)
+  return w
+}
+
+test("a player who shoots lasts longer than one who doesn't", () => {
+  let played = 0.0
+  let idle = 0.0
+  for (let seed = 1; seed < 9; seed++) {
+    played += play(seed * 100, 3600).time
+    let w = start()
+    w.seed = seed * 100
+    for (let i = 0; i < 3600; i++) update(w, noInput(), TICK)
+    idle += w.time
+  }
+  expect(played > idle * 1.5)
+})
+test("a big rock breaks into two smaller ones", () => {
+  let w = start()
+  const at = point(300, 200)
+  w.rocks = [{ at, speed: point(10, 0), size: 42, turn: 0 }]
+  w.shots = [{ at, speed: point(0, 0), left: 1 }]
+  hits(w)
+  expect(w.rocks.length == 2 && w.shots.length == 0)
+  expect(w.rocks.every(r => r.size < 42))
+  expect(w.events == [Event.Broke(at, 42)])
+})
+test("two thumbs fly and shoot at the same time", () => {
+  let i = noInput()
+  i.x = 100
+  i.y = 300
+  i.touching = true
+  i.tapped = true
+  let w = start()
+  update(w, i, TICK)
+  i.tapped = false
+  i.x = 150
+  i.second = { x: 700, y: 250, touching: true, tapped: true }
+  update(w, i, TICK)
+  expect(w.speed.x > 0 && w.shots.length == 1 && w.shots[0].speed.x > 600)
+})
+test("E pushes rocks away, once in five seconds", () => {
+  let w = start()
+  w.rocks = [{ at: point(500, 250), speed: point(-50, 0), size: 20, turn: 0 }]
+  let i = noInput()
+  i.letters = 16
+  update(w, i, TICK)
+  expect(w.rocks[0].speed.x > 200 && w.push == 5)
+  update(w, i, TICK)
+  expect(w.push < 5)
+})
+test("going back and replaying gives the same game", () => {
+  expect(play(7, 900) == play(7, 900))
+})

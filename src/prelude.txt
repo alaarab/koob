@@ -1,0 +1,175 @@
+// Functions that every program can use. They are written in the language itself.
+
+// What the player is doing, for a game's `update`. x and y are where the mouse or a
+// finger is. `tapped` and `fired` are true only in the step where the press begins.
+// `letters` and `digits` are for `keyDown`.
+type Input = {
+  x: number, y: number, touching: boolean, tapped: boolean
+  left: boolean, right: boolean, up: boolean, down: boolean, fire: boolean, fired: boolean
+  second: Finger, letters: int, digits: int
+}
+// Where a second finger is, for games with two thumbs.
+type Finger = { x: number, y: number, touching: boolean, tapped: boolean }
+
+function noInput(): Input {
+  return {
+    x: 0, y: 0, touching: false, tapped: false,
+    left: false, right: false, up: false, down: false, fire: false, fired: false,
+    second: { x: 0, y: 0, touching: false, tapped: false }, letters: 0, digits: 0,
+  }
+}
+// Whether the key with this letter or digit is down, as in `input.keyDown("E")`.
+function keyDown(input: Input, name: string): boolean {
+  if (name.length != 1) return false
+  const c = name.charCodeAt(0)
+  if (c >= 48 && c <= 57) return Input.bit(input.digits, c - 48)
+  if (c >= 97 && c <= 122) return Input.bit(input.letters, c - 97)
+  return c >= 65 && c <= 90 && Input.bit(input.letters, c - 65)
+}
+function Input.bit(bits: int, i: int): boolean {
+  return (bits >> i & 1) == 1
+}
+
+const Math.PI = 3.141592653589793
+function Math.sign(x: number): number { return x > 0 ? 1 : x < 0 ? -1 : x }
+function Math.tan(x: number): number { return Math.sin(x) / Math.cos(x) }
+function Math.hypot(x: number, y: number): number { return Math.sqrt(x * x + y * y) }
+// The lowest 32 bits of a product, as a 32-bit number with a sign.
+function Math.imul(a: int, b: int): int {
+  const signed = ((a & 0xffffffff) ^ 0x80000000) - 0x80000000
+  const product = signed * (((b & 0xffffffff) ^ 0x80000000) - 0x80000000)
+  return ((product & 0xffffffff) ^ 0x80000000) - 0x80000000
+}
+function Math.random(): number uses Random { return randomInt(9007199254740992) / 9007199254740992 }
+function Number.isNaN(x: number): boolean { return x != x }
+function clamp(x: number, low: number, high: number): number { return Math.max(low, Math.min(x, high)) }
+function lerp(a: number, b: number, t: number): number { return a + (b - a) * t }
+function distance(ax: number, ay: number, bx: number, by: number): number { return Math.hypot(bx - ax, by - ay) }
+// Like `%`, but never negative.
+function remainder(a: int, b: int): int {
+  const r = a % b
+  return r < 0 ? r + b : r
+}
+
+function rgb(r: int, g: int, b: int): int { return r * 65536 + g * 256 + b }
+// A see-through color: 0 can't be seen, and 1 is solid.
+function fade(color: int, opacity: number): int {
+  return color % 0x1000000 + Math.floor((1 - Math.max(0, Math.min(opacity, 1))) * 255) * 0x1000000
+}
+
+function isDigit(s: string): boolean { return s.length == 1 && s >= "0" && s <= "9" }
+function isLetter(s: string): boolean { return s.length == 1 && (s >= "a" && s <= "z" || s >= "A" && s <= "Z") }
+function String.fromCharCode(code: int): string { return String.fromCodePoint(code) }
+function isSpace(s: string): boolean { return s.length == 1 && Text.space(s.charCodeAt(0)) }
+function charAt(s: string, i: int): string { return i >= 0 && i < s.length ? s[i] : "" }
+function substring(s: string, from: int, to: int = 9007199254740992): string { return s.slice(Math.max(from, 0), Math.max(to, 0)) }
+function startsWith(s: string, start: string): boolean {
+  return s.length >= start.length && s.slice(0, start.length) == start
+}
+function endsWith(s: string, end: string): boolean {
+  return s.length >= end.length && s.slice(s.length - end.length) == end
+}
+// The parts between each `by`. An empty `by` gives the characters.
+function split(s: string, by: string): string[] {
+  let out: string[] = []
+  if (by == "") {
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] != "") out.push(s[i])
+    }
+    return out
+  }
+  let from = 0
+  while (true) {
+    const at = s.indexOf(by, from)
+    if (at < 0) break
+    out.push(s.slice(from, at))
+    from = at + by.length
+  }
+  out.push(s.slice(from))
+  return out
+}
+function join(parts: string[], by: string = ","): string {
+  let out = ""
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) out += by
+    out += parts[i]
+  }
+  return out
+}
+function replaceAll(s: string, old: string, by: string): string {
+  return old == "" ? s : s.split(old).join(by)
+}
+// Only the first one, as in JavaScript.
+function replace(s: string, old: string, by: string): string {
+  const at = s.indexOf(old)
+  return at < 0 ? s : s.slice(0, at) + by + s.slice(at + old.length)
+}
+// The lines of a text, without their ends. A final line break doesn't add an empty line.
+function lines(s: string): string[] {
+  let out: string[] = []
+  let from = 0
+  while (from < s.length) {
+    const at = s.indexOf("\n", from)
+    const end = at < 0 ? s.length : at
+    out.push(s.slice(from, end > from && at >= 0 && s.charCodeAt(end - 1) == 13 ? end - 1 : end))
+    from = end + 1
+  }
+  return out
+}
+function Text.space(c: int): boolean { return c == 32 || c >= 9 && c <= 13 }
+function trim(s: string): string {
+  let from = 0
+  let to = s.length
+  while (from < to && Text.space(s.charCodeAt(from))) from++
+  while (to > from && Text.space(s.charCodeAt(to - 1))) to--
+  return s.slice(from, to)
+}
+function words(s: string): string[] {
+  let out: string[] = []
+  let i = 0
+  while (i < s.length) {
+    while (i < s.length && Text.space(s.charCodeAt(i))) i++
+    const from = i
+    while (i < s.length && !Text.space(s.charCodeAt(i))) i++
+    if (i > from) out.push(s.slice(from, i))
+  }
+  return out
+}
+function repeat(s: string, times: int): string {
+  let out = ""
+  for (let i = 0; i < times; i++) out += s
+  return out
+}
+function padStart(s: string, width: int, by: string = " "): string {
+  if (s.length >= width || by == "") return s
+  return by.repeat(Math.ceil((width - s.length) / by.length)).slice(0, width - s.length) + s
+}
+function padEnd(s: string, width: int, by: string = " "): string {
+  if (s.length >= width || by == "") return s
+  return s + by.repeat(Math.ceil((width - s.length) / by.length)).slice(0, width - s.length)
+}
+// These two change only the letters A to Z.
+function toLowerCase(s: string): string { return s.shift_case(65, 32) }
+function toUpperCase(s: string): string { return s.shift_case(97, -32) }
+function shift_case(s: string, first: int, by: int): string {
+  let out = ""
+  let from = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    if (c >= first && c < first + 26) {
+      out += s.slice(from, i)
+      out += String.fromCodePoint(c + by)
+      from = i + 1
+    }
+  }
+  return out + s.slice(from)
+}
+// With a fixed number of digits after the point.
+function toFixed(x: number, digits: int = 0): string {
+  let scale = 1
+  for (let i = 0; i < digits; i++) scale *= 10
+  const n = Math.floor(Math.abs(x) * scale + 0.5)
+  const whole = (x < 0 && n > 0 ? "-" : "") + Math.trunc(n / scale)
+  if (digits == 0) return whole
+  return whole + "." + String(n % scale).padStart(digits, "0")
+}

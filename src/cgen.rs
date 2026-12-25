@@ -1,0 +1,524 @@
+//! Writes a program as C, for clang to optimize: native executables, and WebAssembly.
+use crate::check::{Cell, Global, Program, Slot, Ty};
+use crate::opt;
+use crate::ir::{given_body, kind, runtime_functions, Bin, Body, Inst, Locs, Lower, Un, R};
+use std::collections::{BTreeSet, HashSet};
+use std::fmt::Write;
+use crate::page::Page;
+use crate::web::Game;
+use std::rc::Rc;
+
+const RUNTIME: &str = include_str!("runtime.c");
+/// What a `Part` uses of the runtime that the program around it has. Its functions follow.
+const PART: &str = r#"
+typedef union { int64_t i; double f; } Slot;
+typedef void (*Call)(const int64_t *, int64_t *);
+extern int64_t jit_steps;
+extern uintptr_t jit_stack_end;
+extern const int64_t *jit_given;
+_Noreturn void rt_fail(int64_t, int64_t);
+_Noreturn void rt_fail_index(int64_t, int64_t, int64_t);
+_Noreturn void rt_out_of_steps(int64_t);
+_Noreturn void rt_out_of_stack(int64_t);
+void rt_given(int64_t, int64_t, int64_t, int64_t);
+void rt_free(int64_t);
+#ifdef __wasm__
+// The browser watches the stack.
+#define CHECK_STACK(line)
+#else
+#define CHECK_STACK(line) if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < jit_stack_end, 0)) rt_out_of_stack(line);
+#endif
+#define COUNT_STEP(line) if (__builtin_expect(--jit_steps < 0, 0)) rt_out_of_steps(line);
+"#;
+/// These do the usual case without a call.
+const QUICK: &str = r#"
+static inline void quick_retain(int64_t x) { OBJ(x)->count++; }
+static inline void quick_release(int64_t x) { if (--OBJ(x)->count == 0) rt_free(x); }
+static inline int64_t quick_unique(int64_t x, int64_t d) { return OBJ(x)->count == 1 ? x : rt_unique(x, d); }
+"#;
+
+pub enum Target {
+    /// Calls this function.
+    Native(usize),
+    /// Exports what the page calls to run this game.
+    Web(Game),
+    /// The same for a page made of HTML.
+    Page(Page),
+    /// A part of a program in Rust, which gives the code these functions.
+    Part(Vec<usize>),
+}
+
+impl Target {
+    /// Whether this function is called from outside.
+    fn needs(&self, i: usize) -> bool {
+        match self {
+            Target::Native(main) => i == *main,
+            Target::Web(g) => [Some(g.start), Some(g.update), Some(g.draw), g.sound].contains(&Some(i)),
+            Target::Page(p) => [p.start, p.view, p.next].contains(&i) || p.memo.contains(&i),
+            Target::Part(_) => true,
+        }
+    }
+}
+
+struct Out {
+    code: String,
+    /// The functions whose calls first look at what is known.
+    memo: HashSet<usize>,
+    texts: Vec<Rc<str>>,
+    lists: BTreeSet<u32>,
+    /// Whether the code is a `Part`, which counts its steps.
+    part: bool,
+    /// The place of the function that is being written.
+    line: usize,
+    single: bool,
+}
+
+fn c_type(float: bool) -> &'static str {
+    if float { "double" } else { "int64_t" }
+}
+fn ret_type(r: &[bool]) -> String {
+    match r {
+        [] => "void".into(),
+        [f] => c_type(*f).into(),
+        _ => format!("struct ret_{}", r.iter().map(|&f| if f { 'f' } else { 'i' }).collect::<String>()),
+    }
+}
+fn head(i: usize, b: &Body) -> String {
+    let params: Vec<String> = (0..b.params).map(|k| format!("{} r{k}", c_type(b.regs[k]))).collect();
+    let params = if params.is_empty() { "void".into() } else { params.join(", ") };
+    format!("static {} f{i}({params})", ret_type(&b.returns))
+}
+
+/// Returns the C code, and the table that turns a location's number into a file and line.
+pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) -> (String, Locs) {
+    let mut locs = Locs::default();
+    let bodies: Vec<Body> = funcs.iter().map(|&i| match &target {
+        Target::Part(given) if given.contains(&i) => given_body(p, i, given.iter().position(|&g| g == i).unwrap() as i64),
+        _ => Lower::func(p, &mut locs, i),
+    }).collect();
+    let (bodies, funcs) = opt::program(p, funcs, bodies, &mut [], |i| target.needs(i), matches!(target, Target::Native(_)));
+    let funcs = &funcs;
+    let mut o = Out {
+        code: String::new(),
+        memo: if let Target::Page(p) = &target { p.memo.clone() } else { HashSet::new() },
+        texts: vec![], lists: BTreeSet::new(), part: matches!(target, Target::Part(_)), line: 0, single: p.single };
+    if o.part {
+        o.lists = (0..p.types.list_count()).collect();
+    }
+    for (&i, b) in funcs.iter().zip(&bodies) {
+        if o.part {
+            o.line = locs.0.len();
+            locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
+        }
+        o.func(i, b);
+    }
+
+    let mut s = String::from(if matches!(target, Target::Page(_)) { "#define PAGE\n" } else { "" });
+    if o.part {
+        s.push_str("#define PART\n");
+        s.push_str(RUNTIME.split("// ---- Failing ----").next().unwrap());
+        s.push_str(PART);
+        for (name, params, ret) in runtime_functions() {
+            let params: Vec<&str> = params.iter().map(|&f| c_type(f)).collect();
+            let params = if params.is_empty() { "void".into() } else { params.join(", ") };
+            if !["empty_list", "fail", "fail_index", "cores"].contains(&name) {
+                writeln!(s, "{} rt_{name}({params});", ret.map_or("void", c_type)).unwrap();
+            }
+        }
+        s.push_str(QUICK);
+    } else {
+        s.push_str(RUNTIME);
+    }
+    s.push_str("\n// ---- The program ----\n\n");
+    let shapes: BTreeSet<&Vec<bool>> = bodies.iter().map(|b| &b.returns).filter(|r| r.len() > 1).collect();
+    for r in shapes {
+        let fields: String = r.iter().enumerate().map(|(i, &f)| format!("{} v{i}; ", c_type(f))).collect();
+        writeln!(s, "{} {{ {fields}}};", ret_type(r)).unwrap();
+    }
+    // Every kind of list that these lists hold needs a description too.
+    let mut todo: Vec<u32> = o.lists.iter().copied().collect();
+    while let Some(l) = todo.pop() {
+        for k in p.types.slots(p.types.item(l)) {
+            if let Slot::List(k) = k {
+                if o.lists.insert(k) {
+                    todo.push(k);
+                }
+            }
+        }
+    }
+    for l in &o.lists {
+        writeln!(s, "static const Desc d{l};").unwrap();
+    }
+    for &l in &o.lists {
+        let (slots, layout) = (p.types.slots(p.types.item(l)), p.layout(l));
+        let kinds: Vec<String> = slots
+            .iter()
+            .zip(&layout.cells)
+            .map(|(&s, &(at, cell))| {
+                let inner = if let Slot::List(l) = s { format!("&d{l}") } else { "NULL".into() };
+                format!("{{{}, {at}, {{{inner}}}}}", kind(s, cell))
+            })
+            .collect();
+        let refs = slots.iter().filter(|s| s.is_ref()).count();
+        writeln!(s, "static const SlotKind k{l}[] = {{{}}};", kinds.join(", ")).unwrap();
+        writeln!(s, "static const Desc d{l} = {{{}, {refs}, {}, k{l}}};", slots.len(), layout.size).unwrap();
+    }
+    for (i, t) in o.texts.iter().enumerate() {
+        let n = t.len();
+        let bytes: Vec<String> = t.bytes().map(|b| b.to_string()).collect();
+        let body = if n == 0 { "0".into() } else { bytes.join(",") };
+        writeln!(s, "static struct {{ Obj o; uint8_t b[{}]; }} t{i} = {{{{FOREVER, {n}, {n}, {{NULL}}}}, {{{body}}}}};", n.max(1)).unwrap();
+    }
+    for (&i, b) in funcs.iter().zip(&bodies) {
+        writeln!(s, "{};", head(i, b)).unwrap();
+    }
+    if let Target::Page(page) = &target {
+        let memo = funcs.iter().zip(&bodies).filter(|(i, _)| page.memo.contains(i));
+        memo.for_each(|(&i, b)| s += &remember(p, i, b));
+    }
+    s.push_str(&o.code);
+    if let Target::Page(_) = target {
+        check_layouts(p);
+    }
+    match target {
+        Target::Part(_) => {
+            for (i, b) in funcs.iter().zip(&bodies) {
+                let args: Vec<String> = (0..b.params).map(|k| if b.regs[k] { format!("((const Slot *)a)[{k}].f") } else { format!("a[{k}]") }).collect();
+                let call = format!("f{i}({})", args.join(", "));
+                let set = |k: usize, v: &str| if b.returns[k] { format!(" ((Slot *)r)[{k}].f = {v};") } else { format!(" r[{k}] = {v};") };
+                let body = match b.returns.len() {
+                    0 => format!(" {call};"),
+                    1 => set(0, &call),
+                    n => format!(" {} x = {call};{}", ret_type(&b.returns), (0..n).map(|k| set(k, &format!("x.v{k}"))).collect::<String>()),
+                };
+                writeln!(s, "static void c{i}(const int64_t *a, int64_t *r) {{{body} }}").unwrap();
+            }
+            let calls: Vec<String> = funcs.iter().map(|i| format!("c{i}")).collect();
+            let descs: String = o.lists.iter().map(|l| format!("&d{l}, ")).collect();
+            writeln!(s, "static const Call calls[] = {{{}}};\nstatic const Desc *const descs[] = {{{descs}NULL}};", calls.join(", ")).unwrap();
+        }
+        Target::Native(main) => {
+            let rows: String = locs.0.iter().map(|l| format!("{{{},{}}},", l.0, l.1)).collect();
+            let files: String = files.iter().map(|f| format!("{f:?},")).collect();
+            writeln!(s, "static const int64_t locs[][2] = {{{rows}{{0,0}}}};\nstatic const char *const files[] = {{{files}}};").unwrap();
+            s.push_str("int main(int argc, char **argv) {\n    arg_count = argc - 1, arg_list = argv + 1;\n    rt_locs = locs, rt_files = files;\n");
+            if p.signatures[main].ret == Ty::Int {
+                writeln!(s, "    int64_t code = f{main}();\n    return fflush(stdout) ? 1 : (int)code;\n}}").unwrap();
+            } else {
+                writeln!(s, "    f{main}();\n    return fflush(stdout) ? 1 : 0;\n}}").unwrap();
+            }
+        }
+        Target::Page(Page { start, view, next, memo }) => {
+            let find = |f: usize| &bodies[funcs.iter().position(|&i| i == f).unwrap()];
+            let state = &find(start).returns;
+            let n = state.len();
+            let slots = p.types.slots(p.signatures[start].ret);
+            for (i, &f) in state.iter().enumerate() {
+                writeln!(s, "static {} s{i};", c_type(f)).unwrap();
+            }
+            let all = (0..n).map(|i| format!("s{i}")).collect::<Vec<_>>().join(", ");
+            let refs = || (0..n).filter(|&i| slots[i].is_ref());
+            let set = |call: String| match n {
+                1 => format!("    s0 = {call};\n"),
+                _ => format!("    {} r = {call};\n{}", ret_type(state), (0..n).map(|i| format!("    s{i} = r.v{i};\n")).collect::<String>()),
+            };
+            // `view` can change its parameter, and then takes a count of its own.
+            let keep: String = if p.signatures[view].params[0].2 { refs().map(|i| format!("    rt_retain(s{i});\n")).collect() } else { String::new() };
+            writeln!(s, "static void drop_old(void);\nstatic void show(void) {{\n{keep}    {} h = f{view}({all});\n    show_page((Html){{h.v0, h.v1, h.v2}});\n    drop_old();\n}}", ret_type(&find(view).returns)).unwrap();
+            s.push_str("static void drop_old(void) {\n");
+            for i in funcs.iter().filter(|i| memo.contains(i)) {
+                writeln!(s, "    drop{i}();").unwrap();
+            }
+            s.push_str("}\n");
+            writeln!(s, "__attribute__((export_name(\"open\"))) void web_open(void) {{\n{}    show();\n}}", set(format!("f{start}()"))).unwrap();
+            s.push_str("__attribute__((export_name(\"event\"))) void web_event(int path, int value, int checked, int key, double x, double y) {\n");
+            s.push_str("    int64_t on = find_handlers((const int *)given.at, path);\n    rt_retain(on);\n");
+            s.push_str("    int64_t v = text_from(given.at + path * 4, value), k = text_from(given.at + path * 4 + value, key);\n");
+            s.push_str(&set(format!("f{next}({all}, on, v, checked, k, x, y)")));
+            s.push_str("    rt_release(on), rt_release(v), rt_release(k);\n    show();\n}\n");
+        }
+        Target::Web(Game { start, update, draw, sound }) => {
+            let find = |f: usize| &bodies[funcs.iter().position(|&i| i == f).unwrap()];
+            let state = &find(start).returns;
+            let own = p.signatures[update].params[0].2;
+            let ty = p.signatures[start].ret;
+            let n = state.len();
+            for (i, &f) in state.iter().enumerate() {
+                writeln!(s, "static {} s{i};", c_type(f)).unwrap();
+            }
+            let set = |call: String| {
+                if n == 1 {
+                    return format!("    s0 = {call};\n");
+                }
+                let sets: String = (0..n).map(|i| format!("    s{i} = r.v{i};\n")).collect();
+                format!("    {} r = {call};\n{sets}", ret_type(state))
+            };
+            let all: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
+            writeln!(s, "__attribute__((export_name(\"start\"))) void web_start(void) {{\n{}}}", set(format!("f{start}()"))).unwrap();
+            // The rest of update's parameters are the input's slots and the time step.
+            let rest = &find(update).regs[n..find(update).params];
+            let params: Vec<String> = rest.iter().enumerate().map(|(i, &f)| format!("{} a{i}", if f { "double" } else { "int" })).collect();
+            let args: Vec<String> = all.iter().cloned().chain(rest.iter().enumerate().map(|(i, &f)| if f && p.single { format!("(double)(float)a{i}") } else { format!("a{i}") })).collect();
+            writeln!(s, "__attribute__((export_name(\"update\"))) void web_update({}) {{", params.join(", ")).unwrap();
+            let refs: Vec<usize> = (0..n).filter(|&i| p.types.slots(ty)[i].is_ref()).collect();
+            if !own {
+                refs.iter().for_each(|i| writeln!(s, "    int64_t old{i} = s{i};").unwrap());
+            }
+            s.push_str(&set(format!("f{update}({})", args.join(", "))));
+            if !own {
+                refs.iter().for_each(|i| writeln!(s, "    rt_release(old{i});").unwrap());
+            }
+            if let Some(f) = sound {
+                writeln!(s, "    f{f}({});", all.join(", ")).unwrap();
+            }
+            writeln!(s, "}}\n__attribute__((export_name(\"draw\"))) void web_draw(void) {{\n    if (shapes) shapes->len = 0;\n    f{draw}({});\n    host_frame(shapes ? BYTES(shapes) : 0, shapes ? shapes->len : 0, background);\n}}", all.join(", ")).unwrap();
+            // The state's hash lets a test in the browser compare itself with a native run.
+            writeln!(s, "__attribute__((export_name(\"state_hash\"))) int64_t web_hash(void) {{\n    int64_t h = 0;").unwrap();
+            for (i, k) in p.types.slots(ty).iter().enumerate() {
+                let name = match k {
+                    Slot::Int | Slot::Byte => "int",
+                    Slot::Float => "float",
+                    Slot::Text => "text",
+                    Slot::List(_) => "list",
+                };
+                writeln!(s, "    h = rt_hash_{name}(h, s{i});").unwrap();
+            }
+            s.push_str("    return h;\n}\n");
+        }
+    }
+    (s, locs)
+}
+
+impl Out {
+    fn func(&mut self, i: usize, b: &Body) {
+        writeln!(self.code, "{} {{", head(i, b)).unwrap();
+        for (float, zero) in [(false, "0"), (true, "0")] {
+            let v: Vec<String> = (b.params..b.regs.len()).filter(|&k| b.regs[k] == float).map(|k| format!("r{k} = {zero}")).collect();
+            if !v.is_empty() {
+                writeln!(self.code, "{} {};", c_type(float), v.join(", ")).unwrap();
+            }
+        }
+        if self.part {
+            let check = if opt::has_calls(&b.code) { format!("CHECK_STACK({}) ", self.line) } else { String::new() };
+            writeln!(self.code, "{check}COUNT_STEP({})", self.line).unwrap();
+        }
+        self.block(&b.code, b);
+        self.code.push_str("__builtin_unreachable();\n}\n");
+    }
+    fn block(&mut self, code: &[Inst], b: &Body) {
+        code.iter().for_each(|i| self.inst(i, b));
+    }
+    fn inst(&mut self, i: &Inst, b: &Body) {
+        let list = |v: &[R]| v.iter().map(|r| format!("r{r}")).collect::<Vec<_>>().join(", ");
+        let line = match i {
+            Inst::Int(r, n) if *n == i64::MIN => format!("r{r} = -INT64_C({}) - 1;", i64::MAX),
+            Inst::Int(r, n) => format!("r{r} = INT64_C({n});"),
+            Inst::Float(r, n) if n.is_finite() => format!("r{r} = {n:e};"),
+            Inst::Float(r, n) => format!("r{r} = {}__builtin_inf();", if *n < 0.0 { "-" } else { "" }),
+            Inst::Text(r, s) => {
+                let k = self.texts.iter().position(|t| t == s).unwrap_or_else(|| {
+                    self.texts.push(s.clone());
+                    self.texts.len() - 1
+                });
+                format!("r{r} = VAL(&t{k});")
+            }
+            Inst::Desc(r, l) => {
+                self.lists.insert(*l);
+                format!("r{r} = VAL(&d{l});")
+            }
+            Inst::Copy(r, a) => format!("r{r} = r{a};"),
+            Inst::Bin(op, r, x, y, loc) => {
+                let over = |f: &str| {
+                    let f = if f == "mul" { "mul".into() } else { format!("__builtin_{f}") };
+                    format!("if (__builtin_expect({f}_overflow(r{x}, r{y}, &r{r}), 0)) rt_fail(ARITHMETIC, {loc});")
+                };
+                let plain = |s: &str| format!("r{r} = r{x} {s} r{y};");
+                let check = format!("if (__builtin_expect(r{y} == 0 || (r{y} == -1 && r{x} == INT64_MIN), 0)) rt_fail(ARITHMETIC, {loc});");
+                match op {
+                    Bin::Add => over("add"),
+                    Bin::Sub => over("sub"),
+                    Bin::Mul => over("mul"),
+                    Bin::Div => format!("{check} {}", plain("/")),
+                    Bin::Rem => format!("{check} {}", plain("%")),
+                    Bin::AddFast => plain("+"),
+                    Bin::SubFast => plain("-"),
+                    Bin::MulFast => plain("*"),
+                    Bin::DivFast => plain("/"),
+                    Bin::RemFast => plain("%"),
+                    Bin::And => plain("&"),
+                    Bin::Or => plain("|"),
+                    Bin::Xor => plain("^"),
+                    Bin::Left => format!("r{r} = (int64_t)((uint64_t)r{x} << r{y});"),
+                    Bin::Right => plain(">>"),
+                    Bin::Eq | Bin::FEq => plain("=="),
+                    Bin::Ne | Bin::FNe => plain("!="),
+                    Bin::Lt | Bin::FLt => plain("<"),
+                    Bin::Le | Bin::FLe => plain("<="),
+                    Bin::Gt | Bin::FGt => plain(">"),
+                    Bin::Ge | Bin::FGe => plain(">="),
+                    Bin::FAdd => plain("+"),
+                    Bin::FSub => plain("-"),
+                    Bin::FMul => plain("*"),
+                    Bin::FDiv => plain("/"),
+                }
+            }
+            Inst::Un(op, r, a) => match op {
+                Un::Not => format!("r{r} = !r{a};"),
+                Un::FNeg => format!("r{r} = -r{a};"),
+                Un::FAbs => format!("r{r} = __builtin_fabs(r{a});"),
+                Un::Sqrt => format!("r{r} = __builtin_sqrt(r{a});"),
+                Un::Floor => format!("r{r} = __builtin_floor(r{a});"),
+                Un::Ceil => format!("r{r} = __builtin_ceil(r{a});"),
+                Un::ToFloat => format!("r{r} = (double)r{a};"),
+                Un::ToSingle | Un::Round => format!("r{r} = (double)(float)r{a};"),
+            },
+            Inst::Load(r, at, s) => format!("r{r} = *({} *)(uintptr_t)(r{at} + {});", cell_type(s.cell), s.from),
+            Inst::Store(at, s, r) => format!("*({} *)(uintptr_t)(r{at} + {}) = r{r};", cell_type(s.cell), s.from),
+            Inst::Len(r, a) => format!("r{r} = OBJ(r{a})->len;"),
+            Inst::Item(r, l, i, n, loc) => format!(
+                "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)OBJ(r{l})->len, 0)) rt_fail_index(r{i}, OBJ(r{l})->len, {loc}); r{r} = VAL(BYTES(OBJ(r{l})) + r{i} * {n});"
+            ),
+            Inst::KnownItem(r, l, i, n) => format!("r{r} = VAL(BYTES(OBJ(r{l})) + r{i} * {n});"),
+            Inst::Call(_, f, args) if self.memo.contains(f) => {
+                let Inst::Call(outs, ..) = i else { unreachable!() };
+                let sets: String = outs.iter().enumerate().map(|(i, r)| format!(" r{r} = x.v{i};")).collect();
+                format!("{{ struct ret_iii x = m{f}({});{sets} }}", list(args))
+            }
+            Inst::Call(outs, f, args) => match &outs[..] {
+                [] => format!("f{f}({});", list(args)),
+                [r] => format!("r{r} = f{f}({});", list(args)),
+                _ => {
+                    let kinds: Vec<bool> = outs.iter().map(|&r| b.regs[r as usize]).collect();
+                    let sets: String = outs.iter().enumerate().map(|(i, r)| format!(" r{r} = x.v{i};")).collect();
+                    format!("{{ {} x = f{f}({});{sets} }}", ret_type(&kinds), list(args))
+                }
+            },
+            Inst::Runtime(out, name, args) => {
+                let set = out.map_or(String::new(), |r| format!("r{r} = "));
+                let how = if self.part && ["retain", "release", "unique"].contains(name) { "quick" } else { "rt" };
+                format!("{set}{how}_{name}({});", list(args))
+            }
+            Inst::Given(outs, f, args) => {
+                let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
+                let n = args.len();
+                let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
+                let gets: String = outs.iter().enumerate().map(|(k, r)| {
+                    let round = if self.single && b.regs[*r as usize] { "(double)(float)" } else { "" };
+                    format!(" r{r} = {round}a[{}].{};", n + k, part(r))
+                }).collect();
+                format!("{{ Slot a[{}];{sets} rt_given(jit_given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, self.line)
+            }
+            Inst::Cores { f, args, from, to, outs } => {
+                let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
+                let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
+                let n = args.len();
+                let gets: String = outs.iter().enumerate().map(|(k, r)| format!(" r{r} = a[{}].{};", n + k, part(r))).collect();
+                format!("{{ Slot a[{}];{sets} rt_cores(VAL(f{f}), VAL(a), {n}, {}, r{from}, r{to});{gets} }}", n + outs.len() + 1, outs.len())
+            }
+            Inst::If(c, x, y) => {
+                writeln!(self.code, "if (r{c}) {{").unwrap();
+                self.block(x, b);
+                if !y.is_empty() {
+                    self.code.push_str("} else {\n");
+                    self.block(y, b);
+                }
+                "}".into()
+            }
+            Inst::Loop(code) => {
+                self.code.push_str("for (;;) {\n");
+                if self.part {
+                    writeln!(self.code, "COUNT_STEP({})", self.line).unwrap();
+                }
+                self.block(code, b);
+                "}".into()
+            }
+            Inst::Break => "break;".into(),
+            Inst::Continue => "continue;".into(),
+            Inst::Return(v) => match &v[..] {
+                [] => "return;".into(),
+                [r] => format!("return r{r};"),
+                _ => format!("return ({}){{{}}};", ret_type(&b.returns), list(v)),
+            },
+        };
+        self.code.push_str(&line);
+        self.code.push('\n');
+    }
+}
+
+/// A function `m` for the function `f`, which only calls it for new arguments, and a function
+/// `drop` that forgets what the page doesn't have any more.
+fn remember(p: &Program, i: usize, b: &Body) -> String {
+    let slots: Vec<Slot> = p.signatures[i].params.iter().flat_map(|q| p.types.slots(q.1)).collect();
+    let each = |f: &dyn Fn(usize, Slot) -> String| slots.iter().enumerate().map(|(k, &s)| f(k, s)).collect::<String>();
+    let fields = each(&|k, s| format!("{} a{k}; ", c_type(s == Slot::Float)));
+    let params: Vec<String> = slots.iter().enumerate().map(|(k, &s)| format!("{} a{k}", c_type(s == Slot::Float))).collect();
+    let args: Vec<String> = (0..slots.len()).map(|k| format!("a{k}")).collect();
+    let same = each(&|k, s| match s {
+        Slot::Int | Slot::Byte => format!(" && e->a{k} == a{k}"),
+        Slot::Float => format!(" && from_float(e->a{k}) == from_float(a{k})"),
+        Slot::Text => format!(" && rt_text_eq(e->a{k}, a{k})"),
+        Slot::List(_) => format!(" && rt_list_eq(e->a{k}, a{k})"),
+    });
+    let keep = each(&|k, s| format!(" to->a{k} = a{k};{}", if s.is_ref() { format!(" rt_retain(a{k});") } else { String::new() }));
+    let release = each(&|k, s| if s.is_ref() { format!(" rt_release(e->a{k});") } else { String::new() });
+    let (ret, params, args) = (ret_type(&b.returns), params.join(", "), args.join(", "));
+    format!(
+        "typedef struct {{ {fields}{ret} r; }} K{i};
+static Memo k{i};
+static __attribute__((noinline)) {ret} m{i}({params}) {{
+    K{i} *old = (K{i} *)k{i}.old.at;
+    int64_t n = k{i}.old.used / sizeof(K{i});
+    for (int t = 0;; t++) {{
+        int64_t i = memo_place(&k{i}, t, n);
+        if (i < 0) break;
+        K{i} *e = old + i;
+        if (i < n && e->r.v0{same}) {{
+            K{i} *to = pile_more(&k{i}.new, sizeof(K{i}));
+            *to = *e, e->r.v0 = 0;
+            k{i}.next = k{i}.lost = i + 1;
+            rt_retain(to->r.v0), rt_retain(to->r.v2);
+            return to->r;
+        }}
+    }}
+    k{i}.next++;
+    {ret} r = f{i}({args});
+    K{i} *to = pile_more(&k{i}.new, sizeof(K{i}));
+   {keep} to->r = r;
+    rt_retain(r.v0), rt_retain(r.v2);
+    return r;
+}}
+static void drop{i}(void) {{
+    // Without a call, what the component is in didn't change either.
+    if (!k{i}.new.used) return;
+    K{i} *e = (K{i} *)k{i}.old.at, *end = e + k{i}.old.used / sizeof(K{i});
+    for (; e < end; e++) if (e->r.v0) {{{release} rt_release(e->r.v0), rt_release(e->r.v2); }}
+    Pile p = k{i}.old;
+    k{i}.old = k{i}.new, k{i}.new = p, k{i}.new.used = 0;
+    k{i}.next = k{i}.lost = 0, k{i}.looks = 2 * (k{i}.old.used / sizeof(K{i})) + 100;
+}}
+"
+    )
+}
+
+/// Makes sure that the runtime knows how a page's parts are stored.
+fn check_layouts(p: &Program) {
+    let at = |t: Ty| {
+        let Ty::List(l) = p.types.list_of(t) else { unreachable!() };
+        let l = p.layout(l);
+        (l.size, l.cells.iter().map(|c| c.0).collect::<Vec<_>>())
+    };
+    let find = |n: &str| p.by_name[&p.names.find(n).unwrap()];
+    let (Global::Struct(html), Global::Enum(part)) = (find("Html"), find("HtmlPart")) else { unreachable!() };
+    assert_eq!(at(Ty::Struct(html)), (24, vec![0, 8, 16]));
+    assert_eq!(at(Ty::Enum(part)), (40, vec![32, 0, 8, 16, 24]));
+}
+
+/// The C type of a slot in a list.
+fn cell_type(cell: Cell) -> &'static str {
+    match cell {
+        Cell::Int => "int64_t",
+        Cell::Float => "double",
+        Cell::Single => "float",
+        Cell::Byte => "uint8_t",
+    }
+}

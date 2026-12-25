@@ -1,0 +1,266 @@
+//! The source files of a program, and the results of its tests that are still good.
+use crate::hash::Hash;
+use crate::syntax::{self, rewrite, Changing, File, Names};
+use crate::{check, modules, page, NAME};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// The part of the library that is written in the language itself.
+const PRELUDE: &str = include_str!("prelude.txt");
+
+pub struct Source {
+    /// `None` if the file was saved so recently that a second save could have the same time.
+    stamp: Option<(SystemTime, u64)>,
+    content: blake3::Hash,
+    parsed: Result<File, syntax::Error>,
+    /// Whether the compiler added this itself.
+    added: bool,
+}
+
+/// Something wrong at a line of a file.
+pub struct Problem {
+    /// A position in `file_names`.
+    pub file: usize,
+    pub line: u32,
+    pub text: String,
+}
+
+pub struct Project {
+    pub dir: PathBuf,
+    pub names: Names,
+    prelude: File,
+    files: Vec<(PathBuf, Source)>,
+    /// What an editor holds and may not have saved, which goes before the files on disk.
+    pub open: HashMap<PathBuf, String>,
+    pub passed: HashSet<Hash>,
+}
+
+/// Runs `f` with enough stack for code that is as deep as the parser allows, also in a compiler that
+/// isn't optimized. The thread that this is called from can have a small one.
+pub fn roomy<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let run = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, f);
+        run.expect("a thread to compile in").join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+fn cache_file(path: &Path) -> PathBuf {
+    let dir = if path.is_dir() { path } else { path.parent().unwrap() };
+    dir.join(format!(".{NAME}-cache"))
+}
+
+pub fn find(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if dir.is_file() {
+        out.push(dir.into());
+        return Ok(());
+    }
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let p = e.path();
+        if e.file_type()?.is_dir() {
+            find(&p, out)?;
+        } else if p.extension().is_some_and(|x| x == NAME) {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+impl Project {
+    pub fn open(dir: &str, cached: bool) -> Project {
+        let mut names = Names::default();
+        for n in check::BUILTINS.iter().map(|b| b.0).chain(check::SPECIALS.map(|s| s.0)).chain(["length"]) {
+            names.intern(n);
+        }
+        let prelude = syntax::parse(PRELUDE, &mut names).unwrap_or_else(|e| panic!("prelude: {e:?}"));
+        let dir = PathBuf::from(dir);
+        let mut passed = HashSet::new();
+        if cached {
+            let bytes = std::fs::read(cache_file(&dir)).unwrap_or_default();
+            passed.extend(bytes.chunks_exact(32).map(|c| Hash::try_from(c).unwrap()));
+        }
+        Project { dir, names, prelude, files: vec![], open: HashMap::new(), passed }
+    }
+
+    /// Reads the files that changed since the last call, and those that they import. Returns whether
+    /// any did.
+    pub fn refresh(&mut self) -> std::io::Result<bool> {
+        let mut paths = vec![];
+        find(&self.dir, &mut paths)?;
+        paths.sort();
+        let mut seen: HashSet<PathBuf> = paths.iter().map(|p| modules::normal(p)).collect();
+        let mut old: HashMap<_, _> = self.files.drain(..).collect();
+        let mut changed = false;
+        let mut paths = VecDeque::from(paths);
+        while let Some(p) = paths.pop_front() {
+            let (s, new) = self.read(&p, old.remove(&p))?;
+            changed |= new;
+            for i in s.parsed.iter().flat_map(|f| &f.imports) {
+                let to = modules::target(&p, &i.from);
+                if !seen.contains(&to) && to.is_file() {
+                    seen.insert(to.clone());
+                    paths.push_back(to);
+                }
+            }
+            self.files.push((p, s));
+        }
+        Ok(changed || !old.is_empty())
+    }
+    /// A file as it is now, and whether it is different from before.
+    fn read(&mut self, p: &Path, old: Option<Source>) -> std::io::Result<(Source, bool)> {
+        let m = std::fs::metadata(p)?;
+        let stamp = (m.modified()?, m.len());
+        if let Some(text) = self.open.get(p) {
+            let content = blake3::hash(text.as_bytes());
+            return Ok(match old {
+                Some(s) if s.content == content => (Source { stamp: None, ..s }, false),
+                _ => (Source { stamp: None, content, parsed: syntax::parse(text, &mut self.names), added: false }, true),
+            });
+        }
+        if let Some(s) = old.as_ref().filter(|s| s.stamp == Some(stamp)) {
+            debug_assert!(!s.added);
+            return Ok((old.unwrap(), false));
+        }
+        let mut text = std::fs::read_to_string(p)?;
+        // A save empties the file before it writes, and this can read it in between.
+        for _ in 0..30 {
+            if !text.is_empty() || old.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            text = std::fs::read_to_string(p)?;
+        }
+        let settled = stamp.0.elapsed().is_ok_and(|d| d > Duration::from_millis(100));
+        let stamp = settled.then_some(stamp);
+        let content = blake3::hash(text.as_bytes());
+        Ok(match old {
+            Some(s) if s.content == content => (Source { stamp, ..s }, false),
+            _ => (Source { stamp, content, parsed: syntax::parse(&text, &mut self.names), added: false }, true),
+        })
+    }
+
+    /// Adds a source file that isn't on disk, until the next `refresh`.
+    pub fn add(&mut self, name: &str, text: &str) {
+        let parsed = syntax::parse(text, &mut self.names);
+        self.files.push((name.into(), Source { stamp: None, content: blake3::hash(text.as_bytes()), parsed, added: true }));
+    }
+
+    /// Does something with more source files, which are gone again after that.
+    pub fn with<T>(&mut self, more: &[(&str, &str)], f: impl FnOnce(&mut Project) -> T) -> T {
+        let own = self.files.len();
+        more.iter().for_each(|(name, text)| self.add(name, text));
+        let out = f(self);
+        self.files.truncate(own);
+        out
+    }
+
+    pub fn save_cache(&self) {
+        let bytes: Vec<u8> = self.passed.iter().flatten().copied().collect();
+        let file = cache_file(&self.dir);
+        let tmp = file.with_extension(std::process::id().to_string());
+        let saved = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, file));
+        if let Err(e) = saved {
+            eprintln!("could not save the test cache: {e}");
+        }
+    }
+
+    /// The files that it imports from somewhere else than its folder.
+    pub fn outside(&self) -> Vec<PathBuf> {
+        let dir = modules::normal(&self.dir);
+        let own = |p: &Path| modules::normal(p).starts_with(&dir) || dir.as_os_str().is_empty() && !matches!(p.components().next(), Some(std::path::Component::ParentDir));
+        self.files.iter().filter(|(p, s)| !s.added && !own(p)).map(|f| f.0.clone()).collect()
+    }
+    /// The name of a file as errors show it. The first one is the prelude.
+    pub fn file_names(&self) -> Vec<String> {
+        let own = self.files.iter().map(|f| f.0.display().to_string());
+        std::iter::once("prelude".to_string()).chain(own).chain(page::FILES.map(String::from)).collect()
+    }
+
+    pub fn check(&self, then: impl FnOnce(&check::Program)) -> bool {
+        match self.checked(then) {
+            Ok(()) => return true,
+            Err(errors) => println!("{errors}"),
+        }
+        false
+    }
+
+    /// Passes the program on if it has no mistakes. If it does, returns a list of them.
+    pub fn checked(&self, then: impl FnOnce(&check::Program)) -> Result<(), String> {
+        self.problems(then).map_err(|errors| {
+            if self.files.is_empty() {
+                return format!("there are no .{NAME} files in {}", self.dir.display());
+            }
+            let names = self.file_names();
+            let mut out = String::new();
+            for e in errors.iter().take(20) {
+                out += &format!("{}:{}: {}\n", names[e.file], e.line, e.text);
+            }
+            out + &format!("{} error{}", errors.len(), if errors.len() == 1 { "" } else { "s" })
+        })
+    }
+    /// Like `checked`, with each mistake by itself.
+    pub fn problems(&self, then: impl FnOnce(&check::Program)) -> Result<(), Vec<Problem>> {
+        let mut errors = vec![];
+        let mut files = vec![&self.prelude];
+        for (i, (_, s)) in self.files.iter().enumerate() {
+            match &s.parsed {
+                Ok(f) => files.push(f),
+                Err(e) => errors.push((i + 1, e.line, e.msg.clone())),
+            }
+        }
+        if self.files.is_empty() {
+            return Err(vec![]);
+        }
+        let mut names = std::borrow::Cow::Borrowed(&self.names);
+        let mut linked = modules::Linked { files: vec![], homes: modules::Homes::default() };
+        let mut paths = vec![];
+        if errors.is_empty() && files.iter().any(|f| !f.imports.is_empty()) {
+            paths = std::iter::once(None).chain(self.files.iter().map(|(p, s)| (!s.added).then(|| modules::normal(p)))).collect();
+            match modules::link(&files, &paths, names.to_mut()) {
+                Ok(l) => linked = l,
+                Err(es) => errors.extend(es.into_iter().map(|(i, e)| (i, e.line, e.msg))),
+            }
+            for (f, new) in files.iter_mut().zip(&linked.files) {
+                *f = new.as_ref().unwrap_or(f);
+            }
+        }
+        if errors.is_empty() {
+            let given = files.iter().any(|f| f.funcs.iter().any(syntax::Func::takes_functions));
+            let own = if given { rewrite::own_names(&files, names.to_mut()) } else { vec![] };
+            for (f, new) in files.iter_mut().zip(&own) {
+                *f = new.as_ref().unwrap_or(f);
+            }
+            let changing = Changing::new(&files);
+            let new = if changing.any() { changing.loops(&files, names.to_mut()) } else { vec![] };
+            for (f, new) in files.iter_mut().zip(&new) {
+                *f = new.as_ref().unwrap_or(f);
+            }
+            let names = &*names;
+            let done = if page::used(&files) { page::check(&files, names, then) } else { check::check(&files, names).map(|p| then(&p)) };
+            match done {
+                Ok(()) => return Ok(()),
+                Err(es) => errors.extend(es.into_iter().map(|(i, e)| (i, e.line, if paths.is_empty() { Names::without_tags(&e.msg) } else { linked.homes.explain(i, &e.msg, &paths) }))),
+            }
+        }
+        Err(errors.into_iter().map(|(file, line, text)| Problem { file, line, text }).collect())
+    }
+}
+
+pub fn reachable<'a>(calls: &[Vec<usize>], roots: impl Iterator<Item = &'a usize>) -> Vec<usize> {
+    let mut seen = vec![false; calls.len()];
+    let mut work: Vec<usize> = roots.copied().collect();
+    while let Some(f) = work.pop() {
+        if !std::mem::replace(&mut seen[f], true) {
+            work.extend(&calls[f]);
+        }
+    }
+    (0..calls.len()).filter(|&i| seen[i]).collect()
+}
+
+/// The function called `name`, and all that it can reach.
+pub fn entry(prog: &check::Program, name: &str) -> Option<usize> {
+    match prog.by_name.get(&prog.names.find(name)?) {
+        Some(&check::Global::Func(i)) => Some(i),
+        _ => None,
+    }
+}

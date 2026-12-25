@@ -1,0 +1,432 @@
+// Programs that don't compile, and what the compiler says about each.
+---
+type P = { n: int, xs: int[] }
+function inc(ref p: P): int { p.n++; return p.n }
+function f() { const p: P = { n: 1, xs: [] }; inc(p) }
+=> 3: `p` can't change, and neither can anything in it. Declare it with `let`
+---
+type P = { n: int, xs: int[] }
+function inc(ref p: P): int { p.n++; return p.n }
+function f() { inc({ n: 1, xs: [] }) }
+=> 3: `inc` changes `p`, so give it a variable or a part of one. For example, name this value first with `let p = ...`
+---
+type P = { n: int, xs: int[] }
+function inc(ref p: P): int { p.n++; return p.n }
+function two(ref a: P, ref b: P) { a = b }
+function f(): P[] { let ps: P[] = []; two(ps[0], ps[1]); return ps }
+=> 4: `two` changes both of these arguments, so they can't both be parts of `ps`
+---
+type P = { n: int, xs: int[] }
+function inc(ref p: P): int { p.n++; return p.n }
+function f(p: P): P { return inc(ref p) }
+=> 3: leave out `ref` here. Only the function itself says it, and a call is just `f(p)`
+---
+type P = { n: int, xs: int[] }
+function inc(ref p: P): int { p.n++; return p.n }
+function f(p: P) { inc(p) }
+=> 3: `f` changes its own copy of `p`, and then drops it. Write `ref p` in front of its type to change the caller's variable
+---
+type P = { n: int, xs: int[] }
+function inc(ref p: P): int { p.n++; return p.n }
+function f(p: P): int { return inc(p) }
+=> 3: `f` changes its own copy of `p`, and the caller never sees that. Write `ref p: ...` to change the caller's variable, or `let own = p` first if you want a copy
+---
+type P = { n: int, xs: int[] }
+function inc(ref p: P): int { p.n++; return p.n }
+function f(p: P): int { p.xs.push(1); return p.n }
+=> 3: `f` changes its own copy of `p`, and the caller never sees that. Write `ref p: ...` to change the caller's variable, or `let own = p` first if you want a copy
+---
+type P = { n: int, xs: int[] }
+function inc(ref p: P): int { p.n++; return p.n }
+function f(ps: P[]): int[] { return ps.map(p => inc(p)) }
+=> 3: `p` is a copy of the list's item, so it can't change. Change the item in the list, as in `for (const x of list) x.count++`, which needs a list that has a name
+---
+function add(ref x: number, y: int) { x += y }
+function f() { let p = 1; add(p, 2) }
+=> 2: `add` changes `x`, which is number, but this is int
+---
+function f(ref p: int = 3) { p++ }
+=> 1: a `ref` parameter is the caller's variable, so it can't have a default
+---
+type W = { n: int }
+function start(): W { return { n: 0 } }
+function step(ref w: W, up: boolean) { if (up) w.n++ }
+function bot(w: W, seed: int): boolean { return seed > 3 }
+never("x", (ref w: W) => w.n > 3)
+=> 5: a rule only looks at the game, so it can't have `ref w`
+---
+function f(a: int): boolean { return a & 1 == 0 }
+=> 1: `==` comes first here, before `&`, as in JavaScript. Write `(a & b)` with parentheses
+---
+function f(a: int): int { return a >>> 1 }
+=> 1: there is no `>>>`, because an int has 64 bits. For a 32-bit number, write `(x & 0xffffffff) >> n`
+---
+function f(a: number): int { return a | 0 }
+=> 1: `|` doesn't work on number
+---
+function f(a: boolean, b: boolean): boolean { return a & b }
+=> 1: `&` works on ints. For booleans there are `&&`, `||` and `!=`
+---
+function f(a: int): str { return "" }
+=> 1: there is no type `str`. Write `string`
+---
+enum Cond { None, COr(int, int) }
+function f(): Cond { return COr(1, 2) }
+=> 2: there is no function `COr`. Write `Cond.COr`
+---
+enum Cond { Nothing, COr(int, int) }
+function f(): Cond { return Nothing }
+=> 2: there is no variable `Nothing`. Write `Cond.Nothing`
+---
+function main() uses Console {
+print("x")
+}
+=> 2: there is no function `print`. Use `console.log(x)`
+---
+function main() uses Console {
+log("x")
+}
+=> 2: there is no function `log`. Use `console.log(x)` to print, or `Math.log(x)` for the logarithm
+---
+function main() uses Console {
+Console.line("x")
+}
+=> 2: there is no function `Console.line`. Use `console.log(x)`
+---
+function main() uses Console {
+let s = readLine()
+}
+=> 2: there is no function `readLine`. Use `readInput()` for all of the input, and `readInput().lines()` for its lines
+---
+function main() uses Console {
+let s = stdin.lines()
+}
+=> 2: there is no variable `stdin`. The input is `readInput()`
+---
+function main() uses Console {
+let mut x = 0
+}
+=> 2: what `let` names can already change, so leave out `mut`. Expected a name, found `mut`
+---
+function main() uses Console {
+for x in [1] { }
+}
+=> 2: a loop over a list is `for (const x of list)`. Expected that, found `x`
+---
+function main() uses Console {
+let m: Map<string, int> = {}
+}
+=> 2: a map is `Record<string, int>`, and starts as `{}`
+---
+function main() uses Console {
+let n = int("12")
+}
+=> 2: `int` doesn't work on string. Use `parseInt(s)`
+---
+function main() uses Console {
+console.log([1, 2].map(x => x + 1).join(","))
+}
+=> 2: this argument should be string[], but it is int[]. Write `list.map(x => String(x))`
+---
+function main() uses Console {
+console.log(floor(2.5))
+}
+=> 2: there is no function `floor`. Use `Math.floor`
+---
+function main() uses Console {
+console.log("abc".lenght)
+}
+=> 2: string has no field `lenght`. Did you mean `length`?
+---
+function main() uses Console {
+console.log("abc".lenght())
+}
+=> 2: there is no function `lenght`. Did you mean `.length`? It has no parentheses
+---
+function main() uses Console {
+consoel.log("x")
+}
+=> 2: there is no function `log`. Use `console.log(x)` to print, or `Math.log(x)` for the logarithm
+---
+function f(x: int) -> int { return x }
+=> 1: the type that a function returns comes after `:`, as in `function f(x: int): int`. Expected `:`, found `-`
+---
+const COLORS = [1, 2]
+=> 1: a constant outside of a function has to be a number, a string, `true` or `false`. For a list, write a function, as in `function colors(): string[] { return ["red"] }`
+---
+function f(m: Record<string, int>): int { return m.get("a") }
+=> 1: a map's value is `map[key]`, or `map[key] ?? other` if the key can be missing
+---
+function f() uses Console {
+writeLine("x")
+}
+=> 2: there is no function `writeLine`. Use `console.log(x)`
+---
+function f() {
+let xs = [1]
+xs.insert(0, 1)
+}
+=> 3: there is no function `insert`. Use `list.splice(i, 0, x)`
+---
+type T = { a: int | string }
+=> 1: a value has one type. For one of several, use an enum, such as `enum Found { None, At(int) }`. Expected the end of the type, found `|`
+---
+function main() uses Console {
+  console.log(`one
+two ${"three"}
+${four}`)
+}
+=> 4: there is no variable `four`
+---
+function f(): string { return `a ${1 b` }
+=> 1: this text has no closing backtick
+---
+function f(): string { return `a ${1 2} b` }
+=> 1: expected `}`, found `2`
+---
+function f(): int { return 1 }
+/* and then
+=> 2: this comment has no closing `*/`
+---
+never("x", (ref w: css) => w.n > 3)
+=> 1: there is no type `css`
+---
+function f<T>(x: T): T { return x.hp }
+=> 1: T can be any type here, so it has no field `hp`. To allow only types that have it, write `<T extends { hp: ... }>`
+---
+function f<T>(a: T, b: T): boolean { return a < b }
+=> 1: `<` doesn't work on T, and `T` can be any type here. To allow only numbers, write `<T extends int | number>`
+---
+function f<T extends int | string>(a: T, b: T): T { return a - b }
+=> 1: `-` doesn't work on string. This is where `T` is string
+---
+function f<T extends int | string>(a: T): T { return a }
+function g() { f(1.5) }
+=> 2: `T` of `f` has to be int or string, and this is number
+---
+function f<T extends { hp: int }>(a: T): int { return a.hp }
+function g() { f({ x: 1 }) }
+=> 2: no type has just these fields. Say which type this is, as in `const x: Name = { ... }`
+---
+type A = { hp: number }
+function f<T extends { hp: int }>(a: T): int { return a.hp }
+function g(a: A) { f(a) }
+=> 3: `T` of `f` has to have the field `hp: int`, and this is A
+---
+function f<T>(a: T, b: T) {}
+function g() { f(1, "a") }
+=> 2: this argument should be int, but it is string
+---
+function f<T>(): T[] { return [] }
+function g() { f() }
+=> 2: nothing here says what `T` of `f` is. Write it, as in `f<int>(...)`
+---
+type P<A, B> = { a: A, b: B }
+function f(p: P<int>) {}
+=> 2: `P` has 2 type parameters, not 1
+---
+type P<A, B> = { a: A, b: B }
+function f(p: P) {}
+=> 2: say what `P` is made for, as in `P<int, int>`
+---
+type P = { a: int }
+function f(p: P<int>) {}
+=> 2: `P` has no type parameters
+---
+function f(x: int) {}
+function g() { f<int>(1) }
+=> 2: what this calls has no type parameters
+---
+function f<T, T>(x: T) {}
+=> 1: there are two type parameters `T`
+---
+type P<int> = { a: int }
+=> 1: `int` is a type already, so a type parameter needs another name
+---
+enum Maybe<T> { None, Some(T) }
+function f() { const x = Maybe.None }
+=> 2: nothing here says what `T` of `Maybe` is. Write it, as in `const x: Maybe<int> = ...`
+---
+type L<T> = { x: T, more: L<T[]>[] }
+function f(l: L<int>) {}
+=> 1: `L` leads to itself with another type each time, so there is no end to the types it needs
+---
+function f<T>(x: T, n: int) { if (n > 0) f([x], n - 1) }
+function g() { f(1, 3) }
+=> 1: `f` leads to itself with another type each time, so there is no end to the types it needs. This is where `T` is int[][][][][][][][][][][][]
+---
+import { hurt } from "./b"
+function f() {}
+--- b
+function hurt() {}
+=> 1: `hurt` is in `./b`, but only that file sees it. Write `export` in front of it there
+---
+import { hrt } from "./b"
+--- b
+export function hurt() {}
+=> 1: `./b` has no `hrt`. It exports `hurt`
+---
+import { hurt } from "./c"
+--- b
+export function hurt() {}
+=> 1: there is no file `./c.koob`
+---
+import { other } from "./b"
+function f() { hurt() }
+--- b
+export function hurt() {}
+export function other() {}
+=> 2: there is no function `hurt`. Write `import { hurt } from "./b"` at the top of this file
+---
+import { hurt } from "./b"
+function hurt() {}
+--- b
+export function hurt() {}
+=> 1: this file has its own `hurt`. Import the other one with another name, as in `hurt as other`
+---
+import { hurt, hurt as harm } from "./b"
+--- b
+export function hurt() {}
+=> 1: `hurt` has two names here
+---
+import * as b from "./b"
+--- b
+export function hurt() {}
+=> 1: say which names you want, as in `import { hurt, Enemy } from "./enemies"`
+---
+import b from "./b"
+--- b
+export function hurt() {}
+=> 1: an import has braces, as in `import { hurt, Enemy } from "./enemies"`
+---
+import { useState } from "react"
+=> 1: `react` has to start with `./` or `../`, because an import is always from a file. There are no packages
+---
+import { hurt } from "./b.ts"
+=> 1: an import is from a .koob file. Leave out the end, as in `from "./enemies"`
+---
+export { f }
+=> 1: write `export` in front of each definition, as in `export function hurt() { ... }`. Expected one, found `{`
+---
+export default function f() {}
+=> 1: leave out `default`, and import it by its name. Expected a definition, found `default`
+---
+import { hurt } from "./b
+=> 1: this text has no closing quote
+---
+import { hurt from "./b"
+=> 1: expected `}`, found `from`
+---
+function f<T extends { hp: int1e }>(a: T): int { return a.hp }
+function g() { f({ x: 1 }) }
+=> 1: there is no type `int1e`
+---
+type P<T> = { a: T, b: nope }
+function g() { const x = { a: 1, b: 2 } }
+=> 1: there is no type `nope`
+---
+function each<T>(xs: T[], f: (x: T) => void) { for (const x of xs) f(x) }
+function g() { each([1], 3) }
+=> 2: `each` needs a function here, as in `x => ...`
+---
+function each<T>(xs: T[], f: (x: T) => void) { for (const x of xs) f(x) }
+function g() { const t = 0; each([1], x => t += x) }
+=> 2: `t` can't change, and neither can anything in it. Declare it with `let`
+---
+function each<T>(xs: T[], f: (x: T) => void) { for (const x of xs) f(x) }
+function g() { each([1], (x, y) => {}) }
+=> 2: `each` gives this function 1 value, not 2
+---
+function each<T>(xs: T[], f: (x: T) => void) { for (const x of xs) f(x) }
+function g() { each([1], nothere) }
+=> 2: there is no function `nothere`. `console.log(x)` prints, and `koob guide` in the command line lists all there is
+---
+function each<T>(xs: T[], f: (x: T) => void) { for (const x of xs) f(x) }
+type P = { x: int }
+function g(ps: P[]) { each(ps, p => p.x += 1) }
+=> 3: `p` is a copy here, so it can't change. To let this function change it, the one that gets it needs `ref` in its type, as in `f: (ref p: ...) => void`
+---
+function change<T>(ref xs: T[], f: (ref x: T) => void) { for (const x of xs) f(x) }
+function g() { let xs = [1]; change(xs, x => x += xs.length) }
+=> 2: two arguments of `change` use `xs` here, and one of them changes it. Give the other one a copy, as in `const old = xs`
+---
+function both(f: () => void, g: () => void) { f(); g() }
+function g() { let n = 0; both(() => n++, () => n--) }
+=> 2: two arguments of `both` use `n` here, and one of them changes it. Give the other one a copy, as in `const old = n`
+---
+function f(g: (x: int) => int): int { return g("a") }
+=> 1: this argument should be int, but it is string
+---
+function f(g: (x: int) => int): int { return g(1, 2) }
+=> 1: `g` takes 1 value, not 2
+---
+function f(g: (x: int) => int): int { const h = g; return 1 }
+=> 1: `g` is a function, so this can only call it, as in `g(...)`, or give it to another function
+---
+function f(g: (x: int) => int): string { return `${g}` }
+=> 1: `g` is a function, so this can only call it, as in `g(...)`, or give it to another function
+---
+type A = { f: (x: int) => int }
+=> 1: only a parameter can be a function. A list, a field or a variable holds data, such as an enum, and `match` picks what to do
+---
+function f(): (x: int) => int { return x => x }
+=> 1: only a parameter can be a function. A list, a field or a variable holds data, such as an enum, and `match` picks what to do
+---
+function f(xs: ((x: int) => int)[]) {}
+=> 1: only a parameter can be a function. A list, a field or a variable holds data, such as an enum, and `match` picks what to do
+---
+function g() { const f = x => x + 1 }
+=> 1: `x => value` only works as an argument, as in `list.map(x => x * 2)`. To name a function, write `function double(x: int): int { return x * 2 }`
+---
+function apply(x: int, f: (x: int) => int): int { return f(x) }
+function g(): int { return apply(1, x => "a") }
+=> 2: what this function gives back should be int, but it is string
+---
+function apply(x: int, f: (x: int) => int): int { return f(x) }
+function g(): int { return apply(1, x => { console.log(x); x }) }
+=> 2: `console.log` uses Console, but `g` doesn't say so. Add `uses Console` after its parameters and return type
+---
+function apply(x: int, f: (x: int) => int): int { return f(x) }
+function g(): int { return apply(1, (x: int) => x) }
+=> 2: leave out the types here, as in `(a, b) => a + b`. They come from the function that gets this one. Expected `,` or `)`, found `:`
+---
+function apply(x: int, f: (x: int) => int): int { return f(x) }
+function g(): int { return apply(1, x => { if (x > 3) return 4 }) }
+=> 2: the `else` branch should be int, but it is nothing
+---
+function apply(x: int, f: (int) => int): int { return f(x) }
+=> 1: a function's type has a name for each parameter, as in `(x: int) => string`, found `=>`
+---
+function apply<T>(f: () => T): T { return f() }
+function g() { apply(() => {}) }
+=> 2: `apply` needs a function that gives something back here
+---
+function apply<T, U>(x: T, f: (x: T) => U): U { return f(x) }
+function g(): string { return apply(1, x => x + 1) }
+=> 2: the returned value should be string, but it is int. Write `String(x)`
+---
+function wrap(n: int, f: (x: int) => int): int { return n == 0 ? f(0) : wrap(n - 1, x => f(x) + 1) }
+function g(): int { return wrap(3, x => x) }
+=> 1: `wrap` leads to itself with another function each time, so there is no end to the functions it needs
+---
+function each<T>(xs: T[], f: (x: T) => void) { for (const x of xs) f(x) }
+function g(k: int) { each([1], k) }
+=> 2: `each` needs a function here, and `k` is int
+---
+function apply(x: int, f: (x: int) => int): int { return f(x) }
+function two(x: int, y: int): int { return x + y }
+function g(): int { return apply(1, two) }
+=> 3: `two` takes 2 arguments, not 1
+---
+function apply(x: int, f: (x: int) => int): int { return f(x) }
+function other(f: (x: string) => int): int { return apply(1, f) }
+=> 2: `f` is a function (string) => int, which takes other values than `apply` gives it
+---
+function f(g: int => int) {}
+=> 1: expected `)`, found `=>`
+---
+type App = { n: int }
+function start(): App { return { n: 0 } }
+function button(t: string, go: Handler): Html { return <button onClick={go}>{t}</button> }
+function view(app: App): Html { return <main>{button("y", () => app.n++)}</main> }
+=> 4: this changes `app` while the page is shown. To do that later, name it first, as in `const go = () => app.count++`, or give it to something that starts with `on`

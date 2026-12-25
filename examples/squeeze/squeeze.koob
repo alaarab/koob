@@ -1,0 +1,487 @@
+// Squeeze: swipe through the fruit, leave the bombs alone, and fill the glass.
+//
+//     koob test examples/squeeze
+//     koob web examples/squeeze -o squeeze
+const TITLE = "Squeeze"
+const WIDTH = 480
+const HEIGHT = 720
+const GRAVITY = 620
+const LIVES = 3
+const GLASS = 40
+
+type Stage = "ready" | "playing" | "over"
+type Kind = "orange" | "lime" | "berry" | "melon" | "bomb"
+type Noise = "cut" | "combo" | "miss" | "bang" | "full" | "begin"
+
+type Point = { x: number, y: number }
+type Fruit = { kind: Kind, at: Point, speed: Point, angle: number, spin: number }
+type Half = { kind: Kind, at: Point, speed: Point, angle: number, spin: number }
+type Drop = { color: int, at: Point, speed: Point, size: number, life: number }
+type Stain = { color: int, at: Point, size: number, life: number }
+type Note = { words: string, color: int, at: Point, life: number }
+
+type World = {
+  stage: Stage
+  step: int
+  seed: int
+  since: number     // How long this stage has lasted.
+  next: number      // Time until the next throw.
+  fruits: Fruit[]
+  halves: Half[]
+  drops: Drop[]
+  stains: Stain[]
+  notes: Note[]
+  blade: Point[]
+  streak: int       // Fruits cut in this swipe.
+  score: int
+  best: int
+  filled: int       // Cuts since the glass was last empty.
+  glasses: int
+  lives: int
+  shake: number
+  noises: Noise[]
+}
+
+function start(): World {
+  return {
+    stage: "ready", step: 0, seed: 0, since: 0, next: 0,
+    fruits: [], halves: [], drops: [], stains: [], notes: [], blade: [],
+    streak: 0, score: 0, best: 0, filled: 0, glasses: 0, lives: LIVES, shake: 0, noises: [],
+  }
+}
+
+// ---- Rules ----
+
+function radius(k: Kind): number {
+  return match (k) { "melon" => 46, "orange" => 36, "lime" => 31, "berry" => 27, "bomb" => 32 }
+}
+function worth(k: Kind): int { return match (k) { "berry" => 3, "lime" => 2, _ => 1 } }
+
+// The next number from 0 up to 1. The same seed always gives the same game.
+function chance(seed: int, step: int, use: int): number { return noise(seed * 1000003 + step * 64 + use) }
+
+function moved(p: Point, speed: Point, seconds: number): Point {
+  return { x: p.x + speed.x * seconds, y: p.y + speed.y * seconds }
+}
+function fallen(speed: Point, seconds: number): Point { return { x: speed.x, y: speed.y + GRAVITY * seconds } }
+
+// How far the point p is from the line between a and b.
+function reach(p: Point, a: Point, b: Point): number {
+  const x = b.x - a.x
+  const y = b.y - a.y
+  const long = x * x + y * y
+  const t = long == 0 ? 0 : clamp(((p.x - a.x) * x + (p.y - a.y) * y) / long, 0, 1)
+  return distance(p.x, p.y, a.x + x * t, a.y + y * t)
+}
+
+function toss(w: World, use: int): World {
+  const r = chance(w.seed, w.step, use)
+  const danger = Math.min(0.06 + w.since * 0.002, 0.2)
+  const kind: Kind = r < danger ? "bomb" : r < 0.42 ? "orange" : r < 0.65 ? "lime" : r < 0.82 ? "melon" : "berry"
+  const x = 70 + chance(w.seed, w.step, use + 1) * 340
+  const toward = 70 + chance(w.seed, w.step, use + 2) * 340
+  w.fruits.push({
+    kind,
+    at: { x, y: 770 },
+    speed: { x: (toward - x) * 0.45, y: -(760 + chance(w.seed, w.step, use + 3) * 130) },
+    angle: 0,
+    spin: chance(w.seed, w.step, use + 4) * 6 - 3,
+  })
+  return w
+}
+
+function splash(w: World, at: Point, color: int, count: int): World {
+  for (let i = 0; i < count; i++) {
+    const turn = chance(w.seed, w.step, 100 + i * 3) * 2 * Math.PI
+    const force = 60 + chance(w.seed, w.step, 101 + i * 3) * 320
+    w.drops.push({
+      color, at, life: 1,
+      speed: { x: Math.cos(turn) * force, y: Math.sin(turn) * force - 90 },
+      size: 2 + chance(w.seed, w.step, 102 + i * 3) * 6,
+    })
+  }
+  return w
+}
+
+function finish(w: World): World {
+  w.stage = "over"
+  w.since = 0
+  w.best = Math.max(w.best, w.score)
+  w.blade = []
+  return w
+}
+
+function cut(w: World, f: Fruit, a: Point, b: Point): World {
+  if (f.kind == "bomb") {
+    w = splash(w, f.at, 0xffc14d, 60)
+    w.shake = 1
+    w.lives = 0
+    w.noises.push("bang")
+    return finish(w)
+  }
+  const angle = Math.atan2(b.y - a.y, b.x - a.x)
+  for (let side = 0; side < 2; side++) {
+    const way = side == 0 ? 1 : -1
+    w.halves.push({
+      kind: f.kind, at: f.at,
+      speed: { x: f.speed.x - Math.sin(angle) * 90 * way, y: f.speed.y * 0.4 + Math.cos(angle) * 90 * way },
+      angle: angle + (side == 0 ? 0 : Math.PI),
+      spin: 2.5 * way,
+    })
+  }
+  const color = flesh(f.kind)
+  w = splash(w, f.at, color, 16)
+  w.stains.push({ color, at: f.at, size: radius(f.kind) * 1.3, life: 1 })
+  w.streak++
+  const points = worth(f.kind) * (w.streak > 2 ? w.streak - 1 : 1)
+  w.score += points
+  w.filled++
+  w.noises.push("cut")
+  w.notes.push({ words: "+" + points, color, at: { x: f.at.x, y: f.at.y - 30 }, life: 1 })
+  if (w.streak == 3) {
+    w.noises.push("combo")
+    w.notes.push({ words: "Combo!", color: 0xffffff, at: { x: f.at.x, y: f.at.y - 70 }, life: 1.4 })
+  }
+  if (w.filled == GLASS) {
+    w.filled = 0
+    w.glasses++
+    w.lives = Math.min(w.lives + 1, LIVES)
+    w.noises.push("full")
+    w.notes.push({ words: "Glass full!", color: 0xffe08a, at: { x: 240, y: 300 }, life: 2 })
+  }
+  return w
+}
+
+function slash(w: World, input: Input): World {
+  if (!input.touching) {
+    w.blade = []
+    w.streak = 0
+    return w
+  }
+  const here: Point = { x: input.x, y: input.y }
+  if (input.tapped) { w.blade = []; w.streak = 0 }
+  w.blade.push(here)
+  if (w.blade.length > 9) w.blade.shift()
+  if (w.blade.length < 2) return w
+  const before = w.blade[w.blade.length - 2]
+  // A finger that rests on the screen isn't a blade.
+  if (distance(before.x, before.y, here.x, here.y) < 3) return w
+  let i = 0
+  while (i < w.fruits.length && w.stage == "playing") {
+    const f = w.fruits[i]
+    const size = radius(f.kind) * (f.kind == "bomb" ? 0.8 : 1.05)
+    if (reach(f.at, before, here) < size) {
+      w.fruits.splice(i, 1)
+      w = cut(w, f, before, here)
+    } else {
+      i++
+    }
+  }
+  return w
+}
+
+function drift(w: World, t: number): World {
+  for (const f of w.fruits) {
+    f.at = moved(f.at, f.speed, t)
+    f.speed = fallen(f.speed, t)
+    f.angle += f.spin * t
+  }
+  for (const h of w.halves) {
+    h.at = moved(h.at, h.speed, t)
+    h.speed = fallen(h.speed, t)
+    h.angle += h.spin * t
+  }
+  for (const d of w.drops) {
+    d.at = moved(d.at, d.speed, t)
+    d.speed = fallen(d.speed, t)
+    d.life -= t * 1.4
+  }
+  for (const s of w.stains) s.life -= t * 0.35
+  for (const n of w.notes) {
+    n.at.y -= 50 * t
+    n.life -= t * 1.3
+  }
+  w.halves = w.halves.filter(h => h.at.y < 800)
+  w.drops = w.drops.filter(d => d.life > 0)
+  w.stains = w.stains.filter(s => s.life > 0)
+  w.notes = w.notes.filter(n => n.life > 0)
+  w.shake = Math.max(w.shake - t * 2, 0)
+  return w
+}
+
+// Fruit that has fallen out of sight costs a life. A bomb doesn't.
+function dropMissed(w: World): World {
+  let i = 0
+  while (i < w.fruits.length) {
+    const f = w.fruits[i]
+    if (f.at.y > 790 && f.speed.y > 0) {
+      w.fruits.splice(i, 1)
+      if (f.kind != "bomb" && w.stage == "playing") {
+        w.lives--
+        w.noises.push("miss")
+        w.notes.push({ words: "Missed", color: 0xff6b6b, at: { x: clamp(f.at.x, 50, 430), y: 680 }, life: 1.2 })
+        if (w.lives == 0) w = finish(w)
+      }
+    } else {
+      i++
+    }
+  }
+  return w
+}
+
+function update(world: World, input: Input, seconds: number): World {
+  world.noises = []
+  world.step++
+  world.since += seconds
+  if (world.stage != "playing") {
+    if (input.tapped && (world.stage == "ready" || world.since > 0.8)) {
+      const best = world.best
+      // The moment of the tap makes each game different.
+      const seed = world.step
+      world = start()
+      world.best = best
+      world.seed = seed
+      world.stage = "playing"
+      world.next = 0.4
+      world.noises.push("begin")
+    }
+    return drift(dropMissed(world), seconds)
+  }
+  world.next -= seconds
+  if (world.next <= 0) {
+    const most = 1 + Math.min(Math.floor(world.since / 12), 3)
+    const count = 1 + Math.floor(chance(world.seed, world.step, 60) * most)
+    for (let i = 0; i < count; i++) world = toss(world, i * 8)
+    world.next = Math.max(1.5 - world.since * 0.008, 0.85)
+  }
+  return dropMissed(slash(drift(world, seconds), input))
+}
+
+// ---- Picture and sound ----
+
+function skin(k: Kind): int {
+  return match (k) { "orange" => 0xf28c28, "lime" => 0x4c9a2a, "berry" => 0x7b2fbe, "melon" => 0x2e7d4f, "bomb" => 0x23262f }
+}
+function flesh(k: Kind): int {
+  return match (k) { "orange" => 0xffb347, "lime" => 0xb7e36b, "berry" => 0xd16bff, _ => 0xff5d6c }
+}
+
+function drawFruit(f: Fruit) uses Canvas {
+  const r = radius(f.kind)
+  const { x, y } = f.at
+  const c = Math.cos(f.angle)
+  const s = Math.sin(f.angle)
+  if (f.kind == "bomb") {
+    line(x, y, x + c * r * 1.35, y + s * r * 1.35, 7, 0x8a8f9c)
+    circle(x + c * r * 1.45, y + s * r * 1.45, 6, 0xffc14d)
+    circle(x + c * r * 1.45, y + s * r * 1.45, 12, fade(0xffc14d, 0.3))
+    circle(x, y, r, 0x3a3f4d)
+    circle(x, y, r - 4, skin(f.kind))
+    line(x - 9, y - 9, x + 9, y + 9, 6, 0xff5252)
+    line(x + 9, y - 9, x - 9, y + 9, 6, 0xff5252)
+    return
+  }
+  circle(x, y, r, skin(f.kind))
+  if (f.kind == "melon") {
+    for (let i = 0; i < 5; i++) {
+      const a = f.angle + i * Math.PI * 0.4
+      line(x + Math.cos(a) * r * 0.25, y + Math.sin(a) * r * 0.25, x + Math.cos(a) * r * 0.86, y + Math.sin(a) * r * 0.86, 5, 0x59b37a)
+    }
+  }
+  circle(x - r * 0.3, y - r * 0.35, r * 0.28, fade(0xffffff, 0.28))
+  line(x + c * r * 0.9, y + s * r * 0.9, x + c * r * 1.2, y + s * r * 1.2, 5, 0x7a5230)
+  circle(x + Math.cos(f.angle + 0.3) * r * 1.25, y + Math.sin(f.angle + 0.3) * r * 1.25, r * 0.2, 0x67c23a)
+}
+
+function drawHalf(h: Half) uses Canvas {
+  const r = radius(h.kind)
+  const a = h.angle
+  pie(h.at.x, h.at.y, r, a, a + Math.PI, skin(h.kind))
+  pie(h.at.x, h.at.y, r * 0.86, a, a + Math.PI, 0xfff3d6)
+  pie(h.at.x, h.at.y, r * 0.78, a, a + Math.PI, flesh(h.kind))
+  for (let i = 1; i < 5; i++) {
+    const b = a + Math.PI * i * 0.2
+    if (h.kind == "melon") {
+      circle(h.at.x + Math.cos(b) * r * 0.5, h.at.y + Math.sin(b) * r * 0.5, 3, 0x3b1f24)
+    } else {
+      line(h.at.x, h.at.y, h.at.x + Math.cos(b) * r * 0.72, h.at.y + Math.sin(b) * r * 0.72, 2, fade(0xfff3d6, 0.7))
+    }
+  }
+}
+
+function drawGlass(w: World) uses Canvas {
+  const full = w.filled / GLASS
+  const high = 74 * full
+  rect(20, 20, 50, 84, fade(0xffffff, 0.12))
+  rect(25, 99 - high, 40, high, 0xffb347)
+  if (w.filled > 0) rect(25, 99 - high, 40, 4, 0xffd894)
+  line(20, 20, 20, 104, 4, 0xdfe8f5)
+  line(70, 20, 70, 104, 4, 0xdfe8f5)
+  line(20, 104, 70, 104, 4, 0xdfe8f5)
+  if (w.glasses > 0) label(45, 124, 17, 0xffe08a, "x" + w.glasses)
+}
+
+function draw(world: World) uses Canvas {
+  clear(0x17202e)
+  // Boards on the wall, which shake when a bomb goes off.
+  const jolt = Math.sin(world.step * 1.9) * world.shake * 14
+  for (let i = 0; i < 6; i++) {
+    const y = i * 120 + jolt
+    rect(0, y, 480, 117, i % 2 == 0 ? 0x1d2838 : 0x1b2534)
+  }
+  for (const s of world.stains) {
+    const color = fade(s.color, s.life * 0.3)
+    circle(s.at.x + jolt, s.at.y, s.size, color)
+    for (let i = 0; i < 6; i++) {
+      const a = i * 1.05 + s.at.x
+      const far = s.size * (1.1 + 0.35 * Math.sin(i * 2.4 + s.at.y))
+      circle(s.at.x + Math.cos(a) * far + jolt, s.at.y + Math.sin(a) * far, s.size * 0.22, color)
+    }
+  }
+  for (const h of world.halves) drawHalf(h)
+  for (const f of world.fruits) drawFruit(f)
+  for (const d of world.drops) circle(d.at.x, d.at.y, d.size * (0.4 + 0.6 * d.life), fade(d.color, d.life * 1.5))
+  for (let i = 1; i < world.blade.length; i++) {
+    const a = world.blade[i - 1]
+    const b = world.blade[i]
+    line(a.x, a.y, b.x, b.y, i * 1.3, 0xf4faff)
+  }
+  for (const n of world.notes) label(n.at.x, n.at.y, 26, fade(n.color, n.life * 1.5), n.words)
+  drawGlass(world)
+  if (world.stage != "ready") label(240, 50, 52, 0xffffff, String(world.score))
+  for (let i = 0; i < LIVES; i++) {
+    circle(380 + i * 32, 38, 11, i < world.lives ? 0xff5d6c : fade(0xffffff, 0.15))
+  }
+  if (world.stage == "ready") {
+    label(240, 270, 76, 0xffb347, "Squeeze")
+    label(240, 335, 20, 0xdfe8f5, "Swipe through the fruit. Leave the bombs.")
+    label(240, 420, 26, fade(0xffffff, 0.65 + 0.35 * Math.sin(world.since * 4)), "Tap to start")
+  }
+  if (world.stage == "over") {
+    rect(0, 230, 480, 230, fade(0x0b0d12, 0.8))
+    label(240, 280, 44, 0xffffff, "Game over")
+    label(240, 335, 24, 0xffe08a, `Score ${world.score}   Best ${world.best}`)
+    if (world.since > 0.8) label(240, 410, 24, 0xffffff, "Tap to play again")
+  }
+}
+
+function sound(world: World) uses Sound {
+  for (const n of world.noises) {
+    match (n) {
+      "cut" => {
+        const step = Math.min(world.streak, 8)
+        tone(420 + step * 70, 900 + step * 120, 0.09, 0.6)
+      }
+      "combo" => tone(660, 1320, 0.25, 0.6)
+      "miss" => tone(240, 110, 0.25, 0.7)
+      "bang" => {
+        tone(160, 30, 0.7, 1)
+        tone(90, 25, 0.9, 1)
+      }
+      "full" => tone(523, 1046, 0.5, 0.7)
+      "begin" => tone(330, 660, 0.2, 0.5)
+    }
+  }
+}
+
+// ---- Tests ----
+
+const TICK = 0.016666666666666666
+
+function tap(x: number, y: number): Input {
+  let i = noInput()
+  i.x = x
+  i.y = y
+  i.touching = true
+  i.tapped = true
+  return i
+}
+function began(wait: int): World {
+  let w = start()
+  for (let i = 0; i < wait; i++) w = update(w, noInput(), TICK)
+  return update(w, tap(0, 0), TICK)
+}
+// A player who swipes across every fruit that is high enough, and never near a bomb.
+type Bot = { world: World, down: boolean }
+function aim(w: World): int {
+  for (let i = 0; i < w.fruits.length; i++) {
+    const f = w.fruits[i]
+    if (f.kind == "bomb" || f.at.y > 600) continue
+    let safe = true
+    for (const g of w.fruits) {
+      const left: Point = { x: f.at.x - 20, y: f.at.y }
+      const right: Point = { x: f.at.x + 20, y: f.at.y }
+      if (g.kind == "bomb" && reach(g.at, left, right) < 60) safe = false
+    }
+    if (safe) return i
+  }
+  return -1
+}
+function botStep(b: Bot): Bot {
+  let input = noInput()
+  if (b.down && b.world.blade.length > 0) {
+    const at = b.world.blade[0]
+    input.x = at.x + 40
+    input.y = at.y
+    input.touching = true
+    b.down = false
+  } else if (b.world.stage == "playing") {
+    const i = aim(b.world)
+    if (i >= 0) {
+      input = tap(b.world.fruits[i].at.x - 20, b.world.fruits[i].at.y)
+      b.down = true
+    }
+  }
+  b.world = update(b.world, input, TICK)
+  return b
+}
+function botGame(wait: int, steps: int): World {
+  let b: Bot = { world: began(wait), down: false }
+  for (let i = 0; i < steps; i++) b = botStep(b)
+  return b.world
+}
+
+test("a tap starts the game", () => {
+  expect(start().stage == "ready")
+  expect(began(5).stage == "playing")
+})
+test("nobody playing loses all lives", () => {
+  let w = began(1)
+  for (let i = 0; i < 1200; i++) w = update(w, noInput(), TICK)
+  expect(w.stage == "over" && w.lives == 0 && w.score == 0)
+})
+test("a fast swipe cuts what it passes", () => {
+  let w = began(1)
+  w.next = 100
+  w.fruits = [{ kind: "berry", at: { x: 240, y: 300 }, speed: { x: 0, y: 0 }, angle: 0, spin: 0 }]
+  w = update(w, tap(50, 300), TICK)
+  expect(w.fruits.length == 1)
+  let across = tap(430, 300)
+  across.tapped = false
+  w = update(w, across, TICK)
+  expect(w.fruits.length == 0 && w.halves.length == 2 && w.score == 3)
+})
+test("a bomb ends the game", () => {
+  let w = began(1)
+  w.fruits = [{ kind: "bomb", at: { x: 240, y: 300 }, speed: { x: 0, y: 0 }, angle: 0, spin: 0 }]
+  w = update(w, tap(200, 300), TICK)
+  let across = tap(280, 300)
+  across.tapped = false
+  expect(update(w, across, TICK).stage == "over")
+})
+test("a careful player lasts half a minute, whatever the seed", () => {
+  for (let seed = 1; seed < 11; seed++) {
+    const w = botGame(seed, 1800)
+    expect(w.stage == "playing")
+    expect(w.score > 40)
+  }
+})
+test("going back and replaying gives the same game", () => {
+  const saved = botGame(3, 600)
+  let a = saved
+  let b = saved
+  for (let i = 0; i < 300; i++) a = update(a, noInput(), TICK)
+  expect(a != saved)
+  for (let i = 0; i < 300; i++) b = update(b, noInput(), TICK)
+  expect(a == b && hash(a) == hash(b))
+})

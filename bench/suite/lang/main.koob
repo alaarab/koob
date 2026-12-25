@@ -1,0 +1,239 @@
+// Ordinary code of the kinds that games and tools are made of, written without tuning.
+// ../suite.rs does the same in ordinary Rust.
+type Body = { x: number, y: number, z: number, vx: number, vy: number, vz: number, mass: number }
+function bodies(n: int): Body[] {
+  let out: Body[] = []
+  for (let i = 0; i < n; i++) {
+    const a = i
+    out.push({ x: a * 1.5, y: a * a * 0.25, z: 3 - a, vx: 0.1 * a, vy: 0.2, vz: 0 - 0.05 * a, mass: 1 + a })
+  }
+  return out
+}
+function gravity(b: Body[], dt: number): Body[] {
+  for (let i = 0; i < b.length; i++) {
+    for (let j = i + 1; j < b.length; j++) {
+      const dx = b[i].x - b[j].x
+      const dy = b[i].y - b[j].y
+      const dz = b[i].z - b[j].z
+      const d = dx * dx + dy * dy + dz * dz + 0.01
+      const m = dt / (d * Math.sqrt(d))
+      const mi = b[i].mass
+      const mj = b[j].mass
+      b[i].vx -= dx * mj * m
+      b[i].vy -= dy * mj * m
+      b[i].vz -= dz * mj * m
+      b[j].vx += dx * mi * m
+      b[j].vy += dy * mi * m
+      b[j].vz += dz * mi * m
+    }
+  }
+  for (let i = 0; i < b.length; i++) {
+    b[i].x += dt * b[i].vx
+    b[i].y += dt * b[i].vy
+    b[i].z += dt * b[i].vz
+  }
+  return b
+}
+function runBodies(): number {
+  let b = bodies(5)
+  for (let t = 0; t < 1_000_000; t++) b = gravity(b, 0.001)
+  return b[0].x
+}
+
+function grid(n: int, k: int): number[][] {
+  let out: number[][] = []
+  for (let y = 0; y < n; y++) {
+    let row: number[] = []
+    for (let x = 0; x < n; x++) row.push((x * k + y) % 10)
+    out.push(row)
+  }
+  return out
+}
+function multiply(a: number[][], b: number[][], n: int): number[][] {
+  let out: number[][] = []
+  for (let y = 0; y < n; y++) {
+    let row: number[] = []
+    for (let x = 0; x < n; x++) {
+      let s = 0.0
+      for (let k = 0; k < n; k++) s += a[y][k] * b[k][x]
+      row.push(s)
+    }
+    out.push(row)
+  }
+  return out
+}
+function runMatrix(): number {
+  const m = multiply(grid(400, 3), grid(400, 7), 400)
+  return m[17][33] + m[399][399]
+}
+
+function runPrimes(): int {
+  const n = 5_000_000
+  let prime: boolean[] = []
+  for (let i = 0; i < n + 1; i++) prime.push(i >= 2)
+  let i = 2
+  while (i * i <= n) {
+    if (prime[i]) {
+      let k = i * i
+      while (k <= n) { prime[k] = false; k += i }
+    }
+    i++
+  }
+  let count = 0
+  for (const p of prime) { if (p) { count++ } }
+  return count
+}
+
+type Spark = { x: number, y: number, vx: number, vy: number, life: number }
+function moveSpark(s: Spark, dt: number): Spark {
+  const vy = s.vy + 9.8 * dt
+  const y = s.y + vy * dt
+  return y > 100 ? { x: s.x + s.vx * dt, y: 100, vx: s.vx * 0.9, vy: 0 - vy * 0.5, life: s.life - dt }
+  : { x: s.x + s.vx * dt, y, vx: s.vx, vy, life: s.life - dt }
+}
+function runSparks(): number {
+  let all: Spark[] = []
+  for (let i = 0; i < 50_000; i++) {
+    const a = i % 100
+    all.push({ x: a, y: a * 0.5, vx: a * 0.1, vy: 0 - a * 0.2, life: 10 + a })
+  }
+  for (let t = 0; t < 400; t++) all = all.map(s => moveSpark(s, 0.01))
+  return all.sum(s => s.x + s.y)
+}
+
+function escape(cx: number, cy: number, limit: int): int {
+  let x = 0.0
+  let y = 0.0
+  let i = 0
+  while (i < limit && x * x + y * y < 4) {
+    const next = x * x - y * y + cx
+    y = 2 * x * y + cy
+    x = next
+    i++
+  }
+  return i
+}
+function runFractal(): int {
+  let total = 0
+  for (let py = 0; py < 600; py++) {
+    for (let px = 0; px < 600; px++) {
+      total += escape(px / 300 - 1.5, py / 300 - 1, 200)
+    }
+  }
+  return total
+}
+
+type Cell = { x: int, y: int }
+// The shortest way through a maze of scattered walls, 40 times.
+function walkMaze(w: int, h: int, salt: int): int {
+  let seen: int[] = []
+  for (let i = 0; i < w * h; i++) seen.push((i * 7919 + salt) % 11 < 3 ? -2 : -1)
+  seen[0] = 0
+  let queue = [{ x: 0, y: 0 }]
+  const steps = [{ x: 1, y: 0 }, { x: 0, y: 1 }, { x: -1, y: 0 }, { x: 0, y: -1 }]
+  let at = 0
+  let far = 0
+  while (at < queue.length) {
+    const c = queue[at]
+    at++
+    const d = seen[c.y * w + c.x]
+    far = Math.max(far, d)
+    for (const s of steps) {
+      const x = c.x + s.x
+      const y = c.y + s.y
+      if (x >= 0 && y >= 0 && x < w && y < h && seen[y * w + x] == -1) {
+        seen[y * w + x] = d + 1
+        queue.push({ x, y })
+      }
+    }
+  }
+  return far + at
+}
+function runMaze(): int {
+  let total = 0
+  for (let s = 0; s < 40; s++) total += walkMaze(400, 400, s)
+  return total
+}
+
+function runLife(): int {
+  const w = 512
+  let now: boolean[] = []
+  for (let i = 0; i < w * w; i++) now.push(i * 31 % 7 < 3)
+  for (let t = 0; t < 50; t++) {
+    let next: boolean[] = []
+    for (let y = 0; y < w; y++) {
+      for (let x = 0; x < w; x++) {
+        let n = 0
+        for (let dy = -1; dy < 2; dy++) {
+          for (let dx = -1; dx < 2; dx++) {
+            if (dx != 0 || dy != 0) {
+              if (now[(y + dy + w) % w * w + (x + dx + w) % w]) n++
+            }
+          }
+        }
+        next.push(n == 3 || n == 2 && now[y * w + x])
+      }
+    }
+    now = next
+  }
+  let alive = 0
+  for (const c of now) { if (c) { alive++ } }
+  return alive
+}
+
+function runWords(): int {
+  let text = ""
+  for (let i = 0; i < 300_000; i++) text += `w${i * 7919 % 5000} `
+  let counts: Record<string, int> = {}
+  for (const w of text.words()) counts[w] = (counts[w] ?? 0) + 1
+  let most = 0
+  for (const v of Object.values(counts)) most = Math.max(most, v)
+  return most * 100_000 + counts.length
+}
+
+function runSort(): int {
+  let xs: int[] = []
+  let seed = 42
+  for (let i = 0; i < 1_000_000; i++) {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    xs.push(seed)
+  }
+  const s = xs.sort()
+  return s[0] + s[500_000]
+}
+
+enum Shape { Circle(r: number), Box(w: number, h: number), Line(length: number) }
+function area(s: Shape): number {
+  return match (s) {
+    Circle(r) => 3.14159 * r * r
+    Box(w, h) => w * h
+    Line(n) => 0
+  }
+}
+function runShapes(): number {
+  let all: Shape[] = []
+  for (let i = 0; i < 100_000; i++) {
+    const a = i % 50
+    all.push(i % 3 == 0 ? Shape.Circle(a) : i % 3 == 1 ? Shape.Box(a, 2) : Shape.Line(a))
+  }
+  let total = 0.0
+  for (let t = 0; t < 300; t++) { for (const s of all) { total += area(s) } }
+  return total
+}
+
+function fib(n: int): int { return n < 2 ? n : fib(n - 1) + fib(n - 2) }
+
+function main() uses Clock, Console {
+  let t = Date.now()
+  console.log("gravity " + runBodies()); console.log(Date.now() - t); t = Date.now()
+  console.log("matrix " + runMatrix()); console.log(Date.now() - t); t = Date.now()
+  console.log("primes " + runPrimes()); console.log(Date.now() - t); t = Date.now()
+  console.log("sparks " + runSparks()); console.log(Date.now() - t); t = Date.now()
+  console.log("fractal " + runFractal()); console.log(Date.now() - t); t = Date.now()
+  console.log("maze " + runMaze()); console.log(Date.now() - t); t = Date.now()
+  console.log("life " + runLife()); console.log(Date.now() - t); t = Date.now()
+  console.log("words " + runWords()); console.log(Date.now() - t); t = Date.now()
+  console.log("sort " + runSort()); console.log(Date.now() - t); t = Date.now()
+  console.log("shapes " + runShapes()); console.log(Date.now() - t); t = Date.now()
+  console.log("fib " + fib(38)); console.log(Date.now() - t)
+}

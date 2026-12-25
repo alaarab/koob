@@ -1,0 +1,37 @@
+FAIL a
+  tests/fails/fails.koob:3: this expectation is false: the left side is 2, and the right is 3
+FAIL b
+  tests/fails/fails.koob:6: integer overflow, or division by zero
+FAIL c
+  tests/fails/fails.koob:11: integer overflow, or division by zero
+FAIL d
+  tests/fails/fails.koob:14: integer overflow, or division by zero
+FAIL e
+  tests/fails/fails.koob:15: ran out of stack, which often means that a function calls itself forever
+FAIL f
+  tests/fails/fails.koob:16: took too long
+FAIL g
+  tests/fails/fails.koob:17: took too long
+FAIL h
+  tests/fails/fails.koob:20: there is no item 2 in a list or string of 2
+FAIL i
+  tests/fails/fails.koob:22: this expectation is false: the left side is ab, and the right is abc
+FAIL j
+  tests/fails/fails.koob:23: ran out of memory
+FAIL k
+  tests/fails/fails.koob:29: this string isn't a whole number
+FAIL l
+  tests/fails/fails.koob:30: a file can't be read or written
+FAIL m
+  tests/fails/fails.koob:31: there is no item 3 in a list or string of 3
+FAIL n
+  tests/fails/fails.koob:32: this expectation is false: the left side is [1, 2], and the right is [1, 3]
+FAIL o
+  tests/fails/fails.koob:33: this expectation is false: the left side is 0.5, and the right is 0.25
+FAIL p
+  tests/fails/fails.koob:34: there is no item -1 in a list or string of 0
+FAIL q
+  tests/fails/fails.koob:36: there is no such key in the map
+FAIL a loop around it is on the next line
+  tests/fails/grow.koob:3: integer overflow, or division by zero
+18 failed, 0 passed, 0 cached

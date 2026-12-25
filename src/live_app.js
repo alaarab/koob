@@ -1,0 +1,40 @@
+// `play`: after a save the page comes again, and everything that the player did is done again.
+const KEPT = "koob events", AGAIN = "koob again";
+// Loading the page by hand starts from the beginning.
+let done = sessionStorage.getItem(AGAIN) ? JSON.parse(sessionStorage.getItem(KEPT) ?? "[]") : [];
+sessionStorage.removeItem(AGAIN);
+sent = (e, ...event) => {
+  done.push(event);
+  sessionStorage.setItem(KEPT, JSON.stringify(done));
+  send(e, ...event);
+};
+function opened() {
+  problem({{PROBLEM}});
+  const all = done;
+  done = [];
+  for (const event of all) {
+    // What was done before may not fit the new code. Then the page goes on from there.
+    try { check(event[0]); send(null, ...event); done.push(event); } catch { break; }
+  }
+  sessionStorage.setItem(KEPT, JSON.stringify(done));
+}
+function check(path) {
+  let piece = top_;
+  for (let i = 0; i + 1 < path.length; i += 2) piece = piece.lists[path[i]][path[i + 1]];
+  if (!piece.t.parts[path[path.length - 1]].event) throw 0;
+}
+let version = {{VERSION}};
+(async () => {
+  for (;;) {
+    try {
+      const next = await (await fetch("/next?after=" + version)).json();
+      if (!next) continue;
+      version = next.version;
+      if (next.game) {
+        sessionStorage.setItem(AGAIN, 1);
+        return location.reload();
+      }
+      problem(next.text);
+    } catch { await new Promise(r => setTimeout(r, 500)); }
+  }
+})();

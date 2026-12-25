@@ -1,0 +1,323 @@
+// Reads a JSON file, and shows a part of it, neatly laid out.
+//
+//     koob run examples/json package.json scripts.build
+//     koob build examples/json -o json
+enum Json {
+  Null,
+  Bool(boolean),
+  Number(number),
+  String(string),
+  Array(Json[]),
+  Object(Record<string, Json>),
+}
+
+// What is left to read, or what is wrong with it.
+type Reader = { text: string, at: int, problem: string }
+type Read = { value: Json, r: Reader }
+
+function reader(text: string): Reader { return { text, at: 0, problem: "" } }
+function fail(r: Reader, why: string): Reader {
+  if (r.problem == "") {
+    r.problem = `line ${lineOf(r.text, r.at)}: ${why}`
+  }
+  r.at = r.text.length
+  return r
+}
+function lineOf(s: string, at: int): int {
+  let line = 1
+  for (let i = 0; i < at; i++) { if (s[i] == "\n") { line++ } }
+  return line
+}
+// The next character, or "" at the end.
+function peek(r: Reader): string { return r.at < r.text.length ? r.text[r.at] : "" }
+function skipSpace(r: Reader): Reader {
+  while (r.at < r.text.length && isSpace(r.text[r.at])) r.at++
+  return r
+}
+function hasNext(r: Reader, part: string): boolean {
+  return r.at + part.length <= r.text.length && r.text.slice(r.at, r.at + part.length) == part
+}
+
+function readValue(r: Reader): Read {
+  r = skipSpace(r)
+  const c = peek(r)
+  if (c == "{") return readObject(r)
+  if (c == "[") return readArray(r)
+  if (c == '"') {
+    const s = readString(r)
+    return { value: Json.String(s.text), r: s.r }
+  }
+  const words = { "null": Json.Null, "true": Json.Bool(true), "false": Json.Bool(false) }
+  for (const w of Object.keys(words)) {
+    if (hasNext(r, w)) {
+      r.at += w.length
+      return { value: words[w], r }
+    }
+  }
+  const start = r.at
+  while (r.at < r.text.length && isNumberPart(r.text[r.at])) r.at++
+  const n = r.text.slice(start, r.at)
+  if (!isNumber(n)) {
+    r.at = start
+    return { value: Json.Null, r: fail(r, "expected a value") }
+  }
+  return { value: Json.Number(parseFloat(n)), r }
+}
+function isNumberPart(c: string): boolean { return "0123456789+-.eE".includes(c) }
+
+function readArray(r: Reader): Read {
+  let items: Json[] = []
+  r.at++
+  r = skipSpace(r)
+  if (peek(r) == "]") {
+    r.at++
+    return { value: Json.Array(items), r }
+  }
+  while (true) {
+    const one = readValue(r)
+    items.push(one.value)
+    r = skipSpace(one.r)
+    const c = peek(r)
+    if (c != "," && c != "]") {
+      return { value: Json.Null, r: fail(r, "expected `,` or `]`") }
+    }
+    r.at++
+    if (c == "]") break
+  }
+  return { value: Json.Array(items), r }
+}
+function readObject(r: Reader): Read {
+  let fields: Record<string, Json> = {}
+  r.at++
+  r = skipSpace(r)
+  if (peek(r) == "}") {
+    r.at++
+    return { value: Json.Object(fields), r }
+  }
+  while (true) {
+    r = skipSpace(r)
+    if (peek(r) != '"') {
+      return { value: Json.Null, r: fail(r, "expected a name in quotes") }
+    }
+    const name = readString(r)
+    r = skipSpace(name.r)
+    if (peek(r) != ":") {
+      return { value: Json.Null, r: fail(r, "expected `:`") }
+    }
+    r.at++
+    const one = readValue(r)
+    fields[name.text] = one.value
+    r = skipSpace(one.r)
+    const c = peek(r)
+    if (c != "," && c != "}") {
+      return { value: Json.Null, r: fail(r, "expected `,` or `}`") }
+    }
+    r.at++
+    if (c == "}") break
+  }
+  return { value: Json.Object(fields), r }
+}
+
+type Quoted = { text: string, r: Reader }
+function readString(r: Reader): Quoted {
+  let out = ""
+  r.at++
+  let start = r.at
+  while (r.at < r.text.length) {
+    const c = r.text[r.at]
+    if (c == '"') {
+      out += r.text.slice(start, r.at)
+      r.at++
+      return { text: out, r }
+    }
+    if (c != "\\") {
+      r.at++
+      continue
+    }
+    out += r.text.slice(start, r.at)
+    r.at++
+    if (peek(r) == "u") {
+      let code = readHex(r.text, r.at + 1)
+      r.at += 5
+      // Two halves make one character that doesn't fit in four digits.
+      if (code >= 55296 && code < 56320 && hasNext(r, "\\u")) {
+        const low = readHex(r.text, r.at + 2)
+        if (low >= 56320 && low < 57344) {
+          code = 65536 + (code - 55296) * 1024 + low - 56320
+          r.at += 6
+        }
+      }
+      if (code < 0) { return { text: "", r: fail(r, "expected four digits after `\\u`") } }
+      out += String.fromCodePoint(code)
+    } else {
+      out += match (peek(r)) {
+        "n" => "\n"
+        "t" => "\t"
+        "r" => "\r"
+        "b" => String.fromCodePoint(8)
+        "f" => String.fromCodePoint(12)
+        c => c
+      }
+      r.at++
+    }
+    start = r.at
+  }
+  return { text: "", r: fail(r, "this text never ends") }
+}
+
+// Four hexadecimal digits, or -1.
+function readHex(s: string, at: int): int {
+  if (at + 4 > s.length) return -1
+  let n = 0
+  for (let i = at; i < at + 4; i++) {
+    const digit = HEX.indexOf(s[i].toLowerCase())
+    if (digit < 0) return -1
+    n = n * 16 + digit
+  }
+  return n
+}
+
+function read(text: string): Read {
+  const one = readValue(reader(text))
+  const end = skipSpace(one.r)
+  if (end.problem == "" && end.at < text.length) {
+    return { value: Json.Null, r: fail(end, "expected nothing more") }
+  }
+  return { value: one.value, r: end }
+}
+
+const HEX = "0123456789abcdef"
+function quote(s: string): string {
+  let out = "\""
+  let start = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    if (c >= 32 && s[i] != '"' && s[i] != "\\") continue
+    out += s.slice(start, i)
+    out += match (c) {
+      34 => "\\\""
+      92 => "\\\\"
+      10 => "\\n"
+      9 => "\\t"
+      13 => "\\r"
+      _ => "\\u00" + HEX[Math.floor(c / 16)] + HEX[c % 16]
+    }
+    start = i + 1
+  }
+  return out + s.slice(start) + "\""
+}
+function isSimple(j: Json): boolean {
+  return match (j) { Array(xs) => xs.length == 0, Object(m) => m.length == 0, _ => true }
+}
+// Adds a value to the end of `out`, which can grow in place.
+function show(out: string, j: Json, indent: string): string {
+  const inner = indent + "  "
+  match (j) {
+    Null => { out += "null" }
+    Bool(b) => { out += b }
+    Number(n) => { out += n }
+    String(s) => { out += quote(s) }
+    Array(xs) => {
+      // A list of simple values fits on one line.
+      const short = xs.length <= 12 && xs.every(x => isSimple(x))
+      out += "["
+      for (let i = 0; i < xs.length; i++) {
+        if (i > 0) out += short ? ", " : ","
+        if (!short) out += "\n" + inner
+        out = show(out, xs[i], inner)
+      }
+      if (!short) out += "\n" + indent
+      out += "]"
+    }
+    Object(fields) => {
+      out += "{"
+      for (let i = 0; i < fields.length; i++) {
+        out += i > 0 ? ",\n" : "\n"
+        out += inner + quote(Object.keys(fields)[i]) + ": "
+        out = show(out, Object.values(fields)[i], inner)
+      }
+      if (fields.length > 0) out += "\n" + indent
+      out += "}"
+    }
+  }
+  return out
+}
+
+type Found = { ok: boolean, value: Json, problem: string }
+function found(j: Json): Found { return { ok: true, value: j, problem: "" } }
+function missing(why: string): Found { return { ok: false, value: Json.Null, problem: why } }
+
+// Follows a path such as `scripts.build` or `items.0.name`.
+function follow(j: Json, path: string): Found {
+  let at = j
+  if (path == "") return found(at)
+  for (const part of path.split(".")) {
+    match (at) {
+      Object(m) => {
+        if (!(part in m)) return missing('there is no `' + part + '`. There is ' + Object.keys(m).join(", "))
+        at = m[part]
+      }
+      Array(xs) => {
+        if (!isInt(part) || parseInt(part) < 0 || parseInt(part) >= xs.length) {
+          return missing("there is no item `" + part + "` in a list of " + xs.length)
+        }
+        at = xs[parseInt(part)]
+      }
+      _ => { return missing("`" + part + "` leads into a value that holds nothing") }
+    }
+  }
+  return found(at)
+}
+
+function main(): int uses Files, Console {
+  const a = args()
+  if (a.length < 1 || a.length > 2) {
+    console.error("usage: json FILE [PATH]")
+    return 2
+  }
+  if (!fileExists(a[0])) {
+    console.error("there is no file " + a[0])
+    return 1
+  }
+  const all = read(readFile(a[0]))
+  if (all.r.problem != "") {
+    console.error(a[0] + ", " + all.r.problem)
+    return 1
+  }
+  const part = follow(all.value, a.length == 2 ? a[1] : "")
+  if (!part.ok) {
+    console.error(part.problem)
+    return 1
+  }
+  console.log(show("", part.value, ""))
+  return 0
+}
+
+function tidy(s: string): string { const r = read(s); return r.r.problem == "" ? show("", r.value, "") : r.r.problem }
+
+test("values come back as they went in", () => {
+  for (const s of ["null", "true", "12", "-0.5", "1e+30", "[]", "{}", "\"a\\n\\\"b\\\\\"", "[1, 2, [], \"x\"]", "{\n  \"a\": {\n    \"b\": [1, 2]\n  }\n}"]) {
+    expect(tidy(s) == s)
+  }
+})
+test("names are sorted, and spaces don't matter", () => {
+  expect(tidy(" { \"b\" : 1 ,\n\t\"a\" : [ ] } ") == "{\n  \"a\": [],\n  \"b\": 1\n}")
+})
+test("escapes", () => {
+  expect(tidy("\"\\u0041\\u00e9\\ud834\\udd1e\\u0001\\/\"") == "\"Aé𝄞\\u0001/\"")
+})
+test("mistakes say where they are", () => {
+  expect(tidy("[1,\n2") == "line 2: expected `,` or `]`")
+  expect(tidy("{\"a\" 1}") == "line 1: expected `:`")
+  expect(tidy("[1] 2") == "line 1: expected nothing more")
+  expect(tidy("\"abc") == "line 1: this text never ends")
+  expect(tidy("\n\n[tru]") == "line 3: expected a value")
+  expect(tidy("") == "line 1: expected a value")
+})
+test("paths", () => {
+  const j = read("{\"a\": [{\"b\": 5}, 6]}").value
+  expect(follow(j, "a.0.b") == found(Json.Number(5)))
+  expect(follow(j, "a.2").problem == "there is no item `2` in a list of 2")
+  expect(follow(j, "x").problem == "there is no `x`. There is a")
+  expect(!follow(j, "a.1.c").ok)
+})

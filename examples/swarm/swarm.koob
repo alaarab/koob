@@ -1,0 +1,267 @@
+// Swarm: stay alive while thousands of bugs come for you.
+//
+// Move with a finger, the mouse button, WASD or the arrows. The ship shoots by itself, at
+// whatever is near. Every bug keeps its distance from its neighbours, so this is also a
+// test of how much a game can have on screen.
+const TITLE = "Swarm"
+const WIDTH = 900
+const HEIGHT = 560
+const W = 900.0
+const H = 560.0
+const MOST = 20_000
+
+const CELL = 12.0
+const COLUMNS = 77      // One more than fits, on both sides.
+const ROWS = 49
+
+type Bug = { x: number, y: number, vx: number, vy: number, health: number, hit: number, kind: int }
+// A shot goes through a few bugs.
+type Shot = { x: number, y: number, vx: number, vy: number, left: number, power: int }
+type Spark = { x: number, y: number, vx: number, vy: number, left: number, color: int }
+// In a show, all bugs come at once, and the ship can't be hurt.
+type Mode = "menu" | "game" | "show"
+type Grid = { first: int[], order: int[] }
+
+type World = {
+  mode: Mode
+  x: number, y: number, vx: number, vy: number
+  health: number
+  bugs: Bug[], shots: Shot[], sparks: Spark[]
+  time: number, reload: number, over: number
+  killed: int, made: int
+}
+
+function start(): World {
+  return {
+    mode: "menu", x: W / 2, y: H / 2, vx: 0, vy: 0, health: 100, bugs: [], shots: [], sparks: [],
+    time: 0, reload: 0, over: 0, killed: 0, made: 0,
+  }
+}
+
+function cellOf(x: number, y: number): int {
+  const cx = Math.floor(clamp(x / CELL + 1, 0, COLUMNS - 1))
+  const cy = Math.floor(clamp(y / CELL + 1, 0, ROWS - 1))
+  return cy * COLUMNS + cx
+}
+
+// Which bugs are in each cell: those of cell c are order[first[c]] up to order[first[c + 1]].
+function sortIntoCells(bugs: Bug[]): Grid {
+  const cells = bugs.map(b => cellOf(b.x, b.y))
+  let first: int[] = []
+  for (let c = 0; c < COLUMNS * ROWS + 1; c++) first.push(0)
+  for (const c of cells) first[c + 1] += 1
+  for (let c = 0; c < COLUMNS * ROWS; c++) first[c + 1] += first[c]
+  let next = first
+  let order = cells
+  for (let i = 0; i < cells.length; i++) {
+    order[next[cells[i]]] = i
+    next[cells[i]] += 1
+  }
+  return { first, order }
+}
+
+function moveBug(b: Bug, i: int, bugs: Bug[], grid: Grid, x: number, y: number, seconds: number): Bug {
+  // Away from the neighbours that are too close, but no more than a few of them.
+  let px = 0.0
+  let py = 0.0
+  const cx = Math.max(Math.min(Math.floor(b.x / CELL), COLUMNS - 3), 0)
+  const cy = Math.max(Math.min(Math.floor(b.y / CELL), ROWS - 3), 0)
+  for (let row = cy; row < cy + 3; row++) {
+    const from = grid.first[row * COLUMNS + cx]
+    const to = Math.min(grid.first[row * COLUMNS + cx + 3], from + 12)
+    for (let k = from; k < to; k++) {
+      const j = grid.order[k]
+      if (j != i) {
+        const dx = b.x - bugs[j].x
+        const dy = b.y - bugs[j].y
+        const d = dx * dx + dy * dy
+        if (d < 64) {
+          const push = (64 - d) / (d + 1)
+          px += dx * push
+          py += dy * push
+        }
+      }
+    }
+  }
+  const [tx, ty] = [x - b.x, y - b.y]
+  const far = Math.sqrt(tx * tx + ty * ty) + 0.001
+  const speed = 26.0 + b.kind * 9
+  const [vx, vy] = [b.vx * 0.9 + (tx / far * speed + clamp(px, -60, 60)) * 0.1, b.vy * 0.9 + (ty / far * speed + clamp(py, -60, 60)) * 0.1]
+  return { x: b.x + vx * seconds, y: b.y + vy * seconds, vx, vy, health: b.health, hit: Math.max(b.hit - seconds, 0), kind: b.kind }
+}
+
+// The nearest bug around a point, or -1. It looks at a few rings of cells.
+function nearest(world: World, grid: Grid, x: number, y: number, reach: int): int {
+  let best = -1
+  let least = 1.0e12
+  const [cx, cy] = [Math.floor(x / CELL + 1), Math.floor(y / CELL + 1)]
+  for (let row = Math.max(cy - reach, 0); row <= Math.min(cy + reach, ROWS - 1); row++) {
+    const left = Math.max(cx - reach, 0)
+    const right = Math.min(cx + reach, COLUMNS - 1)
+    for (let k = grid.first[row * COLUMNS + left]; k < grid.first[row * COLUMNS + right + 1]; k++) {
+      const b = world.bugs[grid.order[k]]
+      const [dx, dy] = [b.x - x, b.y - y]
+      const d = dx * dx + dy * dy
+      if (d < least && b.health > 0) { least = d; best = grid.order[k] }
+    }
+  }
+  return best
+}
+
+function newBug(n: int): Bug {
+  const side = Math.floor(noise(n * 4) * 4)
+  const along = noise(n * 4 + 1)
+  const out = 10 + noise(n * 4 + 2) * 60
+  const x = side == 0 ? -out : side == 1 ? W + out : along * W
+  const y = side == 2 ? -out : side == 3 ? H + out : along * H
+  const kind = Math.floor(noise(n * 4 + 3) * 3)
+  return { x, y, vx: 0, vy: 0, health: 1.0 + kind, hit: 0, kind }
+}
+
+function moveShip(world: World, input: Input, seconds: number): World {
+  let dx = (input.right ? 1.0 : 0.0) - (input.left ? 1.0 : 0.0)
+  let dy = (input.down ? 1.0 : 0.0) - (input.up ? 1.0 : 0.0)
+  if (input.touching) { dx = (input.x - world.x) / 30; dy = (input.y - world.y) / 30 }
+  const long = Math.max(Math.hypot(dx, dy), 1)
+  world.vx = lerp(world.vx, dx / long * 190, 0.2)
+  world.vy = lerp(world.vy, dy / long * 190, 0.2)
+  world.x = clamp(world.x + world.vx * seconds, 12, W - 12)
+  world.y = clamp(world.y + world.vy * seconds, 12, H - 12)
+  return world
+}
+
+function burst(world: World, x: number, y: number, count: int, color: int): World {
+  for (let i = 0; i < count && world.sparks.length < 6000; i++) {
+    const n = world.killed * 16 + i + world.shots.length
+    const turn = noise(n) * 6.283
+    const speed = 30 + noise(n + 7919) * 130
+    world.sparks.push({ x, y, vx: Math.cos(turn) * speed, vy: Math.sin(turn) * speed, left: 0.25 + noise(n + 104729) * 0.3, color })
+  }
+  return world
+}
+
+function colorOf(kind: int): int { return kind == 0 ? 0x7bd88f : kind == 1 ? 0xf0c35e : 0xf2777a }
+
+function update(world: World, input: Input, seconds: number): World {
+  if (world.mode == "menu") {
+    if (input.fired || input.tapped && input.x < W / 2) world.mode = "game"
+    else if (input.tapped) world.mode = "show"
+    return world
+  }
+  if (world.health <= 0) {
+    world.over += seconds
+    if (world.over > 0.7 && (input.tapped || input.fired)) return start()
+    return world
+  }
+  const show = world.mode == "show"
+  world.time += seconds
+  world = moveShip(world, input, seconds)
+
+  // More and more bugs, up to a limit.
+  const wanted = show ? MOST : Math.min(MOST, 40 + Math.floor(world.time * world.time * 6))
+  for (let i = 0; i < 100 && world.bugs.length < wanted; i++) {
+    world.bugs.push(newBug(world.made))
+    world.made++
+  }
+
+  const grid = sortIntoCells(world.bugs)
+  const old = world.bugs
+  const [x, y] = [world.x, world.y]
+  let moved: Bug[] = []
+  for (let i = 0; i < old.length; i++) moved.push(moveBug(old[i], i, old, grid, x, y, seconds))
+  world.bugs = moved
+
+  // More shots at once as time goes on.
+  world.reload -= seconds
+  if (world.reload <= 0) {
+    world.reload = 0.09
+    const at = nearest(world, grid, x, y, 14)
+    const turn = at < 0 ? world.time * 3 : Math.atan2(old[at].y - y, old[at].x - x)
+    const count = 3 + Math.min(Math.floor(world.time / 2), 57)
+    for (let i = 0; i < count; i++) {
+      const a = turn + (i - (count - 1) / 2) * Math.min(0.12, 6.283 / count)
+      world.shots.push({ x, y, vx: Math.cos(a) * 420, vy: Math.sin(a) * 420, left: 1.2, power: 3 })
+    }
+  }
+  for (const s of world.shots) { s.x += s.vx * seconds; s.y += s.vy * seconds; s.left -= seconds }
+  for (let i = 0; i < world.shots.length; i++) {
+    const s = world.shots[i]
+    const c = cellOf(s.x, s.y)
+    for (let k = grid.first[c]; k < grid.first[c + 1]; k++) {
+      const j = grid.order[k]
+      const b = world.bugs[j]
+      if (b.health > 0 && Math.abs(b.x - s.x) < 7 && Math.abs(b.y - s.y) < 7) {
+        world.bugs[j].health -= 1
+        world.bugs[j].hit = 0.08
+        world.bugs[j].vx += s.vx * 0.15
+        world.bugs[j].vy += s.vy * 0.15
+        world.shots[i].power -= 1
+        if (s.power <= 1) world.shots[i].left = 0
+        if (b.health <= 1) {
+          world.killed++
+          world = burst(world, b.x, b.y, 6, colorOf(b.kind))
+        }
+        break
+      }
+    }
+  }
+  world.shots = world.shots.filter(s => s.left > 0 && s.x > -20 && s.x < W + 20 && s.y > -20 && s.y < H + 20)
+  world.bugs = world.bugs.filter(b => b.health > 0)
+  for (const s of world.sparks) { s.x += s.vx * seconds; s.y += s.vy * seconds; s.left -= seconds }
+  world.sparks = world.sparks.filter(s => s.left > 0)
+
+  const close = world.bugs.sum(b => distance(b.x, b.y, x, y) < 13 ? 1 : 0)
+  if (!show) world.health -= Math.min(close, 6) * 7 * seconds
+  if (world.health <= 0) world = burst(world, x, y, 200, 0xffffff)
+  return world
+}
+
+function draw(world: World) uses Canvas {
+  clear(rgb(15, 17, 26))
+  if (world.mode == "menu") {
+    label(W / 2, 150, 60, 0x7bd88f, "Swarm")
+    label(W / 2, 200, 18, 0xaab4d4, "Move with a finger, WASD or the arrows. The ship shoots by itself.")
+    rect(W / 2 - 310, 280, 290, 110, 0x26334d)
+    label(W / 2 - 165, 322, 28, 0xffffff, "Play")
+    label(W / 2 - 165, 358, 16, 0xaab4d4, "more and more bugs")
+    rect(W / 2 + 20, 280, 290, 110, 0x3d2a45)
+    label(W / 2 + 165, 322, 28, 0xffffff, "Show")
+    label(W / 2 + 165, 358, 16, 0xaab4d4, "20,000 bugs, and you can't lose")
+    return
+  }
+  for (const b of world.bugs) circle(b.x, b.y, 3.4 + b.kind * 0.5, b.hit > 0 ? 0xffffff : colorOf(b.kind))
+  for (const s of world.sparks) circle(s.x, s.y, 1.6, fade(s.color, s.left * 3))
+  for (const s of world.shots) line(s.x, s.y, s.x - s.vx * 0.02, s.y - s.vy * 0.02, 2.5, 0xffe28a)
+  if (world.health > 0) {
+    circle(world.x, world.y, 10, 0x6cb6ff)
+    circle(world.x, world.y, 5, 0xffffff)
+  }
+  rect(W / 2 - 100, 12, 200, 6, fade(0xffffff, 0.2))
+  rect(W / 2 - 100, 12, Math.max(world.health, 0) * 2, 6, 0xf2777a)
+  label(W / 2, 34, 16, 0xffffff, `${world.killed} down, ${world.bugs.length} coming`)
+  if (world.health <= 0) {
+    label(W / 2, H / 2, 44, 0xffffff, "The swarm got you")
+    label(W / 2, H / 2 + 44, 18, 0xaab4d4, `after ${world.time.toFixed(1)} s. Tap to start again`)
+  }
+}
+
+function sound(world: World) uses Sound {
+  if (world.health <= 0 && world.over < 0.02) tone(220, 40, 0.8, 0.8)
+}
+
+test("the cells hold every bug once", {}, () => {
+  let bugs: Bug[] = []
+  for (let i = 0; i < 500; i++) bugs.push({ ...newBug(i), x: noise(i) * W, y: noise(i + 9999) * H })
+  const grid = sortIntoCells(bugs)
+  expect(grid.order.map(x => x).sum()).toBe(499 * 250)
+  for (let i = 0; i < 500; i++) {
+    const c = cellOf(bugs[i].x, bugs[i].y)
+    expect(grid.order.slice(grid.first[c], grid.first[c + 1]).includes(i)).toBe(true)
+  }
+})
+test("bugs come closer, and shots stop some", {}, () => {
+  let world: World = { ...start(), mode: "game" }
+  for (let i = 0; i < 600; i++) world = update(world, noInput(), 1 / 60)
+  expect(world.killed > 10).toBe(true)
+  expect(world.bugs.length > 100).toBe(true)
+})

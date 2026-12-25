@@ -1,0 +1,107 @@
+// Plays a game in a real browser while its code changes, and checks that the same moment comes
+// back each time.
+//
+// usage: node play.cjs KOOB FOLDER     (a copy of examples/squeeze, which this changes)
+const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
+const { execFileSync, spawn } = require("node:child_process");
+const { readdirSync, readFileSync, writeFileSync } = require("node:fs");
+const assert = require("node:assert");
+
+const [koob, folder] = process.argv.slice(2);
+const server = spawn(koob, ["play", folder]);
+const address = new Promise(r => server.stdout.on("data", d => { const m = /http:\S+/.exec(d); if (m) r(m[0]); }));
+(async () => {
+  const browser = await chromium.launch({ executablePath: process.env.BROWSER });
+  const page = await browser.newPage({ viewport: { width: 420, height: 700 } });
+  page.on("pageerror", e => { throw e; });
+  const file = folder + "/" + readdirSync(folder).find(f => f.startsWith("squeeze.")), original = readFileSync(file, "utf8");
+  const edit = async (from, to, until) => {
+    assert(original.includes(from), from);
+    const t = performance.now(), old = await page.evaluate(() => version);
+    writeFileSync(file, original.replace(from, to));
+    await page.waitForFunction(`version > ${old} && (${until})()`, null, { polling: 5, timeout: 20000 });
+    console.log(`  saved to seen in ${(performance.now() - t).toFixed(0)} ms`);
+  };
+  const state = () => page.evaluate(() => [now, log.length, String(wasm.state_hash())]);
+  const same = async (to, want) => { await page.evaluate(n => seek(n), to); assert.deepEqual(await state(), want); };
+
+  await page.goto(await address);
+  await page.waitForFunction(() => wasm && now > 5);
+  await page.mouse.click(200, 300);
+  for (let i = 0; i < 8; i++) {
+    await page.mouse.move(30, 200 + i % 3 * 60);
+    await page.mouse.down();
+    await page.mouse.move(370, 260 + i % 3 * 60, { steps: 12 });
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+  }
+  await page.keyboard.press("Escape");
+  const end = await state();
+  assert(end[0] > 120 && end[0] === end[1]);
+  // The script for `drive` comes to the same state without a browser.
+  writeFileSync(folder + "/script.txt", await page.evaluate(() => script()) + `expect hash(world) == ${end[2]}\n`);
+  const driven = execFileSync(koob, ["drive", folder, folder + "/script.txt"], { encoding: "utf8" });
+  console.log("  without a browser: " + driven.trim().split("\n").pop());
+
+  // Back in time and forward again.
+  await same(60, [60, end[1], (await page.evaluate(() => (seek(60), String(wasm.state_hash()))))]);
+  await same(end[0], end);
+  await page.evaluate(() => seek(0));
+  await same(end[0], end);
+
+  // A new picture shows up without a change to the code.
+  for (const size of [7, 9]) {
+    writeFileSync(folder + "/dot.svg", `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="5"/>`);
+    await page.waitForFunction(n => pictures.get("dot.svg")?.image.width === n, size, { polling: 5, timeout: 20000 });
+  }
+  assert.deepEqual(await state(), end);
+  // A new name changes nothing in the game's state.
+  await edit('TITLE = "Squeeze"', 'TITLE = "Other"', () => document.title === "Other");
+  assert.deepEqual(await state(), end);
+  // Other rules make another game from the same input.
+  await edit("GRAVITY = 620", "GRAVITY = 500", () => document.title === "Squeeze");
+  const other = await state();
+  assert.equal(other[0], end[0]);
+  assert.notEqual(other[2], end[2]);
+  // Code that doesn't compile leaves the game as it is.
+  await edit("GRAVITY = 620", "GRAVITY = ", () => !document.getElementById("said").hidden);
+  assert.deepEqual(await state(), other);
+
+  await edit("GRAVITY = 620", "GRAVITY = 620", () => document.getElementById("said").hidden);
+  assert.deepEqual(await state(), end);
+
+  // A game that fails goes on from there once it's fixed.
+  await page.keyboard.press("Escape");
+  const head = "function update(world: World, input: Input, seconds: number): World {";
+  await edit(head, head + "\n  if (input.up) world.score = [1][world.fruits.length + 1]", () => !problem);
+  await page.keyboard.down("ArrowUp");
+  await page.waitForFunction(() => failure);
+  await page.keyboard.up("ArrowUp");
+  console.log("  " + await page.evaluate(() => failure.replace("\n", " ")));
+  const [at, length] = await state();
+  assert.equal(length, at + 1);
+
+  await edit(head, head, () => !problem && !failure);
+  await page.waitForFunction(n => now > n + 20, at);
+
+  // An hour of play.
+  console.log("  " + await page.evaluate(() => {
+    playing = false;
+    const n = log.length, t = performance.now();
+    while (log.length < 216000) log.push(log[log.length % n]);
+    go(log.length);
+    const u = performance.now(), h = String(wasm.state_hash());
+    go(100000);
+    const v = performance.now();
+    go(log.length);
+    if (h !== String(wasm.state_hash())) throw new Error("another state");
+    return `an hour again in ${(u - t).toFixed(0)} ms, back to the middle in ${(v - u).toFixed(1)} ms, ${saved.length} copies of ${(wasm.memory.buffer.byteLength / 1e6).toFixed(1)} MB`;
+  }));
+  // Nobody else can read the code.
+  const { request } = require("node:http");
+  const status = await new Promise(async r => request(await address, { headers: { host: "evil.example:8000" } }, x => r(x.statusCode)).end());
+  assert.equal(status, 403);
+  await browser.close();
+  server.kill();
+  console.log("ok");
+})().catch(e => { console.error(e); server.kill(); process.exit(1); });

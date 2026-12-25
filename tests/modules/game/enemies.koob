@@ -1,0 +1,14 @@
+import { Vec } from "./sub/geo"
+export interface Enemy { hp: int, at: Vec }
+const helperCount = 1
+function helper(e: Enemy): int { return e.hp + helperCount }
+export function hurt(ref e: Enemy, by: int) { e.hp -= by }
+export function update(ref e: Enemy) {
+  const start = 1
+  const title = start
+  e.hp = helper(e) * title
+}
+test("own", () => { let e: Enemy = { hp: 1, at: { x: 0, y: 0 } }
+ update(e)
+ expect(helper(e)).toBe(3) })
+ 

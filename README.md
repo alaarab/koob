@@ -1,0 +1,416 @@
+# Koob
+
+A small typed language for games, web pages and tools, written like JavaScript and TypeScript. Tests rerun
+within milliseconds of a save, and the same program runs at once, as an optimized executable, as
+a web page, or inside a Rust program. Ordinary code runs about as fast as optimized
+Rust, and several times as fast where a loop can use all cores.
+
+```js
+type Ball = { y: number, speed: number }
+
+function fall(b: Ball, seconds: number): Ball {
+  b.speed += 9.8 * seconds
+  b.y += b.speed * seconds
+  return b
+}
+
+test("a ball falls 4.9 meters in a second", () => {
+  let b: Ball = { y: 0, speed: 0 }
+  for (let i = 0; i < 1000; i++) b = fall(b, 0.001)
+  expect(Math.abs(b.y - 4.9) < 0.01)
+})
+```
+
+## Try it
+
+Needs Rust, on Linux, a Mac or Windows. `build`, `web` and `play` also need clang, and the last two need
+lld. On a Mac those two need Homebrew's `llvm` and `lld`, because Apple's clang can't build for browsers. On
+Windows the compiler itself needs LLVM's `clang-cl`.
+
+```
+cargo build --release
+target/release/koob test examples/squeeze
+target/release/koob watch examples/squeeze
+target/release/koob play examples/squeeze             # then open the address it prints
+target/release/koob web examples/squeeze -o page      # open page/index.html
+target/release/koob run examples/count .
+target/release/koob new my-app                           # start a program, with notes for AI agents
+target/release/koob build examples/count -o count
+cargo run --release --example engine
+```
+
+- `examples/squeeze` is a game for touch and mouse. Its tests include a player that plays it.
+- `examples/rocks` is a game for two thumbs, or a keyboard and a mouse, with pictures.
+- `examples/swarm` has 20,000 bugs on screen that push each other away.
+- `examples/todo` is a web page with a list of things to do.
+- `examples/count` counts the lines of code in a folder.
+- `examples/json` reads a JSON file and shows a part of it, neatly laid out.
+- `examples/engine` is a program in Rust that runs Koob rules, takes snapshots, goes back in
+  time, and takes over new rules while it runs.
+
+## If you know JavaScript
+
+[GUIDE.md](GUIDE.md) has the language and its whole library on one page. `koob guide` prints it, so an AI agent
+needs nothing else to start.
+
+These work as you'd expect: `const` and `let`, `function`, `for`, `for (const x of list)`,
+`while`, `? :`, `` `text with ${values}` ``, `{ ...ball, y: 5 }`, `[...a, ...b]`,
+`const { x, y } = point`, `list.map(x => x * 2)`, `filter`, `reduce`, `some`, `every`, `sort`,
+`push`, `pop`, `Math`, `split`, `slice`, `padStart` and the like. Semicolons are optional.
+Types are TypeScript's: `number`, `string`, `boolean`, `Ball[]`, `Record<string, Ball>`,
+`type Mode = "idle" | "busy"`.
+
+These are different, and most of them on purpose:
+
+- **Objects and lists are values, not references.** `const b = a` is a copy, `===` (or `==`,
+  which is the same) compares what is inside, and a function has its own copy of what it gets.
+  Copies share memory until one of them changes, so they cost next to nothing. A snapshot of a
+  whole game is `const saved = world`.
+- **A function that changes its caller's variable says so**: `function fall(ref ball: Ball, seconds:
+  number)`. The call is just `fall(ball, 0.1)` or `fall(world.balls[i], 0.1)`, and copies nothing. A
+  function that changes its own copy by accident doesn't compile.
+- **`const` covers everything inside.** With `const list = [1]`, `list.push(2)` is an error. Use
+  `let` for what changes. In `for (const e of enemies) e.x += 1`, the change does reach the list.
+- **There is `int` next to `number`.** Whole numbers are ints of 64 bits, and turn into numbers by
+  themselves. `7 / 2` is `3.5`, and `Math.floor(7 / 2)` is an int. An int that gets too big stops
+  the program. `let x = 0` is an int, so write `let x = 0.0` or `let x: number = 0` for a number.
+- **Bit operations work on all 64 bits.** `x << 5 & 0xffffffff` cuts a number off at 32, and
+  `Math.imul` is JavaScript's.
+- **No `null` or `undefined`.** A wrong index or a missing key stops the program with the file and
+  line. `counts[word] ?? 0` gives something else for a missing key, `word in counts` asks, and an
+  `enum` can have a case for nothing.
+- **Side effects are in the signature.** `function save(w: World) uses Files`. A function without
+  `uses` always gives the same result for the same arguments, so its tests are cached until
+  something that they reach changes. The effects are Clock, Random, Files, Console, Canvas,
+  Sound and Engine.
+- **An `enum` can hold values**, also of its own type: `enum Tree { Leaf, Branch(Tree, int, Tree) }`. `match` takes them out, and has to cover every case, so adding one
+  shows where the code must handle it. Patterns can also be numbers and strings.
+
+  ```js
+  enum Event { Quit, Hit(damage: int, who: string), Say(string[]) }
+
+  const points = match (event) {
+    Hit(damage, who) => damage + who.length
+    Say(lines) => lines.length
+    _ => 0
+  }
+  ```
+- **Type parameters** work as in TypeScript: `function first<T>(xs: T[]): T`, `enum Option<T> { None, Some(T) }`,
+  `<T extends { hp: int }>`. Each function is compiled for the types it is used with, so they cost nothing at run time.
+- **Functions can take functions**: `function each<T>(xs: T[], f: (x: T) => void)`, called with `each(names, n => total += n.length)`
+  or `each(names, greet)`. This is compiled for the function that it gets, too, so it is as fast as a loop.
+- **Any function can be called with a dot.** `ball.fall(0.1)` is `fall(ball, 0.1)`. A program's own
+  function takes the place of one of the library's with the same name.
+- **Records keep their keys in order**, from low to high, so equal ones look the same everywhere.
+- **Strings count bytes**, as UTF-8, so `"é".length` is 2. `s[i]` is the whole character that
+  starts there, or `""` in the middle of one.
+- **Files in a folder see each other**, so a small program needs no `import`. When one of its files has
+  one, each file sees only its own names and what it imports. A function can have a space in
+  front of its name: `function Combat.hit(...)` is called with `Combat.hit(...)`.
+- There are no classes, `this`, closures that you can store, promises, exceptions, or `switch`.
+  The compiler says what to use instead.
+
+## What you get for that
+
+- **Tests bring their own world.** `test("...", { Clock: 1000, Files: fake }, () => { ... })` runs
+  against a clock that the test controls and files that exist only in memory.
+- **Rules that nothing may break.** `never("a point is lost", (before: World, w: World) => w.score <
+  before.score)` is tried by bots in hundreds of games, and the shortest way to break it is saved as
+  a test. See below.
+- **One number for a whole state.** `hash(world)` is the same on every machine.
+- **The same bits everywhere.** Decimals, `Math.sin` and the rest give identical results inside the
+  compiler, in an executable and in WebAssembly, so replays and lockstep netcode agree.
+- **Mistakes stop the program.** Integer overflow and a wrong index are errors with a file and
+  a line, never a wrong number.
+- **An optimizer that knows more.** Values and declared effects tell it what can't change, so it
+  takes out checks, copies and calls that a JavaScript engine has to keep.
+- **All cores without asking.** When the rounds of a loop, a `map` or a sum of ints don't depend on
+  each other, and there is enough to do, all cores share them. The result is always the same as
+  on one core, and so is the failure if there is one. In `stars.map(a => pulled(a, stars))` each
+  round may read the whole list. Pages in a browser and code
+  that runs inside a Rust program use one core.
+- **Every value has a text.** `console.log(world)`, `${list}` and a failed `expect` show it the way
+  you would write it in the code. `expect` also works outside of tests, and stops the program.
+
+## Games
+
+A game is three functions, and a fourth for sound if you want it:
+
+```js
+function start(): World
+function update(ref world: World, input: Input, seconds: number)     // no side effects
+function draw(world: World) uses Canvas
+function sound(world: World) uses Sound
+```
+
+`play` serves the game on this computer and changes it on every save, about 0.2 seconds later.
+The page keeps the player's input and plays all of it again with the new code, which takes half
+a second for an hour of the example, so the game goes on from the same moment. Drag the bar to go
+back in time, and press Play to go on from there. When the code fails, the game waits, and goes
+on from the step that failed once you save a fix. Escape pauses, `[` and `]` go one step back
+and forward, and Backspace starts again. A game that never returns from `update` freezes the page.
+
+`const FLOAT_BITS = 32` makes every `number` of a program 32-bit, with the same results as
+Rust's `f32`.
+
+`update` runs 60 times a second on every screen. The constants TITLE, WIDTH and HEIGHT set up
+the page. M turns the sound off.
+
+`picture("ship.png", x, y, width, height, turn)` draws an image file from the game's folder, with
+its middle at x and y. The page holds the files itself. `input` has the arrow keys, WASD and Space,
+`input.keyDown("E")` for any other letter or digit, and `input.second` for a second finger.
+
+### Without a window
+
+`drive` plays a game from a short script, for tests and for AI agents. A minute of `examples/rocks`
+takes about a millisecond.
+
+```
+koob drive examples/rocks script.txt
+```
+
+```
+0    hold D
+0.5  release D
+1    touch 700 100
+     always world.score >= 0
+3    picture three.png
+     until world.score >= 2
++0.5 show world.score, world.ship
+     set world.score = 100
+```
+
+Expressions can use everything that the game defines. `koob drive examples/rocks` lists the
+commands. In the page of `play`, Copy script gives you what you just did as a script, which comes to
+exactly the same state.
+
+### Rules that a game can never break
+
+```js
+never("the ship leaves the screen", (w: World) => w.ship.x < -10 || w.ship.x > W + 10)
+never("a point is lost during a game", (before: World, w: World) => isPlaying(before) && w.score < before.score)
+```
+
+A rule gets the state after a step, or the states before and after it. `koob test` lets bots play
+until they broke a rule, stopped the game with a mistake, or did a fixed amount of work, which is up to
+1,000 games and about half a second. Then it takes away all input that doesn't matter, and shows
+what is left:
+
+```
+FAIL never "more than 5 rocks"
+  examples/rocks/rocks.koob:304: this was true after 53 steps
+  To see it again: koob drive examples/rocks examples/rocks/replays/more-than-5-rocks.play
+    0.00 input { ...noInput(), second: { x: 780, y: 223, touching: true, tapped: false } }
+    0.88
+```
+
+The file in `replays` is a script like the one above, so it can also show values and save pictures.
+`koob test` plays it again from then on, and it passes once the rule holds. Results are cached
+like those of tests.
+
+Bots press keys and touch the screen at random. If the game has `function bot(world: World): Input`,
+every second game is played by that one, with moments of random input in between. A `seed: int` as a second
+parameter gives it chance, through `noise(seed)`, `noise(seed + 1)` and so on, up to 63.
+
+This also works for rules without a screen, such as those of a server: `start(): State`,
+`step(state: State, input: Command): State` and `bot(state: State, seed: int): Command`, with any types.
+
+`koob drive examples/rocks --random 10000 --seconds 120` lets the bots play for longer, and `--always
+"world.score >= 0"` adds a rule for once.
+
+A frame is one list of shapes and one call to WebGL 2, however much is on screen. Without WebGL the
+page draws on a plain canvas.
+
+## Web pages
+
+A page is two functions, and HTML is a value like any other:
+
+```js
+type App = { count: number }
+
+function start(): App { return { count: 0 } }
+function view(app: App): Html {
+  return <main>
+    <h1>{app.count} clicks</h1>
+    <button onClick={() => app.count++}>One more</button>
+    {app.count > 9 && <Praise count={app.count} />}
+  </main>
+}
+function Praise(count: number): Html { return <p>{count} is a lot.</p> }
+
+test("clicking", () => {
+  let app = start()
+  app = Page.click(app, "One more")
+  expect(Page.text(view(app))).toBe("1 clicks One more")
+})
+```
+
+- A handler changes the state, whichever component it is in. There are no hooks, no `setState` and no
+  rules about when something runs. `e => app.text = e.value` gets the event.
+- A component can take a function, as in `<List items={app.items} row={x => <li>{x.name}</li>} />` with
+  `row: (x: Item) => Html`. What starts with `on` is a handler instead, for later.
+- After each event, `view` says what the page should be, and only what differs changes in the
+  browser. Components whose arguments stayed the same aren't called at all, without a `memo`.
+- `key={x.id}` in a list keeps each element with its item when the order changes.
+- The innermost element that listens for an event gets it, and nothing else does.
+- Tests need no browser. `Page.click`, `Page.type` and `Page.press` find an element by its text, its
+  label or its placeholder, and `Page.html` and `Page.text` show the page.
+- `play` shows each save about 0.3 seconds later, with what you did on the page done again.
+- All `.css` files in the folder are part of the page.
+
+There is no routing, loading from a server, timer or storage for pages yet.
+
+## In an editor
+
+`koob editor` is a language server. It marks type errors and failed tests in the code while you
+type, about 20 ms after a keystroke in a small program, and it can show and open definitions.
+Tests that `uses` something real never run by themselves here. A folder is one program, together
+with the folders inside it.
+
+`editors/vscode` is the extension for VS Code. `npm install`, `npm run package` and
+`code --install-extension koob.vsix` install it. The setting `koob.path` says where the compiler
+is. Any other editor that knows the Language Server Protocol can run `koob editor` for files that
+end in `.koob`.
+
+## From Rust
+
+`Script` in `src/script.rs` loads a file or folder, calls its functions, and reads and changes
+their values by path. A `Vec` becomes a list. `reload` compiles again after a save, and `adopt` carries the running
+state over to the new code. `limit` stops a script that never returns, after the same number of
+steps on every machine.
+
+`declare function raycast(from: Vec3, length: number): number { return -1 }` is a function that the
+program around the code can put its own in place of, with `Engine::give` and `Script::load_with`. Calling it
+`uses Engine`. Tests use what is written there. `Value::read` and `Value::write` copy whole lists, or one field
+of all their items. `Script::quick` finds a function that can be called without making anything in memory.
+
+### In browsers and on phones
+
+There a program can't load code, so its build script makes the code a part of it:
+
+```toml
+[build-dependencies]
+koob = { git = "https://github.com/alaarab/koob", default-features = false, features = ["build"] }
+[dependencies]
+koob = { git = "https://github.com/alaarab/koob", default-features = false }
+```
+
+```rust
+// build.rs
+koob::build::folder("rules", "rules").unwrap_or_else(|e| koob::build::stop(&e));
+// the program
+let rules = Script::built(koob::built!("rules"), Engine::default())?;
+```
+
+The rest of `Script` is the same, except that `reload` finds nothing new. A mistake in the code still comes back as
+an error with the file and line, and `limit` stops at the same step. Every `declare function` needs one from
+the program. With the feature `compiler`, which is on unless you turn it off, a program on a computer can load code
+too, so a game can load its rules while you write it and build them in when it ships.
+
+`tests/built` runs the same code live and built in and compares all results, down to the last bit. GitHub runs it for
+each change on:
+
+| System | What runs it |
+| --- | --- |
+| Linux | x86-64 and ARM |
+| macOS | Apple and Intel processors |
+| Windows | x86-64 |
+| Browsers | Chromium, Firefox and WebKit |
+| Android | the emulator, x86-64. For ARM phones it is only built. |
+| iOS | the simulator, x86-64. For real iPhones it is only built. |
+
+## Checks
+
+`python3 tests/run.py` runs everything in half a minute: the tests, random programs compared
+with Python, random edits with and without the cache, saves at random moments under `watch`,
+12,000 steps of the game compared between the compiler, an executable and WebAssembly, and, with
+PLAYWRIGHT set, a real browser that plays while the code changes.
+
+## Speed
+
+On 4 cores, for the same generated project in each language (36,000 to 41,000 lines, 2,000
+tests). Time from saving a one-line edit to the test results:
+
+| | Koob `watch` | `go test` | `cargo test` |
+|---|---|---|---|
+| A function that one test reaches | 15 ms | 360 ms | 1,281 ms |
+| A function that 545 tests reach | 60 ms | 6,829 ms | 1,399 ms |
+
+`python3 bench/generate.py OUT 100 koob`, then `python3 bench/edit_loop.py target/release/koob OUT 5`.
+
+Running time in `bench/speed`, in milliseconds:
+
+| | Koob `build` | Koob `run` | Rust `-O` | Go |
+|---|---|---|---|---|
+| fib(40) | 767 | 692 | 378 | 682 |
+| Collatz up to 3 million | 1,212 | 1,620 | 651 | 1,115 |
+| 1,000 enemies, 20,000 ticks | 279 | 270 | 190 | 288 |
+| The same with 8 ticks of rollback, 1,000 ticks | 120 | 117 | 88 | |
+
+`python3 bench/suite.py` compares 11 programs that nobody tuned with the same in ordinary Rust, on 4
+cores, in milliseconds. Koob shares loops between cores here, and Rust only does what the code
+says:
+
+| | Koob `build` | Koob `run` | Rust | | | Koob `build` | Koob `run` | Rust |
+|---|---|---|---|---|---|---|---|---|
+| gravity | 46 | 55 | 40 | | life | 48 | 285 | 108 |
+| matrix | 35 | 41 | 130 | | words | 55 | 59 | 17 |
+| primes | 22 | 27 | 19 | | sort | 21 | 28 | 30 |
+| sparks | 26 | 26 | 60 | | shapes | 29 | 66 | 28 |
+| fractal | 19 | 23 | 61 | | fib | 180 | 206 | 86 |
+| maze | 63 | 132 | 29 | | | | | |
+
+A step of `examples/swarm` with 20,000 bugs takes 1.5 ms in Koob (3.5 on one core), 3.1 to 3.6 ms in
+ordinary Rust and 15 ms in JavaScript with Node. In a browser it takes about 5 ms.
+
+Koob checks every integer for overflow. Rust with `-C overflow-checks=on` takes about 700 ms for
+fib and 1,000 ms for Collatz, much the same as Koob.
+
+The rules of those enemies take 14 ns for each enemy and tick in Koob, about 20 ns when a
+program in Rust loads them, and about 6,700 ns in
+Rhai 1.27, an interpreter that Rust engines use for scripts.
+
+### Pages
+
+`bench/page` has the table that web frameworks are usually compared with, in Koob, in React 19.3
+with `memo`, in Solid 1.9 and by hand. In a headless Chrome on 4 cores, in milliseconds from the click
+to the finished layout. In parentheses is the part that is code, since the rest is the same work for the
+browser each time, and varies by 20% from run to run:
+
+| | Koob | React | Solid | By hand |
+|---|---|---|---|---|
+| Create 1,000 rows | 40.8 (6.9) | 44.5 (13.7) | 47.5 (8.3) | 46.2 (3.6) |
+| Replace 1,000 rows | 51.6 (12.2) | 64.1 (24.1) | 47.0 (14.2) | 49.1 (8.7) |
+| Create 10,000 rows | 477.5 (68.0) | 599.0 (220.2) | 510.8 (73.6) | 477.3 (36.6) |
+| Append 1,000 to 10,000 | 98.9 (7.4) | 132.5 (26.5) | 102.4 (9.0) | 125.6 (4.6) |
+| Update every 10th of 1,000 | 15.3 (0.9) | 20.3 (3.0) | 16.8 (1.2) | 23.9 (1.0) |
+| Update every 10th of 10,000 | 159.2 (5.4) | 190.5 (24.6) | 182.6 (6.1) | 190.2 (7.6) |
+| Select one of 1,000 | 0.5 (0.5) | 1.5 (1.5) | 0.4 (0.4) | 0.2 (0.2) |
+| Select one of 10,000 | 2.1 (2.1) | 7.9 (7.9) | 0.5 (0.4) | 0.2 (0.2) |
+| Swap two of 1,000 | 6.8 (1.8) | 42.9 (12.8) | 8.1 (1.2) | 8.4 (0.6) |
+| Remove one of 1,000 | 4.9 (0.6) | 6.3 (2.2) | 6.6 (1.0) | 5.8 (0.2) |
+| Remove one of 10,000 | 78.3 (2.3) | 82.8 (11.5) | 94.6 (5.3) | 78.1 (0.3) |
+| Clear 10,000 rows | 55.5 (55.3) | 98.0 (97.9) | 79.8 (79.5) | 76.9 (76.7) |
+| Download, compressed | 18 kB | 69 kB | 5 kB | 1 kB |
+| Ready after | 44 ms | 84 ms | 40 ms | 36 ms |
+| Memory with 10,000 rows | 19 MB | 21 MB | 13 MB | 10 MB |
+
+`race.py` puts two of them on one page that races them.
+
+## Not there yet
+
+- Functions can be given to other functions, but not kept in a list, a field or a variable.
+- `match` has no patterns inside patterns.
+- Adding a key to a map moves the keys after it, so building a map of 100,000 keys in random
+  order takes a second.
+- A program can't mix 32-bit and 64-bit decimals.
+- No real phone has run it yet, only Android's emulator and the iPhone simulator.
+- A call from Rust that fails loses the memory it was using.
+- No debugger or packages. The editor support has no completion, renaming or formatting.
+
+`./rename.sh NAME` renames the language.
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer. The font in `src/font.ttf` has a
+[license of its own](src/font-license.txt).

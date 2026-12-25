@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Koob against React</title>
+<style>
+:root { color-scheme: light dark; --ground: light-dark(#f7f5f0, #1a1917); --ink: light-dark(#23211c, #efece4); --soft: light-dark(#66635b, #a8a49a); --line: light-dark(#d9d6cf, #3a3833); --koob: light-dark(#b4430f, #ff9a5c); --react: light-dark(#2b6777, #7cc4d6); }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 16px/1.5 ui-sans-serif, system-ui, sans-serif; }
+.wrap { max-width: 60rem; margin: 0 auto; padding: 2rem 1rem 3rem; }
+h1.title { font-size: 1.8rem; line-height: 1.2; margin: 0 0 .5rem; text-wrap: balance; }
+p { margin: 0 0 1rem; max-width: 65ch; color: var(--soft); }
+.go { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1.25rem 0; }
+.go button { font: inherit; font-weight: 600; min-height: 44px; padding: 0 1.1rem; border-radius: 8px; border: 1px solid var(--ink); background: var(--ink); color: var(--ground); cursor: pointer; }
+.go button + button { background: none; color: var(--ink); }
+.go button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--koob); outline-offset: 2px; }
+.scroll { overflow-x: auto; }
+#times { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+#times th, #times td { text-align: right; padding: .55rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+#times th:first-child { text-align: left; font-weight: 400; }
+#times thead th { font-weight: 600; font-size: .9rem; }
+#times small { display: block; color: var(--soft); font-size: .8rem; }
+.j { color: var(--koob); } .r { color: var(--react); }
+.sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 2rem; }
+.sides h2 { font-size: 1rem; margin: 0 0 .4rem; }
+.box { height: 18rem; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: .5rem; font-size: .8rem; }
+.box h1 { display: none; }
+.box button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 6px; padding: .2rem .4rem; margin: 0 .2rem .2rem 0; }
+.box td { padding: .1rem .3rem; } .box a { cursor: pointer; } .box .danger { background: color-mix(in srgb, var(--koob) 25%, transparent); }
+#error { position: fixed; inset: auto 12px 12px; padding: 12px; background: #5a1420; color: #fff; border-radius: 8px; }
+</style>
+<div class="wrap">
+  <h1 class="title">The same page in Koob and in React</h1>
+  <p>Both show the same table and do the same work for each button. The race clicks on both in turn, and measures from the click until the browser has laid out the result. The small numbers are the part that is code, without the browser's own layout.</p>
+  <div class="go"><button id="race">Race with 1,000 rows</button><button id="long">Race with 10,000 rows</button></div>
+  <div class="scroll"><table id="times"><thead><tr><th>Milliseconds, median</th><th class="j">Koob</th><th class="r">React 19</th><th>Koob's code is</th></tr></thead><tbody></tbody></table></div>
+  <div class="sides">
+    <section><h2 class="j">Koob</h2><div class="box" id="koob"></div></section>
+    <section><h2 class="r">React</h2><div class="box" id="react"></div></section>
+  </div>
+</div>
+<div id="error" role="alert" hidden></div>
+<script>{{KOOB}}</script>
+<script type="module">{{REACT}}</script>
+<script type="module">
+const STEPS = many => [
+  ["Create all rows", ["clear"], many],
+  ["Replace all rows", [many], many],
+  ["Change every 10th row", [many], "update"],
+  ["Select a row", [many], [".label a", 400]],
+  ["Swap two rows", [many], "swap"],
+  ["Remove a row", [many], [".remove a", 400]],
+  ["Add 1,000 more rows", [many], "add"],
+  ["Remove all rows", [many], "clear"],
+];
+const sides = ["koob", "react"].map(id => document.getElementById(id));
+const find = (side, c) => typeof c === "string" ? side.querySelector("#" + c) : side.querySelectorAll("tbody " + c[0])[c[1]];
+const median = v => v.sort((a, b) => a - b)[v.length >> 1];
+const rest = () => new Promise(r => setTimeout(r, 15));
+const show = n => n < 10 ? n.toFixed(1) : n.toFixed(0);
+const buttons = [document.getElementById("race"), document.getElementById("long")];
+async function race(many, rounds) {
+  buttons.forEach(b => b.disabled = true);
+  const body = document.querySelector("#times tbody");
+  body.replaceChildren();
+  for (const [name, before, click] of STEPS(many)) {
+    const row = body.insertRow();
+    row.innerHTML = `<th>${name}</th><td class="j">…</td><td class="r">…</td><td></td>`;
+    const all = [[], []];
+    for (let i = -2; i < rounds; i++) {
+      for (const s of i % 2 ? [0, 1] : [1, 0]) {
+        const side = sides[s];
+        for (const b of before) { find(side, b).click(); await null; await null; }
+        side.offsetHeight;
+        await rest();
+        const target = find(side, click), t0 = performance.now();
+        target.click();
+        await null; await null;
+        const t1 = performance.now();
+        side.scrollHeight;
+        const t2 = performance.now();
+        if (i >= 0) all[s].push([t2 - t0, t1 - t0]);
+      }
+    }
+    const [j, r] = all.map(v => [median(v.map(x => x[0])), median(v.map(x => x[1]))]);
+    [j, r].forEach((x, i) => row.cells[i + 1].innerHTML = `${show(x[0])}<small>${show(x[1])}</small>`);
+    const k = r[1] / Math.max(j[1], 0.05);
+    row.cells[3].textContent = k >= 1.05 ? `${k.toFixed(1)}× faster` : k <= 0.95 ? `${(1 / k).toFixed(1)}× slower` : "the same";
+  }
+  for (const s of sides) find(s, "clear").click();
+  buttons.forEach(b => b.disabled = false);
+}
+buttons[0].onclick = () => race("run", 9);
+buttons[1].onclick = () => race("runlots", 5);
+</script>
+</html>

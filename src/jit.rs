@@ -1,0 +1,703 @@
+//! Compiles functions straight into memory with Cranelift, so there is no linking step.
+use crate::check::{Cell, Program, Slot};
+use crate::ir::{self, given_body, kind, Body, Inst, Locs, Lower, R};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{
+    types::{F32, F64, I64},
+    AbiParam, Block, FuncRef, InstBuilder, InstructionData, MemFlagsData, Opcode, SourceLoc, StackSlotData, StackSlotKind, TrapCode, Value,
+};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::Context;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module, ModuleReloc};
+use crate::opt;
+pub(crate) use crate::script::Call;
+use crate::script::Report;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr};
+use std::rc::Rc;
+use std::sync::{mpsc::Sender, Mutex};
+
+pub type Entry = extern "C" fn() -> i64;
+
+extern "C" {
+    fn jit_init(argc: i32, argv: *const *const c_char);
+    fn jit_run(f: Entry, fakes: *const i64, timeout_ms: i64, memory: i64, out: *mut Report) -> i32;
+    static mut jit_steps: i64;
+    static mut jit_stack_end: usize;
+    fn jit_symbol(i: i64, address: *mut *const u8) -> *const c_char;
+}
+
+/// `args` are what the program sees as its arguments.
+pub fn init(args: &[String]) {
+    let list: Vec<*const c_char> = args
+        .iter()
+        .map(|a| std::ffi::CString::new(a.as_str()).unwrap().into_raw() as *const c_char)
+        .collect();
+    unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr()) }
+}
+
+pub enum Outcome {
+    /// What the function returned, and how many values were never freed.
+    Done(i64, i64),
+    /// Why it stopped, and where: a file and a line.
+    Failed(String, Option<(usize, u32)>),
+}
+
+/// The runtime's `Obj` and `Desc`.
+#[repr(C)]
+struct Literal {
+    count: i64,
+    len: i64,
+    cap: i64,
+    desc: *const c_void,
+}
+#[repr(C)]
+struct DescData {
+    slots: i64,
+    refs: i64,
+    size: i64,
+    kinds: *const Kind,
+}
+/// The runtime's `SlotKind`: what it is, how far into the item, and a list's description.
+type Kind = [i64; 3];
+
+pub struct Code {
+    module: JITModule,
+    funcs: HashMap<usize, FuncId>,
+    tests: Vec<FuncId>,
+    calls: Vec<FuncId>,
+    /// For each function, where its instructions came from.
+    sources: Vec<(FuncId, u32, Vec<(u32, u32, u32)>)>,
+    locs: Locs,
+    // The code refers to these by address.
+    _texts: Vec<Box<[u64]>>,
+    _kinds: Vec<Box<[Kind]>>,
+    descs: HashMap<u32, Box<DescData>>,
+}
+
+/// Literals and list descriptions, which have to stay where they are.
+#[derive(Default)]
+struct Data {
+    texts: HashMap<Rc<str>, Box<[u64]>>,
+    descs: HashMap<u32, Box<DescData>>,
+    kinds: Vec<Box<[Kind]>>,
+}
+
+impl Data {
+    fn text(&mut self, s: &Rc<str>) -> i64 {
+        let b = self.texts.entry(s.clone()).or_insert_with(|| {
+            let mut b = vec![0u64; 4 + s.len().div_ceil(8)].into_boxed_slice();
+            unsafe {
+                let len = s.len() as i64;
+                let head = Literal { count: 1 << 40, len, cap: len, desc: std::ptr::null() };
+                (b.as_mut_ptr() as *mut Literal).write(head);
+                std::ptr::copy_nonoverlapping(s.as_ptr(), b.as_mut_ptr().add(4) as *mut u8, s.len());
+            }
+            b
+        });
+        b.as_ptr() as i64
+    }
+    fn desc(&mut self, p: &Program, list: u32) -> i64 {
+        if let Some(d) = self.descs.get(&list) {
+            return &**d as *const DescData as i64;
+        }
+        let slots = p.types.slots(p.types.item(list));
+        let layout = p.layout(list);
+        let refs = slots.iter().filter(|s| s.is_ref()).count() as i64;
+        let d = Box::new(DescData { slots: slots.len() as i64, refs, size: layout.size as i64, kinds: std::ptr::null() });
+        let at = &*d as *const DescData as i64;
+        // This comes first, since a list can hold structs that hold the same kind of list.
+        self.descs.insert(list, d);
+        let kinds: Box<[Kind]> = slots
+            .iter()
+            .zip(&layout.cells)
+            .map(|(&s, &(at, cell))| [kind(s, cell), at as i64, if let Slot::List(l) = s { self.desc(p, l) } else { 0 }])
+            .collect();
+        self.descs.get_mut(&list).unwrap().kinds = kinds.as_ptr();
+        self.kinds.push(kinds);
+        at
+    }
+}
+
+impl Code {
+    fn entry(&self, id: FuncId) -> Entry {
+        unsafe { std::mem::transmute(self.module.get_finalized_function(id)) }
+    }
+    pub fn func(&self, i: usize) -> Entry {
+        self.entry(self.funcs[&i])
+    }
+    /// The `i`th of the tests that were given to `compile`.
+    pub fn test(&self, i: usize) -> Entry {
+        self.entry(self.tests[i])
+    }
+    /// How to call the `i`th of the functions given to `compile` from outside.
+    pub(crate) fn call(&self, i: usize) -> Call {
+        unsafe { std::mem::transmute(self.module.get_finalized_function(self.calls[i])) }
+    }
+    /// The address of a list type's description.
+    pub fn desc(&self, list: u32) -> i64 {
+        &*self.descs[&list] as *const DescData as i64
+    }
+    /// The functions must not be used after this.
+    pub fn free(self) {
+        unsafe { self.module.free_memory() }
+    }
+    pub fn run(&self, f: Entry, fakes: &[(u8, i64)], timeout_ms: i64, memory: i64) -> Outcome {
+        let mut state = [0i64; 16];
+        for &(e, start) in fakes {
+            state[2 * e as usize] = 1;
+            state[2 * e as usize + 1] = start;
+        }
+        let mut r = Report::empty();
+        let code = unsafe { jit_run(f, state.as_ptr(), timeout_ms, memory, &mut r) };
+        if code == 0 {
+            return Outcome::Done(r.value, r.leaked);
+        }
+        Outcome::Failed(r.why(), self.place(&r))
+    }
+    /// The file and line where a call failed.
+    pub(crate) fn place(&self, r: &Report) -> Option<(usize, u32)> {
+        let loc = if r.trap != 0 { self.source(r.trap)? } else { r.loc };
+        self.locs.0.get(loc as usize).copied()
+    }
+    fn source(&self, address: u64) -> Option<i64> {
+        self.sources.iter().find_map(|(id, size, spans)| {
+            let start = self.module.get_finalized_function(*id) as u64;
+            let at = address.checked_sub(start).filter(|&a| a < *size as u64)? as u32;
+            spans.iter().find(|s| s.0 <= at && at < s.1).map(|s| s.2 as i64)
+        })
+    }
+}
+
+fn param(float: bool) -> AbiParam {
+    AbiParam::new(if float { F64 } else { I64 })
+}
+
+/// What a program that runs the code from inside itself needs.
+#[derive(Default)]
+pub struct Embed {
+    /// Functions of that program that take the place of some of these, by address.
+    pub given: HashMap<usize, i64>,
+}
+
+/// `embed` adds what is needed to call each function from outside.
+pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>) -> Code {
+    let callable = embed.is_some();
+    let given = embed.unwrap_or_default().given;
+    let mut flags = settings::builder();
+    let mut set = |k, v| flags.set(k, v).unwrap();
+    set("opt_level", if optimize { "speed" } else { "none" });
+    set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" });
+    set("is_pic", "false");
+    set("use_colocated_libcalls", "false");
+    set("enable_probestack", "true");
+    set("probestack_strategy", "inline");
+    set("enable_multi_ret_implicit_sret", "true");
+    let isa = cranelift_native::builder().unwrap().finish(settings::Flags::new(flags)).unwrap();
+    let mut jit = JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
+    for i in 0.. {
+        let mut address = std::ptr::null();
+        let name = unsafe { jit_symbol(i, &mut address) };
+        if name.is_null() {
+            break;
+        }
+        jit.symbol(unsafe { CStr::from_ptr(name) }.to_str().unwrap(), address);
+    }
+    let mut module = JITModule::new(jit);
+    let config = module.target_config();
+    let sig = |m: &JITModule, params: &[bool], returns: &[bool]| {
+        let mut s = m.make_signature();
+        s.params = params.iter().map(|&f| param(f)).collect();
+        s.returns = returns.iter().map(|&f| param(f)).collect();
+        s
+    };
+
+    let mut ids = Ids { funcs: HashMap::new(), runtime: HashMap::new() };
+    let mut runtime = ir::runtime_functions();
+    runtime.push(("fail_index", vec![false; 3], None));
+    runtime.push(("out_of_steps", vec![false], None));
+    runtime.push(("out_of_stack", vec![false], None));
+    runtime.push(("given", vec![false; 4], None));
+    runtime.push(("cores", vec![false; 6], None));
+    for (name, params, ret) in runtime {
+        let s = sig(&module, &params, ret.as_slice());
+        let id = module.declare_function(&format!("rt_{name}"), Linkage::Import, &s).unwrap();
+        ids.runtime.insert(name, id);
+    }
+    let mut locs = Locs::default();
+    let bodies: Vec<Body> = funcs.iter().map(|&i| match given.get(&i) {
+        Some(&at) => given_body(p, i, at),
+        None => Lower::func(p, &mut locs, i),
+    }).collect();
+    let mut test_bodies: Vec<Body> = tests.iter().map(|&i| Lower::test(p, &mut locs, i)).collect();
+    let (bodies, kept) = opt::program(p, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable);
+    let funcs = &kept[..];
+    // Only code that runs inside another program counts its steps. Windows can't stop a loop
+    // from outside, so there the others look whether their time is up.
+    let watch = if callable { Watch::Count } else if cfg!(windows) { Watch::Look } else { Watch::Nothing };
+    let mut lines = vec![None; funcs.len() + tests.len()];
+    if callable {
+        for (k, &i) in funcs.iter().enumerate() {
+            locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
+            lines[k] = Some(locs.0.len() as i64 - 1);
+        }
+    }
+    let signature = |m: &JITModule, b: &Body| sig(m, &b.regs[..b.params], &b.returns);
+    for (&i, b) in funcs.iter().zip(&bodies) {
+        let s = signature(&module, b);
+        ids.funcs.insert(i, module.declare_function(&format!("f{i}"), Linkage::Local, &s).unwrap());
+    }
+    let mut test_ids = vec![];
+    for (&i, b) in tests.iter().zip(&test_bodies) {
+        let s = signature(&module, b);
+        test_ids.push(module.declare_function(&format!("t{i}"), Linkage::Local, &s).unwrap());
+    }
+
+    let mut data = Data::default();
+    let mut fcx = FunctionBuilderContext::new();
+    let all: Vec<FuncId> = funcs.iter().map(|i| ids.funcs[i]).chain(test_ids.iter().copied()).collect();
+    // Cranelift takes most of the time, and can work on many functions at once.
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let helpers = (all.len() / 8).min(cores - 1);
+    let (send, waiting) = std::sync::mpsc::channel::<(FuncId, Context)>();
+    let waiting = Mutex::new(waiting);
+    // Used contexts go back, because making and dropping them is slow.
+    let (give_back, spare) = std::sync::mpsc::channel::<Context>();
+    let work = |give_back: Sender<Context>| {
+        let mut done = vec![];
+        loop {
+            let next = waiting.lock().unwrap().recv();
+            let Ok((id, mut cx)) = next else { return done };
+            cx.compile(&*isa, &mut Default::default()).unwrap();
+            let buffer = &cx.compiled_code().unwrap().buffer;
+            let spans: Vec<_> = buffer.get_srclocs_sorted().iter().map(|s| (s.start, s.end, s.loc.as_abs().bits())).collect();
+            let relocs: Vec<_> = buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &cx.func, id)).collect();
+            done.push((id, buffer.min_alignment as u64, buffer.data().to_vec(), relocs, spans));
+            cx.clear();
+            let _ = give_back.send(cx);
+        }
+    };
+    let mut calls = vec![];
+    let compiled = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..helpers).map(|_| give_back.clone()).map(|g| scope.spawn(|| work(g))).collect();
+        for ((&id, body), &line) in all.iter().zip(bodies.iter().chain(&test_bodies)).zip(&lines) {
+            let mut cx = spare.try_recv().unwrap_or_else(|_| Context::new());
+            cx.func.signature = signature(&module, body);
+            let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let vars: Vec<Variable> = body.regs.iter().map(|&f| b.declare_var(if f { F64 } else { I64 })).collect();
+            for k in 0..body.params {
+                let v = b.block_params(entry)[k];
+                b.def_var(vars[k], v);
+            }
+            // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
+            // From 0, no location is that.
+            b.func.params.ensure_base_srcloc(SourceLoc::new(0));
+            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, float: &body.regs, loops: vec![], line, watch };
+            g.stack(&body.code);
+            g.step();
+            g.code(&body.code);
+            // Every way through the body has returned by now.
+            g.b.ins().trap(TrapCode::unwrap_user(1));
+            g.b.seal_all_blocks();
+            g.b.finalize(config);
+            send.send((id, cx)).unwrap();
+        }
+        for (&i, body) in funcs.iter().zip(&bodies).filter(|_| callable) {
+            let mut cx = Context::new();
+            cx.func.signature = sig(&module, &[false; 2], &[]);
+            let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let (from, to) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+            let kind = |f: bool| if f { F64 } else { I64 };
+            let args: Vec<Value> = (0..body.params).map(|k| b.ins().load(kind(body.regs[k]), MemFlagsData::trusted(), from, k as i32 * 8)).collect();
+            let f = module.declare_func_in_func(ids.funcs[&i], b.func);
+            let c = b.ins().call(f, &args);
+            for (k, v) in b.inst_results(c).to_vec().into_iter().enumerate() {
+                b.ins().store(MemFlagsData::trusted(), v, to, k as i32 * 8);
+            }
+            b.ins().return_(&[]);
+            b.seal_all_blocks();
+            b.finalize(config);
+            let id = module.declare_function(&format!("c{i}"), Linkage::Local, &cx.func.signature).unwrap();
+            calls.push(id);
+            send.send((id, cx)).unwrap();
+        }
+        drop(send);
+        let mut done = work(give_back);
+        threads.into_iter().for_each(|t| done.extend(t.join().unwrap()));
+        done
+    });
+    let mut sources = vec![];
+    for (id, alignment, bytes, relocs, spans) in compiled {
+        module.define_function_bytes(id, alignment, &bytes, &relocs).unwrap();
+        sources.push((id, bytes.len() as u32, spans));
+    }
+    module.finalize_definitions().unwrap();
+    if callable {
+        for l in 0..p.types.list_count() {
+            data.desc(p, l);
+        }
+    }
+    let _texts = data.texts.into_values().collect();
+    Code { module, funcs: ids.funcs, tests: test_ids, calls, sources, locs, _texts, _kinds: data.kinds, descs: data.descs }
+}
+
+struct Ids {
+    funcs: HashMap<usize, FuncId>,
+    runtime: HashMap<&'static str, FuncId>,
+}
+
+struct Gen<'x, 'p, 'a> {
+    b: FunctionBuilder<'x>,
+    module: &'x mut JITModule,
+    p: &'p Program<'a>,
+    ids: &'x Ids,
+    data: &'x mut Data,
+    refs: HashMap<FuncId, FuncRef>,
+    vars: Vec<Variable>,
+    /// Whether each register holds a Float.
+    float: &'x [bool],
+    /// Where `continue` and `break` go.
+    loops: Vec<(Block, Block)>,
+    /// The location of the function, if its steps count.
+    line: Option<i64>,
+    watch: Watch,
+}
+
+/// What a function does in each call and in each round of a loop, to stop when it takes too long.
+#[derive(Clone, Copy, PartialEq)]
+enum Watch {
+    Nothing,
+    Count,
+    Look,
+}
+
+const HEADER: i32 = 32;
+
+impl Gen<'_, '_, '_> {
+    fn get(&mut self, r: R) -> Value {
+        self.b.use_var(self.vars[r as usize])
+    }
+    fn set(&mut self, r: R, v: Value) {
+        self.b.def_var(self.vars[r as usize], v);
+    }
+    fn call(&mut self, id: FuncId, args: &[Value], outs: &[R]) {
+        let (m, b) = (&mut *self.module, &mut self.b);
+        let r = *self.refs.entry(id).or_insert_with(|| m.declare_func_in_func(id, b.func));
+        let c = self.b.ins().call(r, args);
+        for (i, &o) in outs.iter().enumerate() {
+            let v = self.b.inst_results(c)[i];
+            self.set(o, v);
+        }
+    }
+    /// Counts a call or a round of a loop, and fails when there were too many.
+    fn step(&mut self) {
+        if self.watch == Watch::Nothing {
+            return;
+        }
+        let line = self.line.unwrap_or(-1);
+        let flags = MemFlagsData::trusted();
+        let at = self.b.ins().iconst(I64, &raw const jit_steps as i64);
+        let n = self.b.ins().load(I64, flags, at, 0);
+        let n = if self.watch == Watch::Count {
+            let n = self.b.ins().iadd_imm_s(n, -1);
+            self.b.ins().store(flags, n, at, 0);
+            n
+        } else {
+            n
+        };
+        let over = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
+        self.stop_if(over, "out_of_steps", line);
+    }
+    /// Fails if the stack is almost full. A function that calls no other can't fill it.
+    fn stack(&mut self, code: &[Inst]) {
+        let Some(line) = self.line.filter(|_| opt::has_calls(code)) else { return };
+        let at = self.b.ins().iconst(I64, &raw const jit_stack_end as i64);
+        let end = self.b.ins().load(I64, MemFlagsData::trusted(), at, 0);
+        let here = self.b.ins().get_stack_pointer(I64);
+        let over = self.b.ins().icmp(IntCC::UnsignedLessThan, here, end);
+        self.stop_if(over, "out_of_stack", line);
+    }
+    fn stop_if(&mut self, over: Value, how: &str, line: i64) {
+        let (bad, after) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(bad);
+        self.b.ins().brif(over, bad, &[], after, &[]);
+        self.b.switch_to_block(bad);
+        let line = self.b.ins().iconst(I64, line);
+        self.call(self.ids.runtime[how], &[line], &[]);
+        self.b.ins().trap(TrapCode::unwrap_user(1));
+        self.b.switch_to_block(after);
+    }
+    fn dead(&mut self) {
+        let b = self.b.create_block();
+        self.b.switch_to_block(b);
+    }
+    fn item(&mut self, list: Value, i: Value, size: u32) -> Value {
+        let offset = self.b.ins().imul_imm_s(i, size as i64);
+        let at = self.b.ins().iadd(list, offset);
+        self.b.ins().iadd_imm_s(at, HEADER as i64)
+    }
+    fn code(&mut self, code: &[Inst]) {
+        code.iter().for_each(|i| self.inst(i));
+    }
+    fn inst(&mut self, i: &Inst) {
+        let flags = MemFlagsData::trusted();
+        match i {
+            Inst::Int(r, n) => {
+                let v = self.b.ins().iconst(I64, *n);
+                self.set(*r, v);
+            }
+            Inst::Float(r, n) => {
+                let v = self.b.ins().f64const(*n);
+                self.set(*r, v);
+            }
+            Inst::Text(r, s) => {
+                let at = self.data.text(s);
+                let v = self.b.ins().iconst(I64, at);
+                self.set(*r, v);
+            }
+            Inst::Cores { f, args, from, to, outs } => {
+                let size = 8 * (args.len() + outs.len()).max(1) as u32;
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
+                let at = self.b.ins().stack_addr(I64, slot, 0);
+                for (k, &r) in args.iter().enumerate() {
+                    let v = self.get(r);
+                    self.b.ins().store(flags, v, at, 8 * k as i32);
+                }
+                let f = self.module.declare_func_in_func(self.ids.funcs[f], self.b.func);
+                let f = self.b.ins().func_addr(I64, f);
+                let (n, m) = (self.b.ins().iconst(I64, args.len() as i64), self.b.ins().iconst(I64, outs.len() as i64));
+                let (from, to) = (self.get(*from), self.get(*to));
+                self.call(self.ids.runtime["cores"], &[f, at, n, m, from, to], &[]);
+                for (k, &r) in outs.iter().enumerate() {
+                    let kind = if k % 2 == 1 { F64 } else { I64 };
+                    let v = self.b.ins().load(kind, flags, at, 8 * (args.len() + k) as i32);
+                    self.set(r, v);
+                }
+            }
+            Inst::Given(outs, f, args) => {
+                let size = 8 * (args.len() + outs.len()).max(1) as u32;
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
+                let from = self.b.ins().stack_addr(I64, slot, 0);
+                for (k, &r) in args.iter().enumerate() {
+                    let v = self.get(r);
+                    self.b.ins().store(flags, v, from, 8 * k as i32);
+                }
+                let to = self.b.ins().iadd_imm_s(from, 8 * args.len() as i64);
+                let (f, line) = (self.b.ins().iconst(I64, *f), self.b.ins().iconst(I64, self.line.unwrap_or(0)));
+                self.call(self.ids.runtime["given"], &[f, from, to, line], &[]);
+                for (k, &r) in outs.iter().enumerate() {
+                    let kind = if self.float[r as usize] { F64 } else { I64 };
+                    let mut v = self.b.ins().load(kind, flags, to, 8 * k as i32);
+                    if self.p.single && kind == F64 {
+                        v = self.b.ins().fdemote(F32, v);
+                        v = self.b.ins().fpromote(F64, v);
+                    }
+                    self.set(r, v);
+                }
+            }
+            Inst::Desc(r, l) => {
+                let at = self.data.desc(self.p, *l);
+                let v = self.b.ins().iconst(I64, at);
+                self.set(*r, v);
+            }
+            Inst::Copy(r, a) => {
+                let v = self.get(*a);
+                self.set(*r, v);
+            }
+            Inst::Bin(op, r, a, b, loc) => {
+                let (a, b) = (self.get(*a), self.get(*b));
+                self.b.set_srcloc(SourceLoc::new(*loc));
+                let v = self.bin(*op, a, b);
+                self.b.set_srcloc(SourceLoc::default());
+                self.set(*r, v);
+            }
+            Inst::Un(op, r, a) => {
+                let a = self.get(*a);
+                let i = self.b.ins();
+                let v = match op {
+                    ir::Un::ToSingle | ir::Un::Round => {
+                        let x = if *op == ir::Un::Round { i.fdemote(F32, a) } else { i.fcvt_from_sint(F32, a) };
+                        self.b.ins().fpromote(F64, x)
+                    }
+                    ir::Un::Not => i.bxor_imm_u(a, 1),
+                    ir::Un::FNeg => i.fneg(a),
+                    ir::Un::FAbs => i.fabs(a),
+                    ir::Un::Sqrt => i.sqrt(a),
+                    ir::Un::Floor => i.floor(a),
+                    ir::Un::Ceil => i.ceil(a),
+                    ir::Un::ToFloat => i.fcvt_from_sint(F64, a),
+                };
+                self.set(*r, v);
+            }
+            Inst::Load(r, at, s) => {
+                let (at, o) = (self.get(*at), s.from as i32);
+                let v = match s.cell {
+                    Cell::Int => self.b.ins().load(I64, flags, at, o),
+                    Cell::Float => self.b.ins().load(F64, flags, at, o),
+                    Cell::Byte => self.b.ins().uload8(I64, flags, at, o),
+                    Cell::Single => {
+                        let v = self.b.ins().load(F32, flags, at, o);
+                        self.b.ins().fpromote(F64, v)
+                    }
+                };
+                self.set(*r, v);
+            }
+            Inst::Store(at, s, r) => {
+                let (at, o, mut v) = (self.get(*at), s.from as i32, self.get(*r));
+                if s.cell == Cell::Byte {
+                    self.b.ins().istore8(flags, v, at, o);
+                    return;
+                }
+                if s.cell == Cell::Single {
+                    v = self.b.ins().fdemote(F32, v);
+                }
+                self.b.ins().store(flags, v, at, o);
+            }
+            Inst::Len(r, a) => {
+                let a = self.get(*a);
+                let v = self.b.ins().load(I64, flags, a, 8);
+                self.set(*r, v);
+            }
+            Inst::Item(r, list, i, slots, loc) => {
+                let (list, i) = (self.get(*list), self.get(*i));
+                let len = self.b.ins().load(I64, flags, list, 8);
+                let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+                let (bad, after) = (self.b.create_block(), self.b.create_block());
+                self.b.set_cold_block(bad);
+                self.b.ins().brif(ok, after, &[], bad, &[]);
+                self.b.switch_to_block(bad);
+                let loc = self.b.ins().iconst(I64, *loc as i64);
+                self.call(self.ids.runtime["fail_index"], &[i, len, loc], &[]);
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+                self.b.switch_to_block(after);
+                let v = self.item(list, i, *slots);
+                self.set(*r, v);
+            }
+            Inst::KnownItem(r, list, i, slots) => {
+                let (list, i) = (self.get(*list), self.get(*i));
+                let v = self.item(list, i, *slots);
+                self.set(*r, v);
+            }
+            Inst::Call(outs, f, args) => {
+                let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
+                self.call(self.ids.funcs[f], &args, outs);
+            }
+            Inst::Runtime(out, name, args) => {
+                let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
+                if *name == "retain" {
+                    let n = self.b.ins().load(I64, flags, args[0], 0);
+                    let n = self.b.ins().iadd_imm_s(n, 1);
+                    self.b.ins().store(flags, n, args[0], 0);
+                    return;
+                }
+                self.call(self.ids.runtime[name], &args, out.as_slice());
+            }
+            Inst::If(c, a, z) => {
+                let c = self.get(*c);
+                let (x, y, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(c, x, &[], y, &[]);
+                self.b.switch_to_block(x);
+                self.code(a);
+                self.b.ins().jump(after, &[]);
+                self.b.switch_to_block(y);
+                self.code(z);
+                self.b.ins().jump(after, &[]);
+                self.b.switch_to_block(after);
+            }
+            Inst::Loop(code) => {
+                let (head, after) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().jump(head, &[]);
+                self.b.switch_to_block(head);
+                self.step();
+                self.loops.push((head, after));
+                self.code(code);
+                self.loops.pop();
+                self.b.ins().jump(head, &[]);
+                self.b.switch_to_block(after);
+            }
+            Inst::Break => {
+                self.b.ins().jump(self.loops.last().unwrap().1, &[]);
+                self.dead();
+            }
+            Inst::Continue => {
+                self.b.ins().jump(self.loops.last().unwrap().0, &[]);
+                self.dead();
+            }
+            Inst::Return(rs) => {
+                let v: Vec<Value> = rs.iter().map(|&r| self.get(r)).collect();
+                self.b.ins().return_(&v);
+                self.dead();
+            }
+        }
+    }
+    /// k, if `v` is known to be 2^k and k isn't 0.
+    fn power(&self, v: Value) -> Option<u32> {
+        let made_by = self.b.func.dfg.value_def(v).inst()?;
+        let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = self.b.func.dfg.insts[made_by] else { return None };
+        let n = imm.bits();
+        (n > 1 && n.count_ones() == 1).then(|| n.trailing_zeros())
+    }
+    fn bin(&mut self, op: ir::Bin, a: Value, b: Value) -> Value {
+        use ir::Bin::*;
+        let power = self.power(b);
+        let i = self.b.ins();
+        let v = match op {
+            Add | Sub | Mul => {
+                let (r, over) = match op {
+                    Add => i.sadd_overflow(a, b),
+                    Sub => i.ssub_overflow(a, b),
+                    _ => i.smul_overflow(a, b),
+                };
+                self.b.ins().trapnz(over, TrapCode::INTEGER_OVERFLOW);
+                return r;
+            }
+            Div | DivFast | Rem | RemFast if power.is_some() => {
+                let k = power.unwrap();
+                // Rounds toward zero, as `sdiv` does: a negative number first needs 2^k - 1 more.
+                let sign = self.b.ins().sshr_imm_u(a, 63);
+                let more = self.b.ins().ushr_imm_u(sign, 64 - k as i64);
+                let up = self.b.ins().iadd(a, more);
+                if let Div | DivFast = op {
+                    return self.b.ins().sshr_imm_u(up, k as i64);
+                }
+                let whole = self.b.ins().band_imm_s(up, -(1i64 << k));
+                return self.b.ins().isub(a, whole);
+            }
+            AddFast => return i.iadd(a, b),
+            SubFast => return i.isub(a, b),
+            MulFast => return i.imul(a, b),
+            And => return i.band(a, b),
+            Or => return i.bor(a, b),
+            Xor => return i.bxor(a, b),
+            Left => return i.ishl(a, b),
+            Right => return i.sshr(a, b),
+            Div | DivFast => return i.sdiv(a, b),
+            Rem | RemFast => return i.srem(a, b),
+            FAdd => return i.fadd(a, b),
+            FSub => return i.fsub(a, b),
+            FMul => return i.fmul(a, b),
+            FDiv => return i.fdiv(a, b),
+            Eq => i.icmp(IntCC::Equal, a, b),
+            Ne => i.icmp(IntCC::NotEqual, a, b),
+            Lt => i.icmp(IntCC::SignedLessThan, a, b),
+            Le => i.icmp(IntCC::SignedLessThanOrEqual, a, b),
+            Gt => i.icmp(IntCC::SignedGreaterThan, a, b),
+            Ge => i.icmp(IntCC::SignedGreaterThanOrEqual, a, b),
+            FEq => i.fcmp(FloatCC::Equal, a, b),
+            FNe => i.fcmp(FloatCC::NotEqual, a, b),
+            FLt => i.fcmp(FloatCC::LessThan, a, b),
+            FLe => i.fcmp(FloatCC::LessThanOrEqual, a, b),
+            FGt => i.fcmp(FloatCC::GreaterThan, a, b),
+            FGe => i.fcmp(FloatCC::GreaterThanOrEqual, a, b),
+        };
+        self.b.ins().uextend(I64, v)
+    }
+}

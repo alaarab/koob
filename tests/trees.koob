@@ -1,0 +1,99 @@
+// Enums that hold themselves, and what programs written by AI agents ran into.
+enum Expr { Num(number), Add(Expr, Expr), Neg(Expr), Call(name: string, args: Expr[]) }
+function run(e: Expr): number {
+  return match (e) {
+    Num(n) => n
+    Add(a, b) => run(a) + run(b)
+    Neg(x) => -run(x)
+    Call(_, args) => args.sum(a => run(a))
+  }
+}
+// A type and an enum that hold each other, in both orders.
+type Node = { key: int, left: Tree, right: Tree }
+enum Tree { Leaf, Branch(Node) }
+function insert(t: Tree, key: int): Tree {
+  return match (t) {
+    Leaf => Tree.Branch({ key, left: Tree.Leaf, right: Tree.Leaf })
+    Branch(n) => {
+      if (key < n.key) Tree.Branch({ ...n, left: insert(n.left, key) })
+      else if (key > n.key) Tree.Branch({ ...n, right: insert(n.right, key) })
+      else t
+    }
+  }
+}
+function list(t: Tree): int[] {
+  return match (t) { Leaf => [], Branch(n) => [...list(n.left), n.key, ...list(n.right)] }
+}
+enum A { End, B(B) }
+enum B { End, A(A, int) }
+test("an enum that holds itself", () => {
+  const e = Expr.Add(Expr.Num(1), Expr.Neg(Expr.Call("f", [Expr.Num(2), Expr.Add(Expr.Num(3), Expr.Num(4))])))
+  expect(run(e)).toBe(-8)
+  expect(`${e}`).toBe(`Expr.Add(Expr.Num(1), Expr.Neg(Expr.Call("f", [Expr.Num(2), Expr.Add(Expr.Num(3), Expr.Num(4))])))`)
+  let other = e
+  expect(other == e && hash(other) == hash(e))
+  other = Expr.Neg(other)
+  expect(other != e && Expr.Neg(e) == other)
+  let deep = Expr.Num(1)
+  for (let i = 0; i < 1000; i++) deep = Expr.Neg(deep)
+  expect(run(deep)).toBe(1)
+})
+test("letters of a string", () => {
+  expect("aéb".charAt(1) + "abc".substring(1) + "abc".substring(0, 2) + "abc".charAt(7)).toBe("ébcab")
+})
+test("trees", () => {
+  let t = Tree.Leaf
+  for (const k of [5, 2, 8, 1, 9, 2, 7]) t = insert(t, k)
+  expect(list(t)).toBe([1, 2, 5, 7, 8, 9])
+  const a = A.B(B.A(A.End, 3))
+  expect(`${a}`).toBe("A.B(B.A(A.End, 3))")
+})
+type State = { q: int[], name: string }
+function next(s: State): State { return { ...s, name: `${s.q.pop()}` } }
+function last(xs: int[]): int { let own = xs; return own.pop() + own.length * 100 }
+test("taking an item out where it is used", () => {
+  let q = [1, 2, 3, 4, 5]
+  expect(`${q.pop()} ${q.shift()} ${q}`).toBe("5 1 [2, 3, 4]")
+  const both = [q, [q.pop()], q]
+  expect(both).toBe([[2, 3, 4], [4], [2, 3]])
+  expect(q.length + q.pop() + q.length).toBe(2 + 3 + 1)
+  expect(last([7, 8, 9])).toBe(209)
+  expect(next({ q: [4, 6], name: "" }).name).toBe("6")
+  let names = ["a", "b"]
+  let out = ""
+  while (names.length > 0) out += names.pop()
+  expect(out).toBe("ba")
+  names = ["x"]
+  names.pop()
+  if (names.length == 0) names.push("y")
+  const k = 1
+  match (k) { 1 => names.pop(), _ => {} }
+  expect(names.length).toBe(0)
+  names = ["p", "q"]
+  const got = match (k) { 1 => names.pop(), _ => "" }
+  expect(got + names[0]).toBe("qp")
+  let deep = [[1, 2], [3]]
+  expect(deep[0].pop() + deep.pop()[0]).toBe(5)
+  expect(deep).toBe([[1]])
+})
+type P = { name: string, score: int, age: number }
+test("sorting by several keys", () => {
+  let ps: P[] = [{ name: "b", score: 1, age: 3 }, { name: "a", score: 2, age: 1 }, { name: "a", score: 1, age: 2 }, { name: "b", score: 1, age: 1 }]
+  expect(ps.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.age - b.age).map(p => `${p.name}${p.age}`)).toBe(["a1", "a2", "b1", "b3"])
+  ps.sort((a, b) => a.name.localeCompare(b.name) || b.age - a.age)
+  expect(ps.map(p => `${p.name}${p.age}`)).toBe(["a2", "a1", "b3", "b1"])
+})
+test("a list in a text", () => {
+  const xs = [1]
+  const none: int[] = []
+  const wide: number[] = []
+  expect("" + [...xs, 4] + 5).toBe("[1, 4]5")
+  expect(`${[...wide, 2.5]} ${[...none, ...xs]} ${[0, ...xs]} ${[...none]}`).toBe("[2.5] [1] [0, 1] []")
+  expect("" + ["a", ...["b"]]).toBe(`["a", "b"]`)
+})
+type Two = { lib: int, out: int[] }
+test("an arm that gives an object", () => {
+  const lib = 3
+  const t: Two = match (lib) { 3 => { lib, out: [] }, _ => { lib: 0, out: [] } }
+  expect(t.lib).toBe(3)
+})

@@ -1,0 +1,91 @@
+// A list of things to do. The page is what `view` makes of the state, and each handler changes
+// the state.
+
+const TITLE = "Things to do"
+
+type Todo = { id: int, text: string, done: boolean }
+type Show = "all" | "active" | "completed"
+type App = { todos: Todo[], next: int, draft: string, show: Show }
+
+function start(): App {
+  return { todos: [], next: 1, draft: "", show: "all" }
+}
+
+function add(app: App): App {
+  const text = app.draft.trim()
+  if (text == "") return app
+  app.todos.push({ id: app.next, text, done: false })
+  app.next++
+  app.draft = ""
+  return app
+}
+
+function visible(app: App): Todo[] {
+  return match (app.show) {
+    "all" => app.todos
+    "active" => app.todos.filter(t => !t.done)
+    "completed" => app.todos.filter(t => t.done)
+  }
+}
+
+function Item(todo: Todo): Html {
+  return <li class={todo.done ? "done" : ""}>
+    <label>
+      <input type="checkbox" checked={todo.done} onChange={() => {
+        for (const t of app.todos) if (t.id == todo.id) t.done = !t.done
+      }} />
+      {todo.text}
+    </label>
+    <button aria-label={"Remove " + todo.text} onClick={() => app.todos = app.todos.filter(t => t.id != todo.id)}>×</button>
+  </li>
+}
+
+function Tab(app: App, show: Show): Html {
+  return <button aria-pressed={app.show == show ? "true" : "false"} onClick={() => app.show = show}>{show}</button>
+}
+
+function view(app: App): Html {
+  const left = app.todos.filter(t => !t.done).length
+  return <main>
+    <h1>Things to do</h1>
+    <form onSubmit={() => app = add(app)}>
+      <input placeholder="What needs doing?" value={app.draft} onInput={e => app.draft = e.value} />
+      <button disabled={app.draft.trim() == ""}>Add</button>
+    </form>
+    <ul>{visible(app).map(t => <Item key={t.id} todo={t} />)}</ul>
+    {app.todos.length > 0 && <footer>
+      <span>{left} {left == 1 ? "thing" : "things"} left</span>
+      <Tab app={app} show="all" /><Tab app={app} show="active" /><Tab app={app} show="completed" />
+      {left < app.todos.length && <button onClick={() => app.todos = app.todos.filter(t => !t.done)}>Clear completed</button>}
+    </footer>}
+  </main>
+}
+
+function with(texts: string[]): App {
+  let app = start()
+  for (const t of texts) {
+    app = Page.type(app, "What needs doing?", t)
+    app = Page.click(app, "Add")
+  }
+  return app
+}
+
+test("adding things", () => {
+  const app = with(["Milk", "  ", "Bread"])
+  expect(app.todos.map(t => t.text)).toBe(["Milk", "Bread"])
+  expect(app.draft).toBe("")
+  expect(Page.text(view(app))).toBe("Things to do Add Milk × Bread × 2 things left all active completed")
+})
+
+test("finishing, filtering and clearing", () => {
+  let app = with(["Milk", "Bread"])
+  app = Page.click(app, "Milk")
+  expect(app.todos[0].done)
+  app = Page.click(app, "active")
+  expect(!Page.text(view(app)).includes("Milk"))
+  app = Page.click(app, "Clear completed")
+  app = Page.click(app, "all")
+  app = Page.click(app, "Remove Bread")
+  expect(app.todos).toBe([])
+  expect(Page.html(view(app)).includes("<ul></ul>"))
+})

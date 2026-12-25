@@ -1,0 +1,54 @@
+// A bit of everything that a program in Rust can use.
+const FLOAT_BITS = 32
+interface Vec3 { x: number, y: number, z: number }
+type Mood = "calm" | "angry"
+enum Event { Quit, Hit(damage: int, who: string), Move(int[], Vec3) }
+interface Rat { id: int, at: Vec3, angry: boolean, name: string, mood: Mood }
+interface World { rats: Rat[], places: Vec3[], seen: number, last: Event, count: Record<string, int>, log: string[] }
+
+declare function raycast(from: Vec3, direction: Vec3, length: number): number { return -1 }
+declare function say(what: string, loud: boolean): string { return what }
+
+function start(): World {
+  let w: World = { rats: [], places: [], seen: 3, last: Event.Quit, count: {}, log: [] }
+  for (let i = 0; i < 20; i++) {
+    w.rats.push({ id: i, at: { x: i / 3, y: Math.sin(i), z: 0 }, angry: i % 3 == 0, name: `rat ${i}`, mood: "calm" })
+    w.places.push({ x: i * 0.1, y: i, z: -i })
+  }
+  return w
+}
+function update(ref w: World, seconds: number) uses Engine {
+  w.seen = 0
+  for (let i = 0; i < w.places.length; i++) {
+    const free = raycast(w.places[i], { x: 1, y: 0, z: 0 }, 10)
+    w.places[i].x += free * seconds
+    w.seen += free
+  }
+  for (const r of w.rats) {
+    r.at.x += Math.cos(r.at.y * 7) * seconds
+    r.at.y = Math.sqrt(Math.abs(r.at.x)) + Math.atan2(r.at.y, r.at.x) + Math.exp(-r.at.y)
+    r.at.z = Math.pow(Math.abs(r.at.x), 0.3)
+    if (r.at.x > 5) r.mood = "angry"
+    w.count[r.name] = (w.count[r.name] ?? 0) + (r.mood == "angry" ? 2 : 1)
+  }
+  w.last = w.rats[3].mood == "angry" ? Event.Hit(w.rats.length, say(w.rats[3].name, true)) : Event.Move([1, 2], w.places[1])
+  w.log = [...w.log.slice(-3), `${w.last}`]
+}
+function numbers(xs: number[]): string { return `${xs}` }
+function whole(n: int): string { return `${n} ${Math.trunc(n / 7)} ${n % 7} ${"" + n}` }
+
+// This changes one thing and gives another, so only the code itself can call it.
+function shuffle(ref x: int): int { x ^= x << 13 & 0xffffffff; x ^= x >> 17; return x }
+function bits(n: int): string {
+  let x = n
+  const y = shuffle(x)
+  return `${y} ${x & 255} ${n | 6} ${n ^ -1} ${~n} ${n << (n & 127)} ${n >> (n & 127)} ${Math.imul(n, n)}`
+}
+
+function pick(list: int[], i: int): int { return list[i] }
+function grow(n: int): int { return n * 3037000500 }
+function share(a: int, b: int): int { return Math.trunc(a / b) }
+function deep(n: int): int { const a = deep(n + 1); return pick([a, n, a + n], a % 3) }
+function forever(n: int): int { while (true) { } return n }
+function wrong(n: int): int { expect(n * 2).toBe(n + 2); return n }
+function key(w: World): int { return w.count["nobody"] }

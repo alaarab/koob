@@ -1,0 +1,96 @@
+# Builds what goes to crates.io and npm, installs it on every system and tries it. Publishes nothing.
+name: Packages
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [npm/**, Cargo.toml, .github/workflows/packages.yml]
+permissions:
+  contents: read
+# A newer push to a pull request takes the place of what still waits for the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
+jobs:
+  command:
+    strategy:
+      matrix:
+        include:
+          # The oldest Linux that GitHub has, because the command needs its glibc or a newer one.
+          - { os: ubuntu-22.04, system: linux-x64 }
+          - { os: ubuntu-22.04-arm, system: linux-arm64 }
+          # GitHub often has no free Mac with an Apple processor, and one with Intel can build for both.
+          - { os: macos-15-intel, system: darwin-arm64, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, system: darwin-x64 }
+          - { os: windows-2025, system: win32-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.target
+        run: |
+          rustup target add ${{ matrix.target }}
+          echo "CARGO_BUILD_TARGET=${{ matrix.target }}" >> "$GITHUB_ENV"
+      - run: cargo build --locked --profile packaged
+      - run: |
+          mkdir -p "out/${{ matrix.system }}"
+          cp "target/${{ matrix.target }}/packaged/koob" "out/${{ matrix.system }}/" || cp target/packaged/koob.exe "out/${{ matrix.system }}/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: command-${{ matrix.system }}
+          path: out
+
+  npm:
+    needs: command
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: command-*
+          merge-multiple: true
+          path: commands
+      - run: python3 npm/pack.py commands package && npm pack ./package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm
+          path: koob-*.tgz
+
+  try:
+    needs: npm
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm
+      - run: |
+          npm install -g ./koob-*.tgz
+          koob new my-app
+          koob test my-app
+          test "$(echo Ann | koob run my-app | tr -d '\r')" = "Hello, Ann!"
+          koob guide | grep -q "Koob"
+          if koob test missing; then exit 1; fi
+
+  crate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo package --locked
+      - run: |
+          mkdir crate
+          tar xzf target/package/koob-*.crate -C crate --strip 1
+          cargo install --locked --path crate --root installed
+          installed/bin/koob test examples/rocks --no-cache

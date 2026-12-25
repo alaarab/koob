@@ -1,0 +1,142 @@
+//! Plays code that is built into this program, and says what came out. Every system has to say
+//! the same as expected.txt, which comes from a program that loaded the code live.
+use koob::{built, Built, Engine, Script, Value};
+use std::fmt::Write;
+
+const EXPECTED: &str = include_str!("../expected.txt");
+
+fn engine() -> Engine {
+    let mut e = Engine::default();
+    e.give("raycast", |(from, _, length): ([f32; 3], [f32; 3], f64)| length - from[0] as f64 / 3.0);
+    e.give("say", |(what, loud): (String, bool)| if loud { what.to_uppercase() } else { what });
+    e
+}
+
+/// How many steps the code may take at least for this call to work, which has to be the same
+/// everywhere, too.
+fn steps<const N: usize>(s: &mut Script, name: &str, args: impl Fn() -> [Value; N]) -> i64 {
+    let (mut from, mut to) = (0, s.limit);
+    while from < to {
+        s.limit = (from + to) / 2;
+        if s.call(name, args()).is_ok() { to = s.limit } else { from = s.limit + 1 }
+    }
+    s.limit = 100_000_000;
+    from
+}
+
+fn play(out: &mut String, name: &str, s: &mut Script) -> Result<(), String> {
+    let mut world = s.call("start", [])?;
+    let mut seed = 1u64;
+    let mut random = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 33) % n
+    };
+    let mut input = s.make("Input")?;
+    let mut middle = None;
+    for step in 0..6000 {
+        for key in ["left", "right", "up", "down", "fire", "touching", "tapped"] {
+            input.set(key, random(3) == 0)?;
+        }
+        input.set("x", random(4800) as f64 / 10.0)?;
+        input.set("y", random(6400) as f64 / 10.0)?;
+        if step == 3000 {
+            middle = Some((world.clone(), world.hash()));
+        }
+        world = s.call("update", [world, input.clone(), (1.0 / 60.0).into()])?;
+    }
+    let (then, hash) = middle.unwrap();
+    assert_eq!(then.hash(), hash, "a snapshot changed");
+    let count = steps(s, "update", || [world.clone(), input.clone(), (1.0 / 60.0).into()]);
+    writeln!(out, "{name}: {:016x} in the middle, {:016x} at the end, {count} steps", hash, world.hash()).unwrap();
+    Ok(())
+}
+
+fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
+    let mut w = s.call("start", [])?;
+    for _ in 0..500 {
+        w = s.call("update", [w, 0.01f32.into()])?;
+    }
+    writeln!(out, "parts: {:016x}, {} steps", w.hash(), steps(s, "update", || [w.clone(), 0.01.into()])).unwrap();
+    writeln!(out, "{:?}\n{:?}\n{:?}", w.get("last")?, w.get("rats.7")?, w.get("log")?).unwrap();
+    writeln!(out, "{:?}", w.read::<[f32; 3]>("places", "")?.last()).unwrap();
+    let mut xs = vec![0.0, -0.0, 1.0, 0.1, -2.5, 1e21, 1e20, 123456789.0, 1e-6, 1e-7, 16777216.0, 16777218.0, f64::INFINITY, -f64::INFINITY, f64::NAN, 3.4e38, 1e-45];
+    xs.extend((0..200).map(|i| (i as f64 * 0.37).exp() * 1e-20));
+    writeln!(out, "{}", s.call("numbers", [xs.into()])?.text()).unwrap();
+    for n in [0, -1, 700, i64::MAX, i64::MIN] {
+        writeln!(out, "{}", s.call("whole", [n.into()])?.text()).unwrap();
+    }
+    for n in [0, 1, 65, -66, i64::MAX, i64::MIN] {
+        writeln!(out, "{}", s.call("bits", [n.into()])?.text()).unwrap();
+    }
+    writeln!(out, "{:?}", s.call("shuffle", [1.into()])).unwrap();
+    let quick = s.quick::<(i64, i64), i64>("share")?;
+    writeln!(out, "{:?} {:?} {:?}", quick.call((-7, 2)), quick.call((7, 0)), quick.call((i64::MIN, -1))).unwrap();
+    // Each of these fails, and nothing is lost by that.
+    s.limit = 1_000_000_000;
+    let live = Script::live();
+    for _ in 0..3 {
+        writeln!(out, "{:?}", s.call("pick", [vec![1i64, 2].into(), 2.into()])).unwrap();
+        writeln!(out, "{:?}", s.call("grow", [i64::MAX.into()])).unwrap();
+        writeln!(out, "{:?}", s.call("share", [1.into(), 0.into()])).unwrap();
+        writeln!(out, "{:?}", s.call("wrong", [5.into()])).unwrap();
+        writeln!(out, "{:?}", s.call("key", [w.clone()])).unwrap();
+        // Where this ends depends on the system, and in a browser the line is missing.
+        let deep = s.call("deep", [0.into()]).unwrap_err();
+        assert!(deep.contains("ran out of stack"), "{deep}");
+        s.limit = 1_000_000;
+        writeln!(out, "{:?}", s.call("forever", [1.into()])).unwrap();
+    }
+    writeln!(out, "{} more in memory", Script::live() - live).unwrap();
+    writeln!(out, "{:?}", s.call("pick", [vec![1i64, 2].into(), 1.into()])).unwrap();
+    writeln!(out, "{:?} {:?}", s.reload(), s.signature("update")).unwrap();
+    Ok(())
+}
+
+fn all(load: impl Fn(&str, Built, &str) -> Result<Script, String>) -> Result<String, String> {
+    let mut out = String::new();
+    play(&mut out, "rocks", &mut load("rocks", built!("rocks"), "../../examples/rocks")?)?;
+    play(&mut out, "swarm", &mut load("swarm", built!("swarm"), "../../examples/swarm")?)?;
+    parts(&mut out, &mut load("parts", built!("parts"), "parts")?)?;
+    Ok(out)
+}
+
+pub fn run() -> Result<String, String> {
+    let missing = Script::built(built!("parts"), Engine::default()).err().unwrap();
+    assert!(missing.contains("`raycast`"), "{missing}");
+    let built = all(|_, code, _| Script::built(code, engine()))?;
+    if Script::LIVE {
+        let live = all(|name, _, path| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+            Script::load_with(path, engine()).map_err(|e| format!("{name}: {e}"))
+        })?;
+        // Built code doesn't know where its files were on this computer.
+        let above = [concat!(env!("CARGO_MANIFEST_DIR"), "/"), concat!(env!("CARGO_MANIFEST_DIR"), "\\")];
+        let live = above.iter().fold(live.replace("\\\\", "\\"), |s, a| s.replace(a, "")).replace("parts\\", "parts/");
+        compare("loaded live", &live)?;
+    } else {
+        assert!(Script::load("parts").is_err());
+    }
+    compare("built in", &built)?;
+    Ok(format!("{} lines are the same{}", built.lines().count(), if Script::LIVE { ", also when the code is loaded live" } else { "" }))
+}
+
+fn compare(what: &str, got: &str) -> Result<(), String> {
+    if std::env::var_os("SAVE").is_some() {
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/expected.txt"), got).unwrap();
+        return Ok(());
+    }
+    // Git can change the ends of lines.
+    let expected = EXPECTED.replace('\r', "");
+    match got.lines().zip(expected.lines()).find(|(a, b)| a != b) {
+        Some((a, b)) => Err(format!("{what}, the code says\n{a}\nand not\n{b}")),
+        None if got.lines().count() != expected.lines().count() => Err(format!("{what}, the code says\n{got}")),
+        None => Ok(()),
+    }
+}
+
+/// For a browser, and for Node.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn check() -> String {
+    run().unwrap_or_else(|e| format!("FAILED: {e}"))
+}

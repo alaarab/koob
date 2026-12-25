@@ -1,0 +1,20 @@
+type App = { n: int, xs: string[] }
+function start(): App { return { n: 0, xs: ["a", "b"] } }
+function List<T>(items: T[], row: (x: T, i: int) => Html, empty: () => Html): Html {
+  return items.length == 0 ? empty() : <ul>{items.map(x => row(x, items.indexOf(x)))}</ul>
+}
+function Button(text: string, onPress: Handler): Html { return <button onClick={onPress}>{text}</button> }
+function view(app: App): Html {
+  const k = app.xs.length
+  return <main>
+    <List items={app.xs} row={(x, i) => <li><Button text={`${x}${i}`} onPress={() => app.xs.splice(i, 1)} />{k}</li>} empty={() => <p>nothing</p>} />
+  </main>
+}
+test("a list that gets a function", () => {
+  let app = start()
+  expect(Page.text(view(app))).toBe("a02 b12")
+  app = Page.click(app, "a0")
+  expect(Page.text(view(app))).toBe("b01")
+  app = Page.click(app, "b0")
+  expect(Page.text(view(app))).toBe("nothing")
+})

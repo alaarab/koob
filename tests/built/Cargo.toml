@@ -1,0 +1,28 @@
+# Runs code that is built into a program, on every system. See src/lib.rs.
+[package]
+name = "built-test"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+# Also loads the same code live, and compares the two.
+live = ["koob/compiler"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "check"
+path = "src/main.rs"
+
+[dependencies]
+koob = { path = "../..", default-features = false }
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+wasm-bindgen = "0.2"
+
+[build-dependencies]
+koob = { path = "../..", default-features = false, features = ["build"] }

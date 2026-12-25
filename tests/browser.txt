@@ -1,0 +1,13 @@
+function main() uses Console {
+  let w = start()
+  for (let i = 0; i < STEPS; i++) {
+    let input = noInput()
+    input.x = i * 37 % 480
+    input.y = i * 53 % 720
+    input.touching = i % 9 < 7
+    input.tapped = i % 9 == 0
+    w = update(w, input, 1 / 60)
+    if (i % 600 == 0) { console.log(hash(w)) }
+  }
+  console.log(hash(w))
+}

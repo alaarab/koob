@@ -1,0 +1,391 @@
+type Vec = { x: number, y: number }
+type Item = { name: string, tags: string[], at: Vec }
+type World = { items: Item[], grid: int[][], title: string, step: int }
+type Tree = { value: int, kids: Tree[] }
+enum Mode { Menu, Playing, Over }
+const LIMIT = 3
+const NAME = "lime"
+
+function item(name: string): Item { return { name, tags: [], at: { x: 0, y: 0 } } }
+function world(): World { return { items: [item("a"), item("b")], grid: [[1, 2], [3]], title: "w", step: 0 } }
+function renamed(w: World, name: string): World { w.items[0].name = name; w.step++; return w }
+function pick(n: int): string { if (n > 3) { return "big" } else { return "small" } }
+function even(n: int): boolean { return n == 0 ? true : odd(n - 1) }
+function odd(n: int): boolean { return n == 0 ? false : even(n - 1) }
+function grow(xs: int[], n: int): int[] { for (let i = 0; i < n; i++) { xs.push(i) } return xs }
+function sum(t: Tree): int { let s = t.value; for (const k of t.kids) { s += sum(k) } return s }
+function early(xs: string[], stop: string): string[] {
+  let out: string[] = []
+  for (const x of xs) {
+    if (x == stop) { return out }
+    if (x.length == 0) { continue }
+    const y = x + "!"
+    out.push(y)
+    if (out.length == LIMIT) { break }
+  }
+  return out
+}
+
+test("numbers", () => {
+  expect(2 + 3 * 4 - 10 / 5 == 12)
+  expect(-7 / 2 == -3.5 && Math.trunc(-7 / 2) == -3 && Math.floor(-7 / 2) == -4 && Math.ceil(-7 / 2) == -3 && -7 % 2 == -1)
+  expect(Math.floor(7 / -2) == -4 && Math.floor(-7 / -2) == 3 && Math.floor(-6 / 2) == -3 && Math.round(7 / 2) == 4 && Math.round(-2.5) == -2)
+  expect(7.5 % 2 == 1.5 && -7.5 % 2 == -1.5 && 2 ** 10 == 1024 && 2 ** 3 ** 2 == 512 && -(2 ** 2) == -4)
+  expect((true ? 1 : 2) + 1 == 2)
+  expect(0xff == 255 && 1_000 == 1000)
+  expect(0.1 + 0.2 != 0.3)
+  expect(1.5e3 == 1500 && -0 == 0)
+  expect(Math.trunc(-2.9) == -2 && Math.trunc(1e300) == 9223372036854775807)
+  expect(Math.floor(-1.5) == -2 && Math.ceil(1.2) == 2 && Math.sqrt(9) == 3)
+  expect(Math.min(3, 2) == 2 && Math.max(1.5, 2.5) == 2.5 && Math.abs(-4) == 4 && Math.abs(-0.5) == 0.5)
+  expect(String(0.1 + 0.2) == "0.30000000000000004")
+  expect(String(1e21) == "1e+21" && String(1.0) == "1" && String(-0.0) == "0" && String(0 / 0) == "NaN" && String(-1 / 0) == "-Infinity" && String(0.000001) == "0.000001" && String(1e-7) == "1e-7")
+  expect(String(-12.5) == "-12.5" && String(123456789.0) == "123456789" && 5 / 5 + "!" == "1!")
+})
+test("text", () => {
+  const s = "a\tb\"\\"
+  expect(s.length == 5 && s[1] == "\t" && s.charCodeAt(1) == 9 && s[4] == "\\")
+  expect("héy"[1] == "é" && "héy"[2] == "" && "héy"[3] == "y" && "héy".split("") == ["h", "é", "y"])
+  expect(`${s.length} and ${1 / 2}, ${`${NAME}s`}` == "5 and 0.5, limes" && 'it"s' == "it\"s")
+  expect("abc" < "abd" && "ab" < "abc" && "b" > "abc")
+  expect("x" + 1 + true + 2.5 + Mode.Over == "x1true2.5Over")
+  expect("hello".slice(1, 3) == "el" && "hi".slice(2, 2) == "" && "hello".slice(-3) == "llo" && "hello".slice(1, -1) == "ell" && "hi".slice(0, 99) == "hi" && "hi".slice(2, 1) == "")
+  expect(String.fromCodePoint(233) == "é" && String.fromCodePoint(128512) == "😀" && "é".length == 2)
+  let t = NAME
+  t += "s"
+  t += t
+  expect(t == "limeslimes" && NAME == "lime")
+  expect(isInt("-12") && !isInt("1x") && !isInt("") && !isInt("9223372036854775808") && parseInt("-9223372036854775808") < 0)
+  expect(isNumber("1.5e3") && isNumber("1.") && !isNumber(".") && parseFloat("-0.25") == -0.25 && Number("7") == 7 && Number.isNaN(Number("x")))
+})
+test("a copy is separate", () => {
+  const a = world()
+  let b = a
+  b.items[1].name = "z"
+  b.items[0].tags.push("new")
+  b.grid[0][1] = 9
+  b.title += "!"
+  expect(a.items[1].name == "b" && a.items[0].tags.length == 0 && a.grid[0][1] == 2 && a.title == "w")
+  expect(b.items[1].name == "z" && b.items[0].tags == ["new"] && b.grid == [[1, 9], [3]] && b.title == "w!")
+  expect(a != b && a == world() && hash(a) == hash(world()) && hash(a) != hash(b))
+})
+test("a function changes its own copy", () => {
+  let w = world()
+  const old = w
+  w = renamed(w, "q")
+  w = renamed(w, w.items[0].name + "r")
+  expect(w.items[0].name == "qr" && w.step == 2 && old.items[0].name == "a")
+})
+test("a list inside itself", () => {
+  let x = [[1], [2]]
+  x.push(x[0])
+  x[0] = x[1]
+  x[1].push(5)
+  const whole = x
+  x[2] = whole[1]
+  expect(x == [[2], [2, 5], [2, 5]] && whole == [[2], [2, 5], [1]])
+})
+test("changing a list during a loop over it", () => {
+  let xs = [1, 2, 3]
+  let seen = 0
+  for (const x of xs) { xs.push(x); xs[0] = 100; seen += x }
+  expect(seen == 6 && xs == [100, 2, 3, 1, 2, 3])
+})
+test("statements inside an expression", () => {
+  let x = 1
+  let xs = [1]
+  expect(x + match (0) { _ => { x = 10; x } } == 11)
+  expect(grow(xs, match (0) { _ => { xs.push(7); 2 } }) == [1, 0, 1])
+  expect(xs == [1, 7])
+  const names = ["a", "b"]
+  const n = names[match (0) { _ => { xs = []; 1 } }] + match (0) { _ => { const q = "c"; q } }
+  expect(n == "bc" && xs.length == 0)
+})
+test("push, pop and remove", () => {
+  let xs = ["a", "b", "c", "d"]
+  const old = xs
+  xs.pop()
+  xs.shift()
+  expect(xs == ["b", "c"] && old.length == 4)
+  const b = xs.shift()
+  const c = xs.pop()
+  expect(b + c == "bc" && xs == [] && [] == xs && xs.length == 0)
+  let ns = [1, 2, 3, 4]
+  ns.splice(1, 1)
+  ns.reverse()
+  expect(ns == [4, 3, 1] && [1, 2].reverse() == [2, 1] && ns.slice(1) == [3, 1] && ns.slice(-1) == [1] && ns.slice(0, 9) == ns)
+  expect([...ns, 9, ...ns] == [4, 3, 1, 9, 4, 3, 1] && [...ns] == ns && [0.5, ...[1, 2].map(x => x / 2)] == [0.5, 0.5, 1])
+  expect(ns.includes(3) && !ns.includes(7) && ns.indexOf(1) == 2 && [old, xs].indexOf([]) == 1 && old.slice(1, 3) == ["b", "c"])
+})
+test("loops and early exits", () => {
+  expect(early(["a", "", "b", "stop", "c"], "stop") == ["a!", "b!"])
+  expect(early(["a", "b", "c", "d"], "") == ["a!", "b!", "c!"])
+  let turns = 0
+  for (let i = 0; i < 5; i++) { if (i == 3) continue; turns++ }
+  for (let i = 10; i > 0; i -= 3) { if (i < 5) break; turns++ }
+  for (let i = 3; i < 0; i++) turns = -1
+  expect(turns == 6)
+  while (true) { turns--; if (turns == 0) break }
+  expect(turns == 0)
+})
+test("values that contain their own kind", () => {
+  const leaf: Tree = { value: 1, kids: [] }
+  let t: Tree = { value: 10, kids: [leaf, { value: 5, kids: [leaf, leaf] }] }
+  expect(sum(t) == 18)
+  t.kids[1].kids[0].value = 100
+  expect(sum(t) == 117 && sum(leaf) == 1)
+  t.kids[0] = t
+  expect(sum(t) == 233)
+})
+test("a very deep value is freed without running out of stack", () => {
+  let t: Tree = { value: 1, kids: [] }
+  for (let i = 0; i < 200_000; i++) { t = { value: 1, kids: [t] } }
+  expect(t.value == 1)
+})
+test("a function that leaves early", () => {
+  expect(pick(9) == "big" && pick(1) == "small" && even(10) && !even(7))
+  const m = Mode.Playing
+  const s = m == Mode.Menu ? "menu" : m == Mode.Playing ? "play" : "over"
+  expect(s == "play" && String(m) == "Playing" && int(m) == 1)
+})
+test("sorting", () => {
+  expect([3, 1, 2].sort() == [1, 2, 3] && ["b", "a"].sort() == ["a", "b"] && [2.5, -1].sort() == [-1, 2.5])
+  let xs: int[] = []
+  for (let i = 0; i < 1000; i++) { xs.push(Math.trunc(noise(i) * 500)) }
+  const old = xs
+  const s = xs.sort()
+  for (let i = 1; i < s.length; i++) { expect(s[i - 1] <= s[i]) }
+  expect(xs == old && s.length == 1000)
+})
+test("fake files", { Files: fake, Console: fake }, () => {
+  expect(!fileExists("a"))
+  writeFile("a", "one\n")
+  writeFile("a", readFile("a") + "two")
+  console.log("hidden")
+  expect(readFile("a").lines() == ["one", "two"] && readInput() == "" && args() == [])
+})
+test("fake time", { Clock: 1000 }, () => { sleep(3_600_000); expect(Date.now() == 3_601_000) })
+test("fake luck", { Random: 7 }, () => {
+  let seen = [0, 0, 0]
+  for (let i = 0; i < 300; i++) { seen[randomInt(3)]++ }
+  expect(seen[0] > 60 && seen[1] > 60 && seen[2] > 60)
+})
+test("math", () => {
+  expect(Math.abs(Math.sin(1) - 0.8414709848078965) < 1e-15 && Math.abs(Math.cos(1) - 0.5403023058681398) < 1e-15)
+  expect(Math.abs(Math.atan2(-1, -1) + 2.356194490192345) < 1e-15 && Math.abs(Math.exp(1) - 2.718281828459045) < 1e-15)
+  expect(Math.abs(Math.log(10) - 2.302585092994046) < 1e-15 && Math.pow(2, 10) == 1024 && Math.abs(Math.pow(2, 0.5) - Math.sqrt(2)) < 1e-15)
+})
+test("library", () => {
+  expect("a,b,,c".split(",") == ["a", "b", "", "c"] && ["a", "b"].join("-") == "a-b" && "".split(",") == [""])
+  expect("aXbX".replaceAll("X", "yy") == "ayybyy" && "hello".indexOf("lo") == 3 && "a".indexOf("ab") == -1)
+  expect("a\r\nb\n\nc".lines() == ["a", "b", "", "c"] && "a\n".lines() == ["a"] && "  a  bc ".words() == ["a", "bc"])
+  expect("  a b ".trim() == "a b" && "AbÉc".toLowerCase() == "abÉc" && "abc".startsWith("ab") && "abc".endsWith("bc"))
+  expect(3.14159.toFixed(2) == "3.14" && (-0.5).toFixed(0) == "-1" && 2.toFixed(3) == "2.000" && (-0.001).toFixed(2) == "0.00")
+  expect("7".padStart(3) == "  7" && "7".padEnd(3) == "7  " && "long".padStart(2) == "long")
+})
+function afterBlock(c: boolean): int[] { let n = 0; if (c) { n = 1 } return [n, 2] }
+test("a list after a block", () => { expect(afterBlock(true) == [1, 2]) })
+type Shop = { stock: Record<string, Item>, sold: Record<Mode, int>, byRow: Record<int, Record<int, string>> }
+function shop(): Shop { return { stock: {}, sold: {}, byRow: {} } }
+function tally(xs: string[]): Record<string, int> {
+  let out: Record<string, int> = {}
+  for (const x of xs) { out[x] = (out[x] ?? 0) + 1 }
+  return out
+}
+test("maps", () => {
+  const t = tally(["b", "a", "b", "c", "b"])
+  expect(t.length == 3 && t["b"] == 3 && t["a"] == 1 && !("d" in t) && (t["d"] ?? -1) == -1)
+  expect(Object.keys(t) == ["a", "b", "c"] && Object.values(t) == [1, 3, 1])
+  expect(t == tally(["c", "b", "b", "a", "b"]) && hash(t) == hash(tally(["c", "b", "a", "b", "b"])))
+  let u = t
+  delete u["a"]
+  delete u["nothing"]
+  u["b"] += 10
+  expect(Object.keys(u) == ["b", "c"] && u["b"] == 13 && t["b"] == 3 && u != t)
+  u = {}
+  expect(u.length == 0 && u == {})
+})
+test("maps inside other things", () => {
+  let s = shop()
+  const empty = s
+  s.stock["pe" + "ar"] = item("pear")
+  s.stock["pear"].tags.push("green")
+  s.stock["pear"].at.x += 2.5
+  s.stock["fig"] = item("fig")
+  s.sold[Mode.Over] = 1
+  s.sold[Mode.Menu] = 2
+  s.byRow[7] = {}
+  s.byRow[7][-1] = "low"
+  s.byRow[7][3] = String(3) + "!"
+  s.byRow[7][3] += s.byRow[7][-1]
+  const copy = s
+  delete s.byRow[7][-1]
+  s.stock["pear"] = s.stock["fig"]
+  expect(copy.stock["pear"].tags == ["green"] && copy.stock["pear"].at.x == 2.5)
+  expect(copy.byRow[7][3] == "3!low" && copy.byRow[7].length == 2 && s.byRow[7].length == 1)
+  expect(Object.keys(s.sold) == [Mode.Menu, Mode.Over] && s.stock["pear"].name == "fig")
+  expect(shop().stock.length == 0 && empty == shop() && tally(["q"])["q"] == 1)
+  expect((copy.stock["pear"] ?? item("x")).name == "pear" && (copy.stock["zip"] ?? item("x")).name == "x")
+  expect(copy.byRow[match (1) { _ => { const k = 7; k } }][match (1) { _ => { const j = 3; j } }] == "3!low")
+})
+
+type Spot = { x: number, y: number }
+enum Shape {
+  Nothing,
+  Circle(r: number),
+  Box(w: number, h: number),
+  Path(Spot[], boolean),
+  Label(string, Spot, Kind2),
+  Group(Shape[]),
+}
+enum Kind2 { Small, Named(string, int) }
+
+function area(s: Shape): number {
+  return match (s) {
+    Circle(r) => 3 * r * r
+    Box(w, h) => w * h
+    Group(all) => {
+      let sum = 0.0
+      for (const s of all) { sum += area(s) }
+      sum
+    }
+    Label(_, at, _) => at.x
+    Nothing | Path => 0
+  }
+}
+function kindName(k: Kind2): string { return match (k) { Small => "small", Named(n, i) => n + i } }
+function digit(word: string): int {
+  return match (word) { "one" => 1, "two" | "deux" => 2, _ => { if (word == "") { return -1 } word.length } }
+}
+function growPath(s: Shape): Shape {
+  return match (s) {
+    Path(varPoints, closed) => {
+      let points = varPoints
+      points.push({ x: 1, y: 2 })
+      Shape.Path(points, closed)
+    }
+    _ => s
+  }
+}
+
+test("an enum's cases can hold values", () => {
+  expect(area(Shape.Circle(2)) == 12)
+  const g = Shape.Group([Shape.Box(2, 3), Shape.Nothing, Shape.Group([Shape.Circle(1)])])
+  expect(area(g) == 9)
+  expect(g == Shape.Group([Shape.Box(2, 3), Shape.Nothing, Shape.Group([Shape.Circle(1)])]))
+  expect(g != Shape.Group([Shape.Box(2, 4), Shape.Nothing, Shape.Group([Shape.Circle(1)])]))
+  expect(Shape.Circle(0) != Shape.Nothing)
+  expect(hash(Shape.Circle(1)) != hash(Shape.Box(1, 0)))
+  expect(area(Shape.Label("hi" + 1, { x: 5, y: 6 }, Kind2.Small)) == 5)
+  expect(kindName(Kind2.Named("a", 4)) == "a4" && kindName(Kind2.Small) == "small")
+  expect(digit("one") == 1 && digit("deux") == 2 && digit("") == -1 && digit("four") == 4)
+})
+
+test("a match keeps its value while an arm changes the variable", () => {
+  let s = Shape.Label("name" + 7, { x: 1, y: 2 }, Kind2.Named("n" + 1, 3))
+  let out = ""
+  match (s) {
+    Label(name, at, kind) => {
+      s = Shape.Nothing
+      out = name + at.y
+      match (kind) { Named(n, _) => { out += n }, Small => {} }
+    }
+    _ => {}
+  }
+  expect(s == Shape.Nothing)
+  expect(out == "name72n1")
+  const a = Shape.Path([], true)
+  const b = growPath(growPath(a))
+  expect(a == Shape.Path([], true))
+  match (b) { Path(p, c) => { expect(p.length == 2 && c) }, _ => { expect(false) } }
+  let many: Shape[] = []
+  for (let i = 0; i < 100; i++) {
+    many.push(match (i % 4) { 0 => Shape.Circle(i), 1 => Shape.Path([{ x: 0, y: i }], false)
+      2 => { if (i > 50) { continue } Shape.Group([Shape.Label(String(i), { x: 0, y: 0 }, Kind2.Small)]) }, _ => Shape.Nothing })
+  }
+  many[3] = Shape.Label("x" + 3, { x: 9, y: 0 }, Kind2.Small)
+  many[3] = growPath(many[3])
+  expect(area(many[3]) == 9)
+})
+
+type Light = "red" | "green" | "off"
+type Door = { name: string, light: Light }
+function turned(l: Light): Light { return match (l) { "red" => "green", "green" | "off" => "red" } }
+function greet(name: string, end: string = "!", times: int = 1): string { return `hi ${name}${end.repeat(times)}` }
+test("strings that are one of a few", () => {
+  const d: Door = { name: "a", light: "red" }
+  const e = { ...d, light: "off" }
+  expect(turned(d.light) == "green" && turned("off") == "red" && d.light != e.light && "off" === e.light)
+  expect(`${e.light} ${d.name}` == "off a" && [d, e].filter(x => x.light == "off") == [e])
+  let seen: Record<Light, int> = { "red": 1 }
+  seen["off"] = 2
+  expect(seen["off"] == 2 && !("green" in seen) && Object.keys(seen) == ["red", "off"])
+})
+test("the last arguments can be left out", () => {
+  expect(greet("Bo") == "hi Bo!" && greet("Bo", "?") == "hi Bo?" && greet("Bo", "?", 3) == "hi Bo???")
+})
+test("a loop can change its items", () => {
+  let doors: Door[] = [{ name: "a", light: "red" }, { name: "b", light: "off" }]
+  const old = doors
+  for (const d of doors) {
+    if (d.name == "b") continue
+    d.light = turned(d.light)
+    d.name += "2"
+  }
+  doors.forEach(d => { d.name += "!" })
+  expect(doors.map(d => d.name + d.light) == ["a2!green", "b!off"] && old[0].name == "a")
+  doors.sort((a, b) => b.name.length - a.name.length)
+  expect(doors[0].name == "a2!")
+  doors.sortBy(d => d.name[0] == "b" ? 0 : 1)
+  expect(doors[0].name == "b!")
+})
+test("reduce", () => {
+  expect([1, 2, 3].reduce((all, x) => all + x, 0) == 6 && [1, 2].reduce((all, x) => all + x / 2, 0) == 1.5)
+  expect(["a", "b"].reduce((all, x) => all + x, "") == "ab" && [1, 2, 3].reduce((all, x) => [...all, x * x], [0]) == [0, 1, 4, 9])
+  const tags = [["x"], [], ["y", "z"]].reduce((all, x) => [...all, ...x], ["w"])
+  expect(tags == ["w", "x", "y", "z"])
+})
+function kindOf(c: string): string {
+  return match (c) { "" => "none", "a" | "e" => "vowel", "é" => "accent", "ab" => "two", "z" => "last", other => other + "?" }
+}
+test("single characters", () => {
+  const s = "aé z"
+  let kinds: string[] = []
+  for (let i = 0; i < s.length; i++) kinds.push(kindOf(s[i]))
+  expect(kinds == ["vowel", "accent", "none", " ?", "last"] && kindOf("ab") == "two" && kindOf("abc") == "abc?")
+  expect(s[0] == "a" && s[1] != "a" && s[2] < " " && s[1] > "z" && s[4] >= "z" && s[4] <= "z" && !(s[2] >= "a") && s[2] == "")
+  for (const x of ["", "a", "b", "ab", "é", "A"]) {
+    const y = ["a"][0]
+    expect((x == "a") == (x == y) && (x < "a") == (x < y) && (x <= "a") == (x <= y) && (x > "a") == (x > y) && (x != "a") == (x != y))
+  }
+})
+test("taking a value apart", () => {
+  const { name, at: place } = item("q")
+  let [first, second] = [3, 4]
+  first += second
+  expect(name == "q" && place.x == 0 && first == 7 && second == 4)
+})
+test("a choice between numbers turns into what is needed", () => {
+  const n = 2
+  const x: number = n == 2 ? 1 : 2
+  const y: number = match (n) { 1 => 5, 2 => n * 3, _ => 0 }
+  expect(x / 2 == 0.5 && y / 4 == 1.5 && "" + (n > 1 ? 7 : 8) + match (n) { 2 => true, _ => false } == "7true")
+  expect((n > 5 ? 0.5 : n) == 2 && [n > 1 ? 3 : 4, 0.5] == [3, 0.5])
+})
+const double = (x: int): int => x * 2
+const later = (x: int): int uses Clock => { sleep(x); return Date.now() }
+test("an arrow function with a name", { Clock: 5 }, () => { expect(double(4) == 8 && 4.double() == 8 && later(3) == 8) })
+
+type Tame = "yes" | "no"
+type Pet = { name: string, legs: int }
+type Shown = { pet: Pet, tame: Tame, at: number[], seen: Record<string, boolean>, last: Shape2 }
+enum Shape2 { None, Round(size: number), Of(pets: Pet[]) }
+test("any value has a text", {}, () => {
+  const pet: Pet = { name: "Rex \"R\"", legs: 4 }
+  let s: Shown = { pet, tame: "no", at: [0.5, 2], seen: { b: true, a: false }, last: Shape2.Of([pet]) }
+  expect(String(s)).toBe("{ pet: { name: \"Rex \\\"R\\\"\", legs: 4 }, tame: \"no\", at: [0.5, 2], seen: { \"a\": false, \"b\": true }, last: Shape2.Of([{ name: \"Rex \\\"R\\\"\", legs: 4 }]) }")
+  s.last = Shape2.Round(1.5)
+  expect(`${s.last} ${s.at.map(x => x * 2)}`).toBe("Shape2.Round(1.5) [1, 4]")
+  const none: Pet[] = []
+  expect("" + none + Shape2.None).toBe("[]Shape2.None")
+})

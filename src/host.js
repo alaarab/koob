@@ -1,0 +1,44 @@
+// What compiled code calls in a browser, for games and pages.
+let audio, muted = false;
+const bytes = (p, n) => new Uint8Array(wasm.memory.buffer, p, n);
+const read = (p, n) => new TextDecoder().decode(bytes(p, n).slice());
+const REASONS = { 1: "this expectation is false", 2: "integer overflow, or division by zero", 6: "ran out of memory", 7: "this string isn't a whole number", 8: "files can't be used in a browser", 9: "there is no such key in the map" };
+// The shortest digits that give the same 32-bit number.
+function shorten(x) {
+  const all = x.toExponential(100).replace("-", "").replace(".", "");
+  for (let n = 0; ; n++) {
+    let near = x.toExponential(n);
+    // The executable rounds a tie to the even digit, and JavaScript rounds it up.
+    if (/[13579]e/.test(near) && /^50*e/.test(all.slice(n + 1))) near = near.replace(/\d(?=e)/, d => d - 1);
+    // Right above a power of two, the next digits can work where the nearest ones don't.
+    const up = near.replace(/[0-8](?=e)/, d => +d + 1);
+    for (const s of [near, up]) if (Math.fround(+s) === x) return +s;
+  }
+}
+const env = {
+  fail(code, loc, a, b) {
+    const at = LOCS[loc], why = code === 3 ? `there is no item ${a} in a list or string of ${b}` : REASONS[code] || "unknown failure";
+    throw new Error((at ? `${FILES[at[0]]}:${at[1]}: ` : "") + why);
+  },
+  float_text(x, out, single) {
+    const b = new TextEncoder().encode(String(single ? shorten(x) : x));
+    bytes(out, b.length).set(b);
+    return b.length;
+  },
+  parse_float: (p, n) => Number(read(p, n)),
+  now: () => Date.now(),
+  random: () => Math.random(),
+  print: (p, n) => console.log(read(p, n)),
+  tone(from, to, seconds, volume) {
+    if (!audio || audio.state !== "running" || muted) return;
+    const t = audio.currentTime, o = audio.createOscillator(), v = audio.createGain();
+    o.type = "triangle";
+    o.frequency.setValueAtTime(Math.max(from, 1), t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(to, 1), t + seconds);
+    v.gain.setValueAtTime(Math.min(Math.max(volume, 0), 1) * 0.4, t);
+    v.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
+    o.connect(v).connect(audio.destination);
+    o.start(t);
+    o.stop(t + seconds);
+  },
+};

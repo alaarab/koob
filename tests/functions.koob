@@ -1,0 +1,101 @@
+type Point = { x: int, y: int }
+type World = { points: Point[], log: string[], total: int }
+
+function each<T>(xs: T[], f: (x: T) => void) {
+  for (const x of xs) f(x)
+}
+function change<T>(ref xs: T[], f: (ref x: T) => void) {
+  for (const x of xs) f(x)
+}
+function mapped<T, U>(xs: T[], f: (x: T, i: int) => U): U[] {
+  let out: U[] = []
+  for (let i = 0; i < xs.length; i++) out.push(f(xs[i], i))
+  return out
+}
+function kept<T>(xs: T[], f: (x: T) => boolean): T[] { return xs.filter(x => f(x)) }
+function keptToo<T>(xs: T[], f: (x: T) => boolean): T[] { return xs.filter(f) }
+function twice(x: int, f: (x: int) => int): int { return f(f(x)) }
+function same<T>(x: T): T { return x }
+function double(x: int): int { return x * 2 }
+function isBig(x: int): boolean { return x > 2 }
+function compose<A, B, C>(x: A, f: (x: A) => B, g: (x: B) => C): C { return g(f(x)) }
+function times(n: int, f: () => void) { for (let i = 0; i < n; i++) f() }
+
+enum Tree { Leaf, Node(Tree, int, Tree) }
+function walk(t: Tree, f: (x: int) => void) {
+  match (t) {
+    Leaf => {}
+    Node(l, x, r) => {
+      walk(l, f)
+      f(x)
+      walk(r, f)
+    }
+  }
+}
+function count(n: int, f: (x: int) => int): int { return n == 0 ? f(0) : count(n - 1, f) + f(n) }
+
+test("reads and changes what is around it", () => {
+  const k = 10
+  const names = ["a", "b"]
+  let total = 0
+  let seen: string[] = []
+  each([1, 2, 3], x => total += x * k)
+  expect(total).toBe(60)
+  each(names, n => seen.push(n + names.length))
+  each(names, n => {
+    if (n == "a") return
+    seen.push(n)
+    total++
+  })
+  expect(seen).toBe(["a2", "b2", "b"])
+  expect(total).toBe(61)
+  times(3, () => total++)
+  expect(total).toBe(64)
+})
+test("gives back", () => {
+  expect(mapped([1, 2], x => x * 2)).toBe([2, 4])
+  expect(mapped([1, 2], x => x / 2)).toBe([0.5, 1.0])
+  expect(mapped(["a", "b"], (s, i) => s + i)).toBe(["a0", "b1"])
+  expect(mapped([1, 5], (x, i) => { if (x > 3) return { x, y: i }; return { x: 0, y: 0 } })).toBe([{ x: 0, y: 0 }, { x: 5, y: 1 }])
+  expect(mapped([1, 5], (x, i) => mapped([x, i], y => y + x))).toBe([[2, 1], [10, 6]])
+  expect(kept([1, 2, 3, 4], isBig)).toBe([3, 4])
+  expect(keptToo([1, 2, 3, 4], isBig)).toBe([3, 4])
+  expect(keptToo([1, 2, 3, 4], x => x != 3)).toBe([1, 2, 4])
+  expect(compose(3, double, x => `${x}!`)).toBe("6!")
+  expect(compose(4.0, Math.sqrt, x => x + 1)).toBe(3.0)
+  expect(compose(3, same, same)).toBe(3)
+})
+test("names of functions", () => {
+  expect([1, 2, 3].map(double)).toBe([2, 4, 6])
+  expect([1.0, 4.0].map(Math.sqrt)).toBe([1.0, 2.0])
+  expect([1, 2, 3].filter(isBig)).toBe([3])
+  expect([3, 1].map(String)).toBe(["3", "1"])
+  expect([3, 1, 2].reduce(Math.max, 0)).toBe(3)
+  expect(twice(3, double)).toBe(12)
+  expect(3.twice(x => x + 1)).toBe(5)
+})
+test("changes items", () => {
+  let w: World = { points: [{ x: 1, y: 1 }, { x: 2, y: 2 }], log: [], total: 0 }
+  const old = w
+  change(w.points, p => p.x += 10)
+  change(w.points, p => {
+    p.y = 0
+    each([1, 2], k => p.y += k)
+  })
+  expect(w.points).toBe([{ x: 11, y: 3 }, { x: 12, y: 3 }])
+  expect(old.points[0].x).toBe(1)
+  each(w.points, p => {
+    w.total += p.x
+    w.log.push(`${p.x}`)
+  })
+  expect(w.total).toBe(23)
+  expect(w.log).toBe(["11", "12"])
+})
+test("functions that call themselves", () => {
+  const t = Tree.Node(Tree.Node(Tree.Leaf, 1, Tree.Leaf), 2, Tree.Node(Tree.Leaf, 3, Tree.Leaf))
+  let all: int[] = []
+  walk(t, x => all.push(x))
+  expect(all).toBe([1, 2, 3])
+  const k = 3
+  expect(count(4, x => x * k)).toBe(30)
+})

@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Rows</title>
+<main>
+  <h1>Rows</h1>
+  <button id="run">Create 1,000 rows</button>
+  <button id="runlots">Create 10,000 rows</button>
+  <button id="add">Append 1,000 rows</button>
+  <button id="update">Update every 10th row</button>
+  <button id="clear">Clear</button>
+  <button id="swap">Swap rows</button>
+  <table><tbody></tbody></table>
+</main>
+<script>
+// The same by hand, for this one page: each button does the least that it can.
+const adjectives = ["pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint", "clean", "elegant", "easy", "angry", "crazy", "helpful", "mushy", "odd", "unsightly", "adorable"]
+const colors = ["red", "yellow", "blue", "green", "pink", "brown", "purple", "white", "black", "orange"]
+const nouns = ["table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich", "burger", "pizza", "mouse", "keyboard"]
+
+function make(state, count) {
+  const rows = []
+  for (let i = 0; i < count; i++) {
+    const s = state.seed
+    rows.push({ id: state.next++, label: `${adjectives[s % 20]} ${colors[Math.floor(s / 32) % 10]} ${nouns[Math.floor(s / 1024) % 13]}` })
+    state.seed = (s * 48271) % 2147483647
+  }
+  return rows
+}
+
+const state = { next: 1, seed: 1 }
+const body = document.querySelector("tbody"), $ = id => document.getElementById(id)
+const row = document.createElement("template")
+row.innerHTML = '<tr class=""><td class="id"> </td><td class="label"><a> </a></td><td class="remove"><a aria-label="Remove">×</a></td><td class="rest"></td></tr>'
+let selected = null
+function append(count) {
+  for (const r of make(state, count)) {
+    const tr = row.content.firstChild.cloneNode(true)
+    tr.firstChild.firstChild.data = r.id
+    tr.firstChild.nextSibling.firstChild.firstChild.data = r.label
+    body.appendChild(tr)
+  }
+}
+const clear = () => { body.textContent = ""; selected = null }
+$("run").onclick = () => { clear(); append(1000) }
+$("runlots").onclick = () => { clear(); append(10000) }
+$("add").onclick = () => append(1000)
+$("clear").onclick = clear
+$("update").onclick = () => { const all = body.childNodes; for (let i = 0; i < all.length; i += 10) all[i].childNodes[1].firstChild.firstChild.data += " !!!" }
+$("swap").onclick = () => {
+  const a = body.childNodes[1], b = body.childNodes[998]
+  if (!b) return
+  const after = b.nextSibling
+  body.insertBefore(b, a)
+  body.insertBefore(a, after)
+}
+body.onclick = e => {
+  const tr = e.target.closest("tr")
+  if (e.target.closest(".remove a")) tr.remove()
+  else if (e.target.closest(".label a")) {
+    if (selected) selected.className = ""
+    selected = tr
+    tr.className = "danger"
+  }
+}
+</script>
+</html>

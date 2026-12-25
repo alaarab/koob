@@ -1,0 +1,1 @@
+{"name":"rows","private":true,"type":"module","scripts":{"build":"vite build"},"dependencies":{"solid-js":"^1.9.21","vite":"^7.3.8","vite-plugin-solid":"^2.11.17"},"overrides":{"parse5":"^8.1.1"}}

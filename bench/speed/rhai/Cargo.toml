@@ -1,0 +1,9 @@
+[package]
+name = "speed-rhai"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rhai = { version = "1.27", features = ["no_time", "sync"] }
+
+[workspace]

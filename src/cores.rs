@@ -1,0 +1,684 @@
+//! Two changes to loops, after everything else is optimized. A loop that adds one item to a
+//! list each time makes room for all of them first. And a loop whose rounds don't depend on
+//! each other is also written as a function that does some of the rounds, so that several
+//! cores can share the work. The runtime decides that while the loop runs, by how long it
+//! takes, and a program always does the same as if it ran on one core.
+use crate::check::Cell;
+use crate::ir::{Bin, Body, Inst, Spot, Un, R};
+use crate::opt::{each, registers, written};
+use std::collections::{HashMap, HashSet};
+
+/// Runtime functions that only compute something.
+const PLAIN: [&str; 17] = [
+    "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "fmod", "to_int", "text_eq", "text_cmp", "find_int", "find_text", "known",
+    "is_int", "is_float", "fail",
+];
+/// Those that give back their first list, changed.
+const SAME_LIST: [&str; 11] = ["unique", "reuse", "cut", "push", "insert", "remove", "sort", "sort_by", "append", "reverse", "extend"];
+/// The work that a loop needs before it's worth asking the runtime, in simple instructions.
+const ENOUGH: u64 = 8000;
+/// Sums must stay below this, which is far enough from overflow for rounding not to matter.
+const SAFE: f64 = (1u64 << 62) as f64;
+
+/// The functions that only compute something from their arguments, and roughly how long they take.
+pub type Plain = HashMap<usize, u64>;
+
+pub fn plain<'b>(bodies: impl Iterator<Item = (usize, &'b Body)>) -> Plain {
+    // Calls come after what they call in most programs, and one that doesn't isn't plain.
+    let mut plain = Plain::new();
+    for (i, b) in bodies {
+        if is_plain(&b.code, &plain, false) {
+            plain.insert(i, cost(&b.code, &plain));
+        }
+    }
+    plain
+}
+fn is_plain(code: &[Inst], plain: &Plain, stores: bool) -> bool {
+    let mut fine = true;
+    each(code, &mut |i| match i {
+        Inst::Runtime(_, name, _) => fine &= PLAIN.contains(name),
+        Inst::Call(_, f, _) => fine &= plain.contains_key(f),
+        Inst::Store(..) => fine &= stores,
+        Inst::Cores { .. } | Inst::Given(..) => fine = false,
+        _ => {}
+    });
+    fine
+}
+fn cost(code: &[Inst], plain: &Plain) -> u64 {
+    let one = |i: &Inst| match i {
+        Inst::Loop(x) => 16 * cost(x, plain),
+        Inst::If(_, x, y) => 1 + (cost(x, plain) + cost(y, plain)) / 2,
+        Inst::Call(_, f, _) => 5 + plain.get(f).copied().unwrap_or(10),
+        Inst::Runtime(..) => 20,
+        Inst::Bin(Bin::FDiv | Bin::Div | Bin::Rem | Bin::DivFast | Bin::RemFast, ..) | Inst::Un(Un::Sqrt, ..) => 8,
+        Inst::Int(..) | Inst::Float(..) | Inst::Text(..) | Inst::Desc(..) | Inst::Copy(..) => 0,
+        _ => 1,
+    };
+    code.iter().map(one).fold(1, u64::saturating_add).min(1 << 32)
+}
+
+/// What a function knows about its registers.
+struct Func {
+    regs: Vec<bool>,
+    /// How often each one is written and read.
+    writes: Vec<u32>,
+    reads: Vec<u32>,
+    /// The instruction that writes a register, for those that only one writes.
+    defs: HashMap<R, Inst>,
+}
+impl Func {
+    fn new(regs: Vec<bool>, params: usize, code: &[Inst]) -> Func {
+        let n = regs.len();
+        let mut f = Func { regs, writes: vec![0; n], reads: vec![0; n], defs: HashMap::new() };
+        f.writes[..params].fill(1);
+        count(code, &mut f.writes, &mut f.reads);
+        each(code, &mut |i| {
+            registers(&mut shallow(i), &mut |r, w| {
+                if w && f.writes[*r as usize] == 1 {
+                    f.defs.insert(*r, shallow(i));
+                }
+            });
+        });
+        f
+    }
+    fn reg(&mut self, float: bool) -> R {
+        self.regs.push(float);
+        self.writes.push(1);
+        self.reads.push(1);
+        self.regs.len() as R - 1
+    }
+    /// The number in a register that never holds another one.
+    fn int(&self, r: R) -> Option<i64> {
+        match self.defs.get(&r) {
+            Some(Inst::Int(_, n)) => Some(*n),
+            Some(Inst::Copy(_, a)) => self.int(*a),
+            _ => None,
+        }
+    }
+}
+/// The instruction without those inside it.
+fn shallow(i: &Inst) -> Inst {
+    match i {
+        Inst::If(c, ..) => Inst::If(*c, vec![], vec![]),
+        Inst::Loop(_) => Inst::Loop(vec![]),
+        i => i.clone(),
+    }
+}
+fn count(code: &[Inst], writes: &mut [u32], reads: &mut [u32]) {
+    each(code, &mut |i| {
+        registers(&mut shallow(i), &mut |r, w| if w { writes[*r as usize] += 1 } else { reads[*r as usize] += 1 });
+    });
+}
+
+/// Changes the loops of a function. The new functions get numbers from `first` on, and without
+/// that all the work stays on one core.
+pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<Body>) {
+    let mut any = false;
+    each(&b.code, &mut |i| any |= matches!(i, Inst::Loop(_)));
+    if !any {
+        return;
+    }
+    let code = std::mem::take(&mut b.code);
+    let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code);
+    let code = room(&mut f, code);
+    b.code = match first {
+        Some(first) => {
+            f = Func::new(f.regs, b.params, &code);
+            let groups = groups(&f, &code);
+            share(&mut f, code, plain, &groups, first, chunks)
+        }
+        None => code,
+    };
+    b.regs = f.regs;
+}
+
+/// A loop that counts up by one to a limit that stays the same.
+struct Counted {
+    /// Where the comparison is. What comes before it finds the limit.
+    at: usize,
+    i: R,
+    limit: R,
+}
+/// `straight` asks for a loop without `continue`.
+fn counted(f: &Func, code: &[Inst], straight: bool) -> Option<Counted> {
+    let at = code.iter().position(|i| matches!(i, Inst::Bin(Bin::Lt, ..)))?;
+    let &Inst::Bin(_, c, i, limit, _) = &code[at] else { return None };
+    let Some(Inst::If(c2, x, y)) = code.get(at + 1) else { return None };
+    if c != *c2 || !x.is_empty() || !matches!(y[..], [Inst::Break]) || f.reads[c as usize] != 1 {
+        return None;
+    }
+    let changed: HashSet<R> = written(code).into_iter().collect();
+    let mut known = HashSet::new();
+    for i in &code[..at] {
+        let fine = match i {
+            Inst::Int(..) | Inst::Float(..) | Inst::Desc(..) | Inst::Text(..) => true,
+            Inst::Copy(_, a) | Inst::Len(_, a) | Inst::Un(_, _, a) => !changed.contains(a) || known.contains(a),
+            Inst::Bin(Bin::AddFast | Bin::SubFast | Bin::MulFast, _, a, b, _) => [a, b].iter().all(|a| !changed.contains(a) || known.contains(*a)),
+            _ => false,
+        };
+        let mut once = true;
+        registers(&mut i.clone(), &mut |r, w| {
+            if w {
+                once &= f.writes[*r as usize] == 1;
+                known.insert(*r);
+            }
+        });
+        if !fine || !once {
+            return None;
+        }
+    }
+    if changed.contains(&limit) && !known.contains(&limit) || !changed.contains(&i) {
+        return None;
+    }
+    // Everything else that leaves the round, or changes `i`.
+    fn steps(f: &Func, changed: &HashSet<R>, code: &[Inst], i: R, top: bool, inside: bool, straight: bool) -> bool {
+        for (k, x) in code.iter().enumerate() {
+            let fine = match x {
+                Inst::Copy(r, t) if *r == i => {
+                    let one = changed.contains(t) && matches!(f.defs.get(t), Some(Inst::Bin(Bin::Add | Bin::AddFast, _, a, b, _))
+                        if *a == i && f.int(*b) == Some(1) || *b == i && f.int(*a) == Some(1));
+                    let last = if k + 1 == code.len() { top } else { matches!(code[k + 1], Inst::Continue) };
+                    one && last && !inside
+                }
+                Inst::Return(_) => false,
+                Inst::Break => inside,
+                Inst::Continue => {
+                    inside || !straight && k > 0 && matches!(code[k - 1], Inst::Copy(r, _) if r == i)
+                }
+                Inst::If(_, x, y) => steps(f, changed, x, i, false, inside, straight) && steps(f, changed, y, i, false, inside, straight),
+                Inst::Loop(x) => steps(f, changed, x, i, false, true, straight),
+                x => {
+                    let mut fine = true;
+                    registers(&mut x.clone(), &mut |r, w| fine &= !w || *r != i);
+                    fine
+                }
+            };
+            if !fine {
+                return false;
+            }
+        }
+        true
+    }
+    let ends = matches!(code.last(), Some(Inst::Copy(r, _) ) if *r == i);
+    (ends && steps(f, &changed, &code[at + 2..], i, true, false, straight)).then_some(Counted { at, i, limit })
+}
+/// Computes the limit of a loop in front of it.
+fn limit(f: &mut Func, code: &[Inst], l: &Counted, out: &mut Vec<Inst>) -> R {
+    let mut new: HashMap<R, R> = HashMap::new();
+    for i in &code[..l.at] {
+        let mut i = i.clone();
+        registers(&mut i, &mut |r, w| {
+            if w {
+                let n = f.reg(f.regs[*r as usize]);
+                new.insert(*r, n);
+            }
+            *r = new.get(r).copied().unwrap_or(*r);
+        });
+        out.push(i);
+    }
+    new.get(&l.limit).copied().unwrap_or(l.limit)
+}
+
+// ---- Making room ----
+
+fn room(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
+    let mut out = Vec::with_capacity(code.len());
+    for i in code {
+        match i {
+            Inst::If(c, x, y) => {
+                let x = room(f, x);
+                out.push(Inst::If(c, x, room(f, y)));
+            }
+            Inst::Loop(x) => {
+                let mut x = room(f, x);
+                if let Some(l) = counted(f, &x, true) {
+                    let mut end = None;
+                    let mut k = l.at;
+                    while k + 4 < x.len() {
+                        k += 1;
+                        let Some((list, desc)) = one_push(f, &x, k) else { continue };
+                        let end = *end.get_or_insert_with(|| limit(f, &x, &l, &mut out));
+                        let [n, d, len, base, new, at] = [0; 6].map(|_| f.reg(false));
+                        out.extend([
+                            Inst::Bin(Bin::SubFast, n, end, l.i, 0),
+                            Inst::Desc(d, desc),
+                            Inst::Len(len, list),
+                            Inst::Bin(Bin::SubFast, base, len, l.i, 0),
+                            Inst::Runtime(Some(new), "extend", vec![list, d, n]),
+                            Inst::Copy(list, new),
+                        ]);
+                        let Inst::KnownItem(to, _, _, size) = x[k + 3] else { unreachable!() };
+                        x.splice(k..k + 4, [Inst::Bin(Bin::AddFast, at, base, l.i, 0), Inst::KnownItem(to, list, at, size)]);
+                    }
+                }
+                out.push(Inst::Loop(x));
+            }
+            i => out.push(i),
+        }
+    }
+    out
+}
+/// The list, and its type, that the four instructions at `k` add an item to, if nothing else
+/// in the loop uses it.
+fn one_push(f: &Func, code: &[Inst], k: usize) -> Option<(R, u32)> {
+    let [Inst::Runtime(Some(new), "push", args), Inst::Copy(list, a), Inst::Runtime(Some(last), "last", of), Inst::KnownItem(_, b, c, _)] =
+        &code[k..k + 4]
+    else {
+        return None;
+    };
+    let same = |r: &R| r == new || r == list;
+    let Some(Inst::Desc(_, d)) = f.defs.get(&args[1]) else { return None };
+    if args[0] != *list || a != new || !same(&of[0]) || !same(b) || c != last {
+        return None;
+    }
+    let (mut writes, mut reads) = (vec![0; f.regs.len()], vec![0; f.regs.len()]);
+    count(code, &mut writes, &mut reads);
+    // The four use them four times.
+    let alone = writes[*list as usize] == 1 && reads[*list as usize] + reads[*new as usize] == 4 && f.reads[*new as usize] == reads[*new as usize];
+    (alone && f.reads[*last as usize] == 1).then_some((*list, *d))
+}
+
+// ---- Sharing the work ----
+
+/// Which registers could hold the same list: two with the same number might.
+struct Groups {
+    group: Vec<R>,
+    /// The same, but only for lists that are in no other list.
+    names: Vec<R>,
+    /// Whether the list could also be an item of another list.
+    inside: HashSet<R>,
+}
+fn groups(f: &Func, code: &[Inst]) -> Groups {
+    fn find(g: &mut [R], mut r: R) -> R {
+        while g[r as usize] != r {
+            g[r as usize] = g[g[r as usize] as usize];
+            r = g[r as usize];
+        }
+        r
+    }
+    fn join(g: &mut [R], a: R, b: R) {
+        let (a, b) = (find(g, a), find(g, b));
+        g[a as usize] = b;
+    }
+    let mut group: Vec<R> = (0..f.regs.len() as R).collect();
+    let mut names = group.clone();
+    let mut spots: HashMap<Spot, R> = HashMap::new();
+    let mut nested = vec![];
+    each(code, &mut |i| match i {
+        Inst::Copy(a, b) => {
+            join(&mut group, *a, *b);
+            join(&mut names, *a, *b);
+        }
+        Inst::Runtime(Some(a), name, args) if SAME_LIST.contains(name) => {
+            join(&mut group, *a, args[0]);
+            join(&mut names, *a, args[0]);
+        }
+        Inst::Load(r, _, s) | Inst::Store(_, s, r) if s.cell == Cell::Int => {
+            nested.push(*r);
+            join(&mut group, *r, *spots.entry(*s).or_insert(*r));
+        }
+        _ => {}
+    });
+    let inside = nested.into_iter().map(|r| find(&mut group, r)).collect();
+    for r in 0..group.len() as R {
+        group[r as usize] = find(&mut group, r);
+        names[r as usize] = find(&mut names, r);
+    }
+    Groups { group, names, inside }
+}
+/// The registers with lists that this code, which comes right before the loop, has just made or
+/// made unique. Every variable holds its own count, so no other register has the same list.
+fn just_made(before: &[Inst], code: &[Inst], groups: &Groups) -> HashMap<R, R> {
+    let after = before.iter().rposition(|i| matches!(i, Inst::Store(..) | Inst::Call(..) | Inst::Given(..) | Inst::If(..) | Inst::Loop(_)));
+    let mut made: HashMap<R, R> = HashMap::new();
+    for i in &before[after.map_or(0, |k| k + 1)..] {
+        match i {
+            // The old list stays in use, and can be the same.
+            Inst::Runtime(Some(r), "reuse", args) => {
+                let name = groups.names[args[0] as usize];
+                made.extend(groups.names.iter().enumerate().filter(|n| *n.1 == name).map(|n| (n.0 as R, *r)));
+            }
+            Inst::Runtime(Some(r), "extend" | "unique", args) => {
+                made.insert(args[0], *r);
+                made.insert(*r, *r);
+            }
+            Inst::Runtime(Some(r), "list", _) => {
+                made.insert(*r, *r);
+            }
+            Inst::Copy(a, b) => {
+                match made.get(b).copied() {
+                    Some(m) => made.insert(*a, m),
+                    None => made.remove(a),
+                };
+            }
+            i => registers(&mut shallow(i), &mut |r, w| {
+                if w {
+                    made.remove(r);
+                }
+            }),
+        }
+    }
+    // Copies in the loop. One that sometimes holds something else counts as both.
+    for _ in 0..4 {
+        each(code, &mut |i| {
+            if let Inst::Copy(a, b) = i {
+                if let Some(&m) = made.get(b) {
+                    made.insert(*a, m);
+                }
+            }
+        });
+    }
+    // One that sometimes holds another list tells nothing.
+    let mut clear = true;
+    each(code, &mut |i| {
+        if let Inst::Copy(a, b) = i {
+            clear &= !made.contains_key(a) || made.contains_key(b);
+        }
+    });
+    if clear { made } else { HashMap::new() }
+}
+
+fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: usize, chunks: &mut Vec<Body>) -> Vec<Inst> {
+    let mut out = Vec::with_capacity(code.len());
+    for i in code {
+        match i {
+            Inst::If(c, x, y) => {
+                let x = share(f, x, plain, groups, first, chunks);
+                out.push(Inst::If(c, x, share(f, y, plain, groups, first, chunks)));
+            }
+            Inst::Loop(x) => {
+                let l = counted(f, &x, false);
+                match l.and_then(|l| Some((independent(f, &x, &l, plain, groups, &just_made(&out, &x, groups))?, l))) {
+                    Some((sums, l)) => {
+                        let id = first + chunks.len();
+                        chunks.push(chunk(f, &x, &l, &sums, id, plain, &mut out));
+                        let Some(Inst::If(_, _, last)) = out.last_mut() else { unreachable!() };
+                        last.push(Inst::Loop(x));
+                    }
+                    None => out.push(Inst::Loop(share(f, x, plain, groups, first, chunks))),
+                }
+            }
+            i => out.push(i),
+        }
+    }
+    out
+}
+
+/// Checks that the rounds of a loop don't depend on each other. Returns the registers that the
+/// loop only adds to.
+fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Groups, made: &HashMap<R, R>) -> Option<Vec<R>> {
+    if !is_plain(code, plain, true) {
+        return None;
+    }
+    let changed = written(code);
+    let (mut writes, mut reads) = (vec![0; f.regs.len()], vec![0; f.regs.len()]);
+    count(code, &mut writes, &mut reads);
+    // `t = sum + x; sum = t`, and nothing else reads the sum.
+    let mut sums = changed.clone();
+    sums.retain(|&s| {
+        let mut adds = 0;
+        each(code, &mut |i| {
+            if let Inst::Copy(sum, t) = i {
+                let adds_to = matches!(f.defs.get(t), Some(Inst::Bin(Bin::Add | Bin::AddFast, _, a, b, _)) if (*a == s) != (*b == s));
+                adds += (*sum == s && adds_to && f.reads[*t as usize] == 1) as u32;
+            }
+        });
+        s != l.i && adds > 0 && adds == writes[s as usize] && adds == reads[s as usize]
+    });
+    // Everything else has to be new in each round, and not needed after the loop.
+    let shared = |r: R| r != l.i && !sums.contains(&r);
+    if changed.iter().any(|&r| shared(r) && f.reads[r as usize] != reads[r as usize]) {
+        return None;
+    }
+    let changed: HashSet<R> = changed.into_iter().filter(|&r| shared(r)).collect();
+    if !new_each_round(code, &changed, &mut HashSet::new()) {
+        return None;
+    }
+    // Each list that changes may only be used at the place that belongs to the round.
+    let mut stores = vec![];
+    let mut loads = vec![];
+    let mut has_calls = false;
+    each(code, &mut |i| match i {
+        Inst::Store(at, ..) => stores.push(*at),
+        Inst::Load(_, at, _) => loads.push(*at),
+        Inst::Call(..) | Inst::Given(..) => has_calls = true,
+        _ => {}
+    });
+    if stores.is_empty() {
+        return (!sums.is_empty()).then_some(sums);
+    }
+    // If a sum gets too large the loop starts over, which it can't after a change.
+    if !sums.is_empty() {
+        return None;
+    }
+    let group = |list: R| {
+        made.get(&list).map_or((false, groups.group[list as usize]), |&m| (true, m))
+    };
+    // One from before the loop could belong to another round.
+    let place = |at: &R| match f.defs.get(at) {
+        Some(Inst::Item(_, list, i, ..) | Inst::KnownItem(_, list, i, _)) => Some((group(*list), *i)),
+        _ => None,
+    };
+    // How far from `i` an index is, if that's the same in each round.
+    #[derive(PartialEq, Clone, Copy)]
+    enum Base { Int(i64), Reg(R) }
+    let base = |mut r: R| {
+        for _ in 0..4 {
+            if r == l.i {
+                return Some(Base::Int(0));
+            }
+            if writes[r as usize] == 0 {
+                return None;
+            }
+            match f.defs.get(&r) {
+                Some(Inst::Copy(_, a)) => r = *a,
+                Some(Inst::Bin(Bin::AddFast | Bin::Add, _, a, b, _)) => {
+                    let other = if *a == l.i { *b } else if *b == l.i { *a } else { return None };
+                    return f.int(other).map(Base::Int).or((writes[other as usize] == 0).then_some(Base::Reg(other)));
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    let mut bases: HashMap<(bool, R), Base> = HashMap::new();
+    for at in &stores {
+        let (list, i) = place(at)?;
+        let b = base(i).filter(|_| writes[*at as usize] > 0)?;
+        if *bases.entry(list).or_insert(b) != b || has_calls && !list.0 && groups.inside.contains(&list.1) {
+            return None;
+        }
+    }
+    for at in &loads {
+        let (list, i) = place(at)?;
+        if bases.get(&list).is_some_and(|&b| base(i) != Some(b) || writes[*at as usize] == 0) {
+            return None;
+        }
+    }
+    let mut passes = false;
+    each(code, &mut |i| {
+        if let Inst::Call(_, _, args) | Inst::Runtime(_, _, args) = i {
+            passes |= args.iter().any(|&a| bases.contains_key(&group(a)));
+        }
+    });
+    (!passes).then_some(sums)
+}
+/// Whether each round writes the registers in `changed` before it reads them.
+fn new_each_round(code: &[Inst], changed: &HashSet<R>, known: &mut HashSet<R>) -> bool {
+    for i in code {
+        let mut fine = true;
+        registers(&mut shallow(i), &mut |r, w| fine &= w || !changed.contains(r) || known.contains(r));
+        registers(&mut shallow(i), &mut |r, w| {
+            if w {
+                known.insert(*r);
+            }
+        });
+        fine = fine
+            && match i {
+                Inst::If(_, x, y) => {
+                    let (mut a, mut b) = (known.clone(), known.clone());
+                    let fine = new_each_round(x, changed, &mut a) && new_each_round(y, changed, &mut b);
+                    let leaves = |c: &[Inst]| matches!(c.last(), Some(Inst::Break | Inst::Continue | Inst::Return(_)));
+                    *known = match (leaves(x), leaves(y)) {
+                        (true, _) => b,
+                        (_, true) => a,
+                        _ => a.intersection(&b).copied().collect(),
+                    };
+                    fine
+                }
+                Inst::Loop(x) => new_each_round(x, changed, &mut known.clone()),
+                _ => true,
+            };
+        if !fine {
+            return false;
+        }
+    }
+    true
+}
+
+/// The tests share every loop that can be shared, however short it is.
+fn enough_rounds(cost: u64) -> i64 {
+    if std::env::var_os("SHARE_ALL").is_some() { 0 } else { (ENOUGH / cost).max(1) as i64 }
+}
+/// Writes a loop as a function that does some of its rounds, and calls that. What this adds to
+/// `out` ends with an `If` whose last part is for the loop itself.
+fn chunk(f: &mut Func, code: &[Inst], l: &Counted, sums: &[R], id: usize, plain: &Plain, out: &mut Vec<Inst>) -> Body {
+    let end = limit(f, code, l, out);
+    // The function gets the address of its arguments, and which rounds to do.
+    let (args_at, from, to) = (0, 1, 2);
+    let mut regs = vec![false; 3];
+    let mut names: HashMap<R, R> = HashMap::new();
+    let mut inner = vec![];
+    let mut args = vec![];
+    let changed: HashSet<R> = written(code).into_iter().collect();
+    let slot = |k: usize, float: bool| Spot { list: u32::MAX - 1, from: 8 * k as u32, cell: if float { Cell::Float } else { Cell::Int } };
+    let mut body = code.to_vec();
+    if let Inst::Bin(_, _, _, b, _) = &mut body[l.at] {
+        *b = R::MAX;
+    }
+    names.insert(R::MAX, to);
+    rename(&mut body, &mut |r, _| {
+        if let Some(&n) = names.get(r) {
+            *r = n;
+            return;
+        }
+        let float = f.regs[*r as usize];
+        regs.push(float);
+        let n = regs.len() as R - 1;
+        names.insert(*r, n);
+        if *r == l.i {
+            inner.push(Inst::Copy(n, from));
+        } else if sums.contains(r) {
+            inner.push(Inst::Int(n, 0));
+        } else if !changed.contains(r) {
+            inner.push(match f.defs.get(r) {
+                Some(Inst::Int(_, x)) => Inst::Int(n, *x),
+                Some(Inst::Float(_, x)) => Inst::Float(n, *x),
+                Some(Inst::Text(_, x)) => Inst::Text(n, x.clone()),
+                Some(Inst::Desc(_, x)) => Inst::Desc(n, *x),
+                _ => {
+                    args.push(*r);
+                    Inst::Load(n, args_at, slot(args.len() - 1, float))
+                }
+            });
+        }
+        *r = n;
+    });
+    // Next to each sum there is another of how large its parts are, to find overflow.
+    let totals: Vec<(R, R)> = sums.iter().map(|s| {
+        regs.push(true);
+        let total = regs.len() as R - 1;
+        inner.push(Inst::Float(total, 0.0));
+        (names[s], total)
+    }).collect();
+    if !sums.is_empty() {
+        body = measure(body, &totals, &mut regs);
+    }
+    inner.push(Inst::Loop(body));
+    for (k, &(sum, total)) in totals.iter().enumerate() {
+        inner.push(Inst::Store(args_at, slot(args.len() + 2 * k, false), sum));
+        inner.push(Inst::Store(args_at, slot(args.len() + 2 * k + 1, true), total));
+    }
+    inner.push(Inst::Return(vec![]));
+
+    let rounds = f.reg(false);
+    let enough = f.reg(false);
+    let many = f.reg(false);
+    let done = f.reg(false);
+    out.extend([
+        Inst::Int(done, 0),
+        Inst::Bin(Bin::SubFast, rounds, end, l.i, 0),
+        Inst::Int(enough, enough_rounds(cost(code, plain))),
+        Inst::Bin(Bin::Gt, many, rounds, enough, 0),
+    ]);
+    let outs: Vec<(R, R)> = sums.iter().map(|_| (f.reg(false), f.reg(true))).collect();
+    let flat = outs.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: flat }];
+    // The sums only count if none of them could have overflowed on the way.
+    let mut fine = f.reg(false);
+    shared.push(Inst::Int(fine, 1));
+    let yes = f.reg(false);
+    let mut commit = vec![Inst::Copy(l.i, end), Inst::Int(yes, 1), Inst::Copy(done, yes)];
+    for (&s, &(sum, total)) in sums.iter().zip(&outs) {
+        let [a, b, all, most] = [0; 4].map(|_| f.reg(true));
+        let [small, both, new] = [0; 3].map(|_| f.reg(false));
+        shared.extend([
+            Inst::Un(Un::ToFloat, a, s),
+            Inst::Un(Un::FAbs, b, a),
+            Inst::Bin(Bin::FAdd, all, b, total, 0),
+            Inst::Float(most, SAFE),
+            Inst::Bin(Bin::FLt, small, all, most, 0),
+            Inst::Bin(Bin::And, both, fine, small, 0),
+        ]);
+        fine = both;
+        commit.extend([Inst::Bin(Bin::AddFast, new, s, sum, 0), Inst::Copy(s, new)]);
+    }
+    shared.push(Inst::If(fine, commit, vec![]));
+    out.push(Inst::If(many, shared, vec![]));
+    out.push(Inst::If(done, vec![], vec![]));
+    Body { regs, params: 3, returns: vec![], code: inner }
+}
+fn rename(code: &mut [Inst], f: &mut impl FnMut(&mut R, bool)) {
+    for i in code {
+        registers(i, f);
+        match i {
+            Inst::If(_, x, y) => {
+                rename(x, f);
+                rename(y, f);
+            }
+            Inst::Loop(x) => rename(x, f),
+            _ => {}
+        }
+    }
+}
+/// Adds the size of each number that is added to a sum, and makes those additions unchecked.
+fn measure(code: Vec<Inst>, totals: &[(R, R)], regs: &mut Vec<bool>) -> Vec<Inst> {
+    let mut out = Vec::with_capacity(code.len());
+    for i in code {
+        match i {
+            Inst::Bin(Bin::Add | Bin::AddFast, r, a, b, loc) if totals.iter().any(|t| t.0 == a || t.0 == b) => {
+                let &(sum, total) = totals.iter().find(|t| t.0 == a || t.0 == b).unwrap();
+                let part = if a == sum { b } else { a };
+                let mut new = || {
+                    regs.push(true);
+                    regs.len() as R - 1
+                };
+                let (x, y, z) = (new(), new(), new());
+                out.extend([
+                    Inst::Un(Un::ToFloat, x, part),
+                    Inst::Un(Un::FAbs, y, x),
+                    Inst::Bin(Bin::FAdd, z, total, y, 0),
+                    Inst::Copy(total, z),
+                    Inst::Bin(Bin::AddFast, r, a, b, loc),
+                ]);
+            }
+            Inst::If(c, x, y) => {
+                let x = measure(x, totals, regs);
+                out.push(Inst::If(c, x, measure(y, totals, regs)));
+            }
+            Inst::Loop(x) => out.push(Inst::Loop(measure(x, totals, regs))),
+            i => out.push(i),
+        }
+    }
+    out
+}

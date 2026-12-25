@@ -1,0 +1,132 @@
+// Counts the lines of code in a folder, by language.
+//
+//     koob run examples/count FOLDER
+//     koob build examples/count -o count
+
+type Lang = { name: string, marks: string, endings: string[] }
+type Count = { files: int, code: int, comments: int, blank: int }
+type Row = { name: string, count: Count }
+
+const SKIP = " .git/ node_modules/ target/ dist/ build/ .venv/ __pycache__/ "
+
+function languages(): Lang[] {
+  return [
+    { name: "Koob", marks: "//", endings: ["koob"] },
+    { name: "Rust", marks: "//", endings: ["rs"] },
+    { name: "TypeScript", marks: "//", endings: ["ts", "tsx", "mts"] },
+    { name: "JavaScript", marks: "//", endings: ["js", "jsx", "mjs", "cjs"] },
+    { name: "Python", marks: "#", endings: ["py"] },
+    { name: "Go", marks: "//", endings: ["go"] },
+    { name: "C and C++", marks: "//", endings: ["c", "h", "cc", "cpp", "hpp"] },
+    { name: "Swift", marks: "//", endings: ["swift"] },
+    { name: "Shell", marks: "#", endings: ["sh", "bash"] },
+    { name: "Shaders", marks: "//", endings: ["wgsl", "glsl"] },
+    { name: "CSS", marks: "", endings: ["css", "scss"] },
+    { name: "HTML", marks: "", endings: ["html"] },
+    { name: "Markdown", marks: "", endings: ["md"] },
+    { name: "Settings", marks: "#", endings: ["toml", "yaml", "yml"] },
+  ]
+}
+
+function ending(path: string): string {
+  const name = path.split("/").slice(-1)[0]
+  return name.includes(".") ? name.split(".").slice(-1)[0] : ""
+}
+
+// Looks at each character once, so that a big folder is quick.
+function count(source: string, marks: string): Count {
+  let c: Count = { files: 1, code: 0, comments: 0, blank: 0 }
+  let i = 0
+  while (i < source.length) {
+    while (i < source.length && (source[i] == " " || source[i] == "\t" || source[i] == "\r")) i++
+    if (i == source.length || source[i] == "\n") {
+      c.blank++
+    } else if (marks.length > 0 && source[i] == marks[0]
+      && (marks.length == 1 || i + 1 < source.length && source[i + 1] == marks[1])) {
+      c.comments++
+    } else {
+      c.code++
+    }
+    while (i < source.length && source[i] != "\n") i++
+    i++
+  }
+  return c
+}
+
+function add(a: Count, b: Count): Count {
+  return { files: a.files + b.files, code: a.code + b.code, comments: a.comments + b.comments, blank: a.blank + b.blank }
+}
+
+function walk(rows: Row[], langs: Lang[], folder: string): Row[] uses Files {
+  for (const name of listFiles(folder)) {
+    const path = folder + "/" + name
+    if (name.endsWith("/")) {
+      if (!SKIP.includes(" " + name + " ")) rows = walk(rows, langs, path.slice(0, -1))
+      continue
+    }
+    const end = ending(name)
+    for (let i = 0; i < langs.length; i++) {
+      for (const e of langs[i].endings) {
+        if (e == end) rows[i].count = add(rows[i].count, count(readFile(path), langs[i].marks))
+      }
+    }
+  }
+  return rows
+}
+
+// The languages that were found, with the most code first.
+function rank(rows: Row[]): Row[] {
+  return rows.filter(r => r.count.files > 0).sort((a, b) => b.count.code - a.count.code)
+}
+
+function cells(name: string, files: string, code: string, comments: string, blank: string): string {
+  return name.padEnd(12) + files.padStart(8) + code.padStart(10) + comments.padStart(10) + blank.padStart(10)
+}
+function show(r: Row): string {
+  const { files, code, comments, blank } = r.count
+  return cells(r.name, `${files}`, `${code}`, `${comments}`, `${blank}`)
+}
+
+function report(folder: string): string uses Files {
+  const langs = languages()
+  const none: Count = { files: 0, code: 0, comments: 0, blank: 0 }
+  let rows: Row[] = []
+  for (const l of langs) { rows.push({ name: l.name, count: none }) }
+  let out = "".padEnd(12) + "files".padStart(8) + "code".padStart(10) + "comments".padStart(10) + "blank".padStart(10) + "\n"
+  let total = none
+  for (const r of rank(walk(rows, langs, folder))) {
+    total = add(total, r.count)
+    out += show(r) + "\n"
+  }
+  return out + show({ name: "Total", count: total })
+}
+
+function main(): int uses Files, Console {
+  const given = args()
+  if (given.length != 1 || !fileExists(given[0])) {
+    console.error("usage: count FOLDER")
+    return 2
+  }
+  console.log(report(given[0]))
+  return 0
+}
+
+test("endings", () => {
+  expect(ending("a/b.min.js") == "js" && ending("a.b/make") == "" && ending(".rs") == "rs")
+})
+test("kinds of lines", () => {
+  const c = count("// one\n\n  let x = 1; // two\n\t\n/ 2\n//", "//")
+  expect(c.code == 2 && c.comments == 2 && c.blank == 2)
+  expect(count("", "//").code == 0 && count("a", "").code == 1)
+})
+test("a folder", { Files: fake }, () => {
+  writeFile("p/main.rs", "fn main() {\n}\n")
+  writeFile("p/sub/tool.py", "# hi\nx = 1\n")
+  writeFile("p/sub/more.py", "a\nb\nc\n")
+  writeFile("p/node_modules/big.js", "nothing\n")
+  writeFile("p/notes", "nothing\n")
+  const all = report("p").lines()
+  expect(all.length == 4)
+  expect(all[1].startsWith("Python") && all[1].endsWith("       2         4         1         0"))
+  expect(all[2].startsWith("Rust") && all[3].startsWith("Total              3         6"))
+})

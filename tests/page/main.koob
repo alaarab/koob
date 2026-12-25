@@ -1,0 +1,98 @@
+// A page that changes in every way there is. `tests/page.cjs` clicks on it at random, and compares
+// it with the same page made at once.
+type Item = { id: int, name: string, on: boolean, parts: string[] }
+type App = { items: Item[], next: int, seed: int, mode: int, note: string, size: number }
+
+function start(): App {
+  let app: App = { items: [], next: 1, seed: 7, mode: 0, note: "", size: 0.5 }
+  for (let i = 0; i < 5; i++) app = add(app, app.items.length)
+  return app
+}
+function roll(app: App): App {
+  app.seed = app.seed * 48271 % 2147483647
+  return app
+}
+function add(app: App, at: int): App {
+  app = roll(app)
+  const item: Item = { id: app.next, name: ["äpfel", "🍐 pear", "a < b", "\"quoted\"", "{x}", "", "plain & simple"][app.seed % 7], on: app.seed % 2 == 0, parts: ["a", "b", "c"].slice(0, app.seed % 4) }
+  app.items = [...app.items.slice(0, at), item, ...app.items.slice(at)]
+  app.next++
+  return app
+}
+function shuffle(ref app: App) {
+  for (let i = app.items.length - 1; i > 0; i--) {
+    app = roll(app)
+    const k = app.seed % (i + 1)
+    const x = app.items[i]
+    app.items[i] = app.items[k]
+    app.items[k] = x
+  }
+}
+
+function Box(title: string, children: Html): Html {
+  return <section title={title}><b>{title}</b>{children}</section>
+}
+function Part(text: string, onClick: Handler): Html {
+  return <i onClick={onClick}>{text}</i>
+}
+function ItemView(item: Item, mode: int): Html {
+  return <li class={item.on && "on"} data-id={item.id} hidden={mode == 3 && item.on}>
+    {mode == 1 ? item.name : mode == 2 ? <em>{item.name}</em> : item.id}
+    {" and "}
+    {item.parts.map(p => <Part text={p} onClick={() => {
+      for (const x of app.items) {
+        if (x.id != item.id) continue
+        const at = x.parts.indexOf(p)
+        if (at < 0) return
+        x.parts.splice(at, 1)
+      }
+    }} />)}
+    <button onClick={() => app.items = app.items.filter(x => x.id != item.id)}>remove</button>
+    <button onClick={() => {
+      for (const x of app.items) if (x.id == item.id) x.parts.push("p" + app.seed)
+      app = roll(app)
+    }}>more</button>
+    <input type="checkbox" checked={item.on} onChange={e => { for (const x of app.items) if (x.id == item.id) x.on = e.checked }} />
+  </li>
+}
+function Summary(count: int): Html {
+  if (count % 2 == 0) return <p>an even number: {count}</p>
+  return <h2>an odd one: {count}</h2>
+}
+
+function view(app: App): Html {
+  const change = () => app.mode = (app.mode + 1) % 4
+  return <div>
+    <button onClick={() => app = add(app, 0)}>first</button>
+    <button onClick={() => app = add(app, app.items.length)}>last</button>
+    <button onClick={() => { app = roll(app); app = add(app, app.seed % (app.items.length + 1)) }}>between</button>
+    <button onClick={() => shuffle(app)}>shuffle</button>
+    <button onClick={() => app.items = app.items.reverse()}>reverse</button>
+    <button onClick={() => app.items = app.items.sortBy(x => x.name)}>sort</button>
+    <button onClick={() => app.items = []}>clear</button>
+    <button onClick={() => app.items = app.items.filter(x => x.id % 3 != 0)}>thin</button>
+    <button onClick={change}>mode</button>
+    <button onClick={app.mode == 2 && change}>only in mode 2</button>
+    <input value={app.note} onInput={e => app.note = e.value.slice(0, 8)} />
+    <Summary count={app.items.length} />
+    {/* A list between other things */}
+    <ul>before{app.items.map(x => <ItemView key={x.id} item={x} mode={app.mode} />)}<li>after</li></ul>
+    {app.items.length > 3 && <Box title={app.note}><p>many</p>{app.size}</Box>}
+    <ol>{app.items.map(x => <li>{x.name}</li>)}</ol>
+    <svg viewBox="0 0 10 10" width="20">{app.items.map(x => <circle cx={x.id % 10} r="2" fill={x.on ? "red" : "blue"} strokeWidth="1" />)}</svg>
+    <select value={app.mode} onChange={e => app.mode = parseInt(e.value)}>
+      {[0, 1, 2, 3].map(n => <option value={n}>{n}</option>)}
+    </select>
+  </div>
+}
+
+test("elements get and lose their parts", () => {
+  let app = start()
+  app = Page.click(app, "clear")
+  expect(Page.html(view(app)).includes("<ul>before<li>after</li></ul>"))
+  app = Page.click(app, "last")
+  app = Page.click(app, "more")
+  expect(app.items[0].parts.length > 0)
+  app = Page.click(app, "remove")
+  expect(app.items.length).toBe(0)
+})

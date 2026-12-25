@@ -1,0 +1,438 @@
+//! The command line.
+use crate::jit::{self, Outcome};
+use crate::project::{entry, reachable, Problem, Project};
+use crate::syntax::Test;
+use crate::{bots, cgen, check, drive, editor, hash, live, page, web, NAME};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const USAGE: &str = concat!(
+    "usage: ", env!("CARGO_PKG_NAME"), " COMMAND PATH\n",
+    "  new FOLDER                        start a program, with notes for AI agents\n",
+    "  test PATH [--no-cache] [--list]   run the tests that an edit could affect\n",
+    "  watch PATH                        run them again on every save\n",
+    "  run PATH [ARGUMENTS]              run main() right away\n",
+    "  build PATH -o FILE                make an optimized executable (needs clang)\n",
+    "  play PATH                         play a game that changes on every save (needs clang and lld)\n",
+    "  drive PATH SCRIPT                 play a game without a window, as a script says. SCRIPT is\n",
+    "                                    a file, or - for what comes in. Without it: what it can do\n",
+    "  drive PATH --random GAMES [--seconds N] [--always EXPRESSION]\n",
+    "                                    play many games with random input, to find one that\n",
+    "                                    fails or breaks a rule\n",
+    "  web PATH -o DIR                   make a page that plays the game (needs clang and lld)\n",
+    "  guide                             the language and its library on one page, for people and AI agents\n",
+    "  editor                            show mistakes and failed tests while you type (a language server)\n",
+    "PATH is a source file, or a folder of them. A program that greets each line of its input:\n\n",
+    "  function greet(name: string): string { return `Hello, ${name}!` }\n",
+    "  function main() uses Console {\n",
+    "    for (const line of readInput().lines()) console.log(greet(line))\n",
+    "  }\n",
+    "  test(\"greet\", () => { expect(greet(\"Ann\")).toBe(\"Hello, Ann!\") })",
+);
+
+const FIRST: &str = "\
+function greet(name: string): string { return `Hello, ${name}!` }
+
+function main() uses Console {
+  for (const line of readInput().lines()) console.log(greet(line))
+}
+
+test(\"greet\", () => {
+  expect(greet(\"Ann\")).toBe(\"Hello, Ann!\")
+})
+";
+const AGENTS: &str = concat!("\
+This program is written in a language that looks like TypeScript, and isn't. Run `", env!("CARGO_PKG_NAME"), " guide` before
+you write any of it: one page has the whole language and its library.
+
+- `", env!("CARGO_PKG_NAME"), " test .` checks everything and runs the tests. Do that after each change.
+- `", env!("CARGO_PKG_NAME"), " run .` runs `main`.
+");
+
+/// Starts a program in a new folder, or in one without any code in it.
+fn create(dir: &str) -> Result<(), String> {
+    let dir = Path::new(dir);
+    let why = |e: std::io::Error| format!("{}: {e}", dir.display());
+    std::fs::create_dir_all(dir).map_err(why)?;
+    let code = format!("main.{NAME}");
+    let files = [(&*code, FIRST), ("AGENTS.md", AGENTS), (".gitignore", concat!(".", env!("CARGO_PKG_NAME"), "-cache\n"))];
+    // Nothing is written over.
+    if let Some(f) = files.iter().find(|f| dir.join(f.0).exists()) {
+        return Err(format!("{} already exists", dir.join(f.0).display()));
+    }
+    files.iter().try_for_each(|f| std::fs::write(dir.join(f.0), f.1)).map_err(why)?;
+    println!("made {}, and AGENTS.md for AI agents", dir.join(code).display());
+    Ok(())
+}
+
+const TIMEOUT_MS: i64 = 2000;
+/// How much memory a test may use, and a program.
+const TEST_MEMORY: i64 = 1 << 30;
+pub const MEMORY: i64 = 1 << 36;
+
+impl Project {
+    /// Runs each test that has no cached pass, prints the results, and returns whether all is well.
+    fn test(&mut self, start: Instant, cached: bool, list: bool) -> bool {
+        let (ok, text) = self.results(start, cached, list, bots::WORK);
+        println!("{text}");
+        ok
+    }
+    /// Runs the tests, and returns whether all is well and what there is to say.
+    /// `work` is how much the bots may do that try to break the program's rules.
+    pub fn results(&mut self, start: Instant, cached: bool, list: bool, work: i64) -> (bool, String) {
+        let names = self.file_names();
+        let mut out = String::new();
+        let ran = self.run_tests(start, cached, |t| t.uses != 0, TIMEOUT_MS, |t, failure| match failure {
+            None if list => out += &format!("pass {}\n", t.name),
+            None => {}
+            Some(p) => out += &format!("FAIL {}\n  {}:{}: {}\n", t.name, names[p.file], p.line, p.text),
+        });
+        let tried = ran.and_then(|r| Ok((r, self.try_rules(work, cached, true)?)));
+        let (ran, tried) = match tried {
+            Ok(r) => r,
+            Err(errors) => return (false, errors),
+        };
+        for (at, title, text) in &tried.failed {
+            let at = at.map_or(String::new(), |(f, line)| format!("{}:{line}: ", names[f]));
+            out += &format!("FAIL {title}\n  {at}{text}\n");
+        }
+        if tried.games > 0 {
+            out += &format!("bots played {} game{}, {:.0} s in all\n", tried.games, if tried.games == 1 { "" } else { "s" }, tried.seconds);
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let [front, hashed, compiled, end] = ran.times;
+        out += &format!(
+            "{} failed, {} passed, {} cached. {:.1} ms (parse and check {:.1}, hash {:.1}, compile {} functions {:.1}, run {:.1})",
+            ran.failed + tried.failed.len(),
+            ran.passed + tried.passed,
+            ran.cached + tried.cached,
+            ms(start.elapsed()),
+            ms(front),
+            ms(hashed - front),
+            ran.functions,
+            ms(compiled - hashed),
+            ms(end - compiled),
+        );
+        (ran.failed + tried.failed.len() == 0, out)
+    }
+    /// Runs each test without a cached pass, and tells `each` how it went. A test that
+    /// reaches the real world has no cached pass, and runs only if `real` allows it.
+    pub fn run_tests(
+        &mut self,
+        start: Instant,
+        cached: bool,
+        real: impl Fn(&Test) -> bool,
+        timeout: i64,
+        mut each: impl FnMut(&Test, Option<Problem>),
+    ) -> Result<Ran, String> {
+        let mut new = vec![];
+        let mut ran = Ran::default();
+        self.checked(|p| {
+            let front = start.elapsed();
+            let h = hash::hash(p);
+            let pending: Vec<usize> = (0..p.tests.len())
+                .filter(|&i| if p.tests[i].1.uses != 0 { real(p.tests[i].1) } else { !self.passed.contains(&h.tests[i]) })
+                .collect();
+            let funcs = reachable(&h.func_calls, pending.iter().flat_map(|&i| &h.test_calls[i]));
+            let hashed = start.elapsed();
+            let code = (!pending.is_empty()).then(|| jit::compile(p, &funcs, &pending, false, None));
+            let compiled = start.elapsed();
+            for (k, &i) in pending.iter().enumerate() {
+                let (file, t) = p.tests[i];
+                let code = code.as_ref().unwrap();
+                match code.run(code.test(k), &t.fakes, timeout, TEST_MEMORY) {
+                    Outcome::Done(_, leaked) => {
+                        // This can only be a mistake in the compiler.
+                        assert_eq!(leaked, 0, "{} left {leaked} values in memory", t.name);
+                        if t.uses == 0 {
+                            new.push(h.tests[i]);
+                        }
+                        each(t, None);
+                    }
+                    Outcome::Failed(why, at) => {
+                        ran.failed += 1;
+                        let (file, line) = at.unwrap_or((file, t.line));
+                        each(t, Some(Problem { file, line, text: why.to_string() }));
+                    }
+                }
+            }
+            if let Some(c) = code {
+                c.free();
+            }
+            ran.passed = pending.len() - ran.failed;
+            ran.cached = p.tests.len() - pending.len();
+            ran.functions = funcs.len() + pending.len();
+            ran.times = [front, hashed, compiled, start.elapsed()];
+        })?;
+        if !new.is_empty() {
+            self.passed.extend(new);
+            if cached {
+                self.save_cache();
+            }
+        }
+        Ok(ran)
+    }
+}
+
+#[derive(Default)]
+pub struct Ran {
+    pub failed: usize,
+    pub passed: usize,
+    pub cached: usize,
+    functions: usize,
+    /// When each step was done: checking, hashing, compiling and running.
+    times: [Duration; 4],
+}
+
+fn main_function(prog: &check::Program) -> Option<usize> {
+    let i = entry(prog, "main").filter(|&i| {
+        let s = &prog.signatures[i];
+        s.params.is_empty() && matches!(s.ret, check::Ty::Unit | check::Ty::Int)
+    });
+    // Files that import can each have one.
+    let several = prog.funcs.iter().filter(|(_, f)| f.name != 0 && prog.names.plain(f.name) == "main").count() > 1;
+    if i.is_none() && several {
+        println!("several files have a `function main()`. Say which one, as in `{NAME} run folder/file.{NAME}`");
+    } else if i.is_none() {
+        println!("this program has no `function main()`. It takes no parameters, and returns nothing or an int");
+    }
+    i
+}
+
+/// Returns the program's exit code.
+fn run(p: &mut Project) -> i32 {
+    let mut code = 1;
+    let names = p.file_names();
+    p.check(|prog| {
+        let Some(i) = main_function(prog) else { return };
+        let h = hash::hash(prog);
+        let jit = jit::compile(prog, &reachable(&h.func_calls, [i].iter()), &[], true, None);
+        code = match jit.run(jit.func(i), &[], 0, MEMORY) {
+            Outcome::Done(n, leaked) => {
+                assert_eq!(leaked, 0, "main left {leaked} values in memory");
+                if prog.signatures[i].ret == check::Ty::Int { n as i32 } else { 0 }
+            }
+            Outcome::Failed(why, Some((f, line))) => {
+                eprintln!("{}:{line}: {why}", names[f]);
+                1
+            }
+            Outcome::Failed(why, None) => {
+                eprintln!("{why}");
+                1
+            }
+        };
+    });
+    code
+}
+
+/// CLANG can name another one than the system's.
+fn clang(args: &[&str], source: &Path) -> bool {
+    let program = std::env::var("CLANG").unwrap_or("clang".into());
+    let shared = ["-std=gnu11", "-w", "-fbracket-depth=100000", "-ffp-contract=off", "-fno-strict-aliasing", "-x", "c"];
+    match std::process::Command::new(&program).args(shared).arg(source).args(args).status() {
+        Ok(s) => s.success(),
+        Err(e) => {
+            println!("could not start {program}, which this command needs: {e}");
+            false
+        }
+    }
+}
+
+/// Writes the C to a temporary file for as long as `f` runs.
+fn with_source(code: &str, f: impl FnOnce(&Path) -> bool) -> bool {
+    let path = std::env::temp_dir().join(format!("{NAME}-{}.c", std::process::id()));
+    if let Err(e) = std::fs::write(&path, code) {
+        println!("{}: {e}", path.display());
+        return false;
+    }
+    let ok = f(&path);
+    let _ = std::fs::remove_file(&path);
+    ok
+}
+
+fn build(p: &mut Project, out: &str) -> bool {
+    let mut ok = false;
+    let names = p.file_names();
+    p.check(|prog| {
+        let Some(i) = main_function(prog) else { return };
+        let h = hash::hash(prog);
+        let funcs = reachable(&h.func_calls, [i].iter());
+        let (code, _) = cgen::generate(prog, &funcs, cgen::Target::Native(i), &names);
+        let mut flags = vec!["-O3", "-o", out];
+        if cfg!(target_arch = "x86_64") {
+            flags.push("-march=x86-64-v2");
+        }
+        if !cfg!(windows) {
+            flags.extend(["-pthread", "-lm"]);
+        }
+        ok = with_source(&code, |c| clang(&flags, c));
+    });
+    ok
+}
+
+/// The game's page, with its code inside. In a `live` page the code comes later.
+pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, web::Parts), String> {
+    let names = p.file_names();
+    let mut made = Err(String::new());
+    let dir = p.dir.clone();
+    p.checked(|prog| {
+        let html = page::functions(prog);
+        let is_app = html.is_some();
+        let target = match html {
+            Some(p) => Ok((vec![p.start, p.view, p.next], cgen::Target::Page(p))),
+            None => web::functions(prog).map(|g| ([g.start, g.update, g.draw].into_iter().chain(g.sound).collect(), cgen::Target::Web(g))),
+        };
+        made = target.and_then(|(roots, target)| {
+            let h = hash::hash(prog);
+            let funcs = reachable(&h.func_calls, roots.iter());
+            let (code, locs) = cgen::generate(prog, &funcs, target, &names);
+            let wasm = std::env::temp_dir().join(format!("{NAME}-{}.wasm", std::process::id()));
+            let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib", "-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
+            let ok = with_source(&code, |c| clang(&[&flags[..], &[wasm.to_str().unwrap()]].concat(), c));
+            let bytes = std::fs::read(&wasm);
+            let _ = std::fs::remove_file(&wasm);
+            match bytes {
+                Ok(b) if ok => {
+                    let parts = web::parts(prog, &b, &locs, &names, &dir);
+                    if is_app {
+                        return Ok((web::app(prog, &b, &locs, &names, &dir, live), parts));
+                    }
+                    Ok((web::page(&parts, live), parts))
+                }
+                _ => Err(format!("clang could not build the page{}", if cfg!(target_os = "macos") { ". Apple's can't, so install llvm and lld with Homebrew, and put them first in PATH or their clang in CLANG" } else { "" })),
+            }
+        });
+    })?;
+    made
+}
+
+fn build_web(p: &mut Project, out: &str) -> bool {
+    let saved = make_page(p, "-O3", false).and_then(|(page, _)| {
+        std::fs::create_dir_all(out)
+            .and_then(|_| std::fs::write(Path::new(out).join("index.html"), page))
+            .map_err(|e| format!("{out}: {e}"))
+    });
+    if let Err(e) = &saved {
+        println!("{e}");
+    }
+    saved.is_ok()
+}
+
+/// Calls `then` at the start, and after each save of the code or of what `also` looks at.
+pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut then: impl FnMut(&mut Project, Instant)) -> std::io::Result<()> {
+    use notify::Watcher;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut w = notify::recommended_watcher(tx).map_err(std::io::Error::other)?;
+    w.watch(&p.dir, notify::RecursiveMode::Recursive).map_err(std::io::Error::other)?;
+    let mut seen = None;
+    let mut outside = std::collections::HashSet::new();
+    loop {
+        let start = Instant::now();
+        let now = Some(also(&p.dir));
+        let changed = std::mem::replace(&mut seen, now) != seen;
+        // An editor can replace a file by deleting it first, so a failed read isn't fatal.
+        let read = p.refresh();
+        for f in p.outside() {
+            let dir = f.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+            if outside.insert(dir.clone()) {
+                w.watch(&dir, notify::RecursiveMode::NonRecursive).map_err(std::io::Error::other)?;
+            }
+        }
+        match read {
+            Ok(code) if code || changed => then(p, start),
+            Ok(_) => {}
+            Err(e) => println!("{e}"),
+        }
+        if rx.recv().is_err() {
+            return Ok(());
+        }
+        // Saving a file is often two steps, so wait until nothing has happened for 1 ms.
+        while rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
+    }
+}
+
+pub fn main() {
+    let start = Instant::now();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let fail = |msg: &str| -> ! {
+        eprintln!("{msg}");
+        std::process::exit(2)
+    };
+    if args == ["editor"] {
+        return editor::serve();
+    }
+    if args == ["guide"] {
+        return print!("{}", include_str!("../GUIDE.md"));
+    }
+    if let [cmd, dir] = &args[..] {
+        if cmd == "new" {
+            return create(dir).unwrap_or_else(|e| fail(&e));
+        }
+    }
+    let [cmd, path, rest @ ..] = &args[..] else { fail(USAGE) };
+    if !Path::new(path).exists() {
+        fail(&format!("there is no file or folder {path}"));
+    }
+    jit::init(rest);
+    let flag = |f: &str| rest.iter().any(|a| a == f);
+    let cached = !flag("--no-cache");
+    let mut p = Project::open(path, cached);
+    let refresh = |p: &mut Project| {
+        if let Err(e) = p.refresh() {
+            fail(&format!("{path}: {e}"));
+        }
+    };
+    let code = match (cmd.as_str(), rest) {
+        ("watch", []) => match on_save(&mut p, |_| (), |p, start| { p.test(start, true, false); }) {
+            Ok(()) => 0,
+            Err(e) => fail(&format!("{path}: {e}")),
+        },
+        ("test", _) if rest.iter().all(|a| a == "--no-cache" || a == "--list") => {
+            refresh(&mut p);
+            !p.test(start, cached, flag("--list")) as i32
+        }
+        ("run", _) => {
+            refresh(&mut p);
+            run(&mut p)
+        }
+        ("build", [o, out]) if o == "-o" => {
+            refresh(&mut p);
+            !build(&mut p, out) as i32
+        }
+        ("web", [o, out]) if o == "-o" => {
+            refresh(&mut p);
+            !build_web(&mut p, out) as i32
+        }
+        ("play", []) => match live::play(&mut p) {
+            Ok(()) => 0,
+            Err(e) => fail(&e),
+        },
+        ("drive", []) => {
+            println!("{}", drive::HELP);
+            0
+        }
+        ("drive", _) => {
+            refresh(&mut p);
+            let value = |f: &str| rest.iter().position(|a| a == f).map(|i| rest.get(i + 1).map_or("", |s| s));
+            let number = |f: &str, other: f64| match value(f) {
+                None => other,
+                Some(v) => v.parse().ok().filter(|&n| n > 0.0).unwrap_or_else(|| fail(&format!("{f} needs a number"))),
+            };
+            let done = if value("--random").is_some() {
+                drive::random(&mut p, number("--random", 1.0) as i64, number("--seconds", 60.0), value("--always"))
+            } else {
+                let text = if rest[0] == "-" { std::io::read_to_string(std::io::stdin()) } else { std::fs::read_to_string(&rest[0]) };
+                drive::script(&mut p, &rest[0], &text.unwrap_or_else(|e| fail(&format!("{}: {e}", rest[0]))))
+            };
+            match done {
+                Ok(ok) => !ok as i32,
+                Err(e) => {
+                    println!("{e}");
+                    1
+                }
+            }
+        }
+        _ => fail(USAGE),
+    };
+    std::process::exit(code);
+}

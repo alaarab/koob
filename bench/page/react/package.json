@@ -1,0 +1,1 @@
+{"name":"rows","private":true,"type":"module","scripts":{"build":"vite build"},"dependencies":{"@vitejs/plugin-react":"^6.4.0","react":"^19.3.1","react-dom":"^19.3.1","vite":"^8.4.6"}}

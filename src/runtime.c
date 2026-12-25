@@ -1,0 +1,2408 @@
+// What compiled code calls. It is built four ways: into the compiler, for tests and `run`
+// (JIT); in front of the C that `build` writes; the same for `web` (WASM); and into a program
+// in Rust, without the compiler, for code that was built into that program (HOSTED).
+//
+// Every value is a slot of 64 bits. A Text or a list is a pointer to an Obj, which counts
+// the slots that hold it. One with a count of 1 can be changed in place, and any other is
+// copied first, so to a program every value is its own.
+#ifdef JIT
+#define HOSTED
+#endif
+#ifdef __wasm__
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+typedef unsigned int uint32_t;
+typedef unsigned short uint16_t;
+typedef unsigned char uint8_t;
+typedef unsigned long size_t;
+typedef unsigned long uintptr_t;
+#define NULL ((void *)0)
+#define INT64_C(x) x##LL
+#define INT64_MIN (-9223372036854775807LL - 1)
+#elif defined(PART)
+// This is only the top of a file that uses the runtime of the program around it.
+#include <stddef.h>
+#include <stdint.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define _CRT_SECURE_NO_WARNINGS
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <malloc.h>
+#include <math.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#else
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
+#ifdef HOSTED
+#define RT
+#else
+#define RT static inline __attribute__((unused))
+#endif
+#define COLD __attribute__((cold, noinline))
+// Without the compiler, code in a program in Rust only runs on one thread at a time.
+#if defined(HOSTED) && !defined(JIT)
+#define LOCAL
+#else
+#define LOCAL _Thread_local
+#endif
+
+typedef struct Desc Desc;
+typedef struct { int64_t kind, at; union { const Desc *inner; int64_t pad; }; } SlotKind;
+// What a list holds: how many slots an item has, how many of them refer to an Obj, how many
+// bytes it takes, and for each slot its kind, and how far into the item it is.
+// Kinds: 0 Int, 1 Float, 2 Text, 3 list, 4 an Int in a byte, 5 a Float in 32 bits.
+struct Desc { int64_t slots, refs, size; const SlotKind *kinds; };
+#define IS_REF(kind) ((kind) >> 1 == 1)
+#define IS_FLOAT(kind) ((kind) == 1 || (kind) == 5)
+typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t pad; }; } Obj;
+
+#define OBJ(x) ((Obj *)(uintptr_t)(x))
+#define VAL(x) ((int64_t)(uintptr_t)(x))
+#define BYTES(o) ((char *)((o) + 1))
+#define SLOTS(o) ((int64_t *)((o) + 1))
+#define ITEM(o, d, i) (BYTES(o) + (i) * (d)->size)
+// The item that a slot is in, as a pointer to its reference.
+#define REF(item, k) (*(int64_t *)((item) + (k).at))
+// A literal's count starts here, and never gets to 0.
+#define FOREVER ((int64_t)1 << 40)
+
+enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN };
+
+static Obj rt_empty = {FOREVER, 0, 0, {NULL}};
+RT int64_t rt_empty_list(void) { return VAL(&rt_empty); }
+
+#if defined(__wasm__) && !defined(HOSTED) && !defined(PART)
+// WebAssembly has no instruction that multiplies to 128 bits, so clang calls this.
+__attribute__((used)) __int128 __multi3(__int128 x, __int128 y) {
+    uint64_t a = x, b = y, a0 = a & 0xffffffff, a1 = a >> 32, b0 = b & 0xffffffff, b1 = b >> 32;
+    uint64_t low = a0 * b0, mid = a1 * b0 + (low >> 32), mid2 = a0 * b1 + (mid & 0xffffffff);
+    uint64_t high = a1 * b1 + (mid >> 32) + (mid2 >> 32);
+    high += a * (uint64_t)(y >> 64) + (uint64_t)(x >> 64) * b;
+    return (__int128)((unsigned __int128)high << 64 | (mid2 << 32 | (low & 0xffffffff)));
+}
+#endif
+// Whether a * b is too big for an Int.
+RT int mul_overflow(int64_t a, int64_t b, int64_t *out) {
+#ifdef __wasm__
+    if (a == (int)a && b == (int)b) return *out = a * b, 0;
+#endif
+    return __builtin_mul_overflow(a, b, out);
+}
+
+// ---- Failing ----
+
+static LOCAL int64_t fail_a, fail_b;
+
+#if defined(__wasm__) && !defined(HOSTED)
+__attribute__((import_module("env"), import_name("fail"))) _Noreturn void host_fail(int code, int loc, double a, double b);
+static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) { host_fail(code, loc, fail_a, fail_b); }
+#else
+static char *put_text(char *to, const char *s) {
+    while (*s) *to++ = *s++;
+    *to = 0;
+    return to;
+}
+static char *put_int(char *to, int64_t n) {
+    char b[24], *c = b + sizeof b - 1;
+    uint64_t u = n < 0 ? 0 - (uint64_t)n : (uint64_t)n;
+    *c = 0;
+    do *--c = '0' + u % 10; while (u /= 10);
+    if (n < 0) *--c = '-';
+    return put_text(to, c);
+}
+static const char *rt_reason(int64_t code) {
+    static char b[128];
+    switch (code) {
+    case EXPECT: return "this expectation is false";
+    case ARITHMETIC: return "integer overflow, or division by zero";
+    case INDEX:
+        put_int(put_text(put_int(put_text(b, "there is no item "), fail_a), " in a list or string of "), fail_b);
+        return b;
+    case STACK: return "ran out of stack, which often means that a function calls itself forever";
+    case TIMEOUT: return "took too long";
+    case MEMORY: return "ran out of memory";
+    case NUMBER: return "this string isn't a whole number";
+    case IO: return "a file can't be read or written";
+    case KEY: return "there is no such key in the map";
+    case GIVEN: return "a function of the program around this one failed";
+    }
+    return "unknown failure";
+}
+static LOCAL int64_t fail_loc;
+#endif
+
+#ifndef __wasm__
+#if defined(_WIN32) && defined(__x86_64__)
+// The system's own way looks for a description of each function that it leaves, and compiled
+// code has none. This keeps what a function has to keep for its caller, and nothing else.
+typedef struct { _Alignas(16) char kept[240]; } Jump[1];
+__attribute__((returns_twice)) int rt_jump_here(void *at);
+_Noreturn void rt_jump(void *at, int code);
+__asm__(
+    ".att_syntax\n.text\n.globl rt_jump_here\n.p2align 4\nrt_jump_here:\n"
+    "movq (%rsp), %rax\nmovq %rax, (%rcx)\nleaq 8(%rsp), %rax\nmovq %rax, 8(%rcx)\n"
+    "movq %rbx, 16(%rcx)\nmovq %rbp, 24(%rcx)\nmovq %rsi, 32(%rcx)\nmovq %rdi, 40(%rcx)\n"
+    "movq %r12, 48(%rcx)\nmovq %r13, 56(%rcx)\nmovq %r14, 64(%rcx)\nmovq %r15, 72(%rcx)\n"
+    "movaps %xmm6, 80(%rcx)\nmovaps %xmm7, 96(%rcx)\nmovaps %xmm8, 112(%rcx)\nmovaps %xmm9, 128(%rcx)\n"
+    "movaps %xmm10, 144(%rcx)\nmovaps %xmm11, 160(%rcx)\nmovaps %xmm12, 176(%rcx)\nmovaps %xmm13, 192(%rcx)\n"
+    "movaps %xmm14, 208(%rcx)\nmovaps %xmm15, 224(%rcx)\nxorl %eax, %eax\nretq\n"
+    ".globl rt_jump\n.p2align 4\nrt_jump:\n"
+    "movq 16(%rcx), %rbx\nmovq 24(%rcx), %rbp\nmovq 32(%rcx), %rsi\nmovq 40(%rcx), %rdi\n"
+    "movq 48(%rcx), %r12\nmovq 56(%rcx), %r13\nmovq 64(%rcx), %r14\nmovq 72(%rcx), %r15\n"
+    "movaps 80(%rcx), %xmm6\nmovaps 96(%rcx), %xmm7\nmovaps 112(%rcx), %xmm8\nmovaps 128(%rcx), %xmm9\n"
+    "movaps 144(%rcx), %xmm10\nmovaps 160(%rcx), %xmm11\nmovaps 176(%rcx), %xmm12\nmovaps 192(%rcx), %xmm13\n"
+    "movaps 208(%rcx), %xmm14\nmovaps 224(%rcx), %xmm15\nmovl %edx, %eax\nmovq 8(%rcx), %rsp\njmpq *(%rcx)\n");
+#define JUMP_HERE(at) rt_jump_here(at)
+#define JUMP(at, code) rt_jump(at, (int)(code))
+#elif defined(_WIN32)
+typedef jmp_buf Jump;
+#define JUMP_HERE(at) setjmp(at)
+#define JUMP(at, code) longjmp(at, (int)(code))
+#else
+typedef sigjmp_buf Jump;
+#define JUMP_HERE(at) sigsetjmp(at, 0)
+#define JUMP(at, code) siglongjmp(at, (int)(code))
+#endif
+// While several cores share a loop, a failure only ends the rounds that a core is doing.
+static LOCAL volatile int in_rounds = 0;
+static LOCAL Jump rounds_env;
+#endif
+
+#ifdef HOSTED
+#ifdef __wasm__
+// These two are in Rust. `host_guard` calls a function, and returns whether `host_throw` or a
+// mistake that the browser found ended it.
+_Noreturn void host_throw(void);
+int host_guard(void (*f)(const int64_t *, int64_t *), const int64_t *args, int64_t *result);
+static int64_t fail_code;
+COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
+    fail_code = code, fail_loc = loc;
+    host_throw();
+}
+#else
+static Jump env;
+// Each thread has its own, so that a crash elsewhere in the process isn't taken for ours.
+static LOCAL volatile int active = 0;
+static LOCAL uintptr_t trap_address;
+COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
+    fail_loc = loc;
+    if (in_rounds) JUMP(rounds_env, code);
+    if (!active) fprintf(stderr, "%s\n", rt_reason(code)), abort();
+    JUMP(env, code);
+}
+#endif
+#elif !defined(__wasm__)
+static const char *const *rt_files;
+static const int64_t (*rt_locs)[2];
+static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
+    fail_loc = loc;
+    if (in_rounds) JUMP(rounds_env, code);
+    fflush(stdout);
+    if (loc >= 0) fprintf(stderr, "%s:%lld: ", rt_files[rt_locs[loc][0]], (long long)rt_locs[loc][1]);
+    fprintf(stderr, "%s\n", rt_reason(code));
+    exit(1);
+}
+#endif
+
+#ifndef HOSTED
+// `expect` outside of tests stops the program.
+static COLD void rt_expect(int64_t loc) { rt_fail(EXPECT, loc); }
+static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b);
+#endif
+
+RT COLD void rt_fail_index(int64_t i, int64_t len, int64_t loc) {
+    fail_a = i, fail_b = len;
+    rt_fail(INDEX, loc);
+}
+
+// ---- Memory ----
+//
+// Blocks come in sizes of a power of two. A freed one goes on its size's list, and new
+// ones are cut from one big region. Resetting the region frees everything at once, which
+// is how a test that failed halfway is cleaned up.
+
+typedef struct Free { struct Free *next; } Free;
+static Free *free_lists[64];
+static char *region, *region_next, *region_end;
+static int64_t live;
+#ifdef HOSTED
+// How many more loop rounds and calls the code may do, if it was compiled to count them.
+int64_t jit_steps;
+COLD void rt_out_of_steps(int64_t loc) { rt_fail(TIMEOUT, loc); }
+// A function that calls others stops when its stack is below this.
+uintptr_t jit_stack_end;
+COLD void rt_out_of_stack(int64_t loc) { rt_fail(STACK, loc); }
+#endif
+
+#if defined(HOSTED) && !defined(JIT)
+#ifdef __wasm__
+void *memcpy(void *d, const void *s, size_t n);
+void *memmove(void *d, const void *s, size_t n);
+void *memset(void *d, int c, size_t n);
+int memcmp(const void *a, const void *b, size_t n);
+// The memory grows for others too, so what is new may not follow what was there.
+static void *more_memory(size_t *size) {
+    size_t pages = (*size + 0xffff) >> 16, at = __builtin_wasm_memory_grow(0, pages);
+    if (at == (size_t)-1) return NULL;
+    *size = pages << 16;
+    return (void *)(at << 16);
+}
+#else
+static void *more_memory(size_t *size) {
+    // The compiled code only needs 8, and blocks look the same everywhere with this.
+    char *at = malloc(*size + 64);
+    return at ? (void *)(((uintptr_t)at + 63) & ~(uintptr_t)63) : NULL;
+}
+#endif
+static size_t next_region = (size_t)1 << 18;
+static COLD void region_grow(size_t need) {
+    size_t size = next_region > need ? next_region : need;
+    char *at = more_memory(&size);
+    if (!at && size > need) size = need, at = more_memory(&size);
+    if (!at) rt_fail(MEMORY, -1);
+    if (next_region < (size_t)1 << 24) next_region *= 2;
+    // What is left of the old one becomes free blocks.
+    for (int k = 40; k >= 6; k--)
+        while (((uint64_t)(region_end - region_next) >> k)) {
+            ((Free *)region_next)->next = free_lists[k];
+            free_lists[k] = (Free *)region_next;
+            region_next += (size_t)((uint64_t)1 << k);
+        }
+    region = region_next = at;
+    region_end = at + size;
+}
+#elif defined(__wasm__)
+extern char __heap_base;
+void *memcpy(void *d, const void *s, size_t n) { return __builtin_memcpy(d, s, n); }
+void *memmove(void *d, const void *s, size_t n) { return __builtin_memmove(d, s, n); }
+void *memset(void *d, int c, size_t n) { return __builtin_memset(d, c, n); }
+static int memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *x = a, *y = b;
+    for (size_t i = 0; i < n; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+static COLD void region_grow(size_t need) {
+    if (!region) region = region_next = (char *)(((uintptr_t)&__heap_base + 63) & ~(uintptr_t)63);
+    size_t have = __builtin_wasm_memory_size(0) << 16, want = (size_t)region_next + need;
+    if (want > have) {
+        size_t more = ((want - have) >> 16) + 1, extra = have >> 17;
+        if (__builtin_wasm_memory_grow(0, more + extra) == (size_t)-1 && __builtin_wasm_memory_grow(0, more) == (size_t)-1)
+            rt_fail(MEMORY, -1);
+    }
+    region_end = (char *)(__builtin_wasm_memory_size(0) << 16);
+}
+#else
+static size_t region_limit = (size_t)1 << 36;
+#ifdef _WIN32
+static char *region_ready;
+static COLD void region_grow(size_t need) {
+    if (!region) {
+        region = VirtualAlloc(NULL, (size_t)1 << 36, MEM_RESERVE, PAGE_READWRITE);
+        if (!region) rt_fail(MEMORY, -1);
+        region_next = region_end = region_ready = region;
+    }
+    if (need > (size_t)(region + region_limit - region_next)) rt_fail(MEMORY, -1);
+    size_t have = region_ready - region, want = region_next - region + need;
+    if (want > have) {
+        // At least half as much again, so that this doesn't happen often.
+        want += want / 2 + (1 << 20);
+        want = want < region_limit ? want : region_limit;
+        if (!VirtualAlloc(region_ready, want - have, MEM_COMMIT, PAGE_READWRITE)) rt_fail(MEMORY, -1);
+        region_ready = region + ((want + 0xfff) & ~(size_t)0xfff);
+    }
+    region_end = region_ready < region + region_limit ? region_ready : region + region_limit;
+}
+#else
+static COLD void region_grow(size_t need) {
+    if (!region) {
+        region = mmap(NULL, (size_t)1 << 36, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (region == MAP_FAILED) { region = NULL; rt_fail(MEMORY, -1); }
+        region_next = region;
+    }
+    region_end = region + region_limit;
+    if (need > (size_t)(region_end - region_next)) rt_fail(MEMORY, -1);
+}
+#endif
+#endif
+
+static inline Obj *rt_alloc(size_t payload, const Desc *d, int64_t unit) {
+    size_t size = payload + sizeof(Obj);
+    if ((uint64_t)payload >> 40) rt_fail(MEMORY, -1);
+    int k = size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
+    Free *f = free_lists[k];
+    if (f) free_lists[k] = f->next;
+    else {
+        size_t n = (size_t)1 << k;
+        if (__builtin_expect(n > (size_t)(region_end - region_next), 0)) region_grow(n);
+        f = (Free *)region_next;
+        region_next += n;
+    }
+    Obj *o = (Obj *)f;
+    live++;
+    o->count = 1;
+    o->len = 0;
+    o->cap = (((int64_t)1 << k) - (int64_t)sizeof(Obj)) / unit;
+    o->desc = d;
+    return o;
+}
+static inline void rt_put(Obj *o) {
+    size_t size = sizeof(Obj) + o->cap * (o->desc ? o->desc->size : 1);
+    // `cap` was rounded down, so this rounds back up to the block's size.
+    int k = size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
+    ((Free *)o)->next = free_lists[k];
+    free_lists[k] = (Free *)o;
+    live--;
+}
+
+RT void rt_retain(int64_t x) { OBJ(x)->count++; }
+
+// Frees a chain of any length without recursion, by linking what is left through `count`.
+RT COLD void rt_free(int64_t x) {
+    Obj *todo = OBJ(x);
+    todo->count = 0;
+    while (todo) {
+        Obj *o = todo;
+        todo = OBJ(o->count);
+        const Desc *d = o->desc;
+        if (d && d->refs)
+            for (int64_t i = 0; i < o->len; i++)
+                for (int64_t k = 0; k < d->slots; k++)
+                    if (IS_REF(d->kinds[k].kind)) {
+                        Obj *c = OBJ(REF(ITEM(o, d, i), d->kinds[k]));
+                        if (--c->count == 0) {
+                            c->count = VAL(todo);
+                            todo = c;
+                        }
+                    }
+        rt_put(o);
+    }
+}
+RT void rt_release(int64_t x) {
+    if (--OBJ(x)->count == 0) rt_free(x);
+}
+
+// ---- Lists ----
+
+RT int64_t rt_list(int64_t d, int64_t len) {
+    const Desc *desc = (const Desc *)(uintptr_t)d;
+    if (len == 0) return VAL(&rt_empty);
+    Obj *o = rt_alloc(len * desc->size, desc, desc->size);
+    o->len = len;
+    return VAL(o);
+}
+static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
+    int64_t unit = d->size;
+    Obj *n = rt_alloc((o->len + room) * unit, d, unit);
+    n->len = o->len;
+    memcpy(SLOTS(n), SLOTS(o), o->len * unit);
+    if (o->count == 1) {
+        rt_put(o);
+        return n;
+    }
+    if (d->refs)
+        for (int64_t i = 0; i < o->len; i++)
+            for (int64_t k = 0; k < d->slots; k++)
+                if (IS_REF(d->kinds[k].kind)) OBJ(REF(ITEM(n, d, i), d->kinds[k]))->count++;
+    o->count--;
+    return n;
+}
+// Makes sure that nothing else holds the list, so that it can be changed.
+RT int64_t rt_unique(int64_t x, int64_t d) {
+    Obj *o = OBJ(x);
+    if (__builtin_expect(o->count == 1, 1)) return x;
+    return VAL(list_copy(o, (const Desc *)(uintptr_t)d, 0));
+}
+// A list as long as x, for new items made from its items one after the other. It is x itself if
+// nothing else needs x and it holds nothing to give back. The caller still releases x.
+RT int64_t rt_reuse(int64_t x, int64_t d) {
+    Obj *o = OBJ(x);
+    const Desc *desc = (const Desc *)(uintptr_t)d;
+    if (o->count != 1 || o->desc->refs || o->desc->size != desc->size) return rt_list(d, o->len);
+    o->count = 2;
+    o->desc = desc;
+    return x;
+}
+// Leaves the first n items. The others were never filled, or hold nothing to give back.
+RT int64_t rt_cut(int64_t x, int64_t n) {
+    Obj *o = OBJ(x);
+    if (o->len == n) return x;
+    o->len = n;
+    if (o->count > 1 || (n && (o->cap < 64 || n > o->cap / 4))) return x;
+    // Most of the memory would be wasted.
+    int64_t size = o->desc->size, new = rt_list(VAL(o->desc), n);
+    memcpy(BYTES(OBJ(new)), BYTES(o), n * size);
+    rt_put(o);
+    return new;
+}
+// Makes room for one more item, which the caller fills in.
+RT int64_t rt_push(int64_t x, int64_t d) {
+    Obj *o = OBJ(x);
+    if (__builtin_expect(o->count != 1 || o->len == o->cap, 0))
+        o = list_copy(o, (const Desc *)(uintptr_t)d, o->len < 4 ? 4 : o->len);
+    o->len++;
+    return VAL(o);
+}
+// Makes room for n more items.
+RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
+    if (n <= 0) return x;
+    Obj *o = OBJ(x);
+    if (n >> 40) rt_fail(MEMORY, -1);
+    if (o->count != 1 || o->len + n > o->cap) o = list_copy(o, (const Desc *)(uintptr_t)d, n);
+    o->len += n;
+    return VAL(o);
+}
+// Takes out item i. The list is unique.
+RT int64_t rt_remove(int64_t x, int64_t i, int64_t loc) {
+    Obj *o = OBJ(x);
+    if ((uint64_t)i >= (uint64_t)o->len) rt_fail_index(i, o->len, loc);
+    const Desc *d = o->desc;
+    char *at = ITEM(o, d, i);
+    if (d->refs)
+        for (int64_t k = 0; k < d->slots; k++)
+            if (IS_REF(d->kinds[k].kind)) rt_release(REF(at, d->kinds[k]));
+    o->len--;
+    memmove(at, at + d->size, (o->len - i) * d->size);
+    return x;
+}
+static void copy_items(Obj *to, const Obj *from, const Desc *d, int64_t at, int64_t n) {
+    char *start = ITEM(to, d, to->len);
+    memcpy(start, ITEM(from, d, at), n * d->size);
+    to->len += n;
+    if (d->refs)
+        for (int64_t i = 0; i < n; i++)
+            for (int64_t k = 0; k < d->slots; k++)
+                if (IS_REF(d->kinds[k].kind)) OBJ(REF(start + i * d->size, d->kinds[k]))->count++;
+}
+// Adds the items of y to x, and uses up x.
+RT int64_t rt_append(int64_t x, int64_t desc, int64_t y) {
+    const Desc *d = (const Desc *)(uintptr_t)desc;
+    Obj *a = OBJ(x), *b = OBJ(y);
+    int64_t n = b->len;
+    if (n == 0) return x;
+    if (a->count != 1 || a->len + n > a->cap) a = list_copy(a, d, n);
+    copy_items(a, b, d, 0, n);
+    return VAL(a);
+}
+static inline int64_t place(int64_t i, int64_t len);
+RT int64_t rt_slice_list(int64_t x, int64_t desc, int64_t from, int64_t to) {
+    const Desc *d = (const Desc *)(uintptr_t)desc;
+    Obj *o = OBJ(x);
+    from = place(from, o->len), to = place(to, o->len);
+    if (from >= to) return VAL(&rt_empty);
+    Obj *n = rt_alloc((to - from) * d->size, d, d->size);
+    copy_items(n, o, d, from, to - from);
+    return VAL(n);
+}
+RT int64_t rt_reverse(int64_t x, int64_t desc) {
+    const Desc *d = (const Desc *)(uintptr_t)desc;
+    if (OBJ(x)->len < 2) return x;
+    x = rt_unique(x, desc);
+    char *a = BYTES(OBJ(x)), *b = ITEM(OBJ(x), d, OBJ(x)->len - 1);
+    for (; a < b; a += d->size, b -= d->size)
+        for (int64_t k = 0; k < d->size; k++) {
+            char c = a[k];
+            a[k] = b[k], b[k] = c;
+        }
+    return x;
+}
+RT int64_t rt_last(int64_t x) { return OBJ(x)->len - 1; }
+
+// ---- Text ----
+
+static Obj *text_new(int64_t len) {
+    Obj *o = rt_alloc(len, NULL, 1);
+    o->len = len;
+    return o;
+}
+static int64_t text_from(const char *s, int64_t len) {
+    if (len == 0) return VAL(&rt_empty);
+    Obj *o = text_new(len);
+    memcpy(BYTES(o), s, len);
+    return VAL(o);
+}
+// Uses up `a`, and grows it in place if nothing else holds it.
+RT int64_t rt_concat(int64_t x, int64_t y) {
+    Obj *a = OBJ(x), *b = OBJ(y);
+    int64_t len = a->len + b->len;
+    if (a->count != 1 || len > a->cap) {
+        Obj *o = text_new(len + (a->count == 1 ? a->len : 0));
+        o->len = len;
+        memcpy(BYTES(o), BYTES(a), a->len);
+        memcpy(BYTES(o) + a->len, BYTES(b), b->len);
+        rt_release(x);
+        return VAL(o);
+    }
+    memcpy(BYTES(a) + a->len, BYTES(b), b->len);
+    a->len = len;
+    return x;
+}
+RT int64_t rt_text_eq(int64_t x, int64_t y) {
+    Obj *a = OBJ(x), *b = OBJ(y);
+    return a == b || (a->len == b->len && memcmp(BYTES(a), BYTES(b), a->len) == 0);
+}
+RT int64_t rt_text_cmp(int64_t x, int64_t y) {
+    Obj *a = OBJ(x), *b = OBJ(y);
+    int c = memcmp(BYTES(a), BYTES(b), a->len < b->len ? a->len : b->len);
+    return c ? (c < 0 ? -1 : 1) : (a->len > b->len) - (a->len < b->len);
+}
+// As in JavaScript, a position below 0 counts from the end, and one too far is the end.
+static inline int64_t place(int64_t i, int64_t len) {
+    if (i < 0) i = i + len < 0 ? 0 : i + len;
+    return i < len ? i : len;
+}
+RT int64_t rt_slice(int64_t x, int64_t from, int64_t to) {
+    Obj *o = OBJ(x);
+    from = place(from, o->len), to = place(to, o->len);
+    return from < to ? text_from(BYTES(o) + from, to - from) : VAL(&rt_empty);
+}
+// Where y first is in x at or after `from`, or -1.
+RT int64_t rt_find(int64_t x, int64_t y, int64_t from) {
+    Obj *a = OBJ(x), *b = OBJ(y);
+    if (from < 0) from = 0;
+    if (b->len == 0) return from < a->len ? from : a->len;
+    const char *s = BYTES(a), *t = BYTES(b);
+    for (int64_t i = from; i <= a->len - b->len; i++)
+        if (s[i] == t[0] && !memcmp(s + i, t, b->len)) return i;
+    return -1;
+}
+// The character that starts at byte i, or "" in the middle of one, so that taking them one
+// after another gives the whole text. The ones of a single byte are always there.
+RT int64_t rt_char_at(int64_t x, int64_t i, int64_t loc) {
+    static struct { Obj o; char c[8]; } chars[128];
+    Obj *o = OBJ(x);
+    if ((uint64_t)i >= (uint64_t)o->len) rt_fail_index(i, o->len, loc);
+    uint8_t c = BYTES(o)[i];
+    if (c < 128) {
+        if (!chars[c].o.count) chars[c].c[0] = c, chars[c].o.len = chars[c].o.cap = 1, chars[c].o.count = FOREVER;
+        return VAL(&chars[c].o);
+    }
+    int64_t n = c < 0xc0 ? 0 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+    return text_from(BYTES(o) + i, n < o->len - i ? n : o->len - i);
+}
+// One character from its code point, as UTF-8.
+RT int64_t rt_char(int64_t c) {
+    char b[4];
+    if (c < 0 || c > 0x10ffff) c = 0xfffd;
+    if (c < 0x80) return b[0] = c, text_from(b, 1);
+    if (c < 0x800) return b[0] = 0xc0 | c >> 6, b[1] = 0x80 | (c & 63), text_from(b, 2);
+    if (c < 0x10000)
+        return b[0] = 0xe0 | c >> 12, b[1] = 0x80 | (c >> 6 & 63), b[2] = 0x80 | (c & 63), text_from(b, 3);
+    b[0] = 0xf0 | c >> 18, b[1] = 0x80 | (c >> 12 & 63), b[2] = 0x80 | (c >> 6 & 63), b[3] = 0x80 | (c & 63);
+    return text_from(b, 4);
+}
+RT int64_t rt_int_text(int64_t n) {
+    char b[24];
+    int i = sizeof b;
+    uint64_t u = n < 0 ? 0 - (uint64_t)n : (uint64_t)n;
+    do b[--i] = '0' + u % 10; while (u /= 10);
+    if (n < 0) b[--i] = '-';
+    return text_from(b + i, sizeof b - i);
+}
+RT int64_t rt_bool_text(int64_t b) { return b ? text_from("true", 4) : text_from("false", 5); }
+
+static int parse_int(const Obj *o, int64_t *out) {
+    const char *s = BYTES(o);
+    int64_t i = 0, len = o->len, n = 0;
+    int neg = len > 0 && s[0] == '-';
+    if (len > 0 && (s[0] == '-' || s[0] == '+')) i++;
+    if (i == len) return 0;
+    for (; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        if (mul_overflow(n, 10, &n) || __builtin_sub_overflow(n, s[i] - '0', &n)) return 0;
+    }
+    if (!neg && __builtin_sub_overflow((int64_t)0, n, &n)) return 0;
+    *out = n;
+    return 1;
+}
+RT int64_t rt_is_int(int64_t x) { int64_t n; return parse_int(OBJ(x), &n); }
+RT int64_t rt_parse_int(int64_t x, int64_t loc) {
+    int64_t n;
+    if (!parse_int(OBJ(x), &n)) rt_fail(NUMBER, loc);
+    return n;
+}
+
+#if defined(HOSTED) && (defined(__wasm__) || defined(_WIN32))
+// Rust has these everywhere.
+int host_float_text(double x, char *out, int single);
+double host_parse_float(const char *s, int64_t len);
+static int float_text(double x, char *out, int single) { return host_float_text(x, out, single); }
+static double float_parse(const char *s, int64_t len) { return host_parse_float(s, len); }
+#elif defined(__wasm__)
+__attribute__((import_module("env"), import_name("float_text"))) int host_float_text(double x, char *out, int single);
+__attribute__((import_module("env"), import_name("parse_float"))) double host_parse_float(const char *s, int len);
+static int float_text(double x, char *out, int single) { return host_float_text(x, out, single); }
+static double float_parse(const char *s, int64_t len) { return host_parse_float(s, len); }
+#else
+// Adds one to the last digit, unless that would change the digit before it.
+static int next_up(char *e) {
+    char *c = strchr(e, 'e') - 1;
+    if (*c == '9') return 0;
+    ++*c;
+    return 1;
+}
+// The shortest digits that read back as the same number, laid out as JavaScript does.
+static int float_text(double x, char *out, int single) {
+    if (x != x) return memcpy(out, "NaN", 3), 3;
+    if (x == INFINITY) return memcpy(out, "Infinity", 8), 8;
+    if (x == -INFINITY) return memcpy(out, "-Infinity", 9), 9;
+    char e[40];
+    int p = 0;
+    double whole = single ? 16777216 : 1e15;
+    if (x > -whole && x < whole && x == (int64_t)x) return sprintf(out, "%lld", (long long)x);
+    // If some digits read back as x then more digits do too, which allows a binary search.
+    // The numbers right below a power of two are closer to it than the ones above. So there the
+    // nearest digits can read back as the number below, while the next ones up still work.
+    int unused, from = 0, to = 16, power = frexp(fabs(x), &unused) == 0.5;
+    if (power) to = 0;
+#define READS_BACK(p) (snprintf(e, sizeof e, "%.*e", p, x), (single ? strtof(e, NULL) : strtod(e, NULL)) == x)
+    while (from < to) {
+        int mid = (from + to) / 2;
+        if (READS_BACK(mid)) to = mid;
+        else from = mid + 1;
+    }
+    for (p = from; !READS_BACK(p) && !(power && next_up(e) && (single ? strtof(e, NULL) : strtod(e, NULL)) == x) && p < 16;) p++;
+    int n = 0, exp = atoi(strchr(e, 'e') + 1);
+    char digits[24];
+    int nd = 0;
+    for (char *c = e; *c != 'e'; c++) {
+        if (*c == '-') out[n++] = '-';
+        else if (*c != '.') digits[nd++] = *c;
+    }
+    while (nd > 1 && digits[nd - 1] == '0') nd--;
+    if (exp >= 21 || exp < -6) {
+        out[n++] = digits[0];
+        if (nd > 1) out[n++] = '.';
+        for (int i = 1; i < nd; i++) out[n++] = digits[i];
+        return n + sprintf(out + n, "e%+d", exp);
+    }
+    if (exp < 0) {
+        out[n++] = '0', out[n++] = '.';
+        for (int i = -1; i > exp; i--) out[n++] = '0';
+        for (int i = 0; i < nd; i++) out[n++] = digits[i];
+        return n;
+    }
+    for (int i = 0; i <= exp || i < nd; i++) {
+        if (i == exp + 1) out[n++] = '.';
+        out[n++] = i < nd ? digits[i] : '0';
+    }
+    return n;
+}
+static double float_parse(const char *s, int64_t len) {
+    char b[400];
+    if (len >= (int64_t)sizeof b) return 0;
+    memcpy(b, s, len);
+    b[len] = 0;
+    return strtod(b, NULL);
+}
+#endif
+static int float_ok(const Obj *o) {
+    const char *s = BYTES(o);
+    int64_t i = 0, n = o->len, digits = 0;
+    if (i < n && (s[i] == '-' || s[i] == '+')) i++;
+    for (; i < n && s[i] >= '0' && s[i] <= '9'; i++) digits++;
+    if (i < n && s[i] == '.') for (i++; i < n && s[i] >= '0' && s[i] <= '9'; i++) digits++;
+    if (!digits || n >= 400) return 0;
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < n && (s[i] == '-' || s[i] == '+')) i++;
+        if (i == n) return 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    }
+    return i == n;
+}
+RT int64_t rt_float_text(double x) { char b[64]; int n = float_text(x, b, 0); return text_from(b, n); }
+RT int64_t rt_single_text(double x) { char b[64]; int n = float_text(x, b, 1); return text_from(b, n); }
+RT int64_t rt_is_float(int64_t x) { return float_ok(OBJ(x)); }
+RT double rt_parse_float(int64_t x) {
+    return float_ok(OBJ(x)) ? float_parse(BYTES(OBJ(x)), OBJ(x)->len) : __builtin_nan("");
+}
+
+// ---- The text of any value ----
+//
+// `rt_show` follows a description of the type, which `shape_of` in ir.rs makes. The text is
+// what the value looks like in the language, so it can go back into a program.
+
+typedef struct { int64_t out; const char *shape; } Show;
+static void show_bytes(Show *s, const char *b, int64_t n) {
+    Obj *o = OBJ(s->out);
+    if (o->len + n > o->cap) {
+        Obj *new = text_new(2 * o->len + n + 64);
+        memcpy(BYTES(new), BYTES(o), o->len);
+        new->len = o->len;
+        rt_release(s->out);
+        s->out = VAL(new);
+        o = new;
+    }
+    memcpy(BYTES(o) + o->len, b, n);
+    o->len += n;
+}
+static void show_made(Show *s, int64_t text) {
+    show_bytes(s, BYTES(OBJ(text)), OBJ(text)->len);
+    rt_release(text);
+}
+static void show_quoted(Show *s, const char *b, int64_t n) {
+    show_bytes(s, "\"", 1);
+    for (int64_t i = 0; i < n; i++) {
+        char c = b[i];
+        if (c == '"' || c == '\\') show_bytes(s, "\\", 1);
+        if (c == '\n') show_bytes(s, "\\n", 2);
+        else if (c == '\t') show_bytes(s, "\\t", 2);
+        else show_bytes(s, &c, 1);
+    }
+    show_bytes(s, "\"", 1);
+}
+static int64_t shape_int(const char **p) {
+    int64_t n = 0;
+    while (**p >= '0' && **p <= '9') n = n * 10 + *(*p)++ - '0';
+    (*p)++;
+    return n;
+}
+static inline int64_t cell_get(const char *at, int64_t kind);
+static inline double as_float(int64_t x);
+// `type` is where the description names the type.
+static void show_value(Show *s, const char *type, const int64_t *slots) {
+    switch (*type) {
+    case 'i': return show_made(s, rt_int_text(*slots));
+    case 'f': return show_made(s, rt_float_text(as_float(*slots)));
+    case 's': return show_made(s, rt_single_text(as_float(*slots)));
+    case 'b': return *slots ? show_bytes(s, "true", 4) : show_bytes(s, "false", 5);
+    case 't': return show_quoted(s, BYTES(OBJ(*slots)), OBJ(*slots)->len);
+    case 'B': {
+        // A list of one item, which the code shows as the item itself.
+        Obj *o = OBJ(*slots);
+        const Desc *d = o->desc;
+        int64_t item[d->slots + 1];
+        for (int64_t k = 0; k < d->slots; k++) item[k] = cell_get(ITEM(o, d, 0) + d->kinds[k].at, d->kinds[k].kind);
+        return show_value(s, type + 1, item);
+    }
+    }
+    const char *p = type + 1;
+    int64_t line = 0;
+    while (*p >= '0' && *p <= '9') line = line * 10 + *p++ - '0';
+    p = s->shape;
+    for (int64_t k = 0; k <= line; k++) while (*p++ != '\n');
+    char kind = *p++;
+    if (kind == 'S') {
+        const char *between = "{ ";
+        while (*p != '\n') {
+            int64_t n = shape_int(&p);
+            show_bytes(s, between, 2);
+            show_bytes(s, p, n);
+            show_bytes(s, ": ", 2);
+            p += n;
+            int64_t slot = shape_int(&p);
+            show_value(s, p, slots + slot);
+            while (*p++ != ',');
+            between = ", ";
+        }
+        show_bytes(s, " }", 2);
+    } else if (kind == 'L' || kind == 'M') {
+        // A map is a list of its keys and a list of its values.
+        Obj *a = OBJ(slots[0]), *b = kind == 'M' ? OBJ(slots[1]) : NULL;
+        const char *second = p;
+        while (b && *second++ != ',');
+        show_bytes(s, b ? "{" : "[", 1);
+        for (int64_t i = 0; i < a->len; i++) {
+            if (i) show_bytes(s, ", ", 2);
+            else if (b) show_bytes(s, " ", 1);
+            for (Obj *o = a; o; o = o == a ? b : NULL) {
+                const Desc *d = o->desc;
+                int64_t item[d->slots + 1];
+                for (int64_t k = 0; k < d->slots; k++) item[k] = cell_get(ITEM(o, d, i) + d->kinds[k].at, d->kinds[k].kind);
+                show_value(s, o == a ? p : second, item);
+                if (b && o == a) show_bytes(s, ": ", 2);
+            }
+        }
+        if (b && a->len) show_bytes(s, " ", 1);
+        show_bytes(s, b ? "}" : "]", 1);
+    } else {
+        int64_t n = shape_int(&p);
+        const char *name = p, *end;
+        p += n;
+        for (int64_t k = 0;; k++) {
+            int64_t m = shape_int(&p);
+            end = p + m;
+            if (k == slots[0]) {
+                if (kind == 'U') return show_quoted(s, p, m);
+                show_bytes(s, name, n);
+                show_bytes(s, ".", 1);
+                show_bytes(s, p, m);
+                break;
+            }
+            for (p = end; *p++ != ';';);
+        }
+        if (*end == ';') return;
+        const char *between = "(";
+        for (p = end; *p != ';';) {
+            int64_t slot = shape_int(&p);
+            show_bytes(s, between, between[1] ? 2 : 1);
+            show_value(s, p, slots + slot);
+            while (*p++ != ',');
+            between = ", ";
+        }
+        show_bytes(s, ")", 1);
+    }
+}
+RT int64_t rt_show(int64_t list, int64_t shape) {
+    Obj *o = OBJ(list);
+    const Desc *d = o->desc;
+    Show s = {VAL(&rt_empty), BYTES(OBJ(shape))};
+    int64_t slots[d->slots + 1];
+    for (int64_t k = 0; k < d->slots; k++) slots[k] = cell_get(BYTES(o) + d->kinds[k].at, d->kinds[k].kind);
+    show_value(&s, s.shape, slots);
+    // The items belong to whoever called this.
+    rt_put(o);
+    return s.out;
+}
+
+#ifdef __wasm__
+static void rt_print(int64_t s);
+#endif
+#ifndef HOSTED
+static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
+    Show s = {VAL(&rt_empty), NULL};
+    show_bytes(&s, "the left side is ", 17);
+    show_made(&s, a);
+    show_bytes(&s, ", and the right is ", 19);
+    show_made(&s, b);
+#ifdef __wasm__
+    rt_print(s.out);
+#else
+    fprintf(stderr, "%.*s\n", (int)OBJ(s.out)->len, BYTES(OBJ(s.out)));
+#endif
+    rt_fail(EXPECT, loc);
+}
+#endif
+
+// ---- Comparing and hashing whole values ----
+
+static inline double as_float(int64_t x) { double d; __builtin_memcpy(&d, &x, 8); return d; }
+static inline int64_t from_float(double d) { int64_t x; __builtin_memcpy(&x, &d, 8); return x; }
+// A slot in a list, as it is in a variable.
+static inline int64_t cell_get(const char *at, int64_t kind) {
+    return kind == 4 ? *(const uint8_t *)at : kind == 5 ? from_float(*(const float *)at) : *(const int64_t *)at;
+}
+
+RT int64_t rt_list_eq(int64_t x, int64_t y) {
+    Obj *a = OBJ(x), *b = OBJ(y);
+    if (a == b) return 1;
+    if (a->len != b->len) return 0;
+    if (a->len == 0) return 1;
+    const Desc *d = a->desc;
+    if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) return !memcmp(BYTES(a), BYTES(b), a->len * d->size);
+    for (int64_t i = 0; i < a->len; i++)
+        for (int64_t k = 0; k < d->slots; k++) {
+            int64_t kind = d->kinds[k].kind, at = d->kinds[k].at;
+            int64_t p = cell_get(ITEM(a, d, i) + at, kind), q = cell_get(ITEM(b, d, i) + at, kind);
+            if (kind == 0 || kind == 4 ? p != q : IS_FLOAT(kind) ? as_float(p) != as_float(q)
+                : kind == 2 ? !rt_text_eq(p, q) : !rt_list_eq(p, q)) return 0;
+        }
+    return 1;
+}
+RT int64_t rt_hash_int(int64_t h, int64_t x) {
+    uint64_t z = ((uint64_t)h ^ (uint64_t)x) + 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+// Numbers that are equal hash alike, so both zeros do, and so does every NaN.
+RT int64_t rt_hash_float(int64_t h, double x) {
+    return rt_hash_int(h, x == 0 ? 0 : x != x ? 0x7ff8000000000000 : from_float(x));
+}
+RT int64_t rt_hash_text(int64_t h, int64_t x) {
+    Obj *o = OBJ(x);
+    h = rt_hash_int(h, o->len);
+    for (int64_t i = 0; i < o->len; i += 8) {
+        uint64_t w = 0;
+        for (int64_t k = i; k < o->len && k < i + 8; k++) w |= (uint64_t)(uint8_t)BYTES(o)[k] << 8 * (k - i);
+        h = rt_hash_int(h, w);
+    }
+    return h;
+}
+RT int64_t rt_hash_list(int64_t h, int64_t x) {
+    Obj *o = OBJ(x);
+    h = rt_hash_int(h, o->len);
+    if (o->len == 0) return h;
+    const Desc *d = o->desc;
+    for (int64_t i = 0; i < o->len; i++)
+        for (int64_t k = 0; k < d->slots; k++) {
+            int64_t kind = d->kinds[k].kind, p = cell_get(ITEM(o, d, i) + d->kinds[k].at, kind);
+            h = kind == 0 || kind == 4 ? rt_hash_int(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p))
+                : kind == 2 ? rt_hash_text(h, p) : rt_hash_list(h, p);
+        }
+    return h;
+}
+
+// Sorting works on pairs: a number that comes earlier for an item that comes earlier, and
+// where the item was. Texts with the same first 8 bytes are compared in full.
+typedef struct { uint64_t key; int64_t at; } Pair;
+
+static uint64_t order_key(int64_t kind, int64_t x) {
+    const uint64_t top = (uint64_t)1 << 63;
+    if (IS_FLOAT(kind)) {
+        double d = as_float(x);
+        // NaN goes last, and both zeros are equal.
+        return d != d ? ~(uint64_t)0 : d == 0 ? top : x < 0 ? ~(uint64_t)x : (uint64_t)x ^ top;
+    }
+    if (kind != 2) return (uint64_t)x ^ top;
+    uint64_t key = 0;
+    Obj *o = OBJ(x);
+    for (int64_t i = 0; i < 8; i++) key = key << 8 | (i < o->len ? (uint8_t)BYTES(o)[i] : 0);
+    return key;
+}
+static inline int pair_less(const Pair *a, const Pair *b, const int64_t *texts) {
+    return a->key < b->key || (texts && a->key == b->key && rt_text_cmp(texts[a->at], texts[b->at]) < 0);
+}
+static void merge_sort(Pair *a, Pair *spare, int64_t n, const int64_t *texts) {
+    for (int64_t s = 0; s < n; s += 16)
+        for (int64_t i = s + 1; i < n && i < s + 16; i++) {
+            Pair v = a[i];
+            int64_t j = i;
+            for (; j > s && pair_less(&v, &a[j - 1], texts); j--) a[j] = a[j - 1];
+            a[j] = v;
+        }
+    Pair *from = a, *to = spare;
+    for (int64_t w = 16; w < n; w *= 2) {
+        for (int64_t s = 0; s < n; s += 2 * w) {
+            int64_t m = s + w < n ? s + w : n, e = s + 2 * w < n ? s + 2 * w : n, i = s, j = m;
+            for (int64_t k = s; k < e; k++)
+                to[k] = i < m && (j >= e || !pair_less(&from[j], &from[i], texts)) ? from[i++] : from[j++];
+        }
+        Pair *t = from;
+        from = to, to = t;
+    }
+    if (from != a) memcpy(a, from, n * sizeof *a);
+}
+// Sorts by one byte after another, from the last. Bytes that are the same everywhere cost
+// nothing. `unit` is 2 for pairs, and 1 for keys alone.
+static inline __attribute__((always_inline)) void radix_sort(uint64_t *a, uint64_t *spare, int64_t n, int unit) {
+    static int64_t count[8][256];
+    memset(count, 0, sizeof count);
+    for (int64_t i = 0; i < n; i++)
+        for (int b = 0; b < 8; b++) count[b][a[i * unit] >> 8 * b & 255]++;
+    uint64_t *from = a, *to = spare;
+    for (int b = 0; b < 8; b++) {
+        int64_t *c = count[b], sum = 0;
+        if (c[a[0] >> 8 * b & 255] == n) continue;
+        for (int i = 0; i < 256; i++) {
+            int64_t k = c[i];
+            c[i] = sum, sum += k;
+        }
+        for (int64_t i = 0; i < n; i++) {
+            int64_t k = c[from[i * unit] >> 8 * b & 255]++;
+            for (int u = 0; u < unit; u++) to[k * unit + u] = from[i * unit + u];
+        }
+        uint64_t *t = from;
+        from = to, to = t;
+    }
+    if (from != a) memcpy(a, from, n * unit * 8);
+}
+enum { FEW = 256 };
+// Puts the items in the order of their keys, a list of anything but lists. Items with equal
+// keys stay in the order that they had. Uses up `x`, which can be the list of keys itself.
+RT int64_t rt_sort_by(int64_t x, int64_t desc, int64_t keys) {
+    int64_t n = OBJ(x)->len;
+    if (n < 2) return x;
+    const Desc *d = (const Desc *)(uintptr_t)desc, *kd = OBJ(keys)->desc;
+    int64_t kind = kd->kinds[0].kind;
+    if (x != keys) x = rt_unique(x, desc);
+    Obj *o = OBJ(x), *temp = rt_alloc(n * 2 * sizeof(Pair), NULL, 1);
+    Pair *a = (Pair *)(temp + 1);
+    for (int64_t i = 0; i < n; i++) a[i].key = order_key(kind, cell_get(ITEM(OBJ(keys), kd, i), kind)), a[i].at = i;
+    if (kind == 2 || n < FEW) merge_sort(a, a + n, n, kind == 2 ? SLOTS(OBJ(keys)) : NULL);
+    else radix_sort((uint64_t *)a, (uint64_t *)(a + n), n, 2);
+    // The items move, so nothing has to be counted.
+    Obj *out = OBJ(rt_list(desc, n));
+    if (d->size == 8) for (int64_t i = 0; i < n; i++) SLOTS(out)[i] = SLOTS(o)[a[i].at];
+    else for (int64_t i = 0; i < n; i++) memcpy(ITEM(out, d, i), ITEM(o, d, a[i].at), d->size);
+    rt_put(temp);
+    rt_put(o);
+    return VAL(out);
+}
+// Sorts a list of numbers or texts, which is unique.
+RT int64_t rt_sort(int64_t x) {
+    Obj *o = OBJ(x);
+    int64_t n = o->len;
+    if (n < 2) return x;
+    if (o->desc->kinds[0].kind || n < FEW) return rt_sort_by(x, VAL(o->desc), x);
+    Obj *spare = rt_alloc(n * 8, NULL, 1);
+    uint64_t *a = (uint64_t *)SLOTS(o);
+    for (int64_t i = 0; i < n; i++) a[i] ^= (uint64_t)1 << 63;
+    radix_sort(a, (uint64_t *)SLOTS(spare), n, 1);
+    for (int64_t i = 0; i < n; i++) a[i] ^= (uint64_t)1 << 63;
+    rt_put(spare);
+    return x;
+}
+
+// ---- Numbers ----
+//
+// + - * / and sqrt give the same bits on every processor. The rest is written out here,
+// after fdlibm's methods, so that it does too.
+
+RT int64_t rt_to_int(double x) {
+    if (x != x) return 0;
+    if (x >= 9223372036854775807.0) return INT64_C(9223372036854775807);
+    if (x <= -9223372036854775808.0) return -INT64_C(9223372036854775807) - 1;
+    return (int64_t)x;
+}
+// What is left of x after taking y away as often as possible, which is always exact.
+RT double rt_fmod(double x, double y) {
+#ifdef __wasm__
+    if (y == 0 || x - x != 0 || y != y) return __builtin_nan("");
+    double a = __builtin_fabs(x), b = __builtin_fabs(y);
+    while (a >= b) {
+        double c = b;
+        // The biggest b * 2^n that isn't above a.
+        while (c <= a / 2) c *= 2;
+        a -= c;
+    }
+    return __builtin_copysign(a, x);
+#else
+    return fmod(x, y);
+#endif
+}
+static double kernel_sin(double x) {
+    double z = x * x;
+    return x + x * z * (-1.66666666666666324348e-01 + z * (8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04
+        + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))));
+}
+static double kernel_cos(double x) {
+    double z = x * x;
+    double r = z * z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05
+        + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))));
+    double h = 0.5 * z, w = 1.0 - h;
+    return w + ((1.0 - w - h) + r);
+}
+// Brings x near zero by taking away quarter turns. Far from zero this loses digits, as
+// it does everywhere, but it loses the same ones on every machine.
+static double quarter_turns(double x, int64_t *n) {
+    double k = __builtin_floor(x * 6.36619772367581382433e-01 + 0.5);
+    *n = rt_to_int(k);
+    double r = x - k * 1.57079632673412561417e+00;
+    double w = k * 6.07710050630396597660e-11;
+    double y = r - w;
+    w = k * 2.02226624879595063154e-21 - ((r - y) - w);
+    return y - w;
+}
+RT double rt_sin(double x) {
+    int64_t n;
+    if (x - x != 0) return __builtin_nan("");
+    double r = quarter_turns(x, &n);
+    double v = n & 1 ? kernel_cos(r) : kernel_sin(r);
+    return n & 2 ? -v : v;
+}
+RT double rt_cos(double x) {
+    int64_t n;
+    if (x - x != 0) return __builtin_nan("");
+    double r = quarter_turns(x, &n);
+    double v = n & 1 ? kernel_sin(r) : kernel_cos(r);
+    return (n + 1) & 2 ? -v : v;
+}
+static double rt_atan(double x) {
+    static const double hi[] = {4.63647609000806093515e-01, 7.85398163397448278999e-01, 9.82793723247329054082e-01, 1.57079632679489655800e+00};
+    static const double lo[] = {2.26987774529616870924e-17, 3.06161699786838301793e-17, 1.39033110312309984516e-17, 6.12323399573676603587e-17};
+    static const double c[] = {3.33333333333329318027e-01, -1.99999999998764832476e-01, 1.42857142725034663711e-01,
+        -1.11111104054623557880e-01, 9.09088713343650656196e-02, -7.69187620504482999495e-02, 6.66107313738753120669e-02,
+        -5.83357013379057348645e-02, 4.97687799461593236017e-02, -3.65315727442169155270e-02, 1.62858201153657823623e-02};
+    double a = __builtin_fabs(x);
+    int i = -1;
+    if (a >= 0.4375) {
+        if (a < 0.6875) i = 0, a = (2.0 * a - 1.0) / (2.0 + a);
+        else if (a < 1.1875) i = 1, a = (a - 1.0) / (a + 1.0);
+        else if (a < 2.4375) i = 2, a = (a - 1.5) / (1.0 + 1.5 * a);
+        else i = 3, a = -1.0 / a;
+    }
+    double z = a * a, s = 0;
+    for (int k = 10; k >= 0; k--) s = c[k] + z * s;
+    s *= z;
+    double r = i < 0 ? a - a * s : hi[i] - ((a * s - lo[i]) - a);
+    return x < 0 ? -r : r;
+}
+RT double rt_atan2(double y, double x) {
+    const double pi = 3.14159265358979311600e+00, tail = 1.2246467991473531772e-16;
+    if (x != x || y != y) return __builtin_nan("");
+    int back = __builtin_signbit(x), down = __builtin_signbit(y);
+    double ax = __builtin_fabs(x), ay = __builtin_fabs(y), r;
+    if (ay == 0) r = 0;
+    else if (ax == 0) r = pi / 2;
+    else if (ax == __builtin_inf()) r = ay == ax ? pi / 4 : 0;
+    else if (ay == __builtin_inf()) r = pi / 2;
+    else r = rt_atan(ay / ax);
+    if (back) r = pi - (r - tail);
+    return down ? -r : r;
+}
+static double scale(double x, int k) {
+    // 2^k in two steps, since one could leave the range of a Float.
+    int a = k / 2, b = k - a;
+    return x * as_float((int64_t)(a + 1023) << 52) * as_float((int64_t)(b + 1023) << 52);
+}
+RT double rt_exp(double x) {
+    if (x != x) return x;
+    if (x > 709.782712893383973096) return __builtin_inf();
+    if (x < -745.13321910194110842) return 0;
+    double k = __builtin_floor(x * 1.44269504088896338700e+00 + 0.5);
+    double hi = x - k * 6.93147180369123816490e-01, lo = k * 1.90821492927058770002e-10;
+    double r = hi - lo, t = r * r;
+    double c = r - t * (1.66666666666666019037e-01 + t * (-2.77777777770155933842e-03 + t * (6.61375632143793436117e-05
+        + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08))));
+    return scale(1.0 - ((lo - (r * c) / (2.0 - c)) - hi), (int)k);
+}
+RT double rt_ln(double x) {
+    if (x != x || x < 0) return __builtin_nan("");
+    if (x == 0) return -__builtin_inf();
+    if (x == __builtin_inf()) return x;
+    int k = 0;
+    if (x < 2.2250738585072014e-308) x *= 18014398509481984.0, k = -54;
+    int64_t bits = from_float(x);
+    k += (int)(bits >> 52) - 1023;
+    x = as_float((bits & 0xfffffffffffff) | (int64_t)1023 << 52);
+    if (x > 1.4142135623730951) x *= 0.5, k++;
+    double f = x - 1.0, s = f / (2.0 + f), z = s * s, h = 0.5 * f * f;
+    double r = z * (6.666666666666735130e-01 + z * (3.999999999940941908e-01 + z * (2.857142874366239149e-01 + z * (2.222219843214978396e-01
+        + z * (1.818357216161805012e-01 + z * (1.531383769920937332e-01 + z * 1.479819860510658591e-01))))));
+    return k * 6.93147180369123816490e-01 - ((h - (s * (h + r) + k * 1.90821492927058770002e-10)) - f);
+}
+RT double rt_pow(double x, double y) {
+    if (y == __builtin_floor(y) && __builtin_fabs(y) <= 1024) {
+        int64_t n = (int64_t)__builtin_fabs(y);
+        double r = 1, b = x;
+        for (; n; n >>= 1, b *= b) if (n & 1) r *= b;
+        return y < 0 ? 1 / r : r;
+    }
+    if (x == 0) return y > 0 ? 0 : __builtin_inf();
+    return rt_exp(y * rt_ln(x));
+}
+// A number from 0 up to 1 that looks random, and is always the same for the same n.
+RT double rt_noise(int64_t n) { return ((uint64_t)rt_hash_int(0, n) >> 11) * 0x1p-53; }
+
+// ---- Maps ----
+//
+// A map is a list of keys in order and a list of their values. Equal maps look the same in
+// memory whatever happened to them before, so comparing and hashing them needs nothing new.
+
+// Where keys were found before. A position in here is only a guess, because the map may have
+// changed or be another one, so it counts only if the key really is there. Keys are found
+// in many maps at once, and small ones don't need this.
+#define GUESSES 4096
+#define GUESS_FROM 32
+static LOCAL uint32_t guesses[GUESSES];
+static inline uint32_t *guess(int64_t keys, uint64_t h) {
+    h = (h ^ (uint64_t)keys >> 4) * 0x9e3779b97f4a7c15u;
+    return &guesses[h >> 52];
+}
+static inline uint64_t quick_hash(Obj *o) {
+    const char *s = BYTES(o);
+    uint64_t h = o->len, w = 0;
+    int64_t i = 0;
+    for (; i + 8 <= o->len; i += 8) {
+        memcpy(&w, s + i, 8);
+        h = (h ^ w) * 0xff51afd7ed558ccdu;
+        h ^= h >> 32;
+    }
+    for (w = 0; i < o->len; i++) w = w << 8 | (uint8_t)s[i];
+    h = (h ^ w) * 0xff51afd7ed558ccdu;
+    return h ^ h >> 32;
+}
+
+// Where a key is, or -1 minus where it would go.
+RT int64_t rt_find_int(int64_t keys, int64_t key) {
+    int64_t *k = SLOTS(OBJ(keys)), a = 0, b = OBJ(keys)->len;
+    if (b && OBJ(keys)->desc->size == 1) {
+        const uint8_t *bytes = (const uint8_t *)k;
+        while (a < b && bytes[a] < key) a++;
+        return a < b && bytes[a] == key ? a : -1 - a;
+    }
+    if (b == 0 || k[b - 1] < key) return -1 - b;
+    uint32_t *g = b >= GUESS_FROM ? guess(keys, key) : NULL;
+    if (g && *g < b && k[*g] == key) return *g;
+    // The key isn't after the last one. This has no branches that could be predicted wrong.
+    const int64_t *at = k;
+    for (int64_t n = b; n > 1;) {
+        int64_t half = n >> 1;
+        at = at[half - 1] < key ? at + half : at;
+        n -= half;
+    }
+    a = at - k;
+    if (k[a] != key) return -1 - a;
+    if (g) *g = a;
+    return a;
+}
+RT int64_t rt_find_text(int64_t keys, int64_t key) {
+    int64_t *k = SLOTS(OBJ(keys)), a = 0, b = OBJ(keys)->len;
+    uint32_t *g = NULL;
+    if (b >= GUESS_FROM) {
+        g = guess(keys, quick_hash(OBJ(key)));
+        if (*g < b && (k[*g] == key || rt_text_eq(k[*g], key))) return *g;
+        // Keys that come in order go at the end.
+        if (rt_text_cmp(k[b - 1], key) < 0) return -1 - b;
+    }
+    while (a < b) {
+        int64_t m = (a + b) >> 1, c = rt_text_cmp(k[m], key);
+        if (c == 0) {
+            if (g) *g = m;
+            return m;
+        }
+        if (c < 0) a = m + 1;
+        else b = m;
+    }
+    return -1 - a;
+}
+RT int64_t rt_known(int64_t at, int64_t loc) {
+    if (__builtin_expect(at < 0, 0)) rt_fail(KEY, loc);
+    return at;
+}
+// Makes room for one item. Whoever calls this has to fill it.
+RT int64_t rt_insert(int64_t x, int64_t d, int64_t i) {
+    x = rt_push(x, d);
+    int64_t size = ((const Desc *)(uintptr_t)d)->size;
+    char *at = BYTES(OBJ(x)) + i * size;
+    memmove(at + size, at, (OBJ(x)->len - 1 - i) * size);
+    return x;
+}
+
+// ---- Several cores ----
+//
+// `rt_cores` does the rounds of a loop that don't depend on each other. It starts alone, and
+// calls the helpers once it knows that the rest takes long enough. Whoever has time takes the
+// next piece. Pieces are taken in order, so the failure in the earliest one is the failure
+// that one core would have come to.
+
+#if !defined(__wasm__) && (defined(JIT) || !defined(HOSTED))
+#ifdef _WIN32
+typedef SRWLOCK Lock;
+typedef CONDITION_VARIABLE Bell;
+#define LOCK_OPEN SRWLOCK_INIT
+#define BELL_QUIET CONDITION_VARIABLE_INIT
+static void lock(Lock *l) { AcquireSRWLockExclusive(l); }
+static void unlock(Lock *l) { ReleaseSRWLockExclusive(l); }
+static void wait_for(Bell *b, Lock *l) { SleepConditionVariableSRW(b, l, INFINITE, 0); }
+static void ring(Bell *b) { WakeAllConditionVariable(b); }
+#else
+typedef pthread_mutex_t Lock;
+typedef pthread_cond_t Bell;
+#define LOCK_OPEN PTHREAD_MUTEX_INITIALIZER
+#define BELL_QUIET PTHREAD_COND_INITIALIZER
+static void lock(Lock *l) { pthread_mutex_lock(l); }
+static void unlock(Lock *l) { pthread_mutex_unlock(l); }
+static void wait_for(Bell *b, Lock *l) { pthread_cond_wait(b, l); }
+static void ring(Bell *b) { pthread_cond_broadcast(b); }
+#endif
+#ifdef JIT
+#ifdef _WIN32
+// Leaves room for what handles running out of stack.
+static void add_alt_stack(void) {
+    ULONG room = 64 * 1024;
+    SetThreadStackGuarantee(&room);
+}
+#else
+// Running out of stack needs another stack to handle the signal on, in each thread.
+static void add_alt_stack(void) {
+    static LOCAL int done;
+    if (done) return;
+    done = 1;
+    stack_t old, new = {.ss_size = 64 * 1024};
+    if (sigaltstack(NULL, &old) == 0 && !(old.ss_flags & SS_DISABLE)) return;
+    new.ss_sp = malloc(new.ss_size);
+    sigaltstack(&new, NULL);
+}
+#endif
+#endif
+typedef union { int64_t i; double f; } Slot;
+static LOCAL volatile int sharing = 0;
+typedef void (*Rounds)(int64_t args, int64_t from, int64_t to);
+enum { MAX_HELPERS = 63, SPIN = 4000 };
+
+static Lock job_lock = LOCK_OPEN;
+static Bell job_ready = BELL_QUIET, job_done = BELL_QUIET;
+#ifndef _WIN32
+static pthread_t helpers[MAX_HELPERS];
+#endif
+static int helper_count = -1, share_all;
+static struct {
+    Rounds rounds;
+    const Slot *args;
+    Slot *sums;
+    int64_t arg_count, sum_count, to, piece;
+    _Atomic(int64_t) next, failed_at;
+    int code;
+    int64_t loc, a, b;
+    uintptr_t trap;
+    // Changes with each job. It is odd while helpers may still join.
+    _Atomic(uint32_t) turn;
+    _Atomic(int) busy;
+} job;
+
+static int64_t nanoseconds(void) {
+#ifdef _WIN32
+    static int64_t each;
+    LARGE_INTEGER t;
+    if (!each) QueryPerformanceFrequency(&t), each = t.QuadPart;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart / each * 1000000000 + t.QuadPart % each * 1000000000 / each;
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000000 + t.tv_nsec;
+#endif
+}
+static inline void pause_core(void) {
+#ifdef __x86_64__
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__("yield");
+#endif
+}
+// Each sum is followed by one of how large its parts are.
+static void add_sums(Slot *to, const Slot *from, int64_t n) {
+    for (int64_t k = 0; k < n; k += 2) {
+        to[k].i = (int64_t)((uint64_t)to[k].i + (uint64_t)from[k].i);
+        to[k + 1].f += from[k + 1].f;
+    }
+}
+// Windows needs to know that the stack is good again.
+static void after_overflow(void) {
+#ifdef _WIN32
+    _resetstkoflw();
+#endif
+}
+static int try_rounds(Slot *args, int64_t from, int64_t to) {
+    int code = JUMP_HERE(rounds_env);
+    if (code == 0) {
+        in_rounds = 1;
+        job.rounds(VAL(args), from, to);
+    }
+    in_rounds = 0;
+    if (code == STACK) after_overflow();
+    return code;
+}
+static void share_job(void) {
+    int64_t n = job.arg_count, m = job.sum_count;
+    Slot args[n + m + 1], sums[m + 1];
+    memcpy(args, job.args, n * sizeof *args);
+    memset(sums, 0, sizeof sums);
+    for (;;) {
+        int64_t from = (job.next += job.piece) - job.piece;
+        if (from >= job.to || from > job.failed_at) break;
+        int code = try_rounds(args, from, job.to - from < job.piece ? job.to : from + job.piece);
+        if (code) {
+            lock(&job_lock);
+            if (from < job.failed_at) {
+                job.failed_at = from;
+                job.code = code, job.loc = fail_loc, job.a = fail_a, job.b = fail_b;
+#ifdef JIT
+                job.trap = trap_address;
+#endif
+            }
+            unlock(&job_lock);
+            break;
+        }
+        add_sums(sums, args + n, m);
+    }
+    if (m) {
+        lock(&job_lock);
+        add_sums(job.sums, sums, m);
+        unlock(&job_lock);
+    }
+}
+static void *helper(void *unused) {
+#ifdef JIT
+    add_alt_stack();
+#endif
+    for (uint32_t seen = 0;;) {
+        for (int k = 0; k < SPIN && (job.turn == seen || !(job.turn & 1)); k++) pause_core();
+        lock(&job_lock);
+        while (job.turn == seen || !(job.turn & 1)) wait_for(&job_ready, &job_lock);
+        seen = job.turn;
+        job.busy++;
+        unlock(&job_lock);
+        share_job();
+        lock(&job_lock);
+        if (--job.busy == 0) ring(&job_done);
+        unlock(&job_lock);
+    }
+    return unused;
+}
+#if defined(JIT) && !defined(_WIN32)
+static void stop_helpers(void) {
+    for (int i = 0; i < helper_count; i++) pthread_kill(helpers[i], SIGALRM);
+}
+#endif
+#ifdef _WIN32
+static DWORD WINAPI helper_thread(void *unused) { return helper(unused), 0; }
+static int64_t core_count(void) {
+    SYSTEM_INFO i;
+    GetSystemInfo(&i);
+    return i.dwNumberOfProcessors;
+}
+#else
+static int64_t core_count(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
+#endif
+static COLD void start_helpers(void) {
+    const char *most = getenv("MAX_CORES");
+    int64_t n = most ? atoi(most) : core_count();
+    helper_count = 0;
+    // The tests do this, with pieces of one round.
+    share_all = getenv("SHARE_ALL") != NULL;
+#ifdef _WIN32
+    while (helper_count < n - 1 && helper_count < MAX_HELPERS) {
+        HANDLE t = CreateThread(NULL, 8 << 20, helper_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!t) break;
+        CloseHandle(t);
+        helper_count++;
+    }
+#else
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    while (helper_count < n - 1 && helper_count < MAX_HELPERS && !pthread_create(&helpers[helper_count], &attr, helper, NULL)) helper_count++;
+#endif
+}
+RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to) {
+    Rounds rounds = (Rounds)(uintptr_t)f;
+    Slot *args = (Slot *)(uintptr_t)at, sums[m + 1];
+    if (helper_count < 0) start_helpers();
+    if (helper_count == 0 || in_rounds) {
+        rounds(at, from, to);
+        return;
+    }
+    memset(sums, 0, sizeof sums);
+    // Twice as many rounds each time, until that takes long enough to measure.
+    int64_t piece = (to - from) / 256 + 1, start = nanoseconds(), first = from, took = 0;
+    while (from < to && took < 4000 && !share_all) {
+        int64_t end = to - from < piece ? to : from + piece;
+        rounds(at, from, end);
+        add_sums(sums, args + n, m);
+        from = end, piece *= 2;
+        took = nanoseconds() - start;
+    }
+    double each = share_all ? 1e5 : (double)took / (from - first), rest = each * (to - from);
+    if (rest < 40000) {
+        if (from < to) {
+            rounds(at, from, to);
+            add_sums(sums, args + n, m);
+        }
+    } else {
+        // Pieces of at least 10 microseconds, and enough of them for the cores to end together.
+        piece = (to - from) / (16 * (helper_count + 1)) + 1;
+        if (piece * each < 10000) piece = (int64_t)(10000 / each) + 1;
+        if (share_all) piece = 1;
+        sharing = 1;
+        lock(&job_lock);
+        job.rounds = rounds, job.args = args, job.sums = sums, job.arg_count = n, job.sum_count = m, job.to = to, job.piece = piece;
+        job.code = 0;
+        job.next = from;
+        job.failed_at = INT64_MAX;
+        job.turn++;
+        ring(&job_ready);
+        unlock(&job_lock);
+        share_job();
+        lock(&job_lock);
+        job.turn++;
+        unlock(&job_lock);
+        for (int k = 0; k < SPIN && job.busy; k++) pause_core();
+        lock(&job_lock);
+        while (job.busy) wait_for(&job_done, &job_lock);
+        unlock(&job_lock);
+        sharing = 0;
+        // With sums, the loop starts over on one core, which finds the failure again.
+        if (job.code && (m == 0 || job.code == TIMEOUT)) {
+            fail_a = job.a, fail_b = job.b;
+#ifdef JIT
+            trap_address = job.trap;
+#endif
+            rt_fail(job.code, job.loc);
+        }
+        if (job.code) for (int64_t k = 1; k < m; k += 2) sums[k].f = HUGE_VAL;
+    }
+    memcpy(args + n, sums, m * sizeof *sums);
+}
+#endif
+
+// ---- The outside world ----
+
+#if defined(__wasm__) && defined(HOSTED)
+double host_now(void);
+double host_random(void);
+void host_print(const char *s, int64_t len);
+#elif defined(__wasm__)
+#define HOST(name) __attribute__((import_module("env"), import_name(#name)))
+HOST(now) double host_now(void);
+HOST(random) double host_random(void);
+HOST(print) void host_print(const char *s, int len);
+HOST(tone) void host_tone(double from, double to, double seconds, double volume);
+// Puts a picture or a text in the texture that the graphics card has, and says where it is.
+// A text also has a size, in the game's units.
+HOST(find_picture) void host_find_picture(const char *s, int len, double size, uint16_t *spot);
+HOST(find_text) void host_find_text(const char *s, int len, double size, uint16_t *spot, float *width_height);
+HOST(frame) void host_frame(const void *shapes, int count, int background);
+
+// What a game draws collects here, and the whole frame goes to the graphics card at once.
+// The page's code knows this layout.
+typedef struct { float x, y, w, h, turn, a, b; uint32_t color; uint16_t spot[4]; uint32_t kind; float unused; } Shape;
+enum { RECT, CIRCLE, PIE, LINE, PICTURE, TEXT };
+static Obj *shapes;
+static uint32_t background;
+// Where pictures were found, for names that are written in the code.
+static struct { int64_t name; uint32_t size; uint16_t spot[4]; } known[64];
+
+__attribute__((export_name("forget"))) void web_forget(void) { memset(known, 0, sizeof known); }
+
+static inline Shape *shape(int kind, double x, double y, double w, double h, int64_t color) {
+    if (__builtin_expect(!shapes || shapes->len == shapes->cap / (int64_t)sizeof(Shape), 0)) {
+        Obj *new = rt_alloc((shapes ? shapes->len * 2 : 1024) * sizeof(Shape), NULL, 1);
+        live--;
+        new->len = 0;
+        if (shapes) {
+            memcpy(BYTES(new), BYTES(shapes), (new->len = shapes->len) * sizeof(Shape));
+            rt_put(shapes);
+            live++;
+        }
+        shapes = new;
+    }
+    Shape *s = (Shape *)BYTES(shapes) + shapes->len++;
+    s->x = x, s->y = y, s->w = w, s->h = h, s->turn = 0, s->a = 0, s->b = 0, s->color = color, s->kind = kind;
+    return s;
+}
+RT void rt_clear(int64_t c) {
+    // Nothing before this can be seen, if the color is solid.
+    if ((uint32_t)c >> 24) shape(RECT, 0, 0, 1e6, 1e6, c);
+    else if (shapes) shapes->len = 0;
+    if (!((uint32_t)c >> 24)) background = c;
+}
+RT void rt_rect(double x, double y, double w, double h, int64_t c) { shape(RECT, x + w / 2, y + h / 2, w < 0 ? -w : w, h < 0 ? -h : h, c); }
+RT void rt_circle(double x, double y, double r, int64_t c) { if (r > 0) shape(CIRCLE, x, y, 2 * r, 2 * r, c); }
+RT void rt_pie(double x, double y, double r, double from, double to, int64_t c) {
+    if (r <= 0) return;
+    const double round = 6.283185307179586;
+    double turn = to - from;
+    if (turn >= round || turn <= -round) return rt_circle(x, y, r, c);
+    if (turn < 0) turn += round;
+    Shape *s = shape(PIE, x, y, 2 * r, 2 * r, c);
+    // The slice is the same on both sides of the turned x axis.
+    s->turn = from + turn / 2, s->a = turn / 2;
+}
+RT void rt_line(double ax, double ay, double bx, double by, double w, int64_t c) {
+    double dx = bx - ax, dy = by - ay;
+    Shape *s = shape(LINE, (ax + bx) / 2, (ay + by) / 2, __builtin_sqrt(dx * dx + dy * dy) + w, w, c);
+    s->turn = rt_atan2(dy, dx);
+}
+RT void rt_picture(int64_t name, double x, double y, double w, double h, double turn) {
+    Shape *s = shape(PICTURE, x, y, w, h, 0);
+    s->turn = turn;
+    // Sizes in steps of a power of two, so that a picture that grows isn't made again each time.
+    double most = w > h ? w : h;
+    uint32_t size = 8;
+    while (size < most && size < 4096) size *= 2;
+    Obj *o = OBJ(name);
+    int k = (name >> 4 ^ size) & 63;
+    if (known[k].name != name || known[k].size != size) {
+        host_find_picture(BYTES(o), o->len, size, s->spot);
+        if (o->count < FOREVER / 2) return;
+        known[k].name = name, known[k].size = size;
+        memcpy(known[k].spot, s->spot, sizeof s->spot);
+    }
+    memcpy(s->spot, known[k].spot, sizeof s->spot);
+}
+RT void rt_label(double x, double y, double size, int64_t c, int64_t text) {
+    Obj *o = OBJ(text);
+    if (o->len == 0 || !(size > 0)) return;
+    Shape *s = shape(TEXT, x, y, 0, 0, c);
+    host_find_text(BYTES(o), o->len, size, s->spot, &s->w);
+}
+
+#ifdef PAGE
+// ---- Pages ----
+//
+// After each event, the page's new Html is compared with the last one, and what differs becomes a
+// list of numbers and one long text, which the page's code turns into changes to the page. The
+// texts go over together, since taking them over one at a time is what costs the most.
+
+HOST(page) void host_page(const int *ops, int count, const char *text, int bytes);
+
+// How lists hold `Html` and `HtmlPart`. The compiler checks that it is so.
+typedef struct { int64_t template, key, parts; } Html;
+typedef struct { int64_t words, digits, nodes, on; uint8_t kind; } Part;
+enum { NOTHING, WORDS, DIGITS, SWITCH, NODES, ON, CHANGED_NODES };
+
+// Memory that only grows, and is used again each time.
+typedef struct { char *at; size_t used, room; } Pile;
+static Pile ops, said;
+static inline void *pile_more(Pile *p, size_t n) {
+    if (__builtin_expect(p->used + n > p->room, 0)) {
+        Obj *new = rt_alloc((p->used + n) * 2 + 4096, NULL, 1);
+        memcpy(BYTES(new), p->at, p->used);
+        if (p->at) rt_put((Obj *)p->at - 1);
+        p->at = BYTES(new), p->room = new->cap;
+    }
+    void *at = p->at + p->used;
+    p->used += n;
+    return at;
+}
+static inline void op(int64_t n) { *(int *)pile_more(&ops, 4) = (int)n; }
+static void say(int64_t text) {
+    Obj *o = OBJ(text);
+    const uint8_t *from = (const uint8_t *)BYTES(o);
+    uint8_t *to = pile_more(&said, o->len);
+    // JavaScript counts in units of 16 bits.
+    int64_t units = 0;
+    for (int64_t i = 0; i < o->len; i++) {
+        to[i] = from[i];
+        units += (from[i] >> 6 != 2) + (from[i] >= 0xf0);
+    }
+    op(units);
+}
+
+static void make_nodes(int64_t list);
+static void make_part(const Part *p) {
+    op(p->kind);
+    switch (p->kind) {
+    case WORDS: say(p->words); break;
+    case DIGITS: op(p->digits), op(p->digits >> 32); break;
+    case SWITCH: op(p->digits); break;
+    case NODES: make_nodes(p->nodes); break;
+    }
+}
+static void make_html(const Html *h) {
+    op(h->template);
+    Obj *parts = OBJ(h->parts);
+    for (int64_t i = 0; i < parts->len; i++) make_part((Part *)BYTES(parts) + i);
+}
+static void make_nodes(int64_t list) {
+    Obj *o = OBJ(list);
+    op(o->len);
+    for (int64_t i = 0; i < o->len; i++) make_html((Html *)BYTES(o) + i);
+}
+
+// Whether an element can stay and only change. The same template has one address.
+static inline int same_place(const Html *a, const Html *b) { return a->template == b->template && a->key == b->key; }
+
+static int change_nodes(int64_t old, int64_t new);
+// Writes what is different in an element: for each part its number, counted from 1, and what
+// it is now, and then a 0. Writes nothing if nothing is.
+static int change_html(const Html *a, const Html *b) {
+    if (a->parts == b->parts) return 0;
+    Obj *x = OBJ(a->parts), *y = OBJ(b->parts);
+    size_t before = ops.used;
+    for (int64_t i = 0; i < y->len; i++) {
+        const Part *p = (Part *)BYTES(x) + i, *q = (Part *)BYTES(y) + i;
+        if (p->kind == q->kind) {
+            if (p->kind == NOTHING || p->kind == ON) continue;
+            if (p->kind == WORDS && rt_text_eq(p->words, q->words)) continue;
+            if ((p->kind == DIGITS || p->kind == SWITCH) && p->digits == q->digits) continue;
+            if (p->kind == NODES) {
+                size_t here = ops.used;
+                op(i + 1);
+                op(CHANGED_NODES);
+                if (!change_nodes(p->nodes, q->nodes)) ops.used = here;
+                continue;
+            }
+        }
+        op(i + 1);
+        make_part(q);
+    }
+    if (ops.used == before) return 0;
+    op(0);
+    return 1;
+}
+static inline uint32_t place_hash(const Html *h) {
+    uint64_t x = ((uint64_t)h->key ^ (uint64_t)h->template << 40) * 0x9e3779b97f4a7c15;
+    return x >> 32;
+}
+static int *numbers(int64_t n) { return (int *)BYTES(rt_alloc(n * 4 + 4, NULL, 1)); }
+static void numbers_done(int *p) { rt_put((Obj *)p - 1); }
+
+// Finds for each of the n new elements the old one that it was, or -1.
+static void find_places(const Html *a, int64_t m, const Html *b, int64_t n, int *from) {
+    int64_t size = 4;
+    while (size < 2 * m) size *= 2;
+    int *first = numbers(size), *next = numbers(m);
+    for (int64_t i = 0; i < size; i++) first[i] = -1;
+    for (int64_t i = m; i-- > 0;) {
+        int *f = &first[place_hash(a + i) & (size - 1)];
+        next[i] = *f, *f = (int)i;
+    }
+    for (int64_t j = 0; j < n; j++) {
+        int *f = &first[place_hash(b + j) & (size - 1)];
+        while (*f >= 0 && !same_place(a + *f, b + j)) f = &next[*f];
+        from[j] = *f;
+        // Each old element is only used once.
+        if (*f >= 0) *f = next[*f];
+    }
+    numbers_done(first), numbers_done(next);
+}
+// Marks as few elements as possible as moved, by adding `MOVED`. The others are the longest run
+// of old elements that is in the same order as before.
+#define MOVED (1 << 30)
+static void mark_moved(int *from, int64_t n) {
+    int64_t last = -1;
+    int sorted = 1;
+    for (int64_t j = 0; j < n; j++)
+        if (from[j] >= 0) sorted &= from[j] > last, last = from[j];
+    if (sorted) return;
+    int *ends = numbers(n), *before = numbers(n), len = 0;
+    for (int64_t j = 0; j < n; j++) {
+        if (from[j] < 0) continue;
+        int low = 0, high = len;
+        while (low < high) {
+            int mid = (low + high) / 2;
+            if (from[ends[mid]] < from[j]) low = mid + 1; else high = mid;
+        }
+        before[j] = low ? ends[low - 1] : -1;
+        ends[low] = (int)j;
+        if (low == len) len++;
+    }
+    int keep = len ? ends[len - 1] : -1;
+    for (int64_t j = n; j-- > 0;) {
+        if (j == keep) keep = before[j];
+        else if (from[j] >= 0) from[j] |= MOVED;
+    }
+    numbers_done(ends), numbers_done(before);
+}
+// Writes whether elements come, go or move, and if so where, how many old ones that is about, how
+// many new ones there are, and for each of those the old one that it was, or -1 and the element.
+// After that come the changes in elements that stay, with their number from 1 on, and a 0.
+static int change_nodes(int64_t old, int64_t new) {
+    if (old == new) return 0;
+    const Html *a = (Html *)BYTES(OBJ(old)), *b = (Html *)BYTES(OBJ(new));
+    int64_t m = OBJ(old)->len, n = OBJ(new)->len, start = 0, end = 0;
+    while (start < m && start < n && same_place(a + start, b + start)) start++;
+    while (end < m - start && end < n - start && same_place(a + m - 1 - end, b + n - 1 - end)) end++;
+    int64_t gone = m - start - end, come = n - start - end;
+    int moves = gone || come, *from = NULL;
+    size_t before = ops.used;
+    op(moves);
+    if (moves) {
+        op(start), op(gone), op(come);
+        from = numbers(come);
+        if (gone && come) {
+            find_places(a + start, gone, b + start, come, from);
+            mark_moved(from, come);
+        } else for (int64_t j = 0; j < come; j++) from[j] = -1;
+        for (int64_t j = 0; j < come; j++) {
+            op(from[j]);
+            if (from[j] < 0) make_html(b + start + j);
+        }
+    }
+    size_t changes = ops.used;
+    for (int64_t j = 0; j < n; j++) {
+        int64_t i = j < start ? j : j >= n - end ? j - n + m : from[j - start] < 0 ? -1 : start + (from[j - start] & ~MOVED);
+        if (i < 0) continue;
+        size_t here = ops.used;
+        op(j + 1);
+        if (!change_html(a + i, b + j)) ops.used = here;
+    }
+    if (from) numbers_done(from);
+    if (!moves && ops.used == changes) {
+        ops.used = before;
+        return 0;
+    }
+    op(0);
+    return 1;
+}
+
+// What a component gave for which arguments, in the order of the calls: for the page that is there
+// now, and for the one that is being made. A component is only called when it isn't in here.
+// `next` is where the next call's arguments probably are, and `lost` is where they were when
+// this last didn't find any. `looks` limits how many others it looks at.
+typedef struct { Pile old, new; int64_t next, lost, looks; } Memo;
+// The place to try for the k-th time, or -1 for none.
+static inline int64_t memo_place(Memo *m, int k, int64_t n) {
+    int64_t i = k == 0 ? m->next : k == 1 ? m->lost : k == 2 ? m->next + 1 : k == 3 ? m->next - 1 : m->next + k - 2;
+    if (k > 3 && (m->looks-- <= 0 || i >= n)) return -1;
+    return i < 0 || i >= n ? n : i;
+}
+
+static Html page;
+// Makes the page what `new` says.
+static void show_page(Html new) {
+    ops.used = said.used = 0;
+    if (!page.template || !same_place(&page, &new)) op(1), make_html(&new);
+    else if (op(2), !change_html(&page, &new)) ops.used = 0;
+    if (page.template) rt_release(page.template), rt_release(page.parts);
+    page = new;
+    host_page((const int *)ops.at, ops.used / 4, said.at, said.used);
+}
+// Writes all of the page again, so that a test can compare the changed page with a new one.
+__attribute__((export_name("whole"))) void web_whole(void) {
+    ops.used = said.used = 0;
+    op(1), make_html(&page);
+    host_page((const int *)ops.at, ops.used / 4, said.at, said.used);
+}
+// The handlers at a place in the page: the number of a part, and as long as there is more, the
+// number of an element in there, and of a part of that.
+static int64_t find_handlers(const int *path, int n) {
+    const Html *h = &page;
+    for (int i = 0;; i += 2) {
+        const Part *p = (Part *)BYTES(OBJ(h->parts)) + path[i];
+        if (i + 1 >= n) return p->on;
+        h = (Html *)BYTES(OBJ(p->nodes)) + path[i + 1];
+    }
+}
+// Where the page's code writes such a path, and the texts of an event after it.
+static Pile given;
+__attribute__((export_name("room"))) void *web_room(int bytes) {
+    given.used = 0;
+    return pile_more(&given, bytes);
+}
+#endif
+#endif
+#ifdef __wasm__
+RT int64_t rt_now(void) { return (int64_t)host_now(); }
+RT void rt_sleep(int64_t ms) { (void)ms; }
+RT int64_t rt_random(int64_t n) { return n > 0 ? (int64_t)(host_random() * n) : 0; }
+RT void rt_print(int64_t s) { host_print(BYTES(OBJ(s)), OBJ(s)->len); }
+#ifndef HOSTED
+RT void rt_tone(double from, double to, double seconds, double volume) { host_tone(from, to, seconds, volume); }
+#endif
+RT int64_t rt_read_file(int64_t p, int64_t loc) { (void)p; rt_fail(IO, loc); }
+RT void rt_write_file(int64_t p, int64_t s, int64_t loc) { (void)p, (void)s; rt_fail(IO, loc); }
+RT int64_t rt_file_exists(int64_t p) { (void)p; return 0; }
+RT int64_t rt_read_input(void) { return VAL(&rt_empty); }
+RT int64_t rt_args(int64_t d) { (void)d; return VAL(&rt_empty); }
+RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
+RT void rt_print_error(int64_t s) { rt_print(s); }
+#else
+static int arg_count;
+static char **arg_list;
+static uint64_t seed;
+#ifdef JIT
+// One entry for each effect: whether it is faked, and the fake's state.
+static int fake[8];
+static int64_t fake_state[8];
+// The fake files: a list of path, content, path, content.
+static int64_t fake_files[2 * 256];
+static int fake_file_count;
+#define FAKED(e) (fake[e])
+#else
+#define FAKED(e) 0
+#define fake_state ((int64_t[8]){0})
+#endif
+
+#ifdef _WIN32
+static int64_t real_now(void) {
+    FILETIME t;
+    GetSystemTimeAsFileTime(&t);
+    return (int64_t)(((uint64_t)t.dwHighDateTime << 32 | t.dwLowDateTime) / 10000) - INT64_C(11644473600000);
+}
+static void wait_ms(int64_t ms) {
+    for (; ms > 0; ms -= 1 << 30) Sleep(ms < 1 << 30 ? (DWORD)ms : 1 << 30);
+}
+static int64_t process_id(void) { return GetCurrentProcessId(); }
+// Paths are UTF-8 in the language.
+static const wchar_t *wide(const char *path) {
+    static wchar_t b[4100];
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, b, 4096)) b[0] = 0;
+    return b;
+}
+static FILE *open_file(const char *path, const char *how) { return _wfopen(wide(path), *how == 'r' ? L"rb" : L"wb"); }
+static int exists(const char *path) { return GetFileAttributesW(wide(path)) != INVALID_FILE_ATTRIBUTES; }
+#else
+static int64_t real_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static void wait_ms(int64_t ms) {
+    struct timespec t = {ms / 1000, ms % 1000 * 1000000};
+    while (nanosleep(&t, &t) && errno == EINTR) {}
+}
+static int64_t process_id(void) { return getpid(); }
+static FILE *open_file(const char *path, const char *how) { return fopen(path, how); }
+static int exists(const char *path) { return access(path, F_OK) == 0; }
+#endif
+RT int64_t rt_now(void) { return FAKED(0) ? fake_state[0] : real_now(); }
+// On a fake clock this moves time forward and returns at once.
+RT void rt_sleep(int64_t ms) {
+    if (ms < 0) ms = 0;
+    if (FAKED(0)) {
+        if (__builtin_add_overflow(fake_state[0], ms, &fake_state[0])) fake_state[0] = INT64_MAX;
+        return;
+    }
+    fflush(stdout);
+    wait_ms(ms);
+}
+// A number from 0 up to but not including n, or 0 if n isn't positive.
+RT int64_t rt_random(int64_t n) {
+    if (!seed) seed = real_now() * 1000003 ^ process_id();
+    seed += 0x9e3779b97f4a7c15;
+    return n > 0 ? (uint64_t)rt_hash_int(0, seed) % n : 0;
+}
+RT void rt_print(int64_t s) {
+    if (FAKED(3)) return;
+    fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
+    putchar('\n');
+}
+RT void rt_print_error(int64_t s) {
+    if (FAKED(3)) return;
+    fflush(stdout);
+    fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stderr);
+    fputc('\n', stderr);
+}
+static int64_t read_all(FILE *f) {
+    Obj *o = text_new(4000);
+    o->len = 0;
+    for (;;) {
+        size_t n = fread(BYTES(o) + o->len, 1, o->cap - o->len, f);
+        o->len += n;
+        if (n == 0) return VAL(o);
+        if (o->len == o->cap) {
+            Obj *b = text_new(o->cap * 2);
+            b->len = o->len;
+            memcpy(BYTES(b), BYTES(o), o->len);
+            rt_put(o);
+            o = b;
+        }
+    }
+}
+RT int64_t rt_read_input(void) { return FAKED(3) ? VAL(&rt_empty) : read_all(stdin); }
+RT int64_t rt_args(int64_t d) {
+    if (FAKED(3)) return VAL(&rt_empty);
+    int64_t l = rt_list(d, arg_count);
+    for (int i = 0; i < arg_count; i++) SLOTS(OBJ(l))[i] = text_from(arg_list[i], strlen(arg_list[i]));
+    return l;
+}
+static const char *path_of(int64_t p, int64_t loc) {
+    static char b[4096];
+    if (OBJ(p)->len >= (int64_t)sizeof b) rt_fail(IO, loc);
+    memcpy(b, BYTES(OBJ(p)), OBJ(p)->len);
+    b[OBJ(p)->len] = 0;
+    return b;
+}
+#ifdef JIT
+static int64_t *fake_file(int64_t p) {
+    for (int i = 0; i < fake_file_count; i++)
+        if (rt_text_eq(fake_files[2 * i], p)) return &fake_files[2 * i + 1];
+    return NULL;
+}
+#endif
+RT int64_t rt_read_file(int64_t p, int64_t loc) {
+#ifdef JIT
+    if (FAKED(2)) {
+        int64_t *f = fake_file(p);
+        if (!f) rt_fail(IO, loc);
+        rt_retain(*f);
+        return *f;
+    }
+#endif
+    FILE *f = open_file(path_of(p, loc), "rb");
+    if (!f) rt_fail(IO, loc);
+    int64_t s = read_all(f);
+    int bad = ferror(f);
+    fclose(f);
+    if (bad) rt_fail(IO, loc);
+    return s;
+}
+RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
+#ifdef JIT
+    if (FAKED(2)) {
+        int64_t *f = fake_file(p);
+        rt_retain(s);
+        if (f) {
+            rt_release(*f);
+            *f = s;
+            return;
+        }
+        if (fake_file_count == 256) rt_fail(IO, loc);
+        rt_retain(p);
+        fake_files[2 * fake_file_count] = p;
+        fake_files[2 * fake_file_count++ + 1] = s;
+        return;
+    }
+#endif
+    FILE *f = open_file(path_of(p, loc), "wb");
+    if (!f) rt_fail(IO, loc);
+    size_t n = fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, f);
+    if (fclose(f) || (int64_t)n != OBJ(s)->len) rt_fail(IO, loc);
+}
+RT int64_t rt_file_exists(int64_t p) {
+#ifdef JIT
+    if (FAKED(2)) return fake_file(p) != NULL;
+#endif
+    return OBJ(p)->len < 4096 && exists(path_of(p, -1));
+}
+static int64_t add_text(int64_t list, int64_t d, int64_t s) {
+    list = rt_push(list, d);
+    SLOTS(OBJ(list))[OBJ(list)->len - 1] = s;
+    return list;
+}
+// The names in a folder, in order. A folder's own name ends in a slash.
+RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
+    int64_t out = rt_empty_list();
+#ifdef JIT
+    if (FAKED(2)) {
+        const char *folder = BYTES(OBJ(p));
+        int64_t skip = OBJ(p)->len;
+        if (skip == 1 && folder[0] == '.') skip = 0;
+        for (int i = 0; i < fake_file_count; i++) {
+            Obj *f = OBJ(fake_files[2 * i]);
+            const char *s = BYTES(f);
+            int64_t from = skip;
+            if (skip && (f->len <= skip || memcmp(s, folder, skip))) continue;
+            if (skip && s[skip - 1] != '/' && s[from++] != '/') continue;
+            const char *slash = memchr(s + from, '/', f->len - from);
+            int64_t name = text_from(s + from, slash ? slash + 1 - s - from : f->len - from);
+            int known = 0;
+            for (int64_t k = 0; k < OBJ(out)->len; k++) known |= rt_text_eq(SLOTS(OBJ(out))[k], name);
+            if (known) rt_release(name);
+            else out = add_text(out, d, name);
+        }
+        return rt_sort(out);
+    }
+#endif
+#ifdef _WIN32
+    char all[4100], name[1024];
+    if (snprintf(all, sizeof all, "%s/*", path_of(p, loc)) >= (int)sizeof all) rt_fail(IO, loc);
+    WIN32_FIND_DATAW e;
+    HANDLE f = FindFirstFileW(wide(all), &e);
+    if (f == INVALID_HANDLE_VALUE) rt_fail(IO, loc);
+    do {
+        if (!wcscmp(e.cFileName, L".") || !wcscmp(e.cFileName, L"..")) continue;
+        if (!WideCharToMultiByte(CP_UTF8, 0, e.cFileName, -1, name, sizeof name - 1, NULL, NULL)) continue;
+        if (e.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) strcat(name, "/");
+        out = add_text(out, d, text_from(name, strlen(name)));
+    } while (FindNextFileW(f, &e));
+    FindClose(f);
+#else
+    DIR *f = opendir(path_of(p, loc));
+    if (!f) rt_fail(IO, loc);
+    for (struct dirent *e; (e = readdir(f));) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        struct stat info;
+        int folder = fstatat(dirfd(f), e->d_name, &info, 0) == 0 && S_ISDIR(info.st_mode);
+        int64_t name = text_from(e->d_name, strlen(e->d_name)), slash = text_from("/", 1);
+        if (folder) name = rt_concat(name, slash);
+        rt_release(slash);
+        out = add_text(out, d, name);
+    }
+    closedir(f);
+#endif
+    return rt_sort(out);
+}
+// Only the browser draws and plays sounds.
+#ifdef JIT
+// `drive` keeps what a game draws, and turns it into a picture. It also counts the steps.
+typedef struct { int64_t kind; double numbers[6]; int64_t color; const char *text; int64_t text_len; } Draw;
+static Draw *draws;
+static int64_t draw_count, draw_room;
+static int recording;
+struct { int64_t game, step, all_steps, nanoseconds, slowest; } jit_played;
+static int64_t step_start;
+void (*jit_picture)(const char *path, int64_t len, const Draw *draws, int64_t count);
+
+static void drawn(int64_t kind, double a, double b, double c, double d, double e, double f, int64_t color, int64_t text) {
+    if (!recording) return;
+    if (draw_count == draw_room) draws = realloc(draws, (draw_room = 2 * draw_room + 256) * sizeof *draws);
+    char *copy = NULL;
+    int64_t n = text ? OBJ(text)->len : 0;
+    if (n) copy = memcpy(malloc(n), BYTES(OBJ(text)), n);
+    draws[draw_count++] = (Draw){kind, {a, b, c, d, e, f}, color, copy, n};
+}
+RT void rt_play_game(int64_t game) {
+    jit_played.game = game, jit_played.step = 0;
+    seed = (uint64_t)game ^ 0x5bd1e995;
+    fake_state[0] = 0;
+    step_start = nanoseconds();
+}
+RT void rt_play_step(void) {
+    int64_t now = nanoseconds(), took = now - step_start;
+    jit_played.step++, jit_played.all_steps++, jit_played.nanoseconds += took;
+    if (took > jit_played.slowest) jit_played.slowest = took;
+    step_start = now;
+}
+RT void rt_play_record(void) { recording = 1, draw_count = 0; }
+RT void rt_play_picture(int64_t path) {
+    recording = 0;
+    fflush(stdout);
+    jit_picture(BYTES(OBJ(path)), OBJ(path)->len, draws, draw_count);
+    for (int64_t i = 0; i < draw_count; i++) free((void *)draws[i].text);
+    step_start = nanoseconds();
+}
+RT void rt_clear(int64_t c) { drawn(0, 0, 0, 0, 0, 0, 0, c, 0); }
+RT void rt_rect(double x, double y, double w, double h, int64_t c) { drawn(1, x, y, w, h, 0, 0, c, 0); }
+RT void rt_circle(double x, double y, double r, int64_t c) { drawn(2, x, y, r, 0, 0, 0, c, 0); }
+RT void rt_pie(double x, double y, double r, double from, double to, int64_t c) { drawn(3, x, y, r, from, to, 0, c, 0); }
+RT void rt_line(double ax, double ay, double bx, double by, double w, int64_t c) { drawn(4, ax, ay, bx, by, w, 0, c, 0); }
+RT void rt_label(double x, double y, double size, int64_t c, int64_t s) { drawn(5, x, y, size, 0, 0, 0, c, s); }
+RT void rt_picture(int64_t s, double x, double y, double w, double h, double turn) { drawn(6, x, y, w, h, turn, 0, 0, s); }
+RT void rt_tone(double from, double to, double seconds, double volume) { (void)from, (void)to, (void)seconds, (void)volume; }
+#endif
+#endif
+#if !defined(JIT) && !(defined(__wasm__) && !defined(HOSTED))
+RT void rt_clear(int64_t c) { (void)c; }
+RT void rt_rect(double x, double y, double w, double h, int64_t c) { (void)x, (void)y, (void)w, (void)h, (void)c; }
+RT void rt_circle(double x, double y, double r, int64_t c) { (void)x, (void)y, (void)r, (void)c; }
+RT void rt_picture(int64_t s, double x, double y, double w, double h, double turn) { (void)s, (void)x, (void)y, (void)w, (void)h, (void)turn; }
+RT void rt_pie(double x, double y, double r, double from, double to, int64_t c) { (void)x, (void)y, (void)r, (void)from, (void)to, (void)c; }
+RT void rt_line(double ax, double ay, double bx, double by, double w, int64_t c) { (void)ax, (void)ay, (void)bx, (void)by, (void)w, (void)c; }
+RT void rt_tone(double from, double to, double seconds, double volume) { (void)from, (void)to, (void)seconds, (void)volume; }
+RT void rt_label(double x, double y, double size, int64_t c, int64_t s) { (void)x, (void)y, (void)size, (void)c, (void)s; }
+#endif
+
+// ---- Running compiled code inside a program in Rust ----
+
+#ifdef HOSTED
+static int64_t expect_left, expect_right;
+
+COLD void rt_expect(int64_t loc) { expect_left = 0; rt_fail(EXPECT, loc); }
+COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
+    expect_left = a, expect_right = b;
+    rt_fail(EXPECT, loc);
+}
+
+#ifdef JIT
+#ifdef _WIN32
+static LOCAL int trap_code;
+// The thread goes on here instead of where it failed.
+static void landed(void) {
+    fail_loc = -1;
+    if (in_rounds) JUMP(rounds_env, trap_code);
+    JUMP(env, trap_code);
+}
+static LONG CALLBACK on_exception(EXCEPTION_POINTERS *e) {
+    if (!active && !in_rounds) return EXCEPTION_CONTINUE_SEARCH;
+    switch (e->ExceptionRecord->ExceptionCode) {
+    case EXCEPTION_ILLEGAL_INSTRUCTION: case EXCEPTION_INT_DIVIDE_BY_ZERO: case EXCEPTION_INT_OVERFLOW:
+        trap_code = ARITHMETIC;
+        trap_address = (uintptr_t)e->ExceptionRecord->ExceptionAddress;
+        break;
+    case EXCEPTION_STACK_OVERFLOW: case EXCEPTION_ACCESS_VIOLATION: trap_code = STACK; break;
+    default: return EXCEPTION_CONTINUE_SEARCH;
+    }
+#ifdef __x86_64__
+    // As a call leaves it.
+    e->ContextRecord->Rsp = ((e->ContextRecord->Rsp - 256) & ~(DWORD64)15) - 8;
+    e->ContextRecord->Rip = (DWORD64)(uintptr_t)landed;
+#else
+    e->ContextRecord->Sp = (e->ContextRecord->Sp - 256) & ~(DWORD64)15;
+    e->ContextRecord->Pc = (DWORD64)(uintptr_t)landed;
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+void jit_init(int argc, char **argv) {
+    arg_count = argc, arg_list = argv;
+    add_alt_stack();
+    AddVectoredExceptionHandler(1, on_exception);
+}
+static HANDLE timer;
+// The code looks at this in each round of a loop.
+static void CALLBACK time_is_up(void *unused, BOOLEAN fired) { (void)unused, (void)fired; jit_steps = -1; }
+static void set_timer(int64_t ms) {
+    if (ms) CreateTimerQueueTimer(&timer, NULL, time_is_up, NULL, (DWORD)ms, 10, 0);
+    else if (timer) DeleteTimerQueueTimer(NULL, timer, INVALID_HANDLE_VALUE), timer = NULL;
+}
+#else
+static struct sigaction before[32];
+static void on_signal(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    if (sig == SIGALRM) {
+        if (in_rounds) {
+            fail_loc = -1;
+            JUMP(rounds_env, TIMEOUT);
+        }
+        if (sharing) stop_helpers();
+        else if (active) {
+            fail_loc = -1;
+            JUMP(env, TIMEOUT);
+        }
+        return;
+    }
+    if (active || in_rounds) {
+        fail_loc = -1;
+        int code = STACK;
+        if (sig != SIGSEGV && sig != SIGBUS) {
+            // For these two, the address is that of the instruction.
+            trap_address = (uintptr_t)info->si_addr;
+            code = ARITHMETIC;
+        }
+        if (in_rounds) JUMP(rounds_env, code);
+        JUMP(env, code);
+    }
+    // It isn't ours, so it goes to whoever was here before.
+    sigaction(sig, &before[sig], NULL);
+    raise(sig);
+}
+void jit_init(int argc, char **argv) {
+    arg_count = argc, arg_list = argv;
+    add_alt_stack();
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_signal;
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_NODEFER;
+    int sigs[] = {SIGILL, SIGFPE, SIGSEGV, SIGBUS, SIGALRM};
+    for (unsigned i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, &before[sigs[i]]);
+}
+static void set_timer(int64_t ms) {
+    struct itimerval t = {{0, ms ? 10000 : 0}, {ms / 1000, (ms % 1000) * 1000}};
+    setitimer(ITIMER_REAL, &t, 0);
+}
+#endif
+#endif
+typedef struct {
+    int64_t loc;
+    uint64_t trap;
+    const char *reason, *left, *right;
+    int64_t left_len, right_len, leaked, value;
+} Report;
+
+static void report(int code, Report *out) {
+    memset(out, 0, sizeof *out);
+    if (code == 0) return;
+    out->loc = fail_loc;
+#ifndef __wasm__
+    out->trap = trap_address;
+#endif
+    out->reason = rt_reason(code);
+    if (code == EXPECT && expect_left) {
+        out->left = BYTES(OBJ(expect_left)), out->left_len = OBJ(expect_left)->len;
+        out->right = BYTES(OBJ(expect_right)), out->right_len = OBJ(expect_right)->len;
+    }
+}
+#ifndef __wasm__
+// How far down the stack of this thread the code may go. What it calls in Rust and here needs
+// some room below that.
+static uintptr_t stack_end(void) {
+    static uintptr_t low, high;
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+#ifdef _WIN32
+    ULONG_PTR from, to;
+    GetCurrentThreadStackLimits(&from, &to);
+    low = from, high = to;
+#elif defined(__APPLE__)
+    high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    low = high - pthread_get_stacksize_np(pthread_self());
+#elif defined(__linux__)
+    static pthread_t known;
+    pthread_attr_t attr;
+    // This is slow on the first thread.
+    if ((here < low || here >= high || !pthread_equal(known, pthread_self())) && pthread_getattr_np(pthread_self(), &attr) == 0) {
+        void *at;
+        size_t size;
+        if (pthread_attr_getstack(&attr, &at, &size) == 0) low = (uintptr_t)at, high = low + size;
+        pthread_attr_destroy(&attr);
+        known = pthread_self();
+    }
+#endif
+    // A program can also run on a stack that it made itself.
+    if (here < low || here >= high) return here - 128 * 1024;
+    uintptr_t left = here - low;
+    return low + (left / 2 < 128 * 1024 ? left / 2 : 128 * 1024);
+}
+#endif
+// The functions in Rust that the code calls, by number, if it was built into the program.
+const int64_t *jit_given;
+// Calls f for a program that has values of its own in memory.
+int jit_call(void (*f)(const int64_t *, int64_t *), int64_t steps, const int64_t *given, const int64_t *args, int64_t *result, Report *out) {
+    jit_given = given;
+    jit_steps = steps;
+#ifdef __wasm__
+    void *stack;
+    __asm__("global.get __stack_pointer\nlocal.set %0" : "=r"(stack));
+    fail_code = 0, fail_loc = -1;
+    int code = 0;
+    if (host_guard(f, args, result)) {
+        // Nothing on the way put this back.
+        __asm__("local.get %0\nglobal.set __stack_pointer" : : "r"(stack));
+        code = fail_code ? fail_code : STACK;
+    }
+#else
+#ifdef JIT
+    add_alt_stack();
+#endif
+    trap_address = 0;
+    jit_stack_end = stack_end();
+    int code = JUMP_HERE(env);
+    if (code == 0) {
+        active = 1;
+        f(args, result);
+    }
+    active = 0;
+#endif
+    if (code) report(code, out);
+    return code;
+}
+// Calls a function in Rust. The caller made sure that what it takes and returns fits.
+extern int64_t given_call(int64_t f, const int64_t *args, int64_t *result);
+RT void rt_given(int64_t f, int64_t args, int64_t result, int64_t loc) {
+    if (given_call(f, (const int64_t *)(uintptr_t)args, (int64_t *)(uintptr_t)result)) rt_fail(GIVEN, loc);
+}
+int64_t jit_text(const char *s, int64_t len) { return text_from(s, len); }
+int64_t jit_live(void) { return live; }
+#endif
+
+#ifdef JIT
+// Runs f from a clean start. `fakes` holds a flag and a starting value for each effect.
+int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out) {
+    for (int i = 0; i < 8; i++) fake[i] = fakes[2 * i], fake_state[i] = fakes[2 * i + 1];
+    fake_file_count = 0;
+    seed = fake[1] ? (uint64_t)fake_state[1] ^ 0x5bd1e995 : 0;
+    memset(free_lists, 0, sizeof free_lists);
+    region_limit = memory;
+    if (region) region_next = region, region_end = region + region_limit;
+#ifdef _WIN32
+    region_end = region_next;
+    jit_steps = INT64_MAX;
+#endif
+    live = 0;
+    trap_address = 0;
+    static int64_t value;
+    int code = JUMP_HERE(env);
+    if (code == 0) {
+        active = 1;
+        if (timeout_ms) set_timer(timeout_ms);
+        value = f();
+    }
+    active = 0;
+    if (timeout_ms) set_timer(0);
+    if (code == STACK) after_overflow();
+    report(code, out);
+    if (code == 0) {
+        for (int i = 0; i < 2 * fake_file_count; i++) rt_release(fake_files[i]);
+        out->leaked = live;
+        out->value = value;
+    }
+    fflush(stdout);
+    return code;
+}
+
+#define F(name) {"rt_" #name, (void *)rt_##name}
+static const struct { const char *name; void *address; } table[] = {
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(given), F(unique), F(push), F(remove), F(last),
+    F(concat), F(text_eq), F(text_cmp), F(slice), F(char), F(int_text), F(bool_text), F(show), F(is_int),
+    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(list_eq), F(hash_int), F(hash_float),
+    F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
+    F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),
+    F(file_exists), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_record), F(play_picture), F(expect), F(expect_values),
+};
+const char *jit_symbol(int64_t i, void **address) {
+    if (i >= (int64_t)(sizeof table / sizeof *table)) return NULL;
+    *address = table[i].address;
+    return table[i].name;
+}
+#endif

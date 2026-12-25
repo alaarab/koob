@@ -1,0 +1,92 @@
+type Pair<A, B> = { first: A, second: B }
+interface Box<T> { value: T, more: T[] }
+enum Option<T> { None, Some(T) }
+enum Tree<T> { Leaf, Node(Tree<T>, T, Tree<T>) }
+type Enemy = { hp: int, name: string }
+type Player = { name: string, hp: int, gold: number }
+
+function firstOf<T>(xs: T[], other: T): T { return xs.length > 0 ? xs[0] : other }
+function swap<A, B>(p: Pair<A, B>): Pair<B, A> { return { first: p.second, second: p.first } }
+function pair<A, B>(a: A, b: B): Pair<A, B> { return { first: a, second: b } }
+function find<T>(xs: T[], i: int): Option<T> { return i >= 0 && i < xs.length ? Option.Some(xs[i]) : Option.None }
+function or<T>(x: Option<T>, other: T): T { return match (x) { Some(v) => v, None => other } }
+function hit<T extends { hp: int }>(ref x: T, n: int) { x.hp = Math.max(0, x.hp - n) }
+function weakest<T extends { hp: int }>(xs: T[]): T { return xs.sortBy(x => x.hp)[0] }
+function total<T extends int | number>(xs: T[]): T {
+  let t: T = 0
+  for (const x of xs) t += x
+  return t
+}
+function biggest<K extends int | string, V extends int | number>(m: Record<K, V>, start: K): K {
+  let best = start
+  for (const k of Object.keys(m)) { if (!(best in m) || m[k] > m[best]) best = k }
+  return best
+}
+function add<T extends int | number | string>(ref t: Tree<T>, x: T) {
+  t = match (t) {
+    Leaf => Tree.Node(Tree.Leaf, x, Tree.Leaf)
+    Node(l, y, r) => {
+      let a = l
+      let b = r
+      if (x < y) add(a, x)
+      else add(b, x)
+      Tree.Node(a, y, b)
+    }
+  }
+}
+function flat<T>(t: Tree<T>): T[] { return match (t) { Leaf => [], Node(l, x, r) => [...flat(l), x, ...flat(r)] } }
+function wrap<T>(x: T, times: int): Box<T> {
+  let b: Box<T> = { value: x, more: [] }
+  for (let i = 0; i < times; i++) b.more.push(x)
+  return b
+}
+function none<T>(): T[] { return [] }
+
+test("all", () => {
+  expect(firstOf([3, 4], 0)).toBe(3)
+  expect(firstOf([], "x")).toBe("x")
+  const p = pair(1, "one")
+  expect(swap(p).first).toBe("one")
+  expect(swap(swap(p))).toBe(p)
+  const q = { first: 2.5, second: [1] }
+  expect(q.second[0] + q.first).toBe(3.5)
+  expect(or(find(["a", "b"], 1), "z") + or(find(["a"], 9), "z")).toBe("bz")
+  let e: Enemy = { hp: 5, name: "bat" }
+  hit(e, 3)
+  let pl: Player = { hp: 9, name: "me", gold: 1.5 }
+  pl.hit(20)
+  expect(e.hp + pl.hp).toBe(2)
+  expect(weakest([pl, { ...pl, hp: -1 }]).hp).toBe(-1)
+  expect(total([1, 2, 3])).toBe(6)
+  expect(total([1.5, 2])).toBe(3.5)
+  let m = { "a": 1, "b": 7 }
+  expect(biggest(m, "a")).toBe("b")
+  let t: Tree<string> = Tree.Leaf
+  for (const w of "the quick brown fox".words()) add(t, w)
+  expect(flat(t).join(" ")).toBe("brown fox quick the")
+  let n: Tree<int> = Tree.Leaf
+  for (let i = 0; i < 10; i++) add(n, i * 7 % 10)
+  expect(flat(n).length).toBe(10)
+  expect(wrap<number>(1, 2).more.sum()).toBe(2)
+  const xs: string[] = none()
+  expect(none<int>().length + xs.length).toBe(0)
+  const o: Option<number> = Option.Some(3)
+  expect(`${o} ${p} ${firstOf([o], Option.None)}`).toBe("Option.Some(3) { first: 1, second: \"one\" } Option.Some(3)")
+  expect(wrap(e, 1).more[0].name).toBe("bat")
+  expect(find([1], 0) == Option.Some(1)).toBe(true)
+  const lt = 3
+  expect((lt < 4) == (5 > (lt))).toBe(true)
+})
+function keep<T>(a: T[], b: Option<T>): T[] { return match (b) { Some(x) => [...a, x], None => a } }
+function same<T>(x: T): T { return x }
+test("nested", () => {
+  expect(keep(none(), Option.Some(3))).toBe([3])
+  expect(keep(none(), Option.Some(same(3)))).toBe([3])
+  const e: int[] = keep(none(), same(Option.None))
+  expect(e.length).toBe(0)
+})
+
+function only(): int { return firstOf([4], 0) + find([1, 2], 1).or(0) }
+test("a function that calls one", () => {
+  expect(only()).toBe(6)
+})

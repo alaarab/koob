@@ -1,0 +1,60 @@
+// The rules of the enemies in engine.rs, which loads this file while it runs. Change a
+// number and save, and the running game goes on with the new rules.
+type Mode = "patrol" | "chase" | "attack"
+type Enemy = { x: number, mode: Mode, wait: int, hits: int }
+type Level = { tick: int, enemies: Enemy[], players: number[] }
+
+const SPEED = 2
+const NEAR = 1
+const SIGHT = 6
+
+function start(count: int): Level {
+  let l: Level = { tick: 0, enemies: [], players: [10, 35, 60, 85] }
+  for (let i = 0; i < count; i++) {
+    l.enemies.push({ x: i * 7919 % 1000 * 0.1, mode: "patrol", wait: 0, hits: 0 })
+  }
+  return l
+}
+
+function think(e: Enemy, players: number[], tick: int, seconds: number): Enemy {
+  e.mode = "patrol"
+  let speed = tick % 120 < 60 ? SPEED : -SPEED
+  for (const p of players) {
+    const gap = p - e.x
+    if (Math.abs(gap) < NEAR) {
+      e.mode = "attack"
+      speed = 0
+      if (e.wait == 0) { e.hits++; e.wait = 30 }
+      break
+    }
+    if (Math.abs(gap) < SIGHT) {
+      e.mode = "chase"
+      speed = gap < 0 ? -SPEED : SPEED
+    }
+  }
+  if (e.wait > 0) e.wait--
+  e.x += speed * seconds
+  return e
+}
+
+function step(level: Level, seconds: number): Level {
+  for (let i = 0; i < level.enemies.length; i++) {
+    level.enemies[i] = think(level.enemies[i], level.players, level.tick + i, seconds)
+  }
+  level.tick++
+  return level
+}
+
+function hits(level: Level): int {
+  let sum = 0
+  for (const e of level.enemies) sum += e.hits
+  return sum
+}
+
+test("an enemy chases the player that it sees, and hits", () => {
+  let e: Enemy = { x: 5, mode: "patrol", wait: 0, hits: 0 }
+  e = think(e, [10], 60, 0.1)
+  expect(e.mode == "chase" && e.x > 5)
+  for (let i = 0; i < 30; i++) e = think(e, [10], 60, 0.1)
+  expect(e.mode == "attack" && e.hits == 1)
+})

@@ -1,0 +1,137 @@
+//! Makes code a part of a program in Rust, for phones, browsers, and every program that should be
+//! complete in itself. It becomes C, which clang or gcc compiles for the program's target.
+//!
+//! In Cargo.toml, where `rules` can also be loaded live on a computer without the last line:
+//!
+//!     [build-dependencies]
+//!     koob = { git = "https://github.com/alaarab/koob", default-features = false, features = ["build"] }
+//!     [dependencies]
+//!     koob = { git = "https://github.com/alaarab/koob", default-features = false }
+//!
+//! In build.rs:
+//!
+//!     koob::build::folder("rules", "rules").unwrap_or_else(|e| koob::build::stop(&e));
+//!
+//! In the program:
+//!
+//!     let rules = Script::built(koob::built!("rules"), Engine::default())?;
+use crate::check::Global;
+use crate::built::{Writer, FORMAT};
+use crate::check::Program;
+use crate::ir::{self, Locs};
+use crate::modules::relative;
+use crate::project::{roomy, Project};
+use crate::syntax::{Names, Sym};
+use crate::{cgen, NAME};
+use std::path::{Path, PathBuf};
+
+#[path = "c.rs"]
+mod c;
+
+/// Compiles a source file, or a folder of them, for `built!(name)`. Only build scripts can call
+/// this. An error says what is wrong in the code, and where.
+pub fn folder(name: &str, path: impl AsRef<Path>) -> Result<(), String> {
+    let path = path.as_ref();
+    println!("cargo:rerun-if-changed={}", path.display());
+    let var = |name: &str| std::env::var(name).map_err(|_| format!("only a build script can do this, because it needs {name}"));
+    // Two packages in one program can use the same name.
+    let id: String = format!("built_{}_{name}", var("CARGO_PKG_NAME")?).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let out = PathBuf::from(var("OUT_DIR")?);
+    let file = out.join(format!("{id}.c"));
+    std::fs::write(&file, roomy(|| source(path, &id))?).map_err(|e| format!("{}: {e}", file.display()))?;
+    let done = c::compiler().file(&file).try_compile(&id);
+    done.map_err(|e| {
+        let wasm = var("TARGET").is_ok_and(|t| t.starts_with("wasm32"));
+        let hint = if wasm { ". For a browser this needs a clang that knows wasm32, which Apple's doesn't. Set CC_wasm32_unknown_unknown to one, such as that of Homebrew's llvm" } else { "" };
+        format!("{NAME} couldn't compile its C for this target: {e}{hint}")
+    })?;
+    let found = format!(
+        "{{\n    #[allow(unsafe_code)]\n    #[link(name = \"{id}\", kind = \"static\")]\n    unsafe extern \"C\" {{\n        static {id}: u8;\n    }}\n    &raw const {id}\n}}\n"
+    );
+    // The name can be a path.
+    let place = out.join(format!("{name}.built.rs"));
+    std::fs::create_dir_all(place.parent().unwrap()).and_then(|_| std::fs::write(&place, found)).map_err(|e| format!("{}: {e}", place.display()))
+}
+
+/// Ends the build script with an error that Cargo shows as it is.
+pub fn stop(error: &str) -> ! {
+    error.lines().for_each(|line| println!("cargo::error={line}"));
+    std::process::exit(1)
+}
+
+/// The C for `built!`, which gets this name in there.
+fn source(path: &Path, id: &str) -> Result<String, String> {
+    let mut p = Project::open(&path.to_string_lossy(), false);
+    p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
+    p.outside().iter().for_each(|f| println!("cargo:rerun-if-changed={}", f.display()));
+    // A program that people get shouldn't say where its code was on this computer.
+    let above = path.parent().unwrap_or(path);
+    let files: Vec<String> = p.file_names().iter().skip(1).map(|f| Path::new(f).strip_prefix(above).map_or_else(|_| relative(&above.join("x"), Path::new(f)), |f| f.to_string_lossy().into_owned()).replace('\\', "/")).collect();
+    let mut code = String::new();
+    p.checked(|program| {
+        let all: Vec<usize> = (0..program.funcs.len()).collect();
+        let (c, locs) = cgen::generate(program, &all, cgen::Target::Part(ir::wanted(program, program.names).iter().map(|w| w.0).collect()), &[]);
+        code = c;
+        let about: Vec<String> = describe(program, program.names, &locs, &files).iter().map(|b| b.to_string()).collect();
+        code += &format!("static const uint8_t about[] = {{{}}};\n", about.join(","));
+        code += "typedef struct { int64_t format; const uint8_t *about; int64_t len; const Call *calls; const Desc *const *descs; } Built;\n";
+        code += &format!("extern const Built {id};\nconst Built {id} = {{{FORMAT}, about, {}, calls, descs}};\n", about.len());
+    })?;
+    Ok(code)
+}
+
+/// What `About::read` reads, in the same order.
+fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String]) -> Vec<u8> {
+    let name = |s: Sym| names.plain(s);
+    let mut w = Writer::default();
+    w.int(p.single as usize);
+    w.list(files, |w, f| w.text(f));
+    w.list(&locs.0, |w, l| {
+        w.int(l.0);
+        w.int(l.1 as usize);
+    });
+    w.list((0..p.types.structs.len()).map(|i| (&p.types.structs[i], Global::Struct(i as u32))), |w, (s, g)| {
+        w.text(&p.shown(s.name, g));
+        w.list(&s.fields, |w, f| {
+            w.text(&name(f.0));
+            w.ty(f.1);
+            w.int(f.2);
+        });
+        w.list(&s.slots, |w, &s| w.slot(s));
+    });
+    w.list((0..p.types.enums.len()).map(|i| (&p.types.enums[i], Global::Enum(i as u32))), |w, (e, g)| {
+        w.text(&p.shown(e.name, g));
+        w.list(&e.cases, |w, c| {
+            w.text(&name(c.name));
+            w.list(&c.fields, |w, f| {
+                w.ty(f.0);
+                w.int(f.1);
+            });
+        });
+        w.list(&e.slots, |w, &s| w.slot(s));
+    });
+    w.list(0..p.types.list_count(), |w, l| w.ty(p.types.item(l)));
+    w.list(0..p.types.map_count(), |w, m| {
+        let ((key, value), lists) = (p.types.map(m), p.types.map_lists(m));
+        [key, value].into_iter().for_each(|t| w.ty(t));
+        lists.into_iter().for_each(|l| w.int(l as usize));
+    });
+    // One that gives more than one thing can't be called from outside.
+    let functions: Vec<_> = (0..p.funcs.len()).filter(|&i| !p.is_made(i)).filter_map(|i| Some((i, p.signatures[i].gives()?))).collect();
+    w.list(functions, |w, (i, ret)| {
+        w.int(i);
+        w.text(&name(p.funcs[i].1.name));
+        w.list(&p.signatures[i].params, |w, q| {
+            w.ty(q.1);
+            w.int(q.2 as usize);
+        });
+        w.ty(ret);
+    });
+    w.list(ir::wanted(p, names), |w, (_, f)| {
+        w.text(&f.name);
+        w.int(f.line as usize);
+        w.list(&f.params, |w, &s| w.slot(s));
+        w.list(&f.ret, |w, &s| w.slot(s));
+    });
+    w.0
+}

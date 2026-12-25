@@ -1,0 +1,43 @@
+{
+  "name": "koob-language",
+  "displayName": "Koob",
+  "description": "Marks mistakes and failed tests while you type",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "engines": { "vscode": "^1.91.0" },
+  "categories": ["Programming Languages"],
+  "main": "./out/extension.js",
+  "activationEvents": ["onLanguage:koob"],
+  "contributes": {
+    "languages": [
+      { "id": "koob", "aliases": ["Koob"], "extensions": [".koob"], "configuration": "./language.json" }
+    ],
+    "grammars": [
+      { "language": "koob", "scopeName": "source.koob", "path": "./grammar.json" }
+    ],
+    "configuration": {
+      "title": "Koob",
+      "properties": {
+        "koob.path": {
+          "type": "string",
+          "default": "koob",
+          "scope": "machine",
+          "description": "The compiler's command, or its full path."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "esbuild extension.js --bundle --platform=node --external:vscode --minify --outfile=out/extension.js",
+    "package": "npm run build && vsce package --no-dependencies --skip-license --allow-missing-repository -o koob.vsix"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.0",
+    "vscode-languageclient": "^9.0.1"
+  },
+  "overrides": {
+    "@vscode/vsce": { "minimatch": "^11.0.22" }
+  }
+}

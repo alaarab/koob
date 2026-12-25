@@ -1,0 +1,1074 @@
+//! Loads code into a program in Rust, such as a game engine, and runs it there.
+//!
+//!     let mut rules = Script::load("rules")?;
+//!     let mut world = rules.call("start", [])?;
+//!     loop {
+//!         world = rules.call("update", [world, (1.0 / 60.0).into()])?;
+//!         let x = world.get("players.0.x")?.float();
+//!         if rules.reload()? {
+//!             world = rules.adopt(&world)?;
+//!         }
+//!     }
+//!
+//! A state is a plain value, so `world.clone()` is a snapshot. It costs nothing until one of
+//! the two changes, and then only the lists that change are copied.
+//!
+//! Phones and browsers can't compile code while they run. There, and wherever a program should
+//! be complete in itself, `build` makes the code a part of it, and `Script::built` takes the
+//! place of `Script::load`. Everything else is the same, down to the last bit of each result.
+use crate::built::{About, Built, Wanted};
+use crate::layout::{layout, Cell, Slot, Ty};
+use std::collections::HashMap;
+use std::ffi::{c_char, CStr};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
+#[cfg(live)]
+use {
+    crate::check::Program,
+    crate::hash,
+    crate::jit,
+    crate::project::{find, reachable, roomy, Project},
+    crate::syntax::{Names, Sym},
+    std::sync::Once,
+};
+
+mod flat;
+pub use flat::{Case, Engine, Flat, Quick};
+#[cfg(any(target_family = "wasm", windows))]
+mod host;
+
+/// A function that takes its arguments from an array, and leaves its result in another.
+pub(crate) type Call = extern "C" fn(*const i64, *mut i64);
+
+/// What the runtime says about a call that failed.
+#[repr(C)]
+pub(crate) struct Report {
+    pub loc: i64,
+    pub trap: u64,
+    reason: *const c_char,
+    left: *const u8,
+    right: *const u8,
+    left_len: i64,
+    right_len: i64,
+    pub leaked: i64,
+    pub value: i64,
+}
+impl Report {
+    pub fn empty() -> Report {
+        unsafe { std::mem::zeroed() }
+    }
+    pub fn why(&self) -> String {
+        let mut why = unsafe { CStr::from_ptr(self.reason) }.to_string_lossy().into_owned();
+        if !self.left.is_null() {
+            let show = |p, n| {
+                let s = unsafe { std::slice::from_raw_parts(p, n as usize) };
+                String::from_utf8_lossy(s).into_owned()
+            };
+            why += &format!(": the left side is {}, and the right is {}", show(self.left, self.left_len), show(self.right, self.right_len));
+        }
+        why
+    }
+}
+
+extern "C" {
+    fn jit_call(f: Call, steps: i64, given: *const i64, args: *const i64, result: *mut i64, out: *mut Report) -> i32;
+    #[cfg(live)]
+    static mut jit_steps: i64;
+    fn jit_text(s: *const u8, len: i64) -> i64;
+    fn jit_live() -> i64;
+    fn rt_retain(x: i64);
+    fn rt_release(x: i64);
+    fn rt_list(desc: i64, len: i64) -> i64;
+    fn rt_find_int(keys: i64, key: i64) -> i64;
+    fn rt_find_text(keys: i64, key: i64) -> i64;
+    fn rt_unique(x: i64, desc: i64) -> i64;
+    fn rt_text_eq(x: i64, y: i64) -> i64;
+    fn rt_list_eq(x: i64, y: i64) -> i64;
+    fn rt_hash_int(h: i64, x: i64) -> i64;
+    fn rt_hash_float(h: i64, x: f64) -> i64;
+    fn rt_hash_text(h: i64, x: i64) -> i64;
+    fn rt_hash_list(h: i64, x: i64) -> i64;
+}
+
+/// The runtime has one heap, which isn't safe to use from two threads at once. Everything
+/// here that touches it holds this.
+static HEAP: Mutex<()> = Mutex::new(());
+fn heap() -> MutexGuard<'static, ()> {
+    HEAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where an object's slots start, after its header.
+const HEADER: usize = 32;
+unsafe fn len_of(x: i64) -> usize {
+    *(x as *const i64).add(1) as usize
+}
+
+/// Some slots in memory: an item of a list or a part of one, or what an `Object` holds.
+#[derive(Clone)]
+struct Place {
+    at: *mut u8,
+    /// How far each slot is from there, and how it is stored.
+    cells: Arc<[(u32, Cell)]>,
+    first: usize,
+}
+
+impl Place {
+    /// Slots of 64 bits, one after another.
+    fn new(slots: *const i64, count: usize) -> Place {
+        Place { at: slots as *mut u8, cells: (0..count).map(|i| (8 * i as u32, Cell::Int)).collect(), first: 0 }
+    }
+    /// The part that starts `slots` further on.
+    fn part(&self, slots: usize) -> Place {
+        Place { first: self.first + slots, ..self.clone() }
+    }
+    unsafe fn get(&self, i: usize) -> i64 {
+        let (from, cell) = self.cells[self.first + i];
+        let at = self.at.add(from as usize);
+        match cell {
+            Cell::Int | Cell::Float => *(at as *const i64),
+            Cell::Single => (*(at as *const f32) as f64).to_bits() as i64,
+            Cell::Byte => *at as i64,
+        }
+    }
+    unsafe fn set(&self, i: usize, x: i64) {
+        let (from, cell) = self.cells[self.first + i];
+        let at = self.at.add(from as usize);
+        match cell {
+            Cell::Int | Cell::Float => *(at as *mut i64) = x,
+            Cell::Single => *(at as *mut f32) = f64::from_bits(x as u64) as f32,
+            Cell::Byte => *at = x as u8,
+        }
+    }
+    unsafe fn all(&self, count: usize) -> Vec<i64> {
+        (0..count).map(|i| self.get(i)).collect()
+    }
+    unsafe fn set_all(&self, slots: &[i64]) {
+        slots.iter().enumerate().for_each(|(i, &x)| self.set(i, x));
+    }
+}
+
+pub(crate) struct Struct {
+    pub name: String,
+    /// Name, type and first slot.
+    pub fields: Vec<(String, Ty, usize)>,
+    pub slots: Vec<Slot>,
+}
+pub(crate) struct Enum {
+    pub name: String,
+    /// Each case's name, and the type and first slot of each value that it holds.
+    pub cases: Vec<(String, Vec<(Ty, usize)>)>,
+    pub slots: Vec<Slot>,
+}
+impl Enum {
+    fn find(&self, case: &str) -> Option<usize> {
+        self.cases.iter().position(|c| c.0 == case)
+    }
+}
+pub(crate) struct Function {
+    pub call: Call,
+    /// Each parameter's type, and whether the function takes it over.
+    pub params: Vec<(Ty, bool)>,
+    pub ret: Ty,
+}
+
+/// The machine code: in memory that `jit` made, or a part of this program.
+enum Code {
+    #[cfg(live)]
+    Jit(jit::Code),
+    Built(Built, Vec<(usize, u32)>),
+}
+impl Code {
+    /// The address of a list type's description.
+    fn desc(&self, list: u32) -> i64 {
+        match self {
+            #[cfg(live)]
+            Code::Jit(c) => c.desc(list),
+            Code::Built(b, _) => b.desc(list),
+        }
+    }
+    /// The file and line where a call failed.
+    fn place(&self, r: &Report) -> Option<(usize, u32)> {
+        match self {
+            #[cfg(live)]
+            Code::Jit(c) => c.place(r),
+            Code::Built(_, locs) => locs.get(r.loc as usize).copied(),
+        }
+    }
+}
+
+/// One version of the code. Values keep the version that made them alive.
+struct Version {
+    code: Option<Code>,
+    structs: Vec<Struct>,
+    enums: Vec<Enum>,
+    lists: Vec<Ty>,
+    /// The types of each map's keys and values, and of the lists that hold them.
+    maps: Vec<([Ty; 2], [u32; 2])>,
+    functions: HashMap<String, Function>,
+    /// Whether Floats have 32 bits.
+    single: bool,
+    /// The code refers to these by address.
+    _engine: Engine,
+    /// Code that is a part of this program finds them here.
+    given: Vec<i64>,
+}
+// The compiled code never changes, and it only runs while HEAP is locked.
+unsafe impl Send for Version {}
+unsafe impl Sync for Version {}
+
+impl Drop for Version {
+    fn drop(&mut self) {
+        #[cfg(live)]
+        if let Some(Code::Jit(c)) = self.code.take() {
+            c.free();
+        }
+    }
+}
+
+impl Version {
+    fn built(b: Built, engine: &Engine) -> Result<(Version, Vec<String>), String> {
+        let a: About = b.about();
+        let mut given = vec![];
+        for w in &a.wanted {
+            given.push(engine.find(w)?.ok_or_else(|| format!("the program around the code has to give it the function `{}`", w.name))?);
+        }
+        let v = Version {
+            code: Some(Code::Built(b, a.locs)),
+            structs: a.structs,
+            enums: a.enums,
+            lists: a.lists,
+            maps: a.maps,
+            functions: a.functions,
+            single: a.single,
+            _engine: engine.clone(),
+            given,
+        };
+        Ok((v, a.files))
+    }
+    #[cfg(live)]
+    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>) -> Result<Version, String> {
+        let name = |s: Sym| names.plain(s);
+        let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names)?));
+        let functions = all.iter().enumerate().filter(|(_, &i)| !p.is_made(i)).filter_map(|(k, &i)| {
+            let s = &p.signatures[i];
+            let params = s.params.iter().map(|q| (q.1, q.2)).collect();
+            Some((name(p.funcs[i].1.name), Function { call: code.call(k), params, ret: s.gives()? }))
+        });
+        Ok(Version {
+            _engine: engine.clone(),
+            functions: functions.collect(),
+            single: p.single,
+            code: Some(Code::Jit(code)),
+            given: vec![],
+            structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
+                name: p.shown(s.name, crate::check::Global::Struct(i)),
+                fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
+                slots: s.slots.to_vec(),
+            }).collect(),
+            enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
+                name: p.shown(e.name, crate::check::Global::Enum(i)),
+                cases: e.cases.iter().map(|c| (name(c.name), c.fields.clone())).collect(),
+                slots: e.slots.to_vec(),
+            }).collect(),
+            maps: (0..p.types.map_count()).map(|m| (p.types.map(m).into(), p.types.map_lists(m))).collect(),
+            lists: (0..p.types.list_count()).map(|l| p.types.item(l)).collect(),
+        })
+    }
+    fn code(&self) -> &Code {
+        self.code.as_ref().unwrap()
+    }
+    fn slots(&self, t: Ty) -> Vec<Slot> {
+        match t {
+            Ty::Int => vec![Slot::Int],
+            Ty::Bool => vec![Slot::Byte],
+            Ty::Enum(e) => self.enums[e as usize].slots.clone(),
+            Ty::Float => vec![Slot::Float],
+            Ty::Text => vec![Slot::Text],
+            Ty::List(l) => vec![Slot::List(l)],
+            Ty::Map(m) => self.maps[m as usize].1.map(Slot::List).to_vec(),
+            Ty::Struct(s) => self.structs[s as usize].slots.clone(),
+            Ty::Unit | Ty::Never | Ty::Empty => vec![],
+        }
+    }
+    /// The items of a list at `x` that holds values of type `item`.
+    unsafe fn items(&self, x: i64, item: Ty) -> impl Fn(usize) -> Place {
+        let l = layout(&self.slots(item), self.single);
+        let cells: Arc<[_]> = l.cells.into();
+        move |i| Place { at: ((x as usize + HEADER) as *mut u8).add(i * l.size as usize), cells: cells.clone(), first: 0 }
+    }
+    fn count(&self, t: Ty) -> usize {
+        match t {
+            Ty::Struct(s) => self.structs[s as usize].slots.len(),
+            Ty::Enum(e) => self.enums[e as usize].slots.len(),
+            Ty::Map(_) => 2,
+            Ty::Unit | Ty::Never | Ty::Empty => 0,
+            _ => 1,
+        }
+    }
+    fn show(&self, t: Ty) -> String {
+        match t {
+            Ty::List(l) => format!("{}[]", self.show(self.lists[l as usize])),
+            Ty::Map(m) => {
+                let [k, v] = self.maps[m as usize].0;
+                format!("Record<{}, {}>", self.show(k), self.show(v))
+            }
+            Ty::Struct(s) => self.structs[s as usize].name.clone(),
+            Ty::Enum(e) => self.enums[e as usize].name.clone(),
+            Ty::Unit => "nothing".into(),
+            Ty::Int => "int".into(),
+            Ty::Float => "number".into(),
+            Ty::Bool => "boolean".into(),
+            Ty::Text => "string".into(),
+            Ty::Never | Ty::Empty => unreachable!(),
+        }
+    }
+    /// What `[]`, 0, false and "" are for each type.
+    fn empty(&self, t: Ty) -> Vec<i64> {
+        self.slots(t).iter().map(|s| if s.is_ref() { unsafe { jit_text(std::ptr::null(), 0) } } else { 0 }).collect()
+    }
+}
+
+/// A number, a truth value or a text, or a value of a type that the code defines.
+#[derive(Clone, PartialEq)]
+pub enum Value {
+    Unit,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(String),
+    /// Items for a list, on the way in. What the code returns is an `Object`.
+    List(Vec<Value>),
+    /// An enum's case and the values that it holds, on the way in. A `Text` also makes a
+    /// case that holds nothing.
+    Case(String, Vec<Value>),
+    Object(Object),
+}
+
+/// A list, a struct or an enum's case, as the code made it. Clones share it until one changes.
+pub struct Object {
+    version: Arc<Version>,
+    ty: Ty,
+    slots: Vec<i64>,
+}
+
+impl From<i64> for Value {
+    fn from(x: i64) -> Value {
+        Value::Int(x)
+    }
+}
+impl From<f64> for Value {
+    fn from(x: f64) -> Value {
+        Value::Float(x)
+    }
+}
+impl From<f32> for Value {
+    fn from(x: f32) -> Value {
+        Value::Float(x as f64)
+    }
+}
+impl From<bool> for Value {
+    fn from(x: bool) -> Value {
+        Value::Bool(x)
+    }
+}
+impl From<&str> for Value {
+    fn from(x: &str) -> Value {
+        Value::Text(x.into())
+    }
+}
+impl<T: Into<Value>> From<Vec<T>> for Value {
+    fn from(x: Vec<T>) -> Value {
+        Value::List(x.into_iter().map(Into::into).collect())
+    }
+}
+impl From<Object> for Value {
+    fn from(x: Object) -> Value {
+        Value::Object(x)
+    }
+}
+
+macro_rules! getter {
+    ($name:ident, $case:ident, $t:ty) => {
+        /// Panics if this is something else.
+        pub fn $name(self) -> $t {
+            match self {
+                Value::$case(x) => x,
+                other => panic!("expected {}, found {other:?}", stringify!($case)),
+            }
+        }
+    };
+}
+impl Value {
+    getter!(int, Int, i64);
+    getter!(float, Float, f64);
+    getter!(bool, Bool, bool);
+    getter!(text, Text, String);
+    getter!(object, Object, Object);
+
+    /// Follows a path of field names and positions, such as `players.0.x`.
+    pub fn get(&self, path: &str) -> Result<Value, String> {
+        match self {
+            _ if path.is_empty() => Ok(self.clone()),
+            Value::Object(o) => o.get(path),
+            _ => Err(format!("{self:?} has no `{path}`")),
+        }
+    }
+    /// Changes what is at the end of a path. Clones of this value stay as they are.
+    pub fn set(&mut self, path: &str, to: impl Into<Value>) -> Result<(), String> {
+        match self {
+            Value::Object(o) => o.set(path, to),
+            _ => Err(format!("{self:?} has no `{path}`")),
+        }
+    }
+    /// The same number that `hash` gives in the code.
+    pub fn hash(&self) -> i64 {
+        let _heap = heap();
+        match self {
+            Value::Unit => 0,
+            Value::Int(x) => unsafe { rt_hash_int(0, *x) },
+            Value::Bool(x) => unsafe { rt_hash_int(0, *x as i64) },
+            Value::Float(x) => unsafe { rt_hash_float(0, *x) },
+            Value::Text(s) => unsafe {
+                let t = jit_text(s.as_ptr(), s.len() as i64);
+                let h = rt_hash_text(0, t);
+                rt_release(t);
+                h
+            },
+            Value::List(_) | Value::Case(..) => panic!("this has no hash until the code has it"),
+            Value::Object(o) => o.version.slots(o.ty).iter().zip(&o.slots).fold(0, |h, (k, &x)| unsafe {
+                match k {
+                    Slot::Int | Slot::Byte => rt_hash_int(h, x),
+                    Slot::Float => rt_hash_float(h, f64::from_bits(x as u64)),
+                    Slot::Text => rt_hash_text(h, x),
+                    Slot::List(_) => rt_hash_list(h, x),
+                }
+            }),
+        }
+    }
+}
+
+/// These need HEAP to be locked.
+unsafe fn retain(kinds: &[Slot], slots: &[i64]) {
+    for (_, &x) in kinds.iter().zip(slots).filter(|(k, _)| k.is_ref()) {
+        rt_retain(x);
+    }
+}
+unsafe fn release(kinds: &[Slot], slots: &[i64]) {
+    for (_, &x) in kinds.iter().zip(slots).filter(|(k, _)| k.is_ref()) {
+        rt_release(x);
+    }
+}
+unsafe fn text_of(x: i64) -> String {
+    let bytes = std::slice::from_raw_parts((x as usize + HEADER) as *const u8, len_of(x));
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+impl Object {
+    fn with(version: &Arc<Version>, ty: Ty, slots: Vec<i64>) -> Object {
+        Object { version: version.clone(), ty, slots }
+    }
+    /// The name of its type.
+    pub fn type_name(&self) -> String {
+        self.version.show(self.ty)
+    }
+    /// How many items a list or a map has, and 0 for anything else.
+    pub fn len(&self) -> usize {
+        let _heap = heap();
+        if let Ty::List(_) | Ty::Map(_) = self.ty { unsafe { len_of(self.slots[0]) } } else { 0 }
+    }
+    /// All items of a list at once, which is quicker than asking for each.
+    pub fn items(&self) -> Vec<Value> {
+        let Ty::List(l) = self.ty else { return vec![] };
+        let _heap = heap();
+        let item = self.version.lists[l as usize];
+        let count = self.version.count(item);
+        unsafe {
+            let at = self.version.items(self.slots[0], item);
+            (0..len_of(self.slots[0])).map(|i| read(&self.version, item, &at(i).all(count))).collect()
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// The name of an enum's case, or "" for anything else.
+    pub fn case(&self) -> &str {
+        let Ty::Enum(e) = self.ty else { return "" };
+        &self.version.enums[e as usize].cases[self.slots[0] as usize].0
+    }
+
+    /// Where a path leads: a type, and the place of its slots. If `unique`, every list
+    /// on the way is made safe to change.
+    unsafe fn find(&mut self, path: &str, unique: bool) -> Result<(Ty, Place), String> {
+        let v = &self.version;
+        let (mut ty, mut at) = (self.ty, Place::new(self.slots.as_mut_ptr(), self.slots.len()));
+        for part in path.split('.') {
+            match ty {
+                Ty::Struct(s) => {
+                    let s = &v.structs[s as usize];
+                    let f = s.fields.iter().find(|f| f.0 == part).ok_or_else(|| format!("{} has no `{part}`", s.name))?;
+                    (ty, at) = (f.1, at.part(f.2));
+                }
+                // A position leads to one of the values that the current case holds.
+                Ty::Enum(e) => {
+                    let (name, fields) = &v.enums[e as usize].cases[at.get(0) as usize];
+                    let f = part.parse().ok().and_then(|i: usize| fields.get(i));
+                    let f = f.ok_or_else(|| format!("`{name}` holds no value `{part}`"))?;
+                    (ty, at) = (f.0, at.part(f.1));
+                }
+                Ty::List(l) => {
+                    let len = len_of(at.get(0));
+                    let i = part.parse().ok().filter(|&i: &usize| i < len);
+                    let i = i.ok_or_else(|| format!("there is no item `{part}` in a list of {len}"))?;
+                    if unique {
+                        at.set(0, rt_unique(at.get(0), v.code().desc(l)));
+                    }
+                    ty = v.lists[l as usize];
+                    at = v.items(at.get(0), ty)(i);
+                }
+                Ty::Map(m) => {
+                    let ([key, item], lists) = v.maps[m as usize];
+                    if let Some(k) = ["keys", "values"].iter().position(|&n| n == part).filter(|_| !unique) {
+                        (ty, at) = (Ty::List(lists[k]), at.part(k));
+                        continue;
+                    }
+                    let i = match key {
+                        Ty::Text => {
+                            let t = jit_text(part.as_ptr(), part.len() as i64);
+                            let i = rt_find_text(at.get(0), t);
+                            rt_release(t);
+                            i
+                        }
+                        Ty::Enum(e) => match v.enums[e as usize].find(part) {
+                            Some(k) => rt_find_int(at.get(0), k as i64),
+                            None => -1,
+                        },
+                        _ => part.parse().map_or(-1, |k| rt_find_int(at.get(0), k)),
+                    };
+                    if i < 0 {
+                        return Err(format!("there is no key `{part}` in the map"));
+                    }
+                    let values = at.part(1);
+                    if unique {
+                        values.set(0, rt_unique(values.get(0), v.code().desc(lists[1])));
+                    }
+                    ty = item;
+                    at = v.items(values.get(0), ty)(i as usize);
+                }
+                _ => return Err(format!("{} has no `{part}`", v.show(ty))),
+            }
+        }
+        Ok((ty, at))
+    }
+    pub fn get(&self, path: &str) -> Result<Value, String> {
+        let _heap = heap();
+        unsafe {
+            // Only a search that isn't `unique` starts here, so nothing changes.
+            let (ty, at) = (*(self as *const Object as *mut Object)).find(path, false)?;
+            Ok(read(&self.version, ty, &at.all(self.version.count(ty))))
+        }
+    }
+    pub fn set(&mut self, path: &str, to: impl Into<Value>) -> Result<(), String> {
+        let _heap = heap();
+        unsafe {
+            // The first search finds mistakes before anything is copied.
+            let (ty, _) = self.find(path, false)?;
+            let new = lower(&self.version, ty, to.into())?;
+            let (_, at) = self.find(path, true)?;
+            release(&self.version.slots(ty), &at.all(new.len()));
+            at.set_all(&new);
+        }
+        Ok(())
+    }
+}
+
+/// Makes a value out of slots that stay where they are.
+unsafe fn read(v: &Arc<Version>, ty: Ty, slots: &[i64]) -> Value {
+    match ty {
+        Ty::Int => Value::Int(slots[0]),
+        Ty::Bool => Value::Bool(slots[0] != 0),
+        Ty::Float => Value::Float(f64::from_bits(slots[0] as u64)),
+        Ty::Text => Value::Text(text_of(slots[0])),
+        Ty::Unit | Ty::Never | Ty::Empty => Value::Unit,
+        _ => {
+            retain(&v.slots(ty), slots);
+            Value::Object(Object::with(v, ty, slots.to_vec()))
+        }
+    }
+}
+/// Turns a value into slots, which own what they refer to.
+unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value) -> Result<Vec<i64>, String> {
+    let wrong = |found: &str| Err(format!("this has to be {}, not {found}", v.show(ty)));
+    Ok(vec![match (ty, x) {
+        (Ty::Int, Value::Int(x)) => x,
+        (Ty::Bool, Value::Bool(x)) => x as i64,
+        (Ty::Float, Value::Float(x)) if v.single => (x as f32 as f64).to_bits() as i64,
+        (Ty::Float, Value::Float(x)) => x.to_bits() as i64,
+        (Ty::Text, Value::Text(s)) => jit_text(s.as_ptr(), s.len() as i64),
+        (Ty::Enum(_), Value::Text(s)) => return lower(v, ty, Value::Case(s, vec![])),
+        (Ty::Enum(e), Value::Case(s, mut items)) => {
+            let e = &v.enums[e as usize];
+            let Some(i) = e.find(&s).filter(|&i| e.cases[i].1.len() == items.len()) else {
+                let n = items.len();
+                items.into_iter().for_each(|x| forget(x));
+                return wrong(&match n {
+                    0 => s,
+                    1 => format!("{s} with 1 value"),
+                    _ => format!("{s} with {n} values"),
+                });
+            };
+            let mut slots = v.empty(ty);
+            slots[0] = i as i64;
+            for (k, &(t, at)) in e.cases[i].1.iter().enumerate() {
+                match lower(v, t, std::mem::replace(&mut items[k], Value::Unit)) {
+                    Ok(x) => {
+                        release(&v.slots(t), &slots[at..at + x.len()]);
+                        slots[at..at + x.len()].copy_from_slice(&x);
+                    }
+                    Err(why) => {
+                        items.into_iter().for_each(|x| forget(x));
+                        release(&e.slots, &slots);
+                        return Err(why);
+                    }
+                }
+            }
+            return Ok(slots);
+        }
+        (Ty::List(l), Value::List(items)) => {
+            let item = v.lists[l as usize];
+            let list = rt_list(v.code().desc(l), items.len() as i64);
+            let at = v.items(list, item);
+            let mut wrong = None;
+            for (i, x) in items.into_iter().enumerate() {
+                let slots = match (&wrong, x) {
+                    (None, x) => lower(v, item, x).unwrap_or_else(|e| {
+                        wrong = Some(e);
+                        v.empty(item)
+                    }),
+                    // Dropping an object would lock HEAP again.
+                    (Some(_), x) => {
+                        forget(x);
+                        v.empty(item)
+                    }
+                };
+                at(i).set_all(&slots);
+            }
+            if let Some(e) = wrong {
+                rt_release(list);
+                return Err(e);
+            }
+            list
+        }
+        (_, x @ (Value::List(_) | Value::Case(..))) => {
+            let what = if matches!(x, Value::List(_)) { "a list" } else { "a case" };
+            forget(x);
+            return wrong(what);
+        }
+        (_, Value::Object(mut o)) => {
+            if !Arc::ptr_eq(&o.version, v) {
+                return drop_unlocked(o, Err("this value is from before a reload. Pass it through `adopt` first".into()));
+            }
+            if o.ty != ty {
+                let name = o.type_name();
+                return drop_unlocked(o, wrong(&name));
+            }
+            return Ok(std::mem::take(&mut o.slots));
+        }
+        (_, x) => return wrong(&format!("{x:?}")),
+    }])
+}
+/// Drops a value while HEAP is already locked.
+unsafe fn forget(x: Value) {
+    match x {
+        Value::Object(o) => drop_unlocked(o, ()),
+        Value::List(items) | Value::Case(_, items) => items.into_iter().for_each(|x| forget(x)),
+        _ => {}
+    }
+}
+/// Drops an object while HEAP is already locked.
+unsafe fn drop_unlocked<T>(mut o: Object, then: T) -> T {
+    release(&o.version.slots(o.ty), &std::mem::take(&mut o.slots));
+    then
+}
+
+impl Clone for Object {
+    fn clone(&self) -> Object {
+        let _heap = heap();
+        unsafe { retain(&self.version.slots(self.ty), &self.slots) };
+        Object::with(&self.version, self.ty, self.slots.clone())
+    }
+}
+impl Drop for Object {
+    fn drop(&mut self) {
+        // Slots that moved elsewhere leave this empty.
+        if !self.slots.is_empty() {
+            let _heap = heap();
+            unsafe { release(&self.version.slots(self.ty), &self.slots) };
+        }
+    }
+}
+impl PartialEq for Object {
+    /// Values from different versions of the code are never equal.
+    fn eq(&self, other: &Object) -> bool {
+        let _heap = heap();
+        Arc::ptr_eq(&self.version, &other.version)
+            && self.ty == other.ty
+            && self.version.slots(self.ty).iter().zip(self.slots.iter().zip(&other.slots)).all(|(k, (&a, &b))| unsafe {
+                match k {
+                    Slot::Int | Slot::Byte => a == b,
+                    Slot::Float => f64::from_bits(a as u64) == f64::from_bits(b as u64),
+                    Slot::Text => rt_text_eq(a, b) != 0,
+                    Slot::List(_) => rt_list_eq(a, b) != 0,
+                }
+            })
+    }
+}
+
+fn tuple(f: &mut fmt::Formatter, name: &str, items: impl Iterator<Item = Value>) -> fmt::Result {
+    let mut d = f.debug_tuple(name);
+    for x in items {
+        d.field(&x);
+    }
+    d.finish()
+}
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Value::Unit => f.write_str("nothing"),
+            Value::Int(x) => x.fmt(f),
+            Value::Float(x) => x.fmt(f),
+            Value::Bool(x) => x.fmt(f),
+            Value::Text(x) => x.fmt(f),
+            Value::List(x) => x.fmt(f),
+            Value::Case(name, x) => tuple(f, name, x.iter().cloned()),
+            Value::Object(x) => x.fmt(f),
+        }
+    }
+}
+impl fmt::Debug for Object {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let part = |path: &str| self.get(path).unwrap();
+        match self.ty {
+            Ty::Struct(s) => {
+                let s = &self.version.structs[s as usize];
+                let mut d = f.debug_struct(&s.name);
+                for x in &s.fields {
+                    d.field(&x.0, &part(&x.0));
+                }
+                d.finish()
+            }
+            Ty::List(_) => f.debug_list().entries(self.items()).finish(),
+            Ty::Map(_) => {
+                let (keys, values) = (part("keys").object(), part("values").object());
+                f.debug_map().entries(keys.items().into_iter().zip(values.items())).finish()
+            }
+            Ty::Enum(e) => {
+                let (name, fields) = &self.version.enums[e as usize].cases[self.slots[0] as usize];
+                tuple(f, name, (0..fields.len()).map(|i| part(&i.to_string())))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// A program that is loaded and ready to be called.
+pub struct Script {
+    /// Where the code came from, if it can be loaded again.
+    #[cfg_attr(not(live), allow(dead_code))]
+    path: Option<PathBuf>,
+    version: Arc<Version>,
+    /// How many calls and rounds of loops one `call` may take before it fails, so that a
+    /// script can't hang the program. The count is the same on every machine.
+    pub limit: i64,
+    stamps: Vec<(PathBuf, SystemTime, u64)>,
+    #[cfg_attr(not(live), allow(dead_code))]
+    engine: Engine,
+    /// The files that the code is from and that aren't at `path`.
+    #[cfg_attr(not(live), allow(dead_code))]
+    more: Vec<PathBuf>,
+}
+
+/// Says why a call failed, and where.
+fn why(v: &Version, files: &[(PathBuf, SystemTime, u64)], report: Report) -> String {
+    let why = report.why();
+    match v.code().place(&report).and_then(|(f, line)| Some((files.get(f.checked_sub(1)?)?, line))) {
+        Some((file, line)) => format!("{}:{line}: {why}", file.0.display()),
+        None => why,
+    }
+}
+#[cfg(live)]
+/// `more` is what the files there import from somewhere else.
+fn stamps(path: &PathBuf, more: &[PathBuf]) -> Result<Vec<(PathBuf, SystemTime, u64)>, String> {
+    let read = || -> std::io::Result<Vec<_>> {
+        let mut files = vec![];
+        find(path, &mut files)?;
+        files.sort();
+        files.extend(more.iter().filter(|f| f.is_file()).cloned());
+        files.into_iter().map(|f| std::fs::metadata(&f).and_then(|m| Ok((f, m.modified()?, m.len())))).collect()
+    };
+    read().map_err(|e| format!("{}: {e}", path.display()))
+}
+#[cfg(live)]
+static START: Once = Once::new();
+#[cfg(live)]
+/// The code, and the files that it is from which aren't at `path`.
+fn compile(path: &PathBuf, engine: &Engine) -> Result<(Arc<Version>, Vec<PathBuf>), String> {
+    START.call_once(|| jit::init(&[]));
+    roomy(|| {
+        let mut p = Project::open(&path.to_string_lossy(), false);
+        p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut version = None;
+        p.checked(|program| version = Some(Version::new(program, program.names, engine, (0..program.funcs.len()).collect())))?;
+        Ok((Arc::new(version.unwrap()?), p.outside()))
+    })
+}
+
+/// What `Script::limit` starts as.
+const LIMIT: i64 = 100_000_000;
+
+impl Script {
+    /// Whether `load` works here. Phones and browsers don't let a program make code while it
+    /// runs, and a program can leave the compiler out.
+    pub const LIVE: bool = cfg!(live);
+
+    /// Code that `build` made a part of this program. All functions with `declare` have to be in
+    /// `engine`.
+    ///
+    ///     let mut rules = Script::built(koob::built!("rules"), Engine::default())?;
+    pub fn built(code: Built, engine: Engine) -> Result<Script, String> {
+        let (version, files) = Version::built(code, &engine)?;
+        let stamps = files.into_iter().map(|f| (f.into(), SystemTime::UNIX_EPOCH, 0)).collect();
+        Ok(Script { stamps, version: Arc::new(version), limit: LIMIT, path: None, engine, more: vec![] })
+    }
+
+    /// The functions whose names start with `space` in a program that is open already, with
+    /// what they need. This can't be reloaded.
+    #[cfg(live)]
+    pub(crate) fn part(p: &Project, space: &str) -> Result<Script, String> {
+        START.call_once(|| ());
+        let engine = Engine::default();
+        let mut version = None;
+        p.checked(|program| {
+            let roots: Vec<usize> = (0..program.funcs.len()).filter(|&i| program.names.get(program.funcs[i].1.name).starts_with(space)).collect();
+            let funcs = reachable(&hash::hash(program).func_calls, roots.iter());
+            version = Some(Version::new(program, program.names, &engine, funcs));
+        })?;
+        let stamps = p.file_names().into_iter().skip(1).map(|f| (f.into(), SystemTime::UNIX_EPOCH, 0)).collect();
+        Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, more: vec![] })
+    }
+    /// How much of `limit` the last call took.
+    #[cfg(live)]
+    pub(crate) fn taken(&self) -> i64 {
+        self.limit - unsafe { jit_steps }
+    }
+
+    /// Compiles a source file, or a folder of them. An error says what is wrong, and where.
+    pub fn load(path: impl Into<PathBuf>) -> Result<Script, String> {
+        Script::load_with(path, Engine::default())
+    }
+    /// The same for code that calls functions in Rust.
+    pub fn load_with(path: impl Into<PathBuf>, engine: Engine) -> Result<Script, String> {
+        let path = path.into();
+        #[cfg(live)]
+        {
+            // Before the files are read, so a change right after that is seen.
+            let mut all = stamps(&path, &[])?;
+            let (version, more) = compile(&path, &engine)?;
+            all.extend(stamps(&path, &more)?.into_iter().filter(|s| more.contains(&s.0)));
+            return Ok(Script { stamps: all, version, limit: LIMIT, path: Some(path), engine, more });
+        }
+        #[cfg(not(live))]
+        {
+            drop(engine);
+            Err(format!("{}: this program can only run code that was built into it", path.display()))
+        }
+    }
+
+    /// Compiles again if a file has changed, and returns whether it did. Code that was built in
+    /// never does. After an error the old code stays in use. Values that the old code made have to go through `adopt`.
+    pub fn reload(&mut self) -> Result<bool, String> {
+        Ok(self.reload_with(|_| Ok(()))?.is_some())
+    }
+    /// The same, but `check` can still refuse the new code, and the old code stays in use then.
+    /// This is the place to carry the state over with `adopt`.
+    pub fn reload_with<T>(&mut self, check: impl FnOnce(&Script) -> Result<T, String>) -> Result<Option<T>, String> {
+        #[cfg(live)]
+        if let Some(path) = &self.path {
+            let mut new = stamps(path, &self.more)?;
+            if new == self.stamps {
+                return Ok(None);
+            }
+            self.stamps = new.clone();
+            let (version, more) = compile(path, &self.engine)?;
+            if more != self.more {
+                new.retain(|s| !self.more.contains(&s.0));
+                new.extend(stamps(path, &more)?.into_iter().filter(|s| more.contains(&s.0)));
+                (self.stamps, self.more) = (new, more);
+            }
+            let old = std::mem::replace(&mut self.version, version);
+            return check(self).map(Some).inspect_err(|_| self.version = old);
+        }
+        drop(check);
+        Ok(None)
+    }
+
+    /// Calls a function. An argument that is moved in here can be changed in place, so a game
+    /// that passes on its state copies nothing. To keep the old state, pass a clone.
+    /// A function that returns nothing and has one `ref` parameter gives back its new value.
+    /// Others with `ref` parameters can only be called from the language itself.
+    pub fn call<const N: usize>(&self, name: &str, args: [Value; N]) -> Result<Value, String> {
+        let v = &self.version;
+        let f = v.functions.get(name).ok_or_else(|| format!("there is no function `{name}`"))?;
+        if f.params.len() != N {
+            return Err(format!("`{name}` takes {} arguments, not {N}", f.params.len()));
+        }
+        let _heap = heap();
+        let mut slots = vec![];
+        // What this has to let go of when the call is over.
+        let mut held = vec![];
+        let mut wrong = None;
+        for (i, (x, &(ty, own))) in args.into_iter().zip(&f.params).enumerate() {
+            match (&wrong, x) {
+                // Dropping an object locks the heap, so nothing here may do that.
+                (Some(_), x) => unsafe { forget(x) },
+                (None, x) => match unsafe { lower(v, ty, x) } {
+                    Ok(s) => {
+                        if !own {
+                            held.extend(v.slots(ty).iter().zip(&s).filter(|(k, _)| k.is_ref()).map(|(_, &x)| x));
+                        }
+                        slots.extend(s);
+                    }
+                    Err(e) => wrong = Some(format!("argument {} of `{name}`: {e}", i + 1)),
+                },
+            }
+        }
+        if let Some(e) = wrong {
+            let kinds = f.params.iter().flat_map(|p| v.slots(p.0)).collect::<Vec<_>>();
+            unsafe { release(&kinds, &slots) };
+            return Err(e);
+        }
+        let mut out = vec![0i64; v.count(f.ret)];
+        let mut report = Report::empty();
+        let failed = unsafe { jit_call(f.call, self.limit, v.given.as_ptr(), slots.as_ptr(), out.as_mut_ptr(), &mut report) } != 0;
+        held.iter().for_each(|&x| unsafe { rt_release(x) });
+        if failed {
+            return Err(why(v, &self.stamps, report));
+        }
+        Ok(match f.ret {
+            Ty::List(_) | Ty::Map(_) | Ty::Struct(_) | Ty::Enum(_) => Value::Object(Object::with(v, f.ret, out)),
+            _ => unsafe {
+                let x = read(v, f.ret, &out);
+                release(&v.slots(f.ret), &out);
+                x
+            },
+        })
+    }
+
+    /// A value of a struct type in which every number is 0, and every text and list empty.
+    pub fn make(&self, name: &str) -> Result<Value, String> {
+        let i = self.version.structs.iter().position(|s| s.name == name);
+        let ty = Ty::Struct(i.ok_or_else(|| format!("there is no struct `{name}`"))? as u32);
+        let _heap = heap();
+        Ok(Value::Object(Object::with(&self.version, ty, self.version.empty(ty))))
+    }
+
+    /// Carries a value over from an earlier version of the code. Fields are matched by name.
+    /// A new one, or one whose type changed, starts as 0, "" or an empty list.
+    pub fn adopt(&self, old: &Value) -> Result<Value, String> {
+        self.adopt_into(old, None)
+    }
+    /// The same, but a new field starts as what `base` has there, such as a fresh state.
+    pub fn adopt_into(&self, old: &Value, base: Option<Value>) -> Result<Value, String> {
+        let Value::Object(o) = old else { return Ok(old.clone()) };
+        if Arc::ptr_eq(&o.version, &self.version) {
+            return Ok(old.clone());
+        }
+        let (from, to) = (&*o.version, &*self.version);
+        let ty = to.like(from, o.ty).ok_or_else(|| format!("there is no {} any more", o.type_name()))?;
+        let _heap = heap();
+        let mut slots = match base {
+            None => to.empty(ty),
+            Some(x) => unsafe { lower(&self.version, ty, x)? },
+        };
+        unsafe { carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, Place::new(slots.as_mut_ptr(), slots.len())) };
+        Ok(Value::Object(Object::with(&self.version, ty, slots)))
+    }
+
+    /// How many lists and texts are in memory now, in all scripts together.
+    pub fn live() -> i64 {
+        let _heap = heap();
+        unsafe { jit_live() }
+    }
+}
+
+impl Version {
+    /// This version's type with the same name as another version's.
+    fn like(&self, other: &Version, t: Ty) -> Option<Ty> {
+        let name = other.show(t);
+        match t {
+            Ty::Struct(_) => self.structs.iter().position(|s| s.name == name).map(|i| Ty::Struct(i as u32)),
+            Ty::Enum(_) => self.enums.iter().position(|e| e.name == name).map(|i| Ty::Enum(i as u32)),
+            Ty::List(_) => (0..self.lists.len() as u32).map(Ty::List).find(|&l| self.show(l) == name),
+            Ty::Map(_) => (0..self.maps.len() as u32).map(Ty::Map).find(|&m| self.show(m) == name),
+            _ => Some(t),
+        }
+    }
+}
+
+/// Fills in what it can at `to`, which holds an empty value.
+unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) {
+    if a.show(ta) != b.show(tb) {
+        return;
+    }
+    match (ta, tb) {
+        (Ty::Struct(x), Ty::Struct(y)) => {
+            for (name, t, at) in &b.structs[y as usize].fields {
+                if let Some(f) = a.structs[x as usize].fields.iter().find(|f| f.0 == *name) {
+                    carry(a, f.1, from.part(f.2), b, *t, to.part(*at));
+                }
+            }
+        }
+        (Ty::List(x), Ty::List(y)) => {
+            let (x, item) = (a.lists[x as usize], b.lists[y as usize]);
+            let len = len_of(from.get(0));
+            let new = rt_list(b.code().desc(y), len as i64);
+            let (old_at, new_at) = (a.items(from.get(0), x), b.items(new, item));
+            for i in 0..len {
+                new_at(i).set_all(&b.empty(item));
+                carry(a, x, old_at(i), b, item, new_at(i));
+            }
+            rt_release(to.get(0));
+            to.set(0, new);
+        }
+        // An enum whose cases moved would leave its keys out of order, so such a map starts empty.
+        (Ty::Map(x), Ty::Map(y)) => {
+            let ((from_key, x), (to_key, y)) = (a.maps[x as usize], b.maps[y as usize]);
+            let cases = |v: &Version, t: Ty| if let Ty::Enum(e) = t { v.enums[e as usize].cases.iter().map(|c| c.0.clone()).collect() } else { vec![] };
+            if cases(b, to_key[0]).starts_with(&cases(a, from_key[0])) {
+                for k in 0..2 {
+                    carry(a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
+                }
+            }
+        }
+        (Ty::Enum(x), Ty::Enum(y)) => {
+            let (name, had) = &a.enums[x as usize].cases[from.get(0) as usize];
+            let Some(i) = b.enums[y as usize].find(name) else { return };
+            let kinds = b.slots(tb);
+            release(&kinds, &to.all(kinds.len()));
+            to.set_all(&b.empty(tb));
+            to.set(0, i as i64);
+            for (f, t) in had.iter().zip(&b.enums[y as usize].cases[i].1) {
+                carry(a, f.0, from.part(f.1), b, t.0, to.part(t.1));
+            }
+        }
+        // A text may be a literal in the old code, so this makes a new one.
+        (Ty::Text, Ty::Text) => {
+            rt_release(to.get(0));
+            let x = from.get(0);
+            to.set(0, jit_text((x as usize + HEADER) as *const u8, len_of(x) as i64));
+        }
+        (Ty::Float, Ty::Float) if b.single => to.set(0, (f64::from_bits(from.get(0) as u64) as f32 as f64).to_bits() as i64),
+        _ => to.set(0, from.get(0)),
+    }
+}

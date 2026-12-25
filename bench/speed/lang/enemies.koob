@@ -1,0 +1,67 @@
+// Game rules like those of an Amper enemy script: patrol, chase the nearest player, attack,
+// and wait. The same rules are in speed.rs, speed.go and the Rhai script.
+type Mode = "patrol" | "chase" | "attack"
+type Enemy = { x: number, y: number, mode: Mode, wait: int, hits: int }
+type Player = { x: number, y: number }
+type Level = { tick: int, enemies: Enemy[], players: Player[] }
+
+function level(count: int): Level {
+  let l: Level = { tick: 0, enemies: [], players: [] }
+  for (let i = 0; i < count; i++) {
+    l.enemies.push({ x: i * 7919 % 1000 * 0.1, y: 0, mode: "patrol", wait: 0, hits: 0 })
+  }
+  for (let i = 0; i < 4; i++) { l.players.push({ x: i * 25 + 10, y: 0 }) }
+  return l
+}
+function tick(l: Level, seconds: number): Level {
+  const speed = 2
+  for (let i = 0; i < l.enemies.length; i++) {
+    let e = l.enemies[i]
+    e.mode = "patrol"
+    let dx = (l.tick + i) % 120 < 60 ? speed : -speed
+    for (const p of l.players) {
+      const gap = p.x - e.x
+      if (Math.abs(gap) < 1) {
+        e.mode = "attack"
+        dx = 0
+        if (e.wait == 0) { e.hits++; e.wait = 30 }
+        break
+      }
+      if (Math.abs(gap) < 6) {
+        e.mode = "chase"
+        dx = gap < 0 ? -speed : speed
+      }
+    }
+    if (e.wait > 0) e.wait--
+    e.x += dx * seconds
+    l.enemies[i] = e
+  }
+  l.tick++
+  return l
+}
+function enemies(count: int, ticks: int): int {
+  let l = level(count)
+  for (let t = 0; t < ticks; t++) l = tick(l, 1 / 60)
+  let hits = 0
+  for (const e of l.enemies) hits += e.hits
+  return hits
+}
+// Keeps a snapshot of the last 8 ticks, as rollback netcode does, and goes back 8 ticks at
+// every tick.
+function rollback(count: int, ticks: int): int {
+  let past = [level(count)]
+  for (let t = 0; t < ticks; t++) {
+    let l = past[0]
+    let next = past.length == 9 ? sliceLevels(past) : [l]
+    l = next[0]
+    while (next.length < Math.min(t + 2, 9)) {
+      l = tick(l, 1 / 60)
+      next.push(l)
+    }
+    past = next
+  }
+  let hits = 0
+  for (const e of past[past.length - 1].enemies) hits += e.hits
+  return hits
+}
+function sliceLevels(past: Level[]): Level[] { return [past[1]] }

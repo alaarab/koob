@@ -1,0 +1,24 @@
+{
+  "scopeName": "source.koob",
+  "patterns": [
+    { "name": "comment.line.double-slash", "match": "//.*$" },
+    { "name": "comment.block", "begin": "/\\*", "end": "\\*/" },
+    { "name": "string.template", "begin": "`", "end": "`", "patterns": [
+      { "name": "constant.character.escape", "match": "\\\\." },
+      { "name": "meta.embedded", "begin": "\\$\\{", "end": "\\}", "beginCaptures": { "0": { "name": "punctuation.definition.template-expression" } }, "endCaptures": { "0": { "name": "punctuation.definition.template-expression" } }, "patterns": [{ "include": "$self" }] }
+    ] },
+    { "name": "string.quoted.single", "begin": "'", "end": "'|$", "patterns": [{ "name": "constant.character.escape", "match": "\\\\." }] },
+    { "name": "string.quoted.double", "begin": "\"", "end": "\"|$", "patterns": [{ "name": "constant.character.escape", "match": "\\\\." }] },
+    { "match": "\\b(function)\\s+([\\w.]+)", "captures": { "1": { "name": "storage.type" }, "2": { "name": "entity.name.function" } } },
+    { "match": "\\b(type|interface|enum)\\s+(\\w+)", "captures": { "1": { "name": "storage.type" }, "2": { "name": "entity.name.type" } } },
+    { "name": "storage.type", "match": "\\b(let|const|test|never|export|import|extends)\\b" },
+    { "name": "keyword.control", "match": "\\b(if|else|match|while|for|in|of|from|return|break|continue|expect|uses|delete)\\b" },
+    { "name": "constant.language", "match": "\\b(true|false)\\b" },
+    { "name": "constant.numeric", "match": "\\b(0x[0-9a-fA-F_]+|\\d[\\d_]*(\\.\\d+)?([eE][+-]?\\d+)?)\\b" },
+    { "name": "support.type", "match": "\\b(int|number|boolean|string|void|Record|Array|Clock|Random|Files|Console|Canvas|Sound|Input|Math|Object|String|Number|Date|console)\\b" },
+    { "name": "constant.other", "match": "\\b[A-Z][A-Z0-9_]+\\b" },
+    { "name": "entity.name.type", "match": "\\b[A-Z]\\w*\\b" },
+    { "name": "entity.name.function", "match": "\\b\\w+(?=\\()" },
+    { "name": "keyword.operator", "match": "=>|\\.\\.\\.|===?|!==?|<=|>=|&&|\\|\\||\\?\\?|\\+\\+|--|\\*\\*|[-+*/%]=?|[<>=!|?]" }
+  ]
+}

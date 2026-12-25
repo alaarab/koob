@@ -1,0 +1,87 @@
+"""Talks to the language server as an editor does: usage: python3 tests/editor.py COMPILER"""
+import json, pathlib, subprocess, sys, tempfile, time
+
+compiler = pathlib.Path(sys.argv[1]).resolve()
+ext = compiler.name
+CODE = '''type Ball = { y: number }
+function fall(b: Ball): Ball { return { y: b.y + 1 } }
+test("falls", () => { expect(fall({ y: 1 }).y == 2) })
+test("real", { Files: real }, () => { writeFile("made", "") })
+'''
+
+
+class Editor:
+    def __init__(self, folder):
+        self.p = subprocess.Popen([compiler, "editor"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=folder)
+        self.n, self.marks = 0, {}
+        self.ask("initialize", {"rootUri": folder.as_uri(), "capabilities": {}})
+        self.tell("initialized", {})
+
+    def send(self, m):
+        b = json.dumps({"jsonrpc": "2.0", **m}).encode()
+        self.p.stdin.write(b"Content-Length: %d\r\n\r\n" % len(b) + b)
+        self.p.stdin.flush()
+
+    def tell(self, method, params):
+        self.send({"method": method, "params": params})
+
+    def read(self):
+        n = int(self.p.stdout.readline().split(b":")[1])
+        self.p.stdout.readline()
+        m = json.loads(self.p.stdout.read(n))
+        if m.get("method") == "textDocument/publishDiagnostics":
+            self.marks[m["params"]["uri"]] = [(d["range"]["start"]["line"], d["message"]) for d in m["params"]["diagnostics"]]
+        return m
+
+    def ask(self, method, params):
+        self.n += 1
+        self.send({"id": self.n, "method": method, "params": params})
+        while (m := self.read()).get("id") != self.n:
+            pass
+        assert "error" not in m, m
+        return m["result"]
+
+    def change(self, file, text):
+        """Returns the marks for a new text, and how long they took."""
+        t = time.perf_counter()
+        self.tell("textDocument/didChange", {"textDocument": {"uri": file.as_uri(), "version": 1}, "contentChanges": [{"text": text}]})
+        while self.read().get("method") != "textDocument/publishDiagnostics":
+            pass
+        return self.marks[file.as_uri()], (time.perf_counter() - t) * 1e3
+
+
+with tempfile.TemporaryDirectory(prefix="é ") as d:
+    d = pathlib.Path(d).resolve()
+    (d / "game").mkdir()
+    main, other = d / "game" / f"main.{ext}", d / "game" / f"other.{ext}"
+    main.write_text(CODE)
+    other.write_text("function twice(n: int): int { return n * 2 }\n")
+    # Another program next to it, whose names don't clash with this one's.
+    (d / "second").mkdir()
+    (d / "second" / f"main.{ext}").write_text(CODE)
+    e = Editor(d)
+    e.tell("textDocument/didOpen", {"textDocument": {"uri": main.as_uri(), "languageId": ext, "version": 1, "text": CODE}})
+    marks, _ = e.change(main, CODE.replace("+ 1", "+ true"))
+    assert marks == [(1, "`+` needs two values of one type, not number and boolean")], marks
+    marks, ms = e.change(main, CODE.replace("+ 1", "+ 3"))
+    assert marks == [(2, 'the test "falls" failed: this expectation is false: the left side is 4, and the right is 2')], marks
+    marks, _ = e.change(main, CODE.replace("+ 1 }", ""))
+    assert len(marks) == 1 and "expected" in marks[0][1], marks
+    more = CODE + 'test("slow", () => { while (true) { } })\ntest("é", () => { const a = "é𝄞"; expect(twice(3) == 7) })\n'
+    marks, _ = e.change(main, more)
+    assert [m[0] for m in marks] == [4, 5], marks
+    # Both of these names are after characters that take more than one byte.
+    line = more.splitlines()[5]
+    at = {"line": 5, "character": len(line[: line.index("twice") + 2].encode("utf-16-le")) // 2}
+    where = {"textDocument": {"uri": main.as_uri()}, "position": at}
+    assert [p["uri"] for p in e.ask("textDocument/definition", where)] == [other.as_uri()]
+    assert "function twice(n: int): int" in e.ask("textDocument/hover", where)["contents"]["value"]
+    # The text in the editor goes before the one on disk, until the file is closed.
+    assert main.read_text() == CODE and not (d / "made").exists() and not (d / "game" / "made").exists()
+    e.tell("textDocument/didClose", {"textDocument": {"uri": main.as_uri()}})
+    while e.marks[main.as_uri()]:
+        e.read()
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0
+    print(f"marks a failed test {ms:.0f} ms after a change")

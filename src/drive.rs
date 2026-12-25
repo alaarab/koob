@@ -1,0 +1,388 @@
+//! `drive`: plays a game without a window. A short script says what the player does, what has
+//! to be true, and what to show or to save as a picture. It becomes two more source files of
+//! the program, so its expressions can use everything that the game defines, and a mistake
+//! or a failure in one is reported at its line of the script.
+use crate::bots::{self, Game, STEPS};
+use crate::check::Program;
+use crate::jit::{self, Outcome};
+use crate::picture::{Canvas, Draw};
+use crate::project::{entry, reachable, Project};
+use crate::{hash, page, web, NAME};
+use std::collections::BTreeSet;
+use std::ffi::c_char;
+use std::fmt::Write;
+use std::path::Path;
+use std::sync::Mutex;
+
+pub const HELP: &str = "\
+A script has one command on each line, and can start a line with the time in seconds:
+
+  0    hold W Right          until `release`. Keys: A to Z, 0 to 9, Space, Left, Right, Up, Down
+  1.5  release W
+  2    press Space           for a tenth of a second
+  2    touch 400 300         a finger or the mouse goes down, and stays until `lift`
+  2.5  move 420 310
+  3    lift                  `second touch`, `second move` and `second lift` are for another finger
+  3    show world.score, world.ship
+  3    expect world.score > 2
+       always world.score >= 0         from here on, after each step
+       every 1 show world.score        from here on
+       until world.score > 9           plays until this is true, for at most a minute
+  +0.5 picture after.png     half a second later
+       set world.score = 100           changes the game
+  0    input { x: 1 }        all of the input at once, for games with a type of their own for it
+       random 7              random input from here on, always the same for the same number
+
+`world` is the game's state. A line without a time happens right after the one before it.
+A game takes 60 steps in each second.";
+
+#[repr(C)]
+pub struct Played {
+    pub game: i64,
+    pub step: i64,
+    all_steps: i64,
+    nanoseconds: i64,
+    slowest: i64,
+}
+extern "C" {
+    static mut jit_played: Played;
+    static mut jit_picture: Option<extern "C" fn(*const c_char, i64, *const Draw, i64)>;
+}
+
+struct Error(usize, String);
+
+#[derive(Default)]
+struct Writer {
+    /// The functions, on the same lines as in the script, and what calls them.
+    lines: Vec<String>,
+    main: String,
+    /// What happens after each step.
+    after: String,
+    keys: BTreeSet<String>,
+    random: bool,
+    game: i64,
+    /// The code for a step, the code that ends a tap after it, and the input's type.
+    update: String,
+    held: String,
+    input: String,
+    draws: bool,
+    /// The line of the first `input`.
+    first: Option<usize>,
+    /// The time so far, if no `until` made it unknown.
+    now: Option<i64>,
+}
+
+/// The input's fields for the keys that are down.
+fn key_state(keys: &BTreeSet<String>) -> String {
+    let any = |names: &[&str]| names.iter().any(|&n| keys.contains(n));
+    let bits = |from: char| keys.iter().filter(|k| k.len() == 1).map(move |k| k.chars().next().unwrap() as i64 - from as i64);
+    let letters: i64 = bits('A').filter(|b| (0..26).contains(b)).map(|b| 1 << b).sum();
+    let digits: i64 = bits('0').filter(|b| (0..10).contains(b)).map(|b| 1 << b).sum();
+    format!(
+        "input.left = {}; input.right = {}; input.up = {}; input.down = {}; input.fire = {}; input.letters = {letters}; input.digits = {digits}; ",
+        any(&["Left", "A"]), any(&["Right", "D"]), any(&["Up", "W"]), any(&["Down", "S"]), any(&["Space"])
+    )
+}
+
+impl Writer {
+    fn keys(&self, names: &str) -> Result<Vec<String>, String> {
+        let mut out = vec![];
+        for n in names.split([' ', ',']).filter(|n| !n.is_empty()) {
+            let upper = n.to_ascii_uppercase();
+            let known = ["Space", "Left", "Right", "Up", "Down"].iter().find(|k| k.eq_ignore_ascii_case(n));
+            out.push(match known {
+                Some(k) => k.to_string(),
+                None if upper.len() == 1 && upper.chars().all(|c| c.is_ascii_alphanumeric()) => upper,
+                None => return Err(format!("there is no key `{n}`. Keys are A to Z, 0 to 9, Space, Left, Right, Up and Down")),
+            });
+        }
+        if out.is_empty() { Err("which key?".into()) } else { Ok(out) }
+    }
+    fn play_to(&mut self, step: &str) {
+        let random = if self.random { format!("input = Play.random(input, step, {}); ", self.game) } else { String::new() };
+        let after = &self.after;
+        writeln!(self.main, "while (step < {step}) {{ {random}before = world; {}; step++; Play.step(); {}broken = Play.rules(before, world); if (broken > 0) return broken; {after}}}", self.update, self.held).unwrap();
+    }
+    fn function(&mut self, line: usize, kind: &str, params: &str, returns: &str, body: &str) {
+        self.lines[line] = format!("function Play.{}{line}({params}){returns} {{ {body} }}", kind.to_lowercase());
+    }
+
+    fn command(&mut self, line: usize, text: &str, world: &str) -> Result<(), String> {
+        let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let rest = rest.trim();
+        let needs = |what: &str| if rest.is_empty() { Err(format!("`{word}` needs {what}")) } else { Ok(()) };
+        let own = format!("world: {world}");
+        match word {
+            "hold" | "press" => {
+                let names = self.keys(rest)?;
+                if names.iter().any(|k| k == "Space") && !self.keys.contains("Space") {
+                    self.main += "input.fired = true; ";
+                }
+                let before = self.keys.clone();
+                self.keys.extend(names);
+                writeln!(self.main, "{}", key_state(&self.keys)).unwrap();
+                if word == "press" {
+                    self.keys = before;
+                    writeln!(self.main, "const up{line} = step + 6").unwrap();
+                    self.after += &format!("if (step == up{line}) {{ {}}}; ", key_state(&self.keys));
+                }
+            }
+            "release" => {
+                for k in self.keys(rest)? {
+                    if !self.keys.remove(&k) {
+                        return Err(format!("{k} isn't down"));
+                    }
+                }
+                writeln!(self.main, "{}", key_state(&self.keys)).unwrap();
+            }
+            "touch" | "move" | "lift" => self.finger("input", word, rest)?,
+            "second" => {
+                let (word, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+                if !matches!(word, "touch" | "move" | "lift") {
+                    return Err("this is `second touch X Y`, `second move X Y` or `second lift`".into());
+                }
+                self.finger("input.second", word, rest.trim())?
+            }
+            "show" => {
+                needs("something to show, such as `world`")?;
+                self.function(line, "Show", &format!("{own}, at: string"), " uses Console", &format!("console.log(at, {rest})"));
+                writeln!(self.main, "Play.show{line}(world, Play.time(step))").unwrap();
+            }
+            "every" => {
+                let (time, what) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let steps = seconds(time).map(|s| (s * STEPS).round()).filter(|&s| s >= 1.0).ok_or("this is `every SECONDS show ...`")?;
+                let what = what.trim().strip_prefix("show ").ok_or("this is `every SECONDS show ...`")?;
+                self.function(line, "Show", &format!("{own}, at: string"), " uses Console", &format!("console.log(at, {what})"));
+                self.after += &format!("if (step % {steps} == 0) {{ Play.show{line}(world, Play.time(step)) }}; ");
+            }
+            "expect" | "always" => {
+                needs("something that has to be true")?;
+                self.function(line, "Check", &own, "", &format!("expect({rest})"));
+                writeln!(self.main, "Play.check{line}(world)").unwrap();
+                if word == "always" {
+                    self.after += &format!("Play.check{line}(world); ");
+                }
+            }
+            "until" => {
+                needs("something that becomes true")?;
+                self.function(line, "Until", &own, ": boolean", &format!("return {rest}"));
+                writeln!(self.main, "const last{line} = step + 3600").unwrap();
+                writeln!(self.main, "while (!Play.until{line}(world)) {{").unwrap();
+                writeln!(self.main, "if (step == last{line}) Play.never{line}(world)").unwrap();
+                self.lines[line] += &format!(" function Play.never{line}({own}) {{ expect({rest}) }}");
+                writeln!(self.main, "const next{line} = step + 1").unwrap();
+                self.play_to(&format!("next{line}"));
+                self.main += "}\n";
+                self.now = None;
+            }
+            "set" => {
+                needs("a change, such as `world.score = 10`")?;
+                self.function(line, "Set", &own, &format!(": {world}"), &format!("{rest}; return world"));
+                writeln!(self.main, "world = Play.set{line}(world)").unwrap();
+            }
+            "input" => {
+                needs("what the player does, as a value of the type that the game takes")?;
+                self.first.get_or_insert(line);
+                self.function(line, "Input", &own, &format!(": {}", self.input.clone()), &format!("return {rest}"));
+                writeln!(self.main, "input = Play.input{line}(world)").unwrap();
+            }
+            "draw" | "picture" if !self.draws => return Err("this game has no `function draw(world: ...) uses Canvas`".into()),
+            "draw" => writeln!(self.main, "draw(world)").unwrap(),
+            "picture" => {
+                needs("the name of a file, such as `now.png`")?;
+                if !rest.ends_with(".png") {
+                    return Err("a picture's name has to end in .png".into());
+                }
+                writeln!(self.main, "Play.record(); draw(world); Play.picture({:?})", rest).unwrap();
+            }
+            "random" => {
+                self.game = rest.parse().map_err(|_| "this is `random NUMBER`, and each number gives other input")?;
+                self.random = true;
+            }
+            _ => return Err(format!("there is no command `{word}`. `{NAME} drive` lists them")),
+        }
+        Ok(())
+    }
+    fn finger(&mut self, to: &str, word: &str, rest: &str) -> Result<(), String> {
+        if word == "lift" {
+            writeln!(self.main, "{to}.touching = false").unwrap();
+            return Ok(());
+        }
+        let at: Vec<f64> = rest.split([' ', ',']).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+        let [x, y] = at[..] else { return Err(format!("this is `{word} X Y`")) };
+        writeln!(self.main, "{to}.x = {x:?}; {to}.y = {y:?}").unwrap();
+        if word == "touch" {
+            writeln!(self.main, "{to}.touching = true; {to}.tapped = true").unwrap();
+        }
+        Ok(())
+    }
+}
+
+fn seconds(s: &str) -> Option<f64> {
+    s.strip_suffix('s').unwrap_or(s).parse().ok().filter(|&s: &f64| (0.0..1e7).contains(&s))
+}
+
+/// Writes the script as code: functions that keep its line numbers, and the game's loop.
+fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
+    let mut w = Writer { update: game.update(), held: game.held().into(), input: game.input.clone(), draws: game.draws, ..Writer::default() };
+    w.now = Some(0);
+    let world = &game.world;
+    w.lines.push(String::new());
+    // Random input from the start also changes what the game itself does with chance.
+    let first = script.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
+    let first = first.trim_start_matches(['0', '.', ' ', '\t']);
+    let seed = first.strip_prefix("random ").and_then(|n| n.trim().parse::<i64>().ok()).unwrap_or(0);
+    for (i, text) in script.lines().enumerate() {
+        let line = i + 1;
+        w.lines.push(String::new());
+        let text = text.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let (later, time) = word.strip_prefix('+').map_or((false, word), |t| (true, t));
+        let mut text = text;
+        if let Some(t) = seconds(time) {
+            let step = (t * STEPS).round() as i64;
+            if later {
+                writeln!(w.main, "const to{line} = step + {step}").unwrap();
+                w.play_to(&format!("to{line}"));
+                w.now = w.now.map(|n| n + step);
+            } else {
+                match w.now {
+                    Some(n) if n > step => return Err(Error(line, format!("it is already {} s", n as f64 / STEPS))),
+                    None => return Err(Error(line, "nobody knows what time it is after `until`. Write how much later this is, as in `+0.5`".into())),
+                    _ => {}
+                }
+                w.play_to(&step.to_string());
+                w.now = Some(step);
+            }
+            text = rest.trim();
+            if text.is_empty() {
+                continue;
+            }
+        }
+        w.command(line, text, world).map_err(|e| Error(line, e))?;
+    }
+    // Without the library's input, nobody knows what one looks like before the script says so.
+    let first = match (game.keys, w.first) {
+        (true, _) => "noInput()".into(),
+        (_, Some(line)) => format!("Play.input{line}(world)"),
+        _ => return Err(Error(1, format!("begin with what the player does, as in `0 input ...`, which takes the game's {}", game.input))),
+    };
+    let main = format!(
+        "{}{}function Play.time(step: int): string {{ return `${{(step / {STEPS}).toFixed(2)}} s ` }}
+function Play.main(): int uses Console, Canvas, Clock, Random {{
+Play.game({seed})
+let world = start()
+let before = world
+let broken = Play.rules(before, world)
+if (broken > 0) return broken
+let input = {first}
+let step = 0
+{}return 0\n}}\n",
+        if game.keys { game.helpers() } else { String::new() },
+        game.checks(),
+        w.main
+    );
+    Ok([w.lines[1..].join("\n") + "\n", main])
+}
+
+static CANVAS: Mutex<Option<Canvas>> = Mutex::new(None);
+extern "C" fn save_picture(path: *const c_char, len: i64, draws: *const Draw, n: i64) {
+    let path = unsafe { std::slice::from_raw_parts(path as *const u8, len as usize) };
+    let path = String::from_utf8_lossy(path).into_owned();
+    let draws = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(draws, n as usize) } };
+    match CANVAS.lock().unwrap().as_mut().unwrap().save(draws, Path::new(&path)) {
+        Ok(()) => println!("saved {path}"),
+        Err(e) => {
+            println!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Compiles the game together with more code, and runs that code's `Play.main`.
+fn play(p: &mut Project, more: &[(&str, &str)]) -> Result<Outcome, String> {
+    let mut out = None;
+    let dir = if p.dir.is_dir() { p.dir.clone() } else { p.dir.parent().unwrap().to_path_buf() };
+    p.with(more, |p| p.checked(|prog| {
+        let (width, height) = web::size(prog);
+        *CANVAS.lock().unwrap() = Some(Canvas::new(width, height, &dir));
+        unsafe { jit_picture = Some(save_picture) };
+        let main = entry(prog, "Play.main").unwrap();
+        let h = hash::hash(prog);
+        let code = jit::compile(prog, &reachable(&h.func_calls, [main].iter()), &[], true, None);
+        // Chance and the clock are the same each time.
+        out = Some(code.run(code.func(main), &[(0, 0), (1, 0)], 0, crate::cli::MEMORY));
+        code.free();
+    }))?;
+    Ok(out.unwrap())
+}
+
+fn game(p: &Project) -> Result<Game, String> {
+    let mut out = Err(String::new());
+    p.checked(|prog: &Program| out = Game::of(prog))?;
+    out
+}
+
+pub fn played() -> Played {
+    unsafe { (&raw const jit_played).read() }
+}
+
+/// What went wrong while a script played, and where.
+type Wrong = (Option<(usize, u32)>, String);
+
+fn run(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<(), Wrong> {
+    let [functions, main] = translate(text, game).map_err(|Error(line, e)| (None, format!("{name}:{line}: {e}")))?;
+    let r = play(p, &[(name, &functions), ("the script", &main)]).map_err(|e| (None, e))?;
+    let after = format!(", after {:.2} s of the game", played().step as f64 / STEPS);
+    match r {
+        Outcome::Done(0, _) => Ok(()),
+        Outcome::Done(n, _) => {
+            let r = &game.rules[n as usize - 1];
+            Err((Some((r.file, r.line)), format!("never \"{}\", but this was true{after}", r.title)))
+        }
+        // The script comes after the program's own files.
+        Outcome::Failed(why, Some((f, line))) if f == p.file_names().len() - page::FILES.len() => Err((None, format!("{name}:{line}: {why}{after}"))),
+        Outcome::Failed(why, at) => Err((at.filter(|a| a.0 < p.file_names().len()), why + &after)),
+    }
+}
+
+/// Plays a saved script again.
+pub fn replay(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<(), Wrong> {
+    run(p, game, name, text)
+}
+
+pub fn script(p: &mut Project, name: &str, text: &str) -> Result<bool, String> {
+    let game = game(p)?;
+    let r = run(p, &game, name, text);
+    match &r {
+        Ok(()) => {
+            let Played { all_steps, nanoseconds, slowest, .. } = played();
+            println!("ok, played {:.1} s in {:.1} ms. The slowest step took {:.3} ms", all_steps as f64 / STEPS, nanoseconds as f64 / 1e6, slowest as f64 / 1e6);
+        }
+        Err((Some((f, line)), e)) => println!("{}:{line}: {e}", p.file_names()[*f]),
+        Err((None, e)) => println!("{e}"),
+    }
+    Ok(r.is_ok())
+}
+
+/// Lets bots play many games, to find one that fails or breaks a rule.
+pub fn random(p: &mut Project, games: i64, seconds: f64, always: Option<&str>) -> Result<bool, String> {
+    let mut game = game(p)?;
+    let mut code = String::new();
+    if let Some(a) = always {
+        code = format!("function Never.always(world: {}): boolean {{ return !({a}) }}\n", game.world);
+        game.always(a, p.file_names().len() - page::FILES.len());
+    }
+    let start = std::time::Instant::now();
+    let s = bots::search(p, &game, &[("--always", &code)], games, seconds, i64::MAX / 4)?;
+    println!("{} game{}, {:.0} s of play, in {:.0} ms", s.games, if s.games == 1 { "" } else { "s" }, s.seconds, start.elapsed().as_secs_f64() * 1e3);
+    let Some(f) = s.found else { return Ok(true) };
+    let names = p.file_names();
+    let at = f.at.filter(|a| a.0 < names.len() - page::FILES.len()).map_or(String::new(), |(f, line)| format!("{}:{line}: ", names[f]));
+    let always = always.map_or(String::new(), |a| format!("always {a}\n"));
+    println!("FAIL {}\n  {at}{}\nTo see it again, play this script:\n{always}{}", f.title, f.text, f.script);
+    Ok(false)
+}

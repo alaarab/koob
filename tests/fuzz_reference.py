@@ -352,7 +352,7 @@ class Gen:
 
     def leave(self, pad):
         """Out of this round, this loop or this function."""
-        how = rnd.choice(["break", "break", "continue", "continue", "return"]) if self.loops else "return"
+        how = rnd.choice(["break", "continue", "return"]) if self.loops else "return"
         shapes[{"break": "breaks", "continue": "continues", "return": "returns in loops" if self.loops else "early returns"}[how]] += 1
         if how == "return":
             e = self.expr(self.ret, 1)
@@ -366,13 +366,13 @@ class Gen:
         if r < 0.2 or not self.vars:
             return self.let(pad)
         if r < 0.55 or d <= 0:
-            if rnd.random() < 0.06 and d <= 0 and (self.ifs or not self.loops) and pad > 1:
+            if rnd.random() < 0.15 and d <= 0 and (self.ifs or not self.loops) and pad > 1:
                 return self.leave(pad)
             return self.change(pad)
         r2 = rnd.random()
         if r2 < 0.35:
             return self.again(pad) if r2 < 0.2 else self.asks(pad)
-        if r < 0.6 and self.calls:
+        if r < 0.63 and self.calls:
             f = [f for f in self.funcs if f[3]]
             c = f and self.call(rnd.choice(f), 1)
             if c:
@@ -575,7 +575,7 @@ class Gen:
 
     def function(self):
         name = self.name("f")
-        ref = rnd.random() < 0.3
+        ref = rnd.random() < 0.45
         self.ret = rnd.choice(["int"] * 4 + ["ints", "S"])
         self.vars, self.loops, self.ifs, self.born, self.refs, self.calls = [], [], 0, {}, set(), True
         params = [(rnd.choice(["int", "int", "int", "num", "bool", "ints", "S", "list"]), False) for _ in range(rnd.randrange(1, 4))]

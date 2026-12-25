@@ -175,7 +175,8 @@ pub enum Kind {
     /// `f<int>(x)`: a call that says what the type parameters are.
     With(Box<Expr>, Vec<TypeExpr>),
     Field(Box<Expr>, Sym),
-    Index(Box<Expr>, Box<Expr>),
+    /// The flag is set for `.at(i)`, where a negative index counts from the end.
+    Index(Box<Expr>, Box<Expr>, bool),
     List(Vec<Expr>),
     /// `...list` in a list.
     Spread(Box<Expr>),
@@ -672,7 +673,7 @@ pub fn value_block(e: Expr) -> Block {
 pub fn root(e: &Expr) -> Option<Sym> {
     match &e.kind {
         Kind::Var(n) => Some(*n),
-        Kind::Field(x, _) | Kind::Index(x, _) => root(x),
+        Kind::Field(x, _) | Kind::Index(x, _, _) => root(x),
         _ => None,
     }
 }
@@ -694,7 +695,7 @@ impl Expr {
                 }
             }
             Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.each_mut(f),
-            Kind::Index(a, b) | Kind::Bin(_, a, b) => {
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
                 a.each_mut(f);
                 b.each_mut(f);
             }
@@ -742,7 +743,7 @@ impl Expr {
             Kind::Component(_, v) => v.iter().any(|e| e.1.breaks()),
             Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.breaks()) || v.iter().any(|e| e.key.breaks() || e.value.breaks()),
             Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => e.breaks(),
-            Kind::Index(a, b) | Kind::Bin(_, a, b) => a.breaks() || b.breaks(),
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.breaks() || b.breaks(),
             Kind::If(c, a, b) => c.breaks() || a.breaks() || b.as_ref().is_some_and(|b| b.breaks()),
             Kind::Block(b) => b.breaks(),
             Kind::Match(x, arms) => x.breaks() || arms.iter().any(|a| a.body.breaks()),
@@ -760,7 +761,7 @@ impl Expr {
             Kind::Handler(_) => false,
             Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.touches(n, whole)) || v.iter().any(|e| e.key.touches(n, whole) || e.value.touches(n, whole)),
             Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.touches(n, whole),
-            Kind::Index(a, b) | Kind::Bin(_, a, b) => a.touches(n, whole) || b.touches(n, whole),
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.touches(n, whole) || b.touches(n, whole),
             Kind::If(c, a, b) => c.touches(n, whole) || a.touches(n, whole) || b.as_ref().is_some_and(|b| b.touches(n, whole)),
             Kind::Block(b) => b.touches(n, whole),
             Kind::Match(x, arms) => x.touches(n, whole) || arms.iter().any(|a| a.body.touches(n, whole)),
@@ -888,18 +889,30 @@ fn from_end(i: Expr, back: Expr) -> Expr {
     Expr::new(line, Kind::If(Box::new(below), value_block(back), Some(value_block(i))))
 }
 /// Gives each index in a place that calls something a name, in `out`, so that the place can be named several times. With `all`, also each
-/// that isn't a constant.
-fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, made_up: &mut impl FnMut() -> Sym) {
+/// that isn't a constant, and what counts from the end counts from the start then, because the list can grow.
+fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, names: &mut Names) {
     match &mut place.kind {
-        Kind::Field(x, _) => pin(x, all, out, made_up),
-        Kind::Index(x, i) => {
-            pin(x, all, out, made_up);
+        Kind::Field(x, _) => pin(x, all, out, names),
+        Kind::Index(x, i, relative) => {
+            pin(x, all, out, names);
             let mut calls = all && !matches!(i.kind, Kind::Int(_) | Kind::Text(_));
             i.each_mut(&mut |e| calls |= !matches!(e.kind, Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) | Kind::Field(..) | Kind::Index(..) | Kind::Bin(..) | Kind::Neg(_) | Kind::Not(_)));
             if calls {
-                let (line, name) = (i.line, made_up());
-                let value = std::mem::replace(&mut **i, Expr::new(line, Kind::Var(name)));
-                out.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                let line = i.line;
+                let mut named = |value| {
+                    let name = names.made_up();
+                    out.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    Expr::new(line, Kind::Var(name))
+                };
+                let mut at = named(std::mem::replace(&mut **i, Expr::new(line, Kind::Int(0))));
+                if all && std::mem::take(relative) {
+                    let name = names.made_up();
+                    let length = Expr::new(line, Kind::Field(x.clone(), names.intern("length")));
+                    let value = from_end(at.clone(), Expr::new(line, Kind::Bin(Op::Add, Box::new(length), Box::new(at))));
+                    out.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    at = Expr::new(line, Kind::Var(name));
+                }
+                **i = at;
             }
         }
         _ => {}
@@ -913,7 +926,7 @@ fn through(name: Sym, mut list: Expr, mut body: Block, names: &mut Names) -> Stm
     let (i, length) = (names.made_up(), names.intern("length"));
     // The body can change what the list's place depends on, such as `k` in `rows[k]`.
     let mut stmts = vec![];
-    pin(&mut list, true, &mut stmts, &mut || names.made_up());
+    pin(&mut list, true, &mut stmts, names);
     // Items that the body adds are not gone through, the same as in other loops.
     let whole = root(&list).unwrap_or(name);
     let mut grows = body.changes(whole);
@@ -923,7 +936,7 @@ fn through(name: Sym, mut list: Expr, mut body: Block, names: &mut Names) -> Stm
     let size = || Box::new(new(Kind::Field(Box::new(list.clone()), length)));
     let end = grows.then(|| names.made_up());
     stmts.extend(end.map(|n| Stmt { line, kind: StmtKind::Let { name: n, mutable: false, ty: None, value: *size() } }));
-    let item = Kind::Index(Box::new(list.clone()), Box::new(new(Kind::Var(i))));
+    let item = Kind::Index(Box::new(list.clone()), Box::new(new(Kind::Var(i))), false);
     let mut taken = vec![i];
     list.clone().each_mut(&mut |e| if let Kind::Var(n) = e.kind { taken.push(n) });
     Replace { seen: vec![(name, Some(item))], taken, names: Some(names) }.block(&mut body);
@@ -1047,7 +1060,7 @@ fn same_but(a: &Expr, x: Sym, b: &Expr, y: Sym) -> bool {
     match (&a.kind, &b.kind) {
         (Kind::Var(p), Kind::Var(q)) => if *p == x { *q == y } else { p == q && *q != y },
         (Kind::Field(a, f), Kind::Field(b, g)) => f == g && same_but(a, x, b, y),
-        (Kind::Index(a, i), Kind::Index(b, k)) => same_but(a, x, b, y) && same_but(i, x, k, y),
+        (Kind::Index(a, i, u), Kind::Index(b, k, v)) => u == v && same_but(a, x, b, y) && same_but(i, x, k, y),
         (Kind::Call(f, v), Kind::Call(g, w)) | (Kind::Method(f, v), Kind::Method(g, w)) => f == g && all(v, w),
         (Kind::Bin(o, a, c), Kind::Bin(p, b, d)) => o == p && same_but(a, x, b, y) && same_but(c, x, d, y),
         (Kind::Int(a), Kind::Int(b)) => a == b,
@@ -1748,7 +1761,7 @@ impl<'a> Parser<'a, '_> {
         } else if self.word("delete") {
             let e = self.unary()?;
             self.end()?;
-            let Kind::Index(m, k) = e.kind else { return Err(Error { line, msg: "`delete` needs something like `map[key]`".into() }) };
+            let Kind::Index(m, k, _) = e.kind else { return Err(Error { line, msg: "`delete` needs something like `map[key]`".into() }) };
             StmtKind::Mutate(*m, Method::Delete, Some(*k))
         } else if self.at("{") {
             StmtKind::Expr(Expr::new(line, Kind::Block(self.action()?)))
@@ -1799,7 +1812,7 @@ impl<'a> Parser<'a, '_> {
         name(whole, false, value);
         for (i, (field, own)) in parts.into_iter().enumerate() {
             let from = Box::new(Expr::new(line, Kind::Var(whole)));
-            let part = if list { Kind::Index(from, Box::new(Expr::new(line, Kind::Int(i as i64)))) } else { Kind::Field(from, field) };
+            let part = if list { Kind::Index(from, Box::new(Expr::new(line, Kind::Int(i as i64))), false) } else { Kind::Field(from, field) };
             name(own, mutable, Expr::new(line, part));
         }
         Ok(())
@@ -1929,7 +1942,7 @@ impl<'a> Parser<'a, '_> {
                     v.iter_mut().for_each(|e| any |= expr(p, &mut e.key, left) | expr(p, &mut e.value, left));
                 }
                 Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => any |= expr(p, e, left),
-                Kind::Index(a, b) | Kind::Bin(_, a, b) => any |= expr(p, a, left) | expr(p, b, left),
+                Kind::Index(a, b, _) | Kind::Bin(_, a, b) => any |= expr(p, a, left) | expr(p, b, left),
                 Kind::If(c, a, b) => {
                     any |= expr(p, c, left) | block(p, a, left);
                     b.iter_mut().for_each(|b| any |= block(p, b, left));
@@ -1947,7 +1960,7 @@ impl<'a> Parser<'a, '_> {
     /// The same as the function `pin`, for a place that the program names once.
     fn pinned(&mut self, mut place: Expr) -> (Vec<Stmt>, Expr) {
         let mut before = vec![];
-        pin(&mut place, false, &mut before, &mut || self.made_up());
+        pin(&mut place, false, &mut before, self.names);
         (before, place)
     }
     /// `const x = list.pop()` reads the item first, and then takes it out. What comes first here goes in front of both.
@@ -1963,7 +1976,7 @@ impl<'a> Parser<'a, '_> {
         } else {
             new(Kind::Bin(Op::Sub, new(Kind::Field(Box::new(place.clone()), length)), new(Kind::Int(1))))
         };
-        let item = Expr::new(line, Kind::Index(Box::new(place.clone()), at));
+        let item = Expr::new(line, Kind::Index(Box::new(place.clone()), at, false));
         let zero = first.then(|| Expr::new(line, Kind::Int(0)));
         let m = if first { Method::Remove } else { Method::Pop };
         (before, item, Some(Stmt { line, kind: StmtKind::Mutate(place, m, zero) }))
@@ -2106,7 +2119,7 @@ impl<'a> Parser<'a, '_> {
                 (Tok::P("**"), _) => Kind::Call(self.names.intern("Math.pow"), vec![left, right]),
                 (Tok::Ident(_), _) => Kind::Call(self.names.intern("has"), vec![right, left]),
                 _ => {
-                    let Kind::Index(m, k) = left.kind else {
+                    let Kind::Index(m, k, _) = left.kind else {
                         return Err(Error { line, msg: "`??` needs something like `map[key]` on its left".into() });
                     };
                     Kind::Call(self.names.intern("get"), vec![*m, *k, right])
@@ -2176,7 +2189,7 @@ impl<'a> Parser<'a, '_> {
                     self.pos += 1;
                     let i = self.expr()?;
                     self.need("]")?;
-                    e = Expr::new(line, Kind::Index(Box::new(e), Box::new(i)));
+                    e = Expr::new(line, Kind::Index(Box::new(e), Box::new(i), false));
                 } else {
                     break;
                 }
@@ -2212,40 +2225,19 @@ impl<'a> Parser<'a, '_> {
             _ => Ok(Kind::Call(name, args)),
         }
     }
-    /// Turns `list.at(-1)` into `{ const all = list; all[all.length - 1] }`.
+    /// Turns `list.at(i)` into `list[i]` with a mark, because only the running program knows whether `i` counts from the end.
     fn from_end(&mut self, e: &mut Expr) {
-        let line = e.line;
         let Kind::Method(name, args) = &mut e.kind else { return };
-        let ([_, i], "at") = (&mut args[..], self.names.get(*name)) else { return };
+        if args.len() != 2 || self.names.get(*name) != "at" {
+            return;
+        }
         // A program can have its own function with this name.
         if self.toks.windows(2).any(|w| w[0].0 == Tok::Ident("function") && w[1].0 == Tok::Ident("at")) {
             return;
         }
-        let new = |k| Expr::new(line, k);
-        if let Kind::Neg(n) = &i.kind {
-            if let Kind::Int(n) = n.kind {
-                i.kind = Kind::Int(n.wrapping_neg());
-            }
-        }
         let i = args.pop().unwrap();
-        let value = args.pop().unwrap();
-        if matches!(i.kind, Kind::Int(0..)) {
-            e.kind = Kind::Index(Box::new(value), Box::new(i));
-            return;
-        }
-        let (all, length) = (self.made_up(), self.names.intern("length"));
-        let of = || Box::new(new(Kind::Var(all)));
-        let mut stmts = vec![Stmt { line, kind: StmtKind::Let { name: all, mutable: false, ty: None, value } }];
-        let back = |i| new(Kind::Bin(Op::Add, Box::new(new(Kind::Field(of(), length))), Box::new(i)));
-        let i = if let Kind::Int(_) = i.kind {
-            back(i)
-        } else {
-            // Only when it runs is it known whether it counts from the end.
-            let at = self.made_up();
-            stmts.push(Stmt { line, kind: StmtKind::Let { name: at, mutable: false, ty: None, value: i } });
-            from_end(new(Kind::Var(at)), back(new(Kind::Var(at))))
-        };
-        e.kind = Kind::Block(Block { stmts, tail: Some(Box::new(new(Kind::Index(of(), Box::new(i))))) });
+        let back = !matches!(i.kind, Kind::Int(0..));
+        e.kind = Kind::Index(Box::new(args.pop().unwrap()), Box::new(i), back);
     }
     /// `list.sort((a, b) => compare)` as code.
     fn merge(&mut self, line: u32, list: Expr, a: Sym, b: Sym, compare: &Expr) -> Expr {
@@ -2697,7 +2689,7 @@ impl Replace<'_> {
                 self.expr(body);
             }
             Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => self.expr(e),
-            Kind::Index(a, b) | Kind::Bin(_, a, b) => {
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
                 self.expr(a);
                 self.expr(b);
             }

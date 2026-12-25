@@ -109,7 +109,7 @@ pub trait Rewrite {
                 self.expr(body);
             }
             Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) => self.expr(e),
-            Kind::Index(a, b) | Kind::Bin(_, a, b) => {
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
                 self.expr(a);
                 self.expr(b);
             }

@@ -925,7 +925,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let Ty::Struct(s) = self.place_type(x) else { unreachable!() };
                 self.p.types.field(s, *f).unwrap().0
             }
-            Kind::Index(x, _) => match self.place_type(x) {
+            Kind::Index(x, _, _) => match self.place_type(x) {
                 Ty::List(l) => self.p.types.item(l),
                 Ty::Map(m) => self.p.types.map(m).1,
                 _ => unreachable!(),
@@ -957,6 +957,16 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn negative(&mut self, r: R) -> R {
         let zero = self.int(0);
         self.bin(Bin::Lt, r, zero, 0)
+    }
+    /// Only a negative index passed to `.at` is relative to the length.
+    fn index(&mut self, list: R, i: R, relative: bool) -> R {
+        if !relative {
+            return i;
+        }
+        let (negative, out, len) = (self.negative(i), self.reg(false), self.reg(false));
+        self.emit(Inst::Copy(out, i));
+        self.emit(Inst::If(negative, vec![Inst::Len(len, list), Inst::Bin(Bin::AddFast, out, len, i, 0)], vec![]));
+        out
     }
     /// The parts of a map at `h`: its keys and its values.
     fn map_part(h: &Home, k: usize) -> Home {
@@ -1053,7 +1063,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn indices(&mut self, e: &'p Expr) -> Vec<Val> {
         match &e.kind {
             Kind::Field(x, _) => self.indices(x),
-            Kind::Index(x, i) => {
+            Kind::Index(x, i, _) => {
                 let mut v = self.indices(x);
                 let key = self.key_type(self.place_type(x));
                 // A later one could change the variable that a text comes from.
@@ -1083,7 +1093,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Home::Memory(r, l, o) => Home::Memory(r, l, o + at as u32),
                 }, ty)
             }
-            Kind::Index(x, _) => {
+            Kind::Index(x, _, relative) => {
                 let (h, t) = self.home(x, indices);
                 if let Ty::Map(m) = t {
                     let keys = self.read(&Self::map_part(&h, 0), Ty::Int).regs[0];
@@ -1103,7 +1113,8 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let item = self.p.types.item(l);
                 let at = self.reg(false);
                 let loc = self.loc(e.line);
-                self.emit(Inst::Item(at, list, indices.next().unwrap().regs[0], self.p.layout(l).size, loc));
+                let i = self.index(list, indices.next().unwrap().regs[0], *relative);
+                self.emit(Inst::Item(at, list, i, self.p.layout(l).size, loc));
                 (Home::Memory(at, l, 0), item)
             }
             _ => unreachable!(),
@@ -1153,7 +1164,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             self.done(&v);
             return;
         }
-        if let Kind::Index(x, i) = &place.kind {
+        if let Kind::Index(x, i, _) = &place.kind {
             if let Ty::Map(m) = self.place_type(x) {
                 return self.assign_key(x, i, m, e);
             }
@@ -1616,7 +1627,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Home::Memory(r, l, o) => Home::Memory(r, l, o + at as u32),
                 }, ty, holder)
             }
-            Kind::Index(x, i) => {
+            Kind::Index(x, i, relative) => {
                 let (h, t, mut holder) = self.locate(x);
                 let mut list = self.read(&h, t);
                 let key = self.key_type(t);
@@ -1644,7 +1655,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let to = self.known_item(self.p.types.map_lists(m)[1], list.regs[1], at);
                     return (to, self.p.types.map(m).1, holder);
                 }
-                let i = i.regs[0];
+                let i = self.index(list.regs[0], i.regs[0], *relative);
                 match t {
                     Ty::Text => {
                         // The result is new, or lasts forever, so it doesn't need the holder.
@@ -1695,7 +1706,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     /// A number for the string `e` that compares with the one of a single character, see
     /// `one_byte`, as the strings do. If `same` is set, that only holds for `==` and `!=`.
     fn char_key(&mut self, e: &'p Expr, same: bool) -> R {
-        if let (Kind::Index(x, i), Cast::None) = (&e.kind, e.cast.get()) {
+        if let (Kind::Index(x, i, false), Cast::None) = (&e.kind, e.cast.get()) {
             if x.ty.get() == Ty::Text {
                 let byte = self.sequence(Special::CharCode, &[x, i], e.line).regs[0];
                 let two = self.int(2);
@@ -2470,7 +2481,7 @@ pub fn walk(e: &Expr, f: &mut impl FnMut(&Kind)) {
             }
         }
         Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => walk(e, f),
-        Kind::Index(a, b) | Kind::Bin(_, a, b) => {
+        Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
             walk(a, f);
             walk(b, f);
         }

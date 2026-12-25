@@ -15,7 +15,7 @@ says how. 0.1.0 was only the number in the source, and never a package.
 - **Fixed: wrong results in rare places.** `NaN` in lists that share memory, `remainder` with a negative second number, loops that end at the largest or
   smallest `int`, `%` of very small numbers in the browser, `toFixed` of large numbers, and an object or map that is written right into a string and calls something.
 - **Changed, all as in TypeScript:** `splice(i, 1)` and `at(i)` count from the end if `i` is negative, also if `i` is a variable, and `splice` past the
-  end does nothing. Before, both depended on how it was written. After `sort((a, b) => a.x - b.x || a.y - b.y)` the second part runs only for items that are equal in the first.
+  end does nothing. Before, both depended on how it was written. Something can be changed through any `at(i)`, as in `rows.at(i).push(1)`. After `sort((a, b) => a.x - b.x || a.y - b.y)` the second part runs only for items that are equal in the first.
 - **Changed:** in a `match`, a name that is also a case of the enum is an error, because it fits every value. Write `Outcome.win`.
 - **Changed:** `slice` of a string gives whole characters, those that start in its range. Before, it could cut one apart.
 - **Changed:** `parseFloat` stops at a string that isn't a number, as the guide always said and `parseInt` does. `Number(s)` gives `NaN` for it.

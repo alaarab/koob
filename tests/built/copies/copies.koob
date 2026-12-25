@@ -68,3 +68,5 @@ function rows(given: Row[], n: int): int {
   for (const r of two) r.b += n
   return own.sum(r => r.a) * 1000 + two.sum(r => r.b)
 }
+
+function changeLast(ref w: World, i: int, n: int) { w.mids.at(i).leaves.at(i).xs.at(i) = n }

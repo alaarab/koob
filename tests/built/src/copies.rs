@@ -21,7 +21,7 @@ koob::fields! {
 }
 
 const CODE: &str = include_str!("../copies/copies.koob");
-const WAYS: [&str; 16] = ["cloned", "joined in the code", "changed in the code", "a call that fails", "a call that runs out of steps", "set to a number", "set to a text",
+const WAYS: [&str; 17] = ["cloned", "from the end", "joined in the code", "changed in the code", "a call that fails", "a call that runs out of steps", "set to a number", "set to a text",
     "set to a part of another value", "a column written", "a list written", "arranged", "adopted", "taken out as items", "a list for quick", "a state for quick", "a state for quick that fails"];
 
 /// All that a value holds, and what `get` finds inside.
@@ -67,6 +67,7 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
         let after = format!("{way}, round {round}, {how} and {then} with {n}");
         match way {
             "cloned" => {}
+            "from the end" => w = s.call("changeLast", [w, (-1_i64).into(), n.into()]).unwrap(),
             "joined in the code" => w = s.call("both", [w, from, how.into(), then.into(), n.into()]).unwrap(),
             "changed in the code" => w = s.call("change", [w, then.into(), n.into()]).unwrap(),
             "a call that fails" => {

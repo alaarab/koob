@@ -224,7 +224,7 @@ class Body:
         ways = {
             "assigned": c, "returned": f"pass({c})", "matched": f"matched{n}({c}, {rnd.choice(['true', 'false'])})",
             "chosen": f"(given[1] > 5 ? {c} : {c})", "through a function that changes the other one": f"both{n}({c}, {c}, 2)",
-            "among a map's values": f"valued{n}({c})", "looked up": f"looked{n}({c})", "from a function in a call": f"gives(() => {c})", "in a list and out": f"[{c}, {c}][given[1]]", "reduced": f"[{c}].reduce((s, y) => y, {c})",
+            "among a map's values": f"valued{n}({c})", "looked up": f"looked{n}({c})", "from a function in a call": f"gives(() => {c})", "in a list and out": f"[{c}, {c}][given[1]]", "from the end": f"[{c}, {c}].at(given[1] - 2)", "reduced": f"[{c}].reduce((s, y) => y, {c})",
         }
         if t[0] == "list":
             ways.update({
@@ -646,7 +646,7 @@ def main():
     assert count < 50 or not rare, f"these shapes got rare: {rare}"
 
 
-ALL = ["shared: " + s for s in ("assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "among a map's values", "looked up", "in a list and out", "reduced",
+ALL = ["shared: " + s for s in ("assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "among a map's values", "looked up", "in a list and out", "from the end", "reduced",
     "slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "appended to nothing", "joined", "object spread", "into a part of something", "with a function that changes its own",
     "given back through ref", "into a new variable")] + ["changed: " + s for s in ("in place", "through ref", "to another part", "to something new", "in a loop over it", "push", "insert",
     "pop or splice", "key deleted", "key set", "the first one", "the copy", "inside of a part that is shared")] + ["changed three deep or more", "shared in loops", "a list of its own that goes into another one",

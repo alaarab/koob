@@ -228,6 +228,17 @@ test("counting from the end", () => {
   expect("abc".at(-k)).toBe("b")
   expect([...xs, [5]].at(-1)).toBe([5])
   expect(xs.slice()).toBe(xs)
+  const i = -1
+  const zero = 0
+  expect(xs.at(i)).toBe([3, 4])
+  expect("abc".at(i) == "c" && "abc".at(-zero) == "a")
+  let indices = [0, -1]
+  let lists = [[10, 20]]
+  expect(lists.pop().at(indices.pop())).toBe(20)
+  expect(lists.length == 0 && indices.length == 1)
+  let other = xs
+  other.at(i).at(-zero) = 9
+  expect(other[1][0] == 9 && xs[1][0] == 3)
 })
 
 type Held = { x: int }
@@ -471,4 +482,24 @@ test("fixed digits do not overflow into a different whole number", () => {
   expect(1234567890123.25.toFixed(8) == "1234567890123.25000000")
   expect(9223372036854775808.0.toFixed(1) == "9223372036854775808.0")
   expect(1.15.toFixed(1) == "1.2" && 9.999.toFixed(2) == "10.00")
+})
+
+test("at in all places", () => {
+  let xs = [[1, 2], [3, 4]]
+  const i = 1
+  const j = -1
+  xs.at(i).push(9)
+  xs.at(j)[0] = 5
+  xs.at(-1).at(j) += 1
+  expect(xs).toBe([[1, 2], [5, 4, 10]])
+  for (const x of xs.at(j)) { x += 1; if (xs.length < 5) xs.push([0]) }
+  expect(xs).toBe([[1, 2], [6, 5, 11], [0], [0], [0]])
+  xs.at(-4).sort((a, b) => b - a)
+  xs.at(1).splice(j, 1)
+  expect(xs.at(1).pop()).toBe(6)
+  expect(xs[1]).toBe([11])
+  expect("abc".at(j) == "c" && "abc".at(-0) == "a")
+  let n = 0
+  xs.at(match (0) { 0 => { n++; -5 }, _ => 0 }).pop()
+  expect(n == 1 && xs[0] == [1])
 })

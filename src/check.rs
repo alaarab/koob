@@ -1491,7 +1491,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 let t = self.place(x)?;
                 self.field(t, *f, e.line)
             }
-            Kind::Index(x, i) => {
+            Kind::Index(x, i, _) => {
                 let (key, what, item) = match self.place(x)? {
                     Ty::List(l) => (Ty::Int, "the index", self.p.types.item(l)),
                     Ty::Map(m) => (self.p.types.map(m).0, "the key", self.p.types.map(m).1),
@@ -2550,7 +2550,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 }
                 self.field(t, *f, e.line)?
             }
-            Kind::Index(x, i) => {
+            Kind::Index(x, i, _) => {
                 let t = self.expr(x, Ty::Unit)?;
                 if let Ty::Map(m) = t {
                     let (key, value) = p.types.map(m);

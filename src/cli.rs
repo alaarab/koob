@@ -65,7 +65,7 @@ fn create(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-const TIMEOUT_MS: i64 = 2000;
+pub const TIMEOUT_MS: i64 = 2000;
 /// How much memory a test may use, and a program.
 const TEST_MEMORY: i64 = 1 << 30;
 pub const MEMORY: i64 = 1 << 36;

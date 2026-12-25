@@ -303,7 +303,7 @@ extern "C" fn save_picture(path: *const c_char, len: i64, draws: *const Draw, n:
 }
 
 /// Compiles the game together with more code, and runs that code's `Play.main`.
-fn play(p: &mut Project, more: &[(&str, &str)]) -> Result<Outcome, String> {
+fn play(p: &mut Project, more: &[(&str, &str)], timeout_ms: i64) -> Result<Outcome, String> {
     let mut out = None;
     let dir = if p.dir.is_dir() { p.dir.clone() } else { p.dir.parent().unwrap().to_path_buf() };
     p.with(more, |p| p.checked(|prog| {
@@ -314,7 +314,7 @@ fn play(p: &mut Project, more: &[(&str, &str)]) -> Result<Outcome, String> {
         let h = hash::hash(prog);
         let code = jit::compile(prog, &reachable(&h.func_calls, [main].iter()), &[], true, None);
         // Chance and the clock are the same each time.
-        out = Some(code.run(code.func(main), &[(0, 0), (1, 0)], 0, crate::cli::MEMORY));
+        out = Some(code.run(code.func(main), &[(0, 0), (1, 0)], timeout_ms, crate::cli::MEMORY));
         code.free();
     }))?;
     Ok(out.unwrap())
@@ -333,9 +333,9 @@ pub fn played() -> Played {
 /// What went wrong while a script played, and where.
 type Wrong = (Option<(usize, u32)>, String);
 
-fn run(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<(), Wrong> {
+fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) -> Result<(), Wrong> {
     let [functions, main] = translate(text, game).map_err(|Error(line, e)| (None, format!("{name}:{line}: {e}")))?;
-    let r = play(p, &[(name, &functions), ("the script", &main)]).map_err(|e| (None, e))?;
+    let r = play(p, &[(name, &functions), ("the script", &main)], timeout_ms).map_err(|e| (None, e))?;
     let after = format!(", after {:.2} s of the game", played().step as f64 / STEPS);
     match r {
         Outcome::Done(0, _) => Ok(()),
@@ -351,12 +351,12 @@ fn run(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<(), Wrong
 
 /// Plays a saved script again.
 pub fn replay(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<(), Wrong> {
-    run(p, game, name, text)
+    run(p, game, name, text, crate::cli::TIMEOUT_MS)
 }
 
 pub fn script(p: &mut Project, name: &str, text: &str) -> Result<bool, String> {
     let game = game(p)?;
-    let r = run(p, &game, name, text);
+    let r = run(p, &game, name, text, 0);
     match &r {
         Ok(()) => {
             let Played { all_steps, nanoseconds, slowest, .. } = played();

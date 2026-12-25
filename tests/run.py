@@ -11,8 +11,8 @@ word = sys.argv[2] if len(sys.argv) > 2 else ""
 seed = time.time_ns() // 10**9 % 10**6
 
 
-def run(*cmd, code=0):
-    r = subprocess.run([str(c) for c in cmd], cwd=root, capture_output=True, text=True)
+def run(*cmd, code=0, timeout=None):
+    r = subprocess.run([str(c) for c in cmd], cwd=root, capture_output=True, text=True, timeout=timeout)
     assert r.returncode == code, (r.stdout + r.stderr)[-1500:]
     return r.stdout
 
@@ -94,6 +94,9 @@ def bots():
             write(line, 'never("nothing", (s: State) => false)')
             out = run(compiler, "test", d, code=1)
             assert why in out and f"{code}:{at}: " in out, out
+            replay, = (d / "replays").glob("*.play")
+            again = run(compiler, "test", d, code=1, timeout=15)
+            assert f"FAIL {replay}" in again and why.split(", after")[0] in again, again
             shutil.rmtree(d / "replays")
         for rule, why in [("", None), ('never("x", (s: int) => s > 1)', 'has to take the State after a step'), ('never("x", (s: State) => s.at)', ""), (far + "\n" + far, "there are two rules with this name")]:
             write("", rule)

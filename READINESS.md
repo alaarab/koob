@@ -35,7 +35,7 @@ game has been tried. The only Amper game with Koob in it is the practice game, a
 | Android | Partly | Rules give the same bits in the emulator (x86). For ARM phones they are only built. No Amper game with Koob was built for Android. | Test, GitHub |
 | iPhone | Partly | The same: the simulator on an Intel Mac, and only built for real iPhones. | Test, GitHub |
 | Windows | Partly | Rules and the compiler pass on Windows, without the random tests, which run only on Linux and Apple Macs. The practice game with Koob was built for Windows and never started there. | Test, GitHub. The build was reported, not repeated. |
-| Calls from Rust | Ready, but slow for small rules | **A small call costs about ten times as much as in Rust.** In the trial, a damage rule took 48 ns built in and 51 live, against 4 in Rust, and a rule that takes lists 77 and 76, against 9. That is little for some thousand calls in a tick, and too much for millions. One call that does the work of a whole tick avoids it. In a small benchmark on the M4, a quick call took 22 to 29 ns and a normal one about 90. Each `Script` has memory and a lock of its own: four matches on four threads do three times as many ticks as one alone, the same as four separate processes on that computer. | Trial, test, also with a thread sanitizer, and measured |
+| Calls from Rust | Ready, but slow for small rules and for a state with lists | **A small call costs about ten times as much as in Rust.** In the trial, a damage rule took 48 ns built in and 51 live, against 4 in Rust, and a rule that takes lists 77 and 76, against 9. **A rule that keeps a state with lists inside of lists costs 20 to 25 times as much:** 4 to 5 µs a tick against 0.2 (busy machine, no quiet timing, no long run for this rule). Such a state can't go through a quick call yet. That is little for some thousand calls in a tick, and too much for millions. One call that does the work of a whole tick avoids it. In a small benchmark on the M4, a quick call took 22 to 29 ns and a normal one about 90. Each `Script` has memory and a lock of its own: four matches on four threads do three times as many ticks as one alone, the same as four separate processes on that computer. | Trial, test, also with a thread sanitizer, and measured |
 | Calls to Rust | Partly | Rules can call functions that the game offers, with numbers and texts. A panic there becomes an error with a line. Where Rust can't catch panics, as in browsers, it ends the game. Such a function must not use Koob itself. | Test, here |
 | Tools | Partly | Tests, live reload, bots that look for broken rules, playing without a window, and marks for errors in the editor. No debugger, profiler, packages, renaming or completion. Amper's script panel only knows Rhai. | Test for what is there, and code |
 | Error messages | Ready, with one gap | File, line and a hint. 113 programs with a mistake are tested. In the trial, rules were broken in 18 ways: 9 were refused before the first call, 8 gave an error, and one was harmless. A failure at run time gives one line, not the calls that led there. | Test, here, and trial |
@@ -58,7 +58,8 @@ A third rule does. Its state has lists inside of lists and stays in Koob from ti
 same as Rust, built in and live, in 1,000 recorded fights with 394,042 ticks, in 111,150 orders of events, and in 20,000 made-up fights.
 Broken in nine ways, it was either harmless or refused before the first call in five, and gave an error in four, which left the state as it was.
 In an earlier round, at `796293a`, older copies of the state also stayed as they were after failed calls and after reloads.
-**How fast this rule is was not measured,** because the computer was busy.
+**It is slow next to Rust:** 4 to 5 µs for a tick with about two events, against 0.2 µs, so 20 to 25 times as long. This is a rough figure:
+busy machine, no quiet timing, no long run for this rule.
 
 **The trial also found a gap.** The cases of an enum were only compared with Rust by number, so two that changed places in the code went
 unnoticed, and one did what the other should. Now an enum in Rust needs names from `koob::cases!`, which are compared. The number alone is
@@ -253,7 +254,7 @@ the branch `graphics-card`.
 
 ## What was not tested
 
-- A whole real game. Only three small rules of one were tried, and the speed of the third wasn't measured.
+- A whole real game. Only three small rules of one were tried, and the speed of the third only roughly.
 - A real phone, Safari itself, and graphics cards other than the two above.
 - Amper with Koob on Windows, on a Mac, on Android or on an iPhone.
 - An online match between two computers, or between two kinds of systems.

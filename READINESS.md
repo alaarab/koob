@@ -54,13 +54,15 @@ and loaded live. With the compiler at `796293a`, every result had the same bits:
 In those ten minutes, the memory of the program was between 13.0 and 14.3 MB. Neither rule uses
 lists inside of lists, which the second fault below needed.
 
-A third rule does. Its state has lists inside of lists and stays in Koob from tick to tick. 2,500 recorded runs, 111,150 orders of up to
-four changes and 20,000 made-up runs came out as in Rust, built in and live, once with the lists changed in place and once with copies.
-Every older copy of the state stayed as it was, also after calls that failed and after reloads.
+A third rule does. Its state has lists inside of lists and stays in Koob from tick to tick. With the compiler at `f00b36b`, it gave the
+same as Rust, built in and live, in 1,000 recorded fights with 394,042 ticks, in 111,150 orders of events, and in 20,000 made-up fights.
+Broken in nine ways, it was either harmless or refused before the first call in five, and gave an error in four, which left the state as it was.
+In an earlier round, at `796293a`, older copies of the state also stayed as they were after failed calls and after reloads.
+**How fast this rule is was not measured,** because the computer was busy.
 
 **The trial also found a gap.** The cases of an enum were only compared with Rust by number, so two that changed places in the code went
 unnoticed, and one did what the other should. Now an enum in Rust needs names from `koob::cases!`, which are compared. The number alone is
-only there for those who ask for an `UncheckedCase`. This changed nothing in the compiled code: 1,350 random programs give byte for byte the
+only there for those who ask for an `UncheckedCase`. The trial tried it: two swapped cases are refused by name. This changed nothing in the compiled code: 1,350 random programs give byte for byte the
 same before and after it.
 
 **What this doesn't show:** nobody played with these rules, and they are three rules, not a game.
@@ -251,7 +253,7 @@ the branch `graphics-card`.
 
 ## What was not tested
 
-- A whole real game. Only three small rules of one were tried.
+- A whole real game. Only three small rules of one were tried, and the speed of the third wasn't measured.
 - A real phone, Safari itself, and graphics cards other than the two above.
 - Amper with Koob on Windows, on a Mac, on Android or on an iPhone.
 - An online match between two computers, or between two kinds of systems.

@@ -97,6 +97,18 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
     if (h !== String(wasm.state_hash())) throw new Error("another state");
     return `an hour again in ${(u - t).toFixed(0)} ms, back to the middle in ${(v - u).toFixed(1)} ms, ${saved.length} copies of ${(wasm.memory.buffer.byteLength / 1e6).toFixed(1)} MB`;
   }));
+  // Resuming from a rewind discards later copies as well as later input.
+  await page.evaluate(() => { seek(30); toggle(); });
+  assert(await page.evaluate(() => saved.every(s => s.at <= 30)));
+  const tap = await page.evaluate(() => {
+    again();
+    for (const type of ["keydown", "keyup"]) dispatchEvent(new KeyboardEvent(type, { code: "Space" }));
+    step();
+    playing = false;
+    return script();
+  });
+  assert(tap.includes("0.000 hold Space\n0.000 release Space\n"));
+  assert.equal(await page.evaluate(() => shorten(NaN).toString()), "NaN");
   // Nobody else can read the code.
   const { request } = require("node:http");
   const status = await new Promise(async r => request(await address, { headers: { host: "evil.example:8000" } }, x => r(x.statusCode)).end());

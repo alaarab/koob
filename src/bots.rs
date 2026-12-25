@@ -24,6 +24,9 @@ const SIMPLER: i64 = 300_000_000;
 /// A step that takes longer than this never ends.
 const LONGEST: i64 = 50_000_000;
 const GAMES: i64 = 1000;
+/// Each turn gets 64 consecutive seeds, starting at a different offset in each game.
+const GAME_OFFSET: i64 = 1_000_003;
+const TURN_OFFSET: i64 = 64;
 
 pub struct Rule {
     pub title: String,
@@ -102,6 +105,9 @@ impl Game {
         let h = hash::hash(p);
         let mut all = blake3::Hasher::new();
         all.update(env!("BUILD_ID").as_bytes()).update(&[p.single as u8]);
+        // The random fingers use both dimensions even when the game never reads them.
+        let size = web::size(p);
+        all.update(&size.0.to_le_bytes()).update(&size.1.to_le_bytes());
         for f in [Some(start), Some(func), entry(p, "bot"), entry(p, "draw")].into_iter().flatten() {
             all.update(&h.funcs[f]);
         }
@@ -125,7 +131,7 @@ impl Game {
             changes,
             seconds,
             at: (p.funcs[func].0, p.funcs[func].1.line),
-            size: web::size(p),
+            size,
             draws: entry(p, "draw").is_some_and(|f| types(f) == [world] && p.signatures[f].gives() == Some(Ty::Unit)),
             bot,
             parts,
@@ -160,14 +166,15 @@ impl Game {
         let Game { world, input, .. } = self;
         let (before, start) = if self.compares() { ("const before = world", "before") } else { ("", "world") };
         let step = format!("{before}\n    {}\n    Play.step()\n    const broken = Play.rules({start}, world)\n    if (broken > 0) return broken", self.update());
+        let seed_arg = format!(", game * {GAME_OFFSET} + step * {TURN_OFFSET}");
         let next = match (self.bot, self.keys) {
             // Someone who knows how to play gets further, and does odd things for a moment.
             (Some(seed), true) => format!(
                 "if (game % 2 == 1 && Play.chance(game, Math.floor(step / 20), 60) < 0.85) return bot(world{})\n  return Play.random(input, step, game)",
-                if seed { ", game * 1000003 + step * 64" } else { "" }
+                if seed { &seed_arg } else { "" }
             ),
             (None, true) => "return Play.random(input, step, game)".into(),
-            _ => "return bot(world, game * 1000003 + step * 64)".into(),
+            _ => format!("return bot(world{seed_arg})"),
         };
         let params = if self.keys { format!("world: {world}, input: {input}, step: int, game: int") } else { format!("world: {world}, step: int, game: int") };
         let call = if self.keys { "Play.next(world, input, step, game)" } else { "Play.next(world, step, game)" };
@@ -295,7 +302,7 @@ impl Game {
 pub fn helpers(&self) -> String {
     let (width, height) = self.size;
     format!("\
-function Play.chance(game: int, step: int, k: int): number {{ return noise(game * 1000003 + step * 64 + k) }}
+function Play.chance(game: int, step: int, k: int): number {{ return noise(game * {GAME_OFFSET} + step * {TURN_OFFSET} + k) }}
 function Play.finger(f: Finger, game: int, step: int, k: int): Finger {{
   if (Play.chance(game, step, k) < 0.06) {{
     const down = Play.chance(game, step, k + 1) < 0.6
@@ -477,8 +484,8 @@ pub struct Found {
     pub at: Option<(usize, u32)>,
     pub title: String,
     pub text: String,
-    /// The script that shows it.
-    pub script: String,
+    /// A broken bot may fail before it can supply the input for a script.
+    pub script: Option<String>,
 }
 pub struct Searched {
     pub games: i64,
@@ -501,7 +508,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
     while out.games < games && player.left > 0 {
         out.games += 1;
         let broken = player.play("Play.run", [out.games.into(), steps.into()]);
-        let Some((fault, count)) = broken else {
+        let Some((mut fault, mut count)) = broken else {
             out.seconds += seconds;
             continue;
         };
@@ -509,35 +516,41 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
         let late = matches!(&fault, Fault::Crash(_, why) if why == "took too long");
         let all = player.script.taken();
         player.left = SIMPLER;
-        // A failure while drawing comes after the last step.
-        let inputs = player.get("Play.inputs", [out.games.into(), count.min(steps).into()]);
-        // The work ran out in the middle of this game, unless its last step never ends.
-        let before = player.script.taken();
-        if late {
-            if all - before < LONGEST / 2 {
-                break;
+        // A failure while drawing comes after the last step. A failure in the bot
+        // happens again here, before we have the input. Keep the original fault.
+        let mut inputs = player.call("Play.inputs", [out.games.into(), count.min(steps).into()]).ok();
+        if let Some(original) = &mut inputs {
+            // The work ran out in the middle of this game, unless its last step never ends.
+            let before = player.script.taken();
+            if late {
+                if all - before < LONGEST / 2 {
+                    break;
+                }
+                // Otherwise each attempt to simplify the input would take as long as this did.
+                player.short = Some(before + LONGEST / 50);
             }
-            // Otherwise each attempt to simplify the input would take as long as this did.
-            player.short = Some(before + LONGEST / 50);
+            let simple = player.simplify(&fault, original.clone());
+            player.short = None;
+            if let Some(r) = player.play("Play.again", [simple.clone()]).filter(|r| r.0.like(&fault)) {
+                *original = simple;
+                (fault, count) = r;
+            }
         }
-        let mut simple = player.simplify(&fault, inputs.clone());
-        player.short = None;
-        let (fault, count) = match player.play("Play.again", [simple.clone()]) {
-            Some(r) if r.0.like(&fault) => r,
-            _ => {
-                simple = inputs;
-                (fault, count)
+        let script = inputs.as_ref().map(|v| player.script(&fault, v));
+        let mut after = format!("after {} step{}", count, if count == 1 { "" } else { "s" });
+        if inputs.is_none() {
+            after = format!("on turn {count} of game {}", out.games);
+            if game.bot == Some(true) {
+                let seed = out.games * GAME_OFFSET + (count - 1) * TURN_OFFSET;
+                write!(after, " (bot seed {seed})").unwrap();
             }
-        };
-        let inputs = simple;
-        let script = player.script(&fault, &inputs);
-        let after = format!("{} step{}", count, if count == 1 { "" } else { "s" });
+        }
         let names = p.file_names();
         out.found = Some(match &fault {
             Fault::Rule(r) => {
                 let r = &game.rules[*r];
-                let mut text = format!("this was true after {after}");
-                if let Ok(states) = player.call("Play.states", [inputs]) {
+                let mut text = format!("this was true {after}");
+                if let Some(states) = inputs.and_then(|v| player.call("Play.states", [v]).ok()) {
                     let states: Vec<String> = states.object().items().into_iter().map(Value::text).collect();
                     if states.iter().all(|s| s.len() < 400) {
                         text += &format!("\n    before: {}\n    after:  {}", states[0], states[1]);
@@ -548,7 +561,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
             Fault::Crash(at, why) => {
                 let place = at.rsplit_once(':').and_then(|(f, line)| Some((names.iter().position(|n| n == f)?, line.parse().ok()?)));
                 let place = place.or(late.then_some(game.at));
-                Found { at: place, title: "the bots stopped the game".into(), text: format!("{why}, after {after}"), script }
+                Found { at: place, title: "the bots stopped the game".into(), text: format!("{why}, {after}"), script }
             }
         });
         break;
@@ -641,16 +654,18 @@ impl Project {
                         }
                         Some(f) => {
                             let mut text = f.text;
-                            if save {
-                                let path = self.free_name(&f.title);
-                                let script = format!("# {}\n# `{NAME} test` found this, and plays it again each time.\n{}", f.title, f.script);
-                                let made = std::fs::create_dir_all(self.replays()).and_then(|_| std::fs::write(&path, script));
-                                text += &match made {
-                                    Ok(()) => format!("\n  To see it again: {NAME} drive {} {}", self.dir.display(), path.display()),
-                                    Err(e) => format!("\n  {}: {e}", path.display()),
-                                };
+                            if let Some(script) = f.script {
+                                if save {
+                                    let path = self.free_name(&f.title);
+                                    let script = format!("# {}\n# `{NAME} test` found this, and plays it again each time.\n{script}", f.title);
+                                    let made = std::fs::create_dir_all(self.replays()).and_then(|_| std::fs::write(&path, script));
+                                    text += &match made {
+                                        Ok(()) => format!("\n  To see it again: {NAME} drive {} {}", self.dir.display(), path.display()),
+                                        Err(e) => format!("\n  {}: {e}", path.display()),
+                                    };
+                                }
+                                text += &format!("\n{}", short(&script));
                             }
-                            text += &format!("\n{}", short(&f.script));
                             out.failed.push((f.at, f.title, text));
                         }
                     }

@@ -40,7 +40,11 @@ function Math.imul(a: int, b: int): int {
   const product = signed * (((b & 0xffffffff) ^ 0x80000000) - 0x80000000)
   return ((product & 0xffffffff) ^ 0x80000000) - 0x80000000
 }
-function Math.random(): number uses Random { return randomInt(9007199254740992) / 9007199254740992 }
+function Math.random(): number uses Random {
+  const draw = randomInt(9007199254740992) / 9007199254740992
+  // Only a draw rounded up to one needs the preceding 32-bit number.
+  return draw == 1 ? 16777215 / 16777216 : draw
+}
 function Number.isNaN(x: number): boolean { return x != x }
 function clamp(x: number, low: number, high: number): number { return Math.max(low, Math.min(x, high)) }
 function lerp(a: number, b: number, t: number): number { return a + (b - a) * t }
@@ -48,7 +52,8 @@ function distance(ax: number, ay: number, bx: number, by: number): number { retu
 // Like `%`, but never negative.
 function remainder(a: int, b: int): int {
   const r = a % b
-  return r < 0 ? r + b : r
+  if (r >= 0) return r
+  return b < 0 ? r - b : r + b
 }
 
 function rgb(r: int, g: int, b: int): int { return r * 65536 + g * 256 + b }

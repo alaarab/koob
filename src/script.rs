@@ -1265,6 +1265,8 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
             to.set(0, jit_text((x as usize + HEADER) as *const u8, len_of(x) as i64));
         }
         (Ty::Float, Ty::Float) if b.single => to.set(0, (f64::from_bits(from.get(0) as u64) as f32 as f64).to_bits() as i64),
-        _ => to.set(0, from.get(0)),
+        (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Float, Ty::Float) => to.set(0, from.get(0)),
+        // A struct and an enum can have the same name across a reload.
+        _ => {}
     }
 }

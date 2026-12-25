@@ -146,6 +146,42 @@ def bots():
     return "found, simplified and played again"
 
 
+def bot_errors():
+    """A bot that fails before giving its input cannot be replayed."""
+    with tempfile.TemporaryDirectory() as d:
+        code = pathlib.Path(d) / f"main.{name}"
+        code.write_text("""function start(): int { return 0 }
+function bot(s: int, seed: int): int { return [1][s] }
+function step(s: int, by: int): int { return s + by }
+never("negative", (s: int) => s < 0)
+""")
+        for args in [("test", d), ("drive", d, "--random", "1", "--seconds", "1")]:
+            out = run(compiler, *args, code=1)
+            assert f"{code}:2: there is no item 1 in a list or string of 1" in out, out
+            assert "turn 2 of game 1 (bot seed 1000067)" in out, out
+            assert "To see it again" not in out and not (code.parent / "replays").exists(), out
+    return "reported the location, turn and seed"
+
+
+def bot_size():
+    """The random input changes with screen size, even if the game never reads it."""
+    for dimension, coordinate in [("WIDTH", "x"), ("HEIGHT", "y")]:
+        with tempfile.TemporaryDirectory() as d:
+            code = pathlib.Path(d) / f"main.{name}"
+            game = f"""const {dimension} = 100
+function start(): number {{ return 0 }}
+function update(world: number, input: Input): number {{ return input.{coordinate} }}
+never("over 100", (w: number) => w > 100)
+"""
+            code.write_text(game)
+            assert "1 passed" in run(compiler, "test", d)
+            assert "1 cached" in run(compiler, "test", d)
+            code.write_text(game.replace("= 100", "= 200"))
+            out = run(compiler, "test", d, code=1)
+            assert 'FAIL never "over 100"' in out, out
+    return "checked both dimensions after resizing"
+
+
 def browser(game, steps):
     """A game's state has to be the same, bit for bit, inside the compiler, in a native
     program and in WebAssembly."""
@@ -269,7 +305,10 @@ for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()
     jobs[f"the same as in Python {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_reference.py", compiler, s, seconds).splitlines()[0]
 jobs["playing without a window"] = drive
+jobs["drive with custom input"] = lambda: run(sys.executable, "tests/drive_regression.py", compiler).strip()
 jobs["rules that bots try to break"] = bots
+jobs["errors in bots"] = bot_errors
+jobs["bots after resizing"] = bot_size
 
 
 def page(path):

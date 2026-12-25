@@ -639,17 +639,17 @@ impl Version {
 fn place(path: &str) -> String {
     if path.is_empty() { "this".into() } else { format!("`{path}`") }
 }
-impl Object {
+impl Lookup<'_> {
     /// Finds a list, and its number among the types of lists.
-    unsafe fn list(&mut self, path: &str, unique: bool) -> Result<(u32, Place), String> {
-        let (ty, at) = self.find(path, if unique { Access::Write } else { Access::Read })?;
+    unsafe fn list(&self, path: &str) -> Result<(u32, Place), String> {
+        let (ty, at) = self.find(path)?;
         if let Ty::List(l) = ty { Ok((l, at)) } else { Err(format!("{} is {}, not a list", place(path), self.version.show(ty))) }
     }
     /// Reaches a field of a list's items. `field` can be "" for whole items.
-    unsafe fn column<T: Flat, R>(&mut self, list: &str, field: &str, change: bool, f: impl FnOnce(Column) -> Result<R, String>) -> Result<R, String> {
-        let (l, at) = self.list(list, change)?;
-        let v = &self.version;
-        if change {
+    unsafe fn column<T: Flat, R>(&self, list: &str, field: &str, f: impl FnOnce(Column) -> Result<R, String>) -> Result<R, String> {
+        let (l, at) = self.list(list)?;
+        let v = self.version;
+        if self.access == Access::Write {
             at.set(0, rt_unique(at.get(0), v.code().desc(l)));
         }
         let x = at.get(0);
@@ -677,7 +677,7 @@ impl Value {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
         unsafe {
-            let (ty, at) = (*(o as *const Object as *mut Object)).find(path, Access::Read)?;
+            let (ty, at) = o.lookup().find(path)?;
             if let Ty::List(_) | Ty::Map(_) = ty { Ok(len_of(at.get(0))) } else { Err(format!("{} isn't a list", place(path))) }
         }
     }
@@ -686,12 +686,7 @@ impl Value {
     pub fn read<T: Flat>(&self, list: &str, field: &str) -> Result<Vec<T>, String> {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
-        unsafe {
-            // Nothing changes without `change`.
-            (*(o as *const Object as *mut Object)).column::<T, _>(list, field, false, |c| {
-                Ok(c.read())
-            })
-        }
+        unsafe { o.lookup().column::<T, _>(list, field, |c| Ok(c.read())) }
     }
     /// Changes one field of all items of a list. If the field's name is empty, the items take
     /// the place of what the list had. Otherwise there has to be one for each item.
@@ -703,13 +698,13 @@ impl Value {
         let _heap = version.heap.lock();
         unsafe { o.change(|o| {
             if field.is_empty() {
-                let (l, at) = o.list(list, true)?;
+                let (l, at) = o.list(list)?;
                 let new = Rows::new::<T>(&version, l)?.list(&items);
                 rt_release(at.get(0));
                 at.set(0, new);
                 return Ok(());
             }
-            o.column::<T, _>(list, field, true, |c| {
+            o.column::<T, _>(list, field, |c| {
                 if c.len != items.len() {
                     return Err(format!("{} has {} items, not {}", place(list), c.len, items.len()));
                 }
@@ -725,8 +720,8 @@ impl Value {
         let version = o.version.clone();
         let _heap = version.heap.lock();
         unsafe { o.change(|o| {
-            let (l, at) = o.list(list, true)?;
-            let v = &o.version;
+            let (l, at) = o.list(list)?;
+            let v = o.version;
             let (old, item) = (at.get(0), v.lists[l as usize]);
             if let Some(i) = rows.iter().flatten().find(|&&i| i >= len_of(old)) {
                 return Err(format!("there is no item `{i}` in a list of {}", len_of(old)));

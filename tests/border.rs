@@ -122,3 +122,21 @@ fn restricted_load_checks_all_rules_on_every_reload() {
     assert!(s.reload().unwrap_err().contains("Files"));
     assert_eq!(rules.load().call("f", []).unwrap().int(), 2);
 }
+
+#[test]
+fn read_shared_slots_while_a_copy_changes() {
+    let rules = Rules::new("reads", "function rows(): int[][] { return [[1, 2]] }");
+    let mut rows = rules.load().call("rows", []).unwrap();
+    let snapshot = rows.clone();
+    let read = |shared: &Value| {
+        assert_eq!(shared.get("0.0").unwrap().int(), 1);
+        assert_eq!(shared.len_at("0").unwrap(), 2);
+        assert_eq!(shared.read::<i64>("0", "").unwrap(), [1, 2]);
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| read(&snapshot));
+        rows.write("0", "", vec![3i64]).unwrap();
+        read(&snapshot);
+    });
+    assert_eq!(rows.read::<i64>("0", "").unwrap(), [3]);
+}

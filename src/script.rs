@@ -593,7 +593,18 @@ enum Access {
     Write,
 }
 
+/// Only `change` supplies a writable root, from an exclusive borrow of the slots.
+struct Lookup<'a> {
+    version: &'a Version,
+    ty: Ty,
+    root: Place,
+    access: Access,
+}
+
 impl Object {
+    fn lookup(&self) -> Lookup<'_> {
+        Lookup { version: &self.version, ty: self.ty, root: Place::new(self.slots.as_ptr(), self.slots.len()), access: Access::Read }
+    }
     /// Takes over what the slots refer to.
     unsafe fn with(version: &Arc<Version>, ty: Ty, slots: Vec<i64>) -> Object {
         hold(&version.slots(ty), &slots);
@@ -612,10 +623,11 @@ impl Object {
     }
     /// Lets `f` change the slots, which only count once in the meantime. What nothing else refers
     /// to then has a count of 1, and can be changed in place.
-    unsafe fn change<T>(&mut self, f: impl FnOnce(&mut Object) -> T) -> T {
+    unsafe fn change<T>(&mut self, f: impl FnOnce(Lookup) -> T) -> T {
         let kinds = self.version.slots(self.ty);
         let_go(&kinds, &self.slots);
-        let result = f(self);
+        let root = Place::new(self.slots.as_mut_ptr(), self.slots.len());
+        let result = f(Lookup { version: &self.version, ty: self.ty, root, access: Access::Write });
         hold(&kinds, &self.slots);
         result
     }
@@ -646,12 +658,14 @@ impl Object {
         let Ty::Enum(e) = self.ty else { return "" };
         &self.version.enums[e as usize].cases[self.slots[0] as usize].0
     }
+}
 
+impl Lookup<'_> {
     /// Where a path leads: a type, and the place of its slots. "" leads to the value itself. On a write, every list
     /// on the way is made safe to change.
-    unsafe fn find(&mut self, path: &str, access: Access) -> Result<(Ty, Place), String> {
-        let v = &self.version;
-        let (mut ty, mut at) = (self.ty, Place::new(self.slots.as_mut_ptr(), self.slots.len()));
+    unsafe fn find(&self, path: &str) -> Result<(Ty, Place), String> {
+        let (v, access) = (self.version, self.access);
+        let (mut ty, mut at) = (self.ty, self.root.clone());
         for part in path.split('.').filter(|_| !path.is_empty()) {
             match ty {
                 Ty::Struct(s) => {
@@ -721,11 +735,13 @@ impl Object {
         }
         Ok((ty, at))
     }
+}
+
+impl Object {
     pub fn get(&self, path: &str) -> Result<Value, String> {
         let _heap = self.version.heap.lock();
         unsafe {
-            // Only a search that isn't `unique` starts here, so nothing changes.
-            let (ty, at) = (*(self as *const Object as *mut Object)).find(path, Access::Read)?;
+            let (ty, at) = self.lookup().find(path)?;
             Ok(read(&self.version, ty, &at.all(self.version.count(ty))))
         }
     }
@@ -736,10 +752,10 @@ impl Object {
         let _heap = version.heap.lock();
         unsafe {
             // The first search finds mistakes before anything is copied.
-            let (ty, _) = self.find(path, Access::CheckWrite)?;
+            let (ty, _) = Lookup { access: Access::CheckWrite, ..self.lookup() }.find(path)?;
             let new = lower(&version, ty, to.into(), &mut later)?;
             self.change(|o| {
-                let (dest, at) = o.find(path, Access::Write)?;
+                let (dest, at) = o.find(path)?;
                 assert_eq!(dest, ty);
                 release(&o.version.slots(ty), &at.all(new.len()));
                 at.set_all(&new);

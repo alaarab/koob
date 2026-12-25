@@ -225,6 +225,12 @@ typedef sigjmp_buf Jump;
 #define JUMP_HERE(at) sigsetjmp(at, 0)
 #define JUMP(at, code) siglongjmp(at, (int)(code))
 #endif
+#if defined(JIT) && !defined(_WIN32)
+// Some functions of the system hold a lock, such as the one of `malloc`. A test that ends inside of one, because its time or its stack
+// ran out, would leave it locked, and the next test waits for it forever. So the code around them says when it is away. Time that runs
+// out meanwhile only counts, and ends the test on the way back.
+static LOCAL volatile int away, late;
+#endif
 // While several cores share a loop, a failure only ends the rounds that a core is doing.
 static LOCAL volatile int in_rounds = 0;
 static LOCAL Jump rounds_env;
@@ -267,6 +273,9 @@ COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 #else
 COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
     fail_loc = loc;
+#if defined(JIT) && !defined(_WIN32)
+    away = late = 0;
+#endif
     if (in_rounds) JUMP(rounds_env, code);
     if (!thread.active) fprintf(stderr, "%s\n", rt_reason(code)), abort();
     JUMP(*thread.env, code);
@@ -289,6 +298,26 @@ static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 // `expect` outside of tests stops the program.
 static COLD void rt_expect(int64_t loc) { rt_fail(EXPECT, loc); }
 static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b);
+#endif
+
+#if defined(JIT) && !defined(_WIN32)
+// The room they need has to be there before.
+static __attribute__((noinline)) void use_stack(void) {
+    volatile char room[32 * 1024];
+    for (int i = sizeof room - 1; i >= 0; i -= 4096) room[i] = 0;
+}
+static void go_away(void) {
+    use_stack();
+    away++;
+}
+static void come_back(void) {
+    if (--away || !late) return;
+    late = 0;
+    rt_fail(TIMEOUT, -1);
+}
+#else
+#define go_away() ((void)0)
+#define come_back() ((void)0)
 #endif
 
 RT COLD void rt_fail_index(int64_t i, int64_t len, int64_t loc) {
@@ -887,11 +916,22 @@ static int float_ok(const Obj *o) {
     }
     return i == n;
 }
-RT int64_t rt_float_text(double x) { char b[64]; int n = float_text(x, b, 0); return text_from(b, n); }
-RT int64_t rt_single_text(double x) { char b[64]; int n = float_text(x, b, 1); return text_from(b, n); }
+static int64_t text_of_float(double x, int single) {
+    char b[64];
+    go_away();
+    int n = float_text(x, b, single);
+    come_back();
+    return text_from(b, n);
+}
+RT int64_t rt_float_text(double x) { return text_of_float(x, 0); }
+RT int64_t rt_single_text(double x) { return text_of_float(x, 1); }
 RT int64_t rt_is_float(int64_t x) { return float_ok(OBJ(x)); }
 RT double rt_parse_float(int64_t x) {
-    return float_ok(OBJ(x)) ? float_parse(BYTES(OBJ(x)), OBJ(x)->len) : __builtin_nan("");
+    if (!float_ok(OBJ(x))) return __builtin_nan("");
+    go_away();
+    double y = float_parse(BYTES(OBJ(x)), OBJ(x)->len);
+    come_back();
+    return y;
 }
 
 // ---- The text of any value ----
@@ -1638,7 +1678,11 @@ static COLD void start_helpers(void) {
 RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to) {
     Rounds rounds = (Rounds)(uintptr_t)f;
     Slot *args = (Slot *)(uintptr_t)at, sums[m + 1];
-    if (helper_count < 0) start_helpers();
+    if (helper_count < 0) {
+        go_away();
+        start_helpers();
+        come_back();
+    }
     if (helper_count == 0 || in_rounds) {
         rounds(at, from, to);
         return;
@@ -2096,7 +2140,9 @@ RT void rt_sleep(int64_t ms) {
         if (__builtin_add_overflow(fake_state[0], ms, &fake_state[0])) fake_state[0] = INT64_MAX;
         return;
     }
+    go_away();
     fflush(stdout);
+    come_back();
     wait_ms(ms);
 }
 // A number from 0 up to but not including n, or 0 if n isn't positive.
@@ -2108,14 +2154,18 @@ RT int64_t rt_random(int64_t n) {
 }
 RT void rt_print(int64_t s) {
     if (FAKED(3)) return;
+    go_away();
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
     putchar('\n');
+    come_back();
 }
 RT void rt_print_error(int64_t s) {
     if (FAKED(3)) return;
+    go_away();
     fflush(stdout);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stderr);
     fputc('\n', stderr);
+    come_back();
 }
 static int64_t read_all(FILE *f) {
     Obj *o = text_new(4000);
@@ -2133,7 +2183,13 @@ static int64_t read_all(FILE *f) {
         }
     }
 }
-RT int64_t rt_read_input(void) { return FAKED(3) ? VAL(&rt_empty) : read_all(stdin); }
+RT int64_t rt_read_input(void) {
+    if (FAKED(3)) return VAL(&rt_empty);
+    go_away();
+    int64_t s = read_all(stdin);
+    come_back();
+    return s;
+}
 RT int64_t rt_args(int64_t d) {
     if (FAKED(3)) return VAL(&rt_empty);
     int64_t l = rt_list(d, arg_count);
@@ -2163,12 +2219,14 @@ RT int64_t rt_read_file(int64_t p, int64_t loc) {
         return *f;
     }
 #endif
+    go_away();
     FILE *f = open_file(path_of(p, loc), "rb");
     if (!f) rt_fail(IO, loc);
     int64_t s = read_all(f);
     int bad = ferror(f);
     fclose(f);
     if (bad) rt_fail(IO, loc);
+    come_back();
     return s;
 }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
@@ -2188,10 +2246,12 @@ RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
         return;
     }
 #endif
+    go_away();
     FILE *f = open_file(path_of(p, loc), "wb");
     if (!f) rt_fail(IO, loc);
     size_t n = fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, f);
     if (fclose(f) || (int64_t)n != OBJ(s)->len) rt_fail(IO, loc);
+    come_back();
 }
 RT int64_t rt_file_exists(int64_t p) {
 #ifdef JIT
@@ -2242,6 +2302,7 @@ RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
     } while (FindNextFileW(f, &e));
     FindClose(f);
 #else
+    go_away();
     DIR *f = opendir(path_of(p, loc));
     if (!f) rt_fail(IO, loc);
     for (struct dirent *e; (e = readdir(f));) {
@@ -2254,6 +2315,7 @@ RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
         out = add_text(out, d, name);
     }
     closedir(f);
+    come_back();
 #endif
     return rt_sort(out);
 }
@@ -2375,30 +2437,59 @@ static void set_timer(int64_t ms) {
 }
 #else
 static struct sigaction before[32];
-static void on_signal(int sig, siginfo_t *info, void *context) {
+#ifdef __APPLE__
+// A jump out of a handler would leave macOS believing that the thread still runs on the handler's stack. The next time the stack runs
+// out, it would then have no other one. So the handler returns, and the thread goes on in here.
+static LOCAL int end_code;
+static _Noreturn void landed(void) {
+    if (in_rounds) JUMP(rounds_env, end_code);
+    JUMP(*thread.env, end_code);
+}
+static void end_with(int code, void *context) {
+    end_code = code;
+    // Where the stack ran out, what is above is free to use, because it all ends. Elsewhere, there is room below.
+#define PLACE(sp) (((sp) + (code == STACK ? 64 * 1024 : -512)) & ~(uintptr_t)15)
+#ifdef __aarch64__
+    _STRUCT_ARM_THREAD_STATE64 *at = &((ucontext_t *)context)->uc_mcontext->__ss;
+    __darwin_arm_thread_state64_set_sp(*at, PLACE(__darwin_arm_thread_state64_get_sp(*at)));
+    __darwin_arm_thread_state64_set_pc_fptr(*at, landed);
+#else
+    _STRUCT_X86_THREAD_STATE64 *at = &((ucontext_t *)context)->uc_mcontext->__ss;
+    // As a call leaves it.
+    at->__rsp = PLACE(at->__rsp) - 8;
+    at->__rip = (uintptr_t)landed;
+#endif
+}
+#else
+static void end_with(int code, void *context) {
     (void)context;
+    if (in_rounds) JUMP(rounds_env, code);
+    JUMP(*thread.env, code);
+}
+#endif
+static void on_signal(int sig, siginfo_t *info, void *context) {
     if (sig == SIGALRM) {
-        if (in_rounds) {
+        // After a second it is waiting for something that may never come, such as input.
+        if (away && (thread.active || in_rounds) && late++ < 100) return;
+        away = late = 0;
+        if (sharing && !in_rounds) stop_helpers();
+        else if (thread.active || in_rounds) {
             fail_loc = -1;
-            JUMP(rounds_env, TIMEOUT);
-        }
-        if (sharing) stop_helpers();
-        else if (thread.active) {
-            fail_loc = -1;
-            JUMP(*thread.env, TIMEOUT);
+            end_with(TIMEOUT, context);
         }
         return;
     }
     if (thread.active || in_rounds) {
         fail_loc = -1;
+        away = late = 0;
         int code = STACK;
         if (sig != SIGSEGV && sig != SIGBUS) {
             // For these two, the address is that of the instruction.
             thread.trap_address = (uintptr_t)info->si_addr;
             code = ARITHMETIC;
         }
-        if (in_rounds) JUMP(rounds_env, code);
-        JUMP(*thread.env, code);
+        end_with(code, context);
+        return;
     }
     // It isn't ours, so it goes to whoever was here before.
     sigaction(sig, &before[sig], NULL);

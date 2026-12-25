@@ -21,8 +21,8 @@ koob::fields! {
 }
 
 const CODE: &str = include_str!("../copies/copies.koob");
-const WAYS: [&str; 14] = ["cloned", "joined in the code", "changed in the code", "a call that fails", "a call that runs out of steps", "set to a number", "set to a text",
-    "set to a part of another value", "a column written", "a list written", "arranged", "adopted", "taken out as items", "a list for quick"];
+const WAYS: [&str; 16] = ["cloned", "joined in the code", "changed in the code", "a call that fails", "a call that runs out of steps", "set to a number", "set to a text",
+    "set to a part of another value", "a column written", "a list written", "arranged", "adopted", "taken out as items", "a list for quick", "a state for quick", "a state for quick that fails"];
 
 /// All that a value holds, and what `get` finds inside.
 fn text(w: &Value) -> String {
@@ -152,6 +152,30 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
                 assert_eq!(format!("{:?}", w.get("mids.0.leaves.0").unwrap()), had[0]);
                 w.set("mids.1.leaves.0", items.swap_remove(0)).unwrap();
             }
+            "a state for quick" => {
+                let quick = s.quick::<(Value, Value, i64, i64, i64), (Vec<String>, Value, Value)>("pair").unwrap();
+                let slow = s.call("both", [w.clone(), from.clone(), how.into(), then.into(), n.into()]).unwrap();
+                let slow_from = s.call("change", [from.clone(), ((then + 3) % 10).into(), n.into()]).unwrap();
+                // Sometimes one value is both of them.
+                let both = if r.below(4) == 0 { w.clone() } else { from };
+                let same = both == w;
+                let (names, new, other) = quick.call((w, both, how, then, n)).unwrap();
+                assert_eq!(names, new.read::<String>("names", "").unwrap(), "{after}");
+                if !same {
+                    assert_eq!((text(&new), text(&other)), (text(&slow), text(&slow_from)), "{after}");
+                }
+                let leaves = s.quick::<Value, Value>("leaves").unwrap().call(new.clone()).unwrap();
+                let (mut own, had) = (leaves.clone(), format!("{leaves:?}"));
+                own.set("0.xs.0", n + 1).unwrap();
+                assert_eq!((format!("{leaves:?}"), format!("{:?}", new.get("mids.0.leaves").unwrap())), (had.clone(), had), "{after}");
+                p.add(other);
+                w = new;
+            }
+            "a state for quick that fails" => {
+                let quick = s.quick::<(Value, Value, i64, i64), i64>("fails").unwrap();
+                let e = quick.call((w.clone(), from, how, then)).unwrap_err();
+                assert!(e.contains("there is no item"), "{e}");
+            }
             _ => {
                 let quick = s.quick::<(&[Row], i64), i64>("rows").unwrap();
                 let given: Vec<Row> = (0..r.below(6) as i64).map(|k| Row { a: k, b: k * n }).collect();
@@ -165,7 +189,7 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
         }
         p.check(&after);
         p.add(w);
-        if p.all.len() > 7 {
+        while p.all.len() > 7 {
             p.all.swap_remove(r.below(7));
         }
     }

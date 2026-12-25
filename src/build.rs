@@ -117,16 +117,14 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String]) -> Vec<u8
         [key, value].into_iter().for_each(|t| w.ty(t));
         lists.into_iter().for_each(|l| w.int(l as usize));
     });
-    // One that gives more than one thing can't be called from outside.
-    let functions: Vec<_> = (0..p.funcs.len()).filter(|&i| !p.is_made(i)).filter_map(|i| Some((i, p.signatures[i].gives()?))).collect();
-    w.list(functions, |w, (i, ret)| {
+    w.list((0..p.funcs.len()).filter(|&i| !p.is_made(i)).collect::<Vec<_>>(), |w, i| {
         w.int(i);
         w.text(&name(p.funcs[i].1.name));
         w.list(&p.signatures[i].params, |w, q| {
             w.ty(q.1);
             w.int(q.2 as usize);
         });
-        w.ty(ret);
+        w.list(p.signatures[i].all(), |w, t| w.ty(t));
     });
     w.list(ir::wanted(p, names), |w, (_, f)| {
         w.text(&f.name);

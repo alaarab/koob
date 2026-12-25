@@ -214,7 +214,7 @@ impl About {
             maps: r.list(|r| ([r.ty(), r.ty()], [r.int() as u32, r.int() as u32])),
             functions: r.list(|r| {
                 let call = built.call(r.int());
-                (r.text(), Function { call, params: r.list(|r| (r.ty(), r.int() != 0)), ret: r.ty() })
+                (r.text(), Function { call, params: r.list(|r| (r.ty(), r.int() != 0)), gives: r.list(|r| r.ty()) })
             }).into_iter().collect(),
             wanted: r.list(|r| Wanted { name: r.text(), line: r.int() as u32, params: r.list(|r| r.slot()), ret: r.list(|r| r.slot()), names: [r.list(name), r.list(name)] }),
         }

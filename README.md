@@ -286,6 +286,9 @@ program around the code can put its own in place of, with `Engine::give` and `Sc
 of all their items. With `""` as the path, that is the value itself, such as a list that a function returned.
 `Script::quick` finds a function whose types are only compared once, so that calls take less than 0.1 microseconds. It takes lists
 as slices: `quick::<(&[Item], i64), i64>("pick")`. That is the way to give a small list to a rule many times.
+A state with lists inside of lists goes in and out as a `Value`, without a copy, and a `Vec` takes a list that comes back:
+`quick::<(Value, &[Event]), (Vec<Hit>, Value)>("step")` for `function step(ref world: World, events: Event[]): Hit[]`. What the function
+returns comes first, and then its `ref` parameters. To keep an older state, pass a clone. A call that fails takes the state it got with it.
 These go by the order of fields. With a struct from `koob::fields!` in Rust the names have to be the same too, so fields that
 change places are an error and not a wrong number. An enum in Rust comes from `koob::cases!`, and has to have the cases of the one
 in the code. Only a `koob::UncheckedCase` takes the number of a case, and notices nothing if two of them change places.

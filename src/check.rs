@@ -284,6 +284,10 @@ impl Signature {
             _ => None,
         }
     }
+    /// All of that: what the function returns, and then the new value of each of the caller's variables.
+    pub fn all(&self) -> Vec<Ty> {
+        std::iter::once(self.ret).chain(self.refs.iter().map(|&i| self.params[i].1)).filter(|&t| t != Ty::Unit).collect()
+    }
 }
 
 /// A function that another one gets.

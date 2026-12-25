@@ -1,0 +1,73 @@
+// A made-up game with a lot of units that come and go, and stars that all pull on each other.
+const FLOAT_BITS = 32
+type Point = { x: number, y: number }
+type Unit = { id: int, at: Point, speed: Point, hp: int, name: string, path: Point[] }
+type World = { tick: int, next: int, units: Unit[], log: string[], score: Record<int, int> }
+
+declare function outside(n: int): int { return n }
+
+function start(count: int): World {
+  let w: World = { tick: 0, next: 0, units: [], log: [], score: {} }
+  for (let i = 0; i < count; i++) spawn(w)
+  return w
+}
+function spawn(ref w: World) {
+  const n = w.next
+  w.units.push({ id: n, at: { x: noise(n) * 100, y: noise(n + 7) * 100 }, speed: { x: noise(n + 1) - 0.5, y: noise(n + 2) - 0.5 }, hp: 20 + n % 200, name: `unit ${n}`, path: [] })
+  w.next++
+}
+function update(w: World): World {
+  w.tick++
+  for (const u of w.units) {
+    u.at.x += u.speed.x
+    u.at.y += u.speed.y
+    if (u.at.x < 0 || u.at.x > 100) u.speed.x = -u.speed.x
+    if (u.at.y < 0 || u.at.y > 100) u.speed.y = -u.speed.y
+    u.hp--
+    if ((w.tick + u.id) % 8 == 0) u.path.push({ x: u.at.x, y: u.at.y })
+    if (u.path.length > 16) u.path.shift()
+  }
+  const before = w.units.length
+  for (const u of w.units) if (u.hp <= 0) w.score[u.id % 50] = (w.score[u.id % 50] ?? 0) + 1
+  w.units = w.units.filter(u => u.hp > 0)
+  while (w.units.length < before) spawn(w)
+  if (w.tick % 60 == 0) w.log.push(`second ${w.tick / 60}: ${w.units.length} units`)
+  if (w.log.length > 100) w.log.shift()
+  return w
+}
+// Fails after it has made a new state.
+function broken(w: World): World {
+  let next = update(w)
+  next.units[0].hp = [1, 2][w.units.length]
+  return next
+}
+function ask(n: int): int uses Engine { return outside(n) }
+
+type Star = { x: number, y: number, z: number, vx: number, vy: number, vz: number }
+type Sky = { stars: Star[] }
+function stars(n: int): Sky {
+  let out: Star[] = []
+  for (let i = 0; i < n; i++) out.push({ x: noise(i), y: noise(i + 100000), z: noise(i + 200000), vx: 0, vy: 0, vz: 0 })
+  return { stars: out }
+}
+function pulled(a: Star, all: Star[]): Star {
+  let x = 0.0
+  let y = 0.0
+  let z = 0.0
+  for (const b of all) {
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const dz = b.z - a.z
+    const d = dx * dx + dy * dy + dz * dz + 0.01
+    const f = 1 / (d * Math.sqrt(d))
+    x += dx * f
+    y += dy * f
+    z += dz * f
+  }
+  return { x: a.x + a.vx * 0.001, y: a.y + a.vy * 0.001, z: a.z + a.vz * 0.001, vx: a.vx + x * 0.001, vy: a.vy + y * 0.001, vz: a.vz + z * 0.001 }
+}
+function gravity(sky: Sky): Sky {
+  const all = sky.stars
+  return { stars: all.map(a => pulled(a, all)) }
+}
+function add(n: int): int { return n + 1 }

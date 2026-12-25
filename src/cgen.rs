@@ -24,6 +24,13 @@ void rt_free(int64_t);
 #else
 #define CHECK_STACK(line) if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < run->stack_end, 0)) rt_out_of_stack(line);
 #endif
+// GCC can't take three of six fields out of several items at once, but it can if each field has a
+// pointer that it knows nothing about.
+#if defined(__GNUC__) && !defined(__clang__)
+#define APART(p) __asm__("" : "+r"(p));
+#else
+#define APART(p)
+#endif
 #define COUNT_ROUNDS(i, end, line) if (__builtin_expect((end > i ? (uint64_t)end - (uint64_t)i : 0) >= (uint64_t)run->steps, 0)) { run->steps = -1; rt_out_of_steps(line); } \
     run->steps -= (end > i ? end - i : 0) + 1;
 #define COUNT_STEP(line) if (__builtin_expect(--run->steps < 0, 0)) rt_out_of_steps(line);
@@ -68,6 +75,8 @@ struct Out {
     counted: bool,
     /// Which registers of the function are pointers to an item.
     places: Vec<bool>,
+    /// Those whose fields have a pointer each in the loop that is being written.
+    apart: Vec<R>,
     /// Whether the code is a `Part`, which counts its steps.
     part: bool,
     /// The place of the function that is being written.
@@ -107,7 +116,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
     let mut o = Out {
         code: String::new(),
         memo: if let Target::Page(p) = &target { p.memo.clone() } else { HashSet::new() },
-        texts: vec![], lists: BTreeSet::new(), part: matches!(target, Target::Part(_)), counted: false, places: vec![], line: 0, single: p.single };
+        texts: vec![], lists: BTreeSet::new(), part: matches!(target, Target::Part(_)), counted: false, places: vec![], apart: vec![], line: 0, single: p.single };
     if o.part {
         o.lists = (0..p.types.list_count()).collect();
     }
@@ -318,6 +327,37 @@ fn places(b: &Body) -> Vec<bool> {
     places
 }
 
+/// The fields that a counted loop reads and that get a pointer each: the item, its list, and where in
+/// the item the field is. Only for items that GCC can't take apart itself. If the loop also stores
+/// something, this would hide that a store and a load are of the same item.
+fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
+    let inside = opt::written(code);
+    let mut writes = vec![0; b.regs.len()];
+    opt::each(&b.code, &mut |i| {
+        if !matches!(i, Inst::If(..) | Inst::Loop(_)) {
+            opt::written(std::slice::from_ref(i)).iter().for_each(|&r| writes[r as usize] += 1);
+        }
+    });
+    let mut items = std::collections::BTreeMap::new();
+    let mut stores = false;
+    opt::each(code, &mut |i| match i {
+        Inst::KnownItem(r, l, _, size) if places[*r as usize] && writes[*r as usize] == 1 && !inside.contains(l) => {
+            items.insert(*r, (*l, *size, BTreeSet::new(), false));
+        }
+        Inst::Load(_, at, s) => {
+            if let Some((_, size, fields, hard)) = items.get_mut(at) {
+                let count = *size / s.cell.size();
+                *hard |= count != 3 && !count.is_power_of_two();
+                fields.insert(s.from);
+            }
+        }
+        Inst::Store(..) => stores = true,
+        _ => {}
+    });
+    items.retain(|_, i| i.3 && !stores);
+    items.into_iter().flat_map(|(r, (l, _, fields, _))| fields.into_iter().map(move |from| (r, l, from))).collect()
+}
+
 impl Out {
     fn func(&mut self, i: usize, b: &Body) {
         writeln!(self.code, "{} {{", head(i, b, self.part)).unwrap();
@@ -415,6 +455,8 @@ impl Out {
                 Un::ToFloat => format!("r{r} = (double)r{a};"),
                 Un::ToSingle | Un::Round => format!("r{r} = (double)(float)r{a};"),
             },
+            Inst::Load(r, at, s) if self.apart.contains(at) => format!("r{r} = *({} *)(r{at}_{} + r{at}_at);", cell_type(s.cell), s.from),
+            Inst::KnownItem(r, l, i, n) if self.apart.contains(r) => format!("r{r} = BYTES(OBJ(r{l})) + r{i} * {n}; r{r}_at = r{i} * {n};"),
             Inst::Load(r, at, s) => format!("r{r} = *({} *){}(r{at} + {});", cell_type(s.cell), self.cast(*at), s.from),
             Inst::Store(at, s, r) => format!("*({} *){}(r{at} + {}) = r{r};", cell_type(s.cell), self.cast(*at), s.from),
             Inst::Len(r, a) => format!("r{r} = OBJ(r{a})->len;"),
@@ -473,12 +515,23 @@ impl Out {
                 format!("COUNT_ROUNDS(r{i}, r{end}, {})", self.line)
             }
             Inst::Loop(code) => {
+                let counted = std::mem::take(&mut self.counted);
+                let fields = if counted { apart(code, b, &self.places) } else { vec![] };
+                self.code.push_str("{\n");
+                for (r, list, from) in &fields {
+                    writeln!(self.code, "char *r{r}_{from} = BYTES(OBJ(r{list})) + {from}; APART(r{r}_{from})").unwrap();
+                }
+                let mut items: Vec<R> = fields.iter().map(|f| f.0).collect();
+                items.dedup();
+                items.iter().for_each(|r| writeln!(self.code, "int64_t r{r}_at = 0;").unwrap());
+                let outer = std::mem::replace(&mut self.apart, items);
                 self.code.push_str("for (;;) {\n");
-                if self.part && !std::mem::take(&mut self.counted) {
+                if self.part && !counted {
                     writeln!(self.code, "COUNT_STEP({})", self.line).unwrap();
                 }
                 self.block(code, b);
-                "}".into()
+                self.apart = outer;
+                "}\n}".into()
             }
             Inst::Break => "break;".into(),
             Inst::Continue => "continue;".into(),

@@ -184,6 +184,23 @@ pub struct Embed {
     pub given: HashMap<usize, i64>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn contexts_are_reused_for_call_wrappers_too() {
+    let mut project = crate::project::Project::open("", false);
+    let code: String = (0..40).map(|i| format!("function rule{i}(): int {{ return {i} }}\n")).collect();
+    project.add("rules", &code);
+    CONTEXTS.set(0);
+    let script = crate::Script::part(&project, "rule").unwrap();
+    assert_eq!(script.call("rule39", []).unwrap().int(), 39);
+    // At most five helpers, five waiting jobs, and the one being lowered.
+    assert!(CONTEXTS.get() <= 11);
+}
+
 /// `embed` adds what is needed to call each function from outside.
 pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>) -> Code {
     let callable = embed.is_some();
@@ -263,29 +280,47 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
     // Cranelift takes most of the time, and can work on many functions at once.
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let helpers = (all.len() / 8).min(cores - 1);
-    let (send, waiting) = std::sync::mpsc::channel::<(FuncId, Context)>();
+    let (send, waiting) = std::sync::mpsc::sync_channel::<(FuncId, Context)>(helpers);
     let waiting = Mutex::new(waiting);
     // Used contexts go back, because making and dropping them is slow.
     let (give_back, spare) = std::sync::mpsc::channel::<Context>();
+    let context = || spare.try_recv().unwrap_or_else(|_| {
+        #[cfg(test)]
+        CONTEXTS.set(CONTEXTS.get() + 1);
+        Context::new()
+    });
+    let compile_one = |id: FuncId, mut cx: Context, give_back: &Sender<Context>| {
+        cx.compile(&*isa, &mut Default::default()).unwrap();
+        let buffer = &cx.compiled_code().unwrap().buffer;
+        let spans: Vec<_> = buffer.get_srclocs_sorted().iter().map(|s| (s.start, s.end, s.loc.as_abs().bits())).collect();
+        let relocs: Vec<_> = buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &cx.func, id)).collect();
+        let result = (id, buffer.min_alignment as u64, buffer.data().to_vec(), relocs, spans);
+        cx.clear();
+        let _ = give_back.send(cx);
+        result
+    };
     let work = |give_back: Sender<Context>| {
         let mut done = vec![];
         loop {
             let next = waiting.lock().unwrap().recv();
-            let Ok((id, mut cx)) = next else { return done };
-            cx.compile(&*isa, &mut Default::default()).unwrap();
-            let buffer = &cx.compiled_code().unwrap().buffer;
-            let spans: Vec<_> = buffer.get_srclocs_sorted().iter().map(|s| (s.start, s.end, s.loc.as_abs().bits())).collect();
-            let relocs: Vec<_> = buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &cx.func, id)).collect();
-            done.push((id, buffer.min_alignment as u64, buffer.data().to_vec(), relocs, spans));
-            cx.clear();
-            let _ = give_back.send(cx);
+            let Ok((id, cx)) = next else { return done };
+            done.push(compile_one(id, cx, &give_back));
         }
     };
     let mut calls = vec![];
     let compiled = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..helpers).map(|_| give_back.clone()).map(|g| scope.spawn(|| work(g))).collect();
+        // When the queue fills, help compile instead of building up contexts. With no
+        // helpers the queue has no slots and this thread compiles every function.
+        let mut done = vec![];
+        let mut submit = |id, cx| {
+            use std::sync::mpsc::TrySendError::{Disconnected, Full};
+            if let Err(Full((id, cx)) | Disconnected((id, cx))) = send.try_send((id, cx)) {
+                done.push(compile_one(id, cx, &give_back));
+            }
+        };
         for ((&id, body), &line) in all.iter().zip(bodies.iter().chain(&test_bodies)).zip(&lines) {
-            let mut cx = spare.try_recv().unwrap_or_else(|_| Context::new());
+            let mut cx = context();
             cx.func.signature = signature(&module, body);
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
             let entry = b.create_block();
@@ -308,10 +343,10 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
             g.b.ins().trap(TrapCode::unwrap_user(1));
             g.b.seal_all_blocks();
             g.b.finalize(config);
-            send.send((id, cx)).unwrap();
+            submit(id, cx);
         }
         for (&i, body) in funcs.iter().zip(&bodies).filter(|_| callable) {
-            let mut cx = Context::new();
+            let mut cx = context();
             cx.func.signature = sig(&module, &[false; 3], &[]);
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
             let entry = b.create_block();
@@ -330,10 +365,10 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
             b.finalize(config);
             let id = module.declare_function(&format!("c{i}"), Linkage::Local, &cx.func.signature).unwrap();
             calls.push(id);
-            send.send((id, cx)).unwrap();
+            submit(id, cx);
         }
         drop(send);
-        let mut done = work(give_back);
+        done.extend(work(give_back));
         threads.into_iter().for_each(|t| done.extend(t.join().unwrap()));
         done
     });

@@ -301,6 +301,28 @@ pub struct Lower<'p, 'a> {
     step: Option<&'p Stmt>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BLOCK_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn literal_operands_are_checked_once() {
+    let mut project = crate::project::Project::open("", false);
+    let list = vec!["1"; 512].join(",");
+    let map = (0..512).map(|i| format!("{i}: 1")).collect::<Vec<_>>().join(",");
+    project.add("literals", &format!("function numbers(): int[] {{ return [{list}] }}
+        function entries(): Record<int, int> {{ return {{{map}}} }}"));
+    project.checked(|p| {
+        for (name, operands) in [("numbers", 512), ("entries", 1024)] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            BLOCK_CHECKS.set(0);
+            Lower::func(p, &mut Locs::default(), i);
+            assert_eq!(BLOCK_CHECKS.get(), operands - 1);
+        }
+    }).unwrap();
+}
+
 impl<'p, 'a> Lower<'p, 'a> {
     fn new(p: &'p Program<'a>, locs: &'p mut Locs, file: usize, ret: Ty) -> Self {
         Lower {
@@ -1165,6 +1187,8 @@ impl<'p, 'a> Lower<'p, 'a> {
 
     /// Whether an expression contains statements, or calls that change a variable.
     fn has_block(&self, e: &Expr) -> bool {
+        #[cfg(test)]
+        BLOCK_CHECKS.set(BLOCK_CHECKS.get() + 1);
         let mut found = false;
         walk(e, &mut |k| {
             found |= match k {
@@ -1178,6 +1202,11 @@ impl<'p, 'a> Lower<'p, 'a> {
         });
         found
     }
+    /// Exactly the operands before the last block need protection. The first operand
+    /// can never affect an earlier one.
+    fn last_block(&self, es: &[&Expr]) -> usize {
+        es.iter().skip(1).rposition(|e| self.has_block(e)).map_or(0, |i| i + 1)
+    }
     /// Evaluates several operands from left to right. If a later one contains statements,
     /// which could change a variable or leave early, the earlier ones are kept safe.
     fn all(&mut self, es: &[&'p Expr], want: &[Ty]) -> Vec<Val> {
@@ -1185,10 +1214,11 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn all_with(&mut self, es: &[&'p Expr], want: &[Ty], own: impl Fn(usize) -> bool) -> Vec<Val> {
         let depth = self.live.len();
+        let last = self.last_block(es);
         let mut out = vec![];
         for (i, (e, &w)) in es.iter().zip(want).enumerate() {
             let mut v = if own(i) { self.owned(e, w) } else { self.expr(e, w) };
-            if es[i + 1..].iter().any(|e| self.has_block(e)) {
+            if i < last {
                 v = self.own(v);
                 v.regs = self.copy(&v);
                 self.live.push(Live { name: None, ty: v.ty, regs: v.regs.clone(), owned: true });
@@ -2115,6 +2145,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         let changed = taken.iter().flatten().flat_map(|(_, g)| &g.taken).filter(|t| t.2).map(|t| t.0);
         let roots: Vec<Sym> = sig.refs.iter().filter_map(|&k| root(es[k])).chain(changed).collect();
         let (mut vals, mut indices, mut kept) = (vec![], vec![], vec![]);
+        let last = self.last_block(es);
         for (k, (&e, &w)) in es.iter().zip(want).enumerate() {
             if let Some((entries, g)) = &taken[k] {
                 let copies = entries.iter().zip(&g.taken).filter(|(_, t)| !t.2).map(|(x, t)| {
@@ -2133,7 +2164,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 vals.push((from, None));
                 continue;
             }
-            let later = es[k + 1..].iter().any(|e| self.has_block(e));
+            let later = k < last;
             let own = later || sig.params[k].2 || roots.iter().any(|&n| mentions(e, n) > 0);
             let mut v = if own { self.owned(e, w) } else { self.expr(e, w) };
             if own {

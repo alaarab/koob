@@ -127,7 +127,10 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
             let groups = groups(&f, &code);
             share(&mut f, code, plain, &groups, first, chunks)
         }
-        None => code,
+        None => {
+            f = Func::new(f.regs, b.params, &code);
+            rounds(&mut f, code)
+        }
     };
     b.regs = f.regs;
 }
@@ -139,8 +142,8 @@ struct Counted {
     i: R,
     limit: R,
 }
-/// `straight` asks for a loop without `continue`.
-fn counted(f: &Func, code: &[Inst], straight: bool) -> Option<Counted> {
+/// Only looks at how the loop starts, not whether each round moves `i` by one.
+fn head(f: &Func, code: &[Inst]) -> Option<Counted> {
     let at = code.iter().position(|i| matches!(i, Inst::Bin(Bin::Lt, ..)))?;
     let &Inst::Bin(_, c, i, limit, _) = &code[at] else { return None };
     let Some(Inst::If(c2, x, y)) = code.get(at + 1) else { return None };
@@ -167,16 +170,23 @@ fn counted(f: &Func, code: &[Inst], straight: bool) -> Option<Counted> {
             return None;
         }
     }
-    if changed.contains(&limit) && !known.contains(&limit) || !changed.contains(&i) {
-        return None;
-    }
+    (!changed.contains(&limit) || known.contains(&limit)).then_some(Counted { at, i, limit }).filter(|_| changed.contains(&i))
+}
+/// Whether `t` is one more than `i`.
+fn next(f: &Func, i: R, t: R) -> bool {
+    matches!(f.defs.get(&t), Some(Inst::Bin(Bin::Add | Bin::AddFast, _, a, b, _))
+        if *a == i && f.int(*b) == Some(1) || *b == i && f.int(*a) == Some(1))
+}
+/// `straight` asks for a loop without `continue`.
+fn counted(f: &Func, code: &[Inst], straight: bool) -> Option<Counted> {
+    let l = head(f, code)?;
+    let changed: HashSet<R> = written(code).into_iter().collect();
     // Everything else that leaves the round, or changes `i`.
     fn steps(f: &Func, changed: &HashSet<R>, code: &[Inst], i: R, top: bool, inside: bool, straight: bool) -> bool {
         for (k, x) in code.iter().enumerate() {
             let fine = match x {
                 Inst::Copy(r, t) if *r == i => {
-                    let one = changed.contains(t) && matches!(f.defs.get(t), Some(Inst::Bin(Bin::Add | Bin::AddFast, _, a, b, _))
-                        if *a == i && f.int(*b) == Some(1) || *b == i && f.int(*a) == Some(1));
+                    let one = changed.contains(t) && next(f, i, *t);
                     let last = if k + 1 == code.len() { top } else { matches!(code[k + 1], Inst::Continue) };
                     one && last && !inside
                 }
@@ -199,8 +209,8 @@ fn counted(f: &Func, code: &[Inst], straight: bool) -> Option<Counted> {
         }
         true
     }
-    let ends = matches!(code.last(), Some(Inst::Copy(r, _) ) if *r == i);
-    (ends && steps(f, &changed, &code[at + 2..], i, true, false, straight)).then_some(Counted { at, i, limit })
+    let ends = matches!(code.last(), Some(Inst::Copy(r, _)) if *r == l.i);
+    (ends && steps(f, &changed, &code[l.at + 2..], l.i, true, false, straight)).then_some(l)
 }
 /// Computes the limit of a loop in front of it.
 fn limit(f: &mut Func, code: &[Inst], l: &Counted, out: &mut Vec<Inst>) -> R {
@@ -217,6 +227,59 @@ fn limit(f: &mut Func, code: &[Inst], l: &Counted, out: &mut Vec<Inst>) -> R {
         out.push(i);
     }
     new.get(&l.limit).copied().unwrap_or(l.limit)
+}
+
+// ---- Counting rounds ----
+
+/// Counts the rounds of a loop in front of it, where that can't be told from counting each one:
+/// nothing in the loop fails, calls or shows anything, so too few steps have only one outcome.
+/// Without a second way out, C compilers can do several rounds at once.
+fn rounds(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
+    let mut out = Vec::with_capacity(code.len());
+    for i in code {
+        match i {
+            Inst::If(c, x, y) => {
+                let x = rounds(f, x);
+                out.push(Inst::If(c, x, rounds(f, y)));
+            }
+            Inst::Loop(x) => {
+                let x = rounds(f, x);
+                if let Some(l) = Some(&x).filter(|x| never_fails(x)).and_then(|x| counted(f, x, false).or_else(|| moves_early(f, x))) {
+                    let end = limit(f, &x, &l, &mut out);
+                    out.push(Inst::Rounds(l.i, end));
+                }
+                out.push(Inst::Loop(x));
+            }
+            i => out.push(i),
+        }
+    }
+    out
+}
+/// The same as `counted`, for a loop that moves on to the next item right after it reads one.
+fn moves_early(f: &Func, code: &[Inst]) -> Option<Counted> {
+    let l = head(f, code)?;
+    let body = &code[l.at + 2..];
+    let k = body.iter().position(|i| matches!(i, Inst::Copy(r, _) if *r == l.i))?;
+    let Inst::Copy(_, t) = body[k] else { return None };
+    let new = body[..k].iter().any(|i| matches!(i, Inst::Bin(_, r, ..) if *r == t));
+    let (mut moves, mut breaks, mut skips) = (0, 0, false);
+    each(code, &mut |i| {
+        registers(&mut shallow(i), &mut |r, w| moves += (w && *r == l.i) as u32);
+        breaks += matches!(i, Inst::Break) as u32;
+    });
+    each(&body[..k], &mut |i| skips |= matches!(i, Inst::Continue));
+    // The only way out is the one where the limit is reached.
+    (new && next(f, l.i, t) && moves == 1 && breaks == 1 && !skips).then_some(l)
+}
+fn never_fails(code: &[Inst]) -> bool {
+    let mut fine = true;
+    each(code, &mut |i| match i {
+        Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..) | Inst::Item(..) => fine = false,
+        Inst::Runtime(_, name, _) => fine &= ["sin", "cos", "atan2", "exp", "ln", "pow", "noise", "fmod"].contains(name),
+        Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. } | Inst::Loop(_) | Inst::Rounds(..) | Inst::Return(_) => fine = false,
+        _ => {}
+    });
+    fine
 }
 
 // ---- Making room ----
@@ -636,7 +699,7 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, sums: &[R], id: usize, plain:
     shared.push(Inst::If(fine, commit, vec![]));
     out.push(Inst::If(many, shared, vec![]));
     out.push(Inst::If(done, vec![], vec![]));
-    Body { regs, params: 3, returns: vec![], code: inner }
+    Body { regs, single: vec![], params: 3, returns: vec![], code: inner }
 }
 fn rename(code: &mut [Inst], f: &mut impl FnMut(&mut R, bool)) {
     for i in code {

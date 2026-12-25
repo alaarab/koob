@@ -18,25 +18,37 @@ Some([24.707354, 19.0, -19.0])
 9223301672405540863 255 9223372036854775807 -9223372036854775808 -9223372036854775808 -9223372036854775808 0 1
 9223301668110598144 0 -9223372036854775802 9223372036854775807 9223372036854775807 -9223372036854775808 -9223372036854775808 0
 Err("there is no function `shuffle`")
-Ok(-3) Err("parts/parts.koob:50: integer overflow, or division by zero") Err("parts/parts.koob:50: integer overflow, or division by zero")
-Err("parts/parts.koob:48: there is no item 2 in a list or string of 2")
-Err("parts/parts.koob:49: integer overflow, or division by zero")
-Err("parts/parts.koob:50: integer overflow, or division by zero")
-Err("parts/parts.koob:53: this expectation is false: the left side is 10, and the right is 7")
-Err("parts/parts.koob:54: there is no such key in the map")
-Err("parts/parts.koob:52: took too long")
-Err("parts/parts.koob:48: there is no item 2 in a list or string of 2")
-Err("parts/parts.koob:49: integer overflow, or division by zero")
-Err("parts/parts.koob:50: integer overflow, or division by zero")
-Err("parts/parts.koob:53: this expectation is false: the left side is 10, and the right is 7")
-Err("parts/parts.koob:54: there is no such key in the map")
-Err("parts/parts.koob:52: took too long")
-Err("parts/parts.koob:48: there is no item 2 in a list or string of 2")
-Err("parts/parts.koob:49: integer overflow, or division by zero")
-Err("parts/parts.koob:50: integer overflow, or division by zero")
-Err("parts/parts.koob:53: this expectation is false: the left side is 10, and the right is 7")
-Err("parts/parts.koob:54: there is no such key in the map")
-Err("parts/parts.koob:52: took too long")
+Ok(-3) Err("parts/parts.koob:71: integer overflow, or division by zero") Err("parts/parts.koob:71: integer overflow, or division by zero")
+Vec3 { x: 0.022879548370838165, y: 0.0070028784684836864, z: -0.0070028784684836864 } 6950f38197b5f64b, 22 steps
+75.45414733886719, 48 steps
+49950.5, 1002 steps
+0.5, 2 steps
+0.5, 2 steps
+-2.0, 7 steps
+0.5, 2 steps
+2.7670117210075955e18, 5 steps
+Err("parts/parts.koob:67: took too long")
+Err("parts/parts.koob:67: took too long")
+Err("parts/parts.koob:67: took too long")
+Err("parts/parts.koob:67: took too long")
+Err("parts/parts.koob:69: there is no item 2 in a list or string of 2")
+Err("parts/parts.koob:70: integer overflow, or division by zero")
+Err("parts/parts.koob:71: integer overflow, or division by zero")
+Err("parts/parts.koob:74: this expectation is false: the left side is 10, and the right is 7")
+Err("parts/parts.koob:75: there is no such key in the map")
+Err("parts/parts.koob:73: took too long")
+Err("parts/parts.koob:69: there is no item 2 in a list or string of 2")
+Err("parts/parts.koob:70: integer overflow, or division by zero")
+Err("parts/parts.koob:71: integer overflow, or division by zero")
+Err("parts/parts.koob:74: this expectation is false: the left side is 10, and the right is 7")
+Err("parts/parts.koob:75: there is no such key in the map")
+Err("parts/parts.koob:73: took too long")
+Err("parts/parts.koob:69: there is no item 2 in a list or string of 2")
+Err("parts/parts.koob:70: integer overflow, or division by zero")
+Err("parts/parts.koob:71: integer overflow, or division by zero")
+Err("parts/parts.koob:74: this expectation is false: the left side is 10, and the right is 7")
+Err("parts/parts.koob:75: there is no such key in the map")
+Err("parts/parts.koob:73: took too long")
 0 more in memory
 Ok(2)
 Ok(false) Some((["World", "number"], "World"))

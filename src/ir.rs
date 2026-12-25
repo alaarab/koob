@@ -67,6 +67,9 @@ pub enum Inst {
     /// work. `outs` are pairs of a sum and its size.
     Cores { f: usize, args: Vec<R>, from: R, to: R, outs: Vec<R> },
     If(R, Vec<Inst>, Vec<Inst>),
+    /// Counts all rounds of the loop right after it at once, from the first number up to the
+    /// second. Only code that counts its steps needs it.
+    Rounds(R, R),
     Loop(Vec<Inst>),
     Break,
     Continue,
@@ -76,9 +79,16 @@ pub enum Inst {
 pub struct Body {
     /// Whether each register holds a Float. The first ones are the parameters.
     pub regs: Vec<bool>,
+    /// Which of them only hold numbers of 32 bits, as far as `single` found out.
+    pub single: Vec<bool>,
     pub params: usize,
     pub returns: Vec<bool>,
     pub code: Vec<Inst>,
+}
+impl Body {
+    pub fn is_single(&self, r: R) -> bool {
+        self.single.get(r as usize) == Some(&true)
+    }
 }
 
 /// Where in the source each `loc` is: a file and a line.
@@ -225,7 +235,7 @@ pub fn given_body(p: &Program, i: usize, at: i64) -> Body {
     regs.extend(&returns);
     let outs: Vec<R> = (params as R..regs.len() as R).collect();
     let code = vec![Inst::Given(outs.clone(), at, (0..params as R).collect()), Inst::Return(outs)];
-    Body { regs, params, returns, code }
+    Body { regs, single: vec![], params, returns, code }
 }
 
 fn inline(name: &str) -> Option<Un> {
@@ -310,7 +320,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         let mut slots = types.slots(self.ret);
         slots.extend(self.refs.iter().flat_map(|&i| types.slots(self.live[i].ty)));
         let returns = slots.iter().map(|&s| s == Slot::Float).collect();
-        Body { regs: self.regs, params, returns, code: self.code }
+        Body { regs: self.regs, single: vec![], params, returns, code: self.code }
     }
 
     // ---- Small pieces ----
@@ -376,8 +386,8 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.emit(Inst::Un(op, r, a));
         if op == Un::Sqrt { self.round(r) } else { r }
     }
-    /// With 32-bit Floats, a value keeps its 64-bit register and is rounded after each step.
-    /// For + - * / and sqrt that gives exactly what 32-bit instructions do.
+    /// With 32-bit Floats, a value is rounded after each step. For + - * / and sqrt that gives
+    /// exactly what 32-bit instructions do, and `single` puts those in, where it can.
     fn round(&mut self, r: R) -> R {
         if !self.p.single {
             return r;

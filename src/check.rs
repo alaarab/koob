@@ -452,6 +452,11 @@ impl<'a> Program<'a> {
     pub fn is_made(&self, i: usize) -> bool {
         matches!(self.funcs[i].1, Of::Made(_))
     }
+    /// The linker leaves an untagged name only where a caller can pick one definition.
+    pub fn entry_name(&self, i: usize) -> Option<&str> {
+        let name = self.names.get(self.funcs[i].1.name);
+        (!self.is_made(i) && !name.contains(Names::TAG)).then_some(name)
+    }
     /// A type that every program with HTML has.
     fn page_type(&self, name: &str) -> Ty {
         match self.names.find(name).and_then(|n| self.by_name.get(&n)) {

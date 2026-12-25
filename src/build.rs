@@ -117,9 +117,10 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String]) -> Vec<u8
         [key, value].into_iter().for_each(|t| w.ty(t));
         lists.into_iter().for_each(|l| w.int(l as usize));
     });
-    w.list((0..p.funcs.len()).filter(|&i| !p.is_made(i)).collect::<Vec<_>>(), |w, i| {
+    let entries = (0..p.funcs.len()).filter_map(|i| Some((i, p.entry_name(i)?)));
+    w.list(entries.collect::<Vec<_>>(), |w, (i, entry)| {
         w.int(i);
-        w.text(&name(p.funcs[i].1.name));
+        w.text(entry);
         w.list(&p.signatures[i].params, |w, q| {
             w.ty(q.1);
             w.int(q.2 as usize);

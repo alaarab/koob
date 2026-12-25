@@ -163,3 +163,26 @@ fn hashing_a_shared_tree_respects_work_limits() {
     let tree = rules.load().adopt(&s.call("tree", [40.into()]).unwrap()).unwrap();
     assert_eq!(tree.try_hash(1000), None);
 }
+
+#[test]
+fn only_the_linkers_entry_point_is_callable() {
+    let rules = Rules::new("entries", r#"
+        import { other } from "./z"
+        import { more } from "./y"
+        function update(): int { return other() + more() }
+    "#);
+    std::fs::write(rules.0.join(format!("z.{NAME}")), r#"
+        function update(): int { return 3 }
+        function privateHelper(): int { return 1 }
+        export function other(): int { return update() + privateHelper() }
+    "#).unwrap();
+    std::fs::write(rules.0.join(format!("y.{NAME}")), r#"
+        function privateHelper(): int { return 2 }
+        export function more(): int { return privateHelper() }
+    "#).unwrap();
+    let s = rules.load();
+    assert_eq!(s.call("update", []).unwrap().int(), 6);
+    assert_eq!(s.quick::<(), i64>("update").unwrap().call(()).unwrap(), 6);
+    assert!(s.signature("privateHelper").is_none());
+    assert!(s.call("privateHelper", []).is_err());
+}

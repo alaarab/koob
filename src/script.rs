@@ -324,10 +324,11 @@ impl Version {
         let name = |s: Sym| names.plain(s);
         let heap = Heap::new()?;
         let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
-        let functions = all.iter().enumerate().filter(|(_, &i)| !p.is_made(i)).map(|(k, &i)| {
+        let functions = all.iter().enumerate().filter_map(|(k, &i)| {
+            let entry = p.entry_name(i)?;
             let s = &p.signatures[i];
             let params = s.params.iter().map(|q| (q.1, q.2)).collect();
-            (name(p.funcs[i].1.name), Function { call: code.call(k), params, gives: s.all() })
+            Some((entry.to_string(), Function { call: code.call(k), params, gives: s.all() }))
         });
         Ok(Version {
             heap,

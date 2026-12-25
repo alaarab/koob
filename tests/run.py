@@ -71,6 +71,35 @@ def drive():
         return run(compiler, "drive", "examples/rocks", "--random", "300").strip()
 
 
+def keys():
+    """Each temporary press lasts six steps, including across other key changes."""
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        (d / f"main.{name}").write_text("""
+type World = { fire: int, fired: int, right: int, d: int, digit: int }
+function start(): World { return { fire: 0, fired: 0, right: 0, d: 0, digit: 0 } }
+function update(ref w: World, i: Input) {
+  if (i.fire) w.fire++
+  if (i.fired) w.fired++
+  if (i.right) w.right++
+  if (i.keyDown("D")) w.d++
+  if (i.keyDown("3")) w.digit++
+}
+""")
+        script = d / "keys.play"
+        script.write_text("""0 press Space
+0.05 hold D
+0.20 expect world.fire == 6 && world.fired == 1 && world.right == 9 && world.d == 9
+press Right 3
+0.25 release D
+press Space
+0.30 expect world.fire == 9 && world.fired == 2 && world.digit == 6
+until world.fire == 12
++0.02 expect world.fire == 12 && world.right == 15 && world.d == 12 && world.digit == 6
+""")
+        return run(compiler, "drive", d, script, timeout=15).strip()
+
+
 COUNTER = """
 type State = { at: int, held: int }
 type Push = { by: int, jump: boolean, name: string }
@@ -319,6 +348,7 @@ for s in (seed, seed + 1):
     jobs[f"the same as in Python {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_reference.py", compiler, s, seconds).splitlines()[0]
 jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
+jobs["overlapping key presses"] = keys
 jobs["rules that bots try to break"] = bots
 jobs["watching replays"] = watch_replays
 

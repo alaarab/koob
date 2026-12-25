@@ -1,5 +1,5 @@
 //! Checks the lists that Rust gives to a function.
-use koob::{Case, Script, NAME};
+use koob::{Script, UncheckedCase, NAME};
 
 koob::fields! {
     #[derive(Clone, PartialEq, Debug)]
@@ -150,6 +150,6 @@ fn wrong_lists() {
     assert_eq!(why(w.write("names", "", vec![1i64]).err()), "string is [Text], not [Int]");
     assert_eq!(w.read::<String>("names", "").unwrap(), ["a"]);
     // An enum's case is a byte as well, but not every byte is a `bool`.
-    assert_eq!(w.read::<bool>("moods", "").unwrap(), [true, false]);
-    assert_eq!(w.read::<Case>("moods", "").unwrap(), [Case(2), Case(0)]);
+    assert!(why(w.read::<bool>("moods", "").err()).starts_with("Mood has a value that is an enum where Rust has no names for the cases."));
+    assert_eq!(w.read::<UncheckedCase>("moods", "").unwrap(), [UncheckedCase(2), UncheckedCase(0)]);
 }

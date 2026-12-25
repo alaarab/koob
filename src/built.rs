@@ -54,9 +54,27 @@ macro_rules! built {
     };
 }
 
-/// The paths of what is in the field `name`.
-pub(crate) fn within(name: &str, inner: Vec<String>) -> Vec<String> {
-    inner.into_iter().map(|p| if p.is_empty() { name.into() } else { format!("{name}.{p}") }).collect()
+/// What a slot is called: the field that it is, such as `at.x`, or nothing outside of a struct. If it says which case
+/// an enum is, it also has the names of those.
+#[doc(hidden)]
+#[derive(Clone, Default, Debug)]
+pub struct Name {
+    pub path: String,
+    pub cases: Vec<String>,
+    /// Rust asked for the number of the case alone.
+    pub number: bool,
+}
+/// The names of what is in the field `name`.
+pub(crate) fn within(name: &str, inner: Vec<Name>) -> Vec<Name> {
+    inner.into_iter().map(|n| Name { path: if n.path.is_empty() { name.into() } else { format!("{name}.{}", n.path) }, ..n }).collect()
+}
+/// The names of an enum's slots. The first one says which case it is.
+pub(crate) fn of_enum(cases: Vec<String>, slots: usize) -> Vec<Name> {
+    let mut all = vec![Name::default(); slots];
+    if let Some(first) = all.first_mut() {
+        first.cases = cases;
+    }
+    all
 }
 
 /// A function that the program around the code has to give it.
@@ -65,8 +83,7 @@ pub(crate) struct Wanted {
     pub line: u32,
     pub params: Vec<Slot>,
     pub ret: Vec<Slot>,
-    /// The field that each of these slots is, see `paths`.
-    pub names: [Vec<String>; 2],
+    pub names: [Vec<Name>; 2],
 }
 
 /// What the program around the code needs to know about it.
@@ -186,6 +203,7 @@ impl Writer {
 impl About {
     /// `build::describe` writes this, in the same order.
     fn read(r: &mut Reader, built: Built) -> About {
+        let name = |r: &mut Reader| Name { path: r.text(), cases: r.list(|r| r.text()), number: false };
         About {
             single: r.int() != 0,
             files: r.list(|r| r.text()),
@@ -198,7 +216,7 @@ impl About {
                 let call = built.call(r.int());
                 (r.text(), Function { call, params: r.list(|r| (r.ty(), r.int() != 0)), ret: r.ty() })
             }).into_iter().collect(),
-            wanted: r.list(|r| Wanted { name: r.text(), line: r.int() as u32, params: r.list(|r| r.slot()), ret: r.list(|r| r.slot()), names: [r.list(|r| r.text()), r.list(|r| r.text())] }),
+            wanted: r.list(|r| Wanted { name: r.text(), line: r.int() as u32, params: r.list(|r| r.slot()), ret: r.list(|r| r.slot()), names: [r.list(name), r.list(name)] }),
         }
     }
 }

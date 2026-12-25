@@ -45,10 +45,10 @@ impl Sink<'_> {
 pub trait Flat: Sized {
     #[doc(hidden)]
     fn parts(out: &mut Vec<Part>);
-    /// The field that each part is, or nothing where Rust has no name for it.
+    /// What each part is called, or nothing where Rust has no name for it.
     #[doc(hidden)]
-    fn names(out: &mut Vec<String>) {
-        out.resize(out.len() + parts::<Self>().len(), String::new());
+    fn names(out: &mut Vec<Name>) {
+        out.resize(out.len() + parts::<Self>().len(), Name::default());
     }
     #[doc(hidden)]
     fn take(from: &mut Source) -> Self;
@@ -74,7 +74,7 @@ pub trait Args {
 #[derive(Default)]
 pub struct Takes {
     parts: Vec<Part>,
-    names: Vec<String>,
+    names: Vec<Name>,
     /// Which parts are lists, and what checks the type of their items.
     lists: Vec<(usize, fn(&Version, &str, u32) -> Result<Rows, String>)>,
 }
@@ -106,18 +106,21 @@ impl<T: Flat + 'static> Args for &[T] {
     fn takes(out: &mut Takes) {
         out.lists.push((out.parts.len(), Rows::fitting::<T>));
         out.parts.push(Part::List);
-        out.names.push(String::new());
+        out.names.push(Name::default());
     }
     fn fill(items: &[T], lists: &mut std::slice::Iter<Rows>, to: &mut Sink) {
         to.next(unsafe { lists.next().unwrap().list(items) });
     }
 }
 macro_rules! number {
-    ($t:ty, $part:ident, $cell:expr, $take:expr, $give:expr) => {
+    ($t:ty, $part:ident, $cell:expr, $take:expr, $give:expr $(, $names:expr)?) => {
         impl Flat for $t {
             fn parts(out: &mut Vec<Part>) {
                 out.push(Part::$part);
             }
+            $(fn names(out: &mut Vec<Name>) {
+                $names(out)
+            })?
             fn take(from: &mut Source) -> $t {
                 $take(from.next())
             }
@@ -138,11 +141,12 @@ number!(bool, Byte, Some(Cell::Byte), |x| x != 0, |x: &bool| *x as i64);
 // These run while the heap is locked.
 number!(String, Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
 
-/// The number of an enum's case that holds nothing, counted from 0.
+/// The number of an enum's case, counted from 0, for a program that doesn't know the code's enums. **Nothing notices when two
+/// cases change places in the code**, or whether there is a case with this number. `cases!` compares the names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub struct Case(pub u8);
-number!(Case, Byte, Some(Cell::Byte), |x| Case(x as u8), |x: &Case| x.0 as i64);
+pub struct UncheckedCase(pub u8);
+number!(UncheckedCase, Byte, Some(Cell::Byte), |x| UncheckedCase(x as u8), |x: &UncheckedCase| x.0 as i64, |out: &mut Vec<Name>| out.push(Name { number: true, ..Name::default() }));
 
 impl Flat for () {
     fn parts(_: &mut Vec<Part>) {}
@@ -154,7 +158,7 @@ impl<T: Flat, const N: usize> Flat for [T; N] {
     fn parts(out: &mut Vec<Part>) {
         (0..N).for_each(|_| T::parts(out));
     }
-    fn names(out: &mut Vec<String>) {
+    fn names(out: &mut Vec<Name>) {
         (0..N).for_each(|_| T::names(out));
     }
     fn take(from: &mut Source) -> Self {
@@ -173,7 +177,7 @@ macro_rules! tuple {
             fn parts(out: &mut Vec<Part>) {
                 $($t::parts(out);)*
             }
-            fn names(out: &mut Vec<String>) {
+            fn names(out: &mut Vec<Name>) {
                 $($t::names(out);)*
             }
             fn take(from: &mut Source) -> Self {
@@ -224,7 +228,7 @@ macro_rules! fields {
             fn parts(out: &mut Vec<$crate::Part>) {
                 $(<$t as $crate::Flat>::parts(out);)+
             }
-            fn names(out: &mut Vec<String>) {
+            fn names(out: &mut Vec<$crate::Name>) {
                 $($crate::names_within::<$t>(stringify!($field), out);)+
             }
             fn take(from: &mut $crate::Source) -> Self {
@@ -241,20 +245,97 @@ macro_rules! fields {
         $crate::args!($name);
     )+};
 }
+/// Makes enums for those of the code. Their cases have to be the ones that the code has, with the same names in the same order:
+///
+///     koob::cases! {
+///         #[derive(Clone, Copy, PartialEq)]
+///         pub enum Kind { Add, Remove }
+///     }
+///
+/// They can be a field in `fields!`, a part of a tuple, or stand alone. If a case holds something, this is the first part of
+/// the enum's value, and what all of its cases hold comes after it. An `UncheckedCase` instead only has the number.
+#[macro_export]
+macro_rules! cases {
+    ($($(#[$about:meta])* $see:vis enum $name:ident { $($(#[$on:meta])* $case:ident),+ $(,)? })+) => {$(
+        $(#[$about])* #[repr(u8)] $see enum $name { $($(#[$on])* $case),+ }
+        impl $crate::Flat for $name {
+            fn parts(out: &mut Vec<$crate::Part>) {
+                <$crate::UncheckedCase as $crate::Flat>::parts(out);
+            }
+            fn names(out: &mut Vec<$crate::Name>) {
+                $crate::names_of_cases(&[$(stringify!($case)),+], out);
+            }
+            fn take(from: &mut $crate::Source) -> Self {
+                let $crate::UncheckedCase(at) = <$crate::UncheckedCase as $crate::Flat>::take(from);
+                $(if at == $name::$case as u8 { return $name::$case; })+
+                unreachable!("the code has the same cases")
+            }
+            fn give(&self, to: &mut $crate::Sink) {
+                let at = match self { $($name::$case => $name::$case as u8),+ };
+                $crate::Flat::give(&$crate::UncheckedCase(at), to);
+            }
+            fn memory(at: usize, out: &mut Vec<(usize, Option<$crate::Cell>)>) {
+                <$crate::UncheckedCase as $crate::Flat>::memory(at, out);
+            }
+        }
+        $crate::args!($name);
+    )+};
+}
 #[doc(hidden)]
-pub fn names_within<T: Flat>(field: &str, out: &mut Vec<String>) {
+pub fn names_of_cases(cases: &[&str], out: &mut Vec<Name>) {
+    out.push(Name { path: String::new(), cases: cases.iter().map(|c| c.trim_start_matches("r#").into()).collect(), number: false });
+}
+#[doc(hidden)]
+pub fn names_within<T: Flat>(field: &str, out: &mut Vec<Name>) {
     out.extend(within(field.trim_start_matches("r#"), names::<T>()));
 }
-fn names<T: Flat>() -> Vec<String> {
+fn names<T: Flat>() -> Vec<Name> {
     let mut v = vec![];
     T::names(&mut v);
     v
 }
-/// Says which field has another name in Rust than in the code. The types are the same.
-fn other_name(code: &[String], rust: &[String]) -> Option<String> {
-    let same = |c: &str, r: &str| r.is_empty() || c.strip_suffix(r).is_some_and(|c| c.is_empty() || c.ends_with('.'));
-    let (c, r) = code.iter().zip(rust).find(|(c, r)| !same(c, r))?;
-    Some(if c.is_empty() { format!("a value without a name where Rust has `{r}`") } else { format!("`{c}` where Rust has `{r}`") })
+/// Whether a field in Rust is this one of the code, or has no name.
+fn same(code: &Name, rust: &Name) -> bool {
+    rust.path.is_empty() || code.path.strip_suffix(&rust.path).is_some_and(|c| c.is_empty() || c.ends_with('.'))
+}
+/// Says which field or case has another name in Rust than in the code. The types are the same.
+fn other_name(code: &[Name], rust: &[Name]) -> Option<String> {
+    let mut both = code.iter().zip(rust);
+    let what = |n: &Name| if n.path.is_empty() { "a value".into() } else { format!("`{}`", n.path) };
+    if let Some((c, r)) = both.clone().find(|(c, r)| !same(c, r)) {
+        let without = if c.path.is_empty() { " without a name" } else { "" };
+        return Some(format!("{}{without} where Rust has `{}`", what(c), r.path));
+    }
+    // A number has to be asked for, and so has the number of a case.
+    let (c, r) = both.find(|(c, r)| if r.number { c.cases.is_empty() } else { c.cases != r.cases })?;
+    if r.number {
+        return Some(format!("{} that is no enum where Rust has an `UncheckedCase`", what(c)));
+    }
+    if r.cases.is_empty() {
+        return Some(format!("{} that is an enum where Rust has no names for the cases. Use `koob::cases!` there, or `koob::UncheckedCase` for the number alone", what(c)));
+    }
+    let k = (0..).find(|&k| c.cases.get(k) != r.cases.get(k))?;
+    Some(match (c.cases.get(k), r.cases.get(k)) {
+        (Some(a), Some(b)) => format!("{} with the case `{a}` where Rust has `{b}`", what(c)),
+        (Some(a), None) => format!("{} with the case `{a}`, which Rust doesn't have", what(c)),
+        (None, b) => format!("{} without the case `{}`, which Rust has", what(c), b?),
+    })
+}
+/// Says by name what makes the types differ, if Rust has names for all of them.
+fn other_type(code: (&[Part], &[Name]), rust: (&[Part], &[Name])) -> Option<String> {
+    if rust.1.iter().any(|r| r.path.is_empty()) {
+        return None;
+    }
+    let k = (0..).find(|&k| match (code.1.get(k), rust.1.get(k)) {
+        (Some(c), Some(r)) => !same(c, r) || code.0[k] != rust.0[k],
+        _ => true,
+    })?;
+    match (code.1.get(k), rust.1.get(k)) {
+        (Some(c), _) if !c.path.is_empty() && !rust.1.iter().any(|r| same(c, r)) => Some(format!("`{}`, which Rust doesn't have", c.path)),
+        (_, Some(r)) if !code.1.iter().any(|c| same(c, r)) => Some(format!("no `{}`, which Rust has", r.path)),
+        (Some(c), Some(r)) if same(c, r) => Some(format!("`{}` as {:?} where Rust has {:?}", c.path, code.0[k], rust.0[k])),
+        _ => None,
+    }
 }
 
 fn parts<T: Flat>() -> Vec<Part> {
@@ -270,7 +351,7 @@ struct Given {
     name: String,
     params: Vec<Part>,
     ret: Vec<Part>,
-    names: [Vec<String>; 2],
+    names: [Vec<Name>; 2],
     run: Run,
 }
 
@@ -297,8 +378,11 @@ impl Engine {
     pub(super) fn find(&self, w: &Wanted) -> Result<Option<i64>, String> {
         let Some(g) = self.0.iter().find(|g| g.name == w.name) else { return Ok(None) };
         let all = |s: &[Slot]| s.iter().map(|&s| part(s)).collect::<Vec<_>>();
-        for (what, code, rust) in [("takes", all(&w.params), &g.params), ("returns", all(&w.ret), &g.ret)] {
+        for (what, code, rust, k) in [("takes", all(&w.params), &g.params, 0), ("returns", all(&w.ret), &g.ret, 1)] {
             if code != *rust {
+                if let Some(other) = other_type((&code, &w.names[k]), (rust, &g.names[k])) {
+                    return Err(format!("line {}: `{}` {what} {other}", w.line, g.name));
+                }
                 return Err(format!("line {}: `{}` {what} {code:?} here, and {rust:?} in the program around it", w.line, g.name));
             }
         }
@@ -430,10 +514,12 @@ impl Version {
     /// Checks that a `T` can stand for a value of a type.
     fn fits<T: Flat>(&self, ty: Ty) -> Result<(), String> {
         let (code, rust) = (self.slots(ty).iter().map(|&s| part(s)).collect::<Vec<_>>(), parts::<T>());
+        let (here, there) = (self.paths(ty), names::<T>());
         if code != rust {
-            return Err(format!("{} is {code:?}, not {rust:?}", self.show(ty)));
+            let other = other_type((&code, &here), (&rust, &there)).map(|other| format!("{} has {other}", self.show(ty)));
+            return Err(other.unwrap_or_else(|| format!("{} is {code:?}, not {rust:?}", self.show(ty))));
         }
-        other_name(&self.paths(ty), &names::<T>()).map_or(Ok(()), |other| Err(format!("{} has {other}", self.show(ty))))
+        other_name(&here, &there).map_or(Ok(()), |other| Err(format!("{} has {other}", self.show(ty))))
     }
     /// For each slot of a type the type of the items, if the slot is a list and not a part of a map.
     fn lists_in(&self, t: Ty) -> Vec<Option<u32>> {
@@ -628,8 +714,8 @@ impl Script {
     ///     let pick = rules.quick::<(&[Item], i64), i64>("pick")?;
     ///     let best = pick.call((&near, had))?;
     ///
-    /// Two fields of the same type that change places in the code go unnoticed here, unless Rust
-    /// has names for them too, see `fields!`.
+    /// Two fields of the same type, or two cases of an enum, that change places in the code go unnoticed here, unless Rust
+    /// has names for them too, see `fields!` and `cases!`.
     pub fn quick<A: Args, R: Flat>(&self, name: &str) -> Result<Quick<A, R>, String> {
         let v = &self.version;
         let f = v.functions.get(name).ok_or_else(|| format!("there is no function `{name}`"))?;
@@ -646,14 +732,19 @@ impl Script {
         let ret = v.slots(f.ret);
         let mut a = Takes::default();
         A::takes(&mut a);
-        for (what, code, rust) in [("takes", &params, a.parts), ("returns", &ret.iter().map(|&s| part(s)).collect(), parts::<R>())] {
+        let takes: Vec<_> = f.params.iter().flat_map(|p| v.paths(p.0)).collect();
+        let (gives, given) = (v.paths(f.ret), names::<R>());
+        let all = [("takes", &params, a.parts, &takes, &a.names), ("returns", &ret.iter().map(|&s| part(s)).collect(), parts::<R>(), &gives, &given)];
+        for (what, code, rust, here, there) in all {
             if *code != rust || rust.len() > MOST {
+                if let Some(other) = other_type((code, here), (&rust, there)) {
+                    return Err(format!("`{name}` {what} {other}"));
+                }
                 return Err(format!("`{name}` {what} {code:?}, and not {rust:?}"));
             }
         }
-        let takes = f.params.iter().flat_map(|p| v.paths(p.0)).collect();
-        for (what, code, rust) in [("takes", takes, a.names), ("returns", v.paths(f.ret), names::<R>())] {
-            if let Some(other) = other_name(&code, &rust) {
+        for (what, code, rust) in [("takes", &takes, &a.names), ("returns", &gives, &given)] {
+            if let Some(other) = other_name(code, rust) {
                 return Err(format!("`{name}` {what} {other}"));
             }
         }

@@ -1,5 +1,5 @@
 //! Checks functions in Rust that the code calls, and whole lists that go between the two.
-use koob::{Case, Engine, Script, Value, NAME};
+use koob::{Engine, Script, UncheckedCase, Value, NAME};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -62,7 +62,7 @@ fn check(code: &str) {
     w.write("rats", "id", vec![7i64, 8]).unwrap();
     w.write("rats", "at", vec![[1f64, 2., 3.], [4., 5., 6.]]).unwrap();
     w.write("rats", "at.y", vec![20f32, 50.]).unwrap();
-    w.write("rats", "mood", vec![Case(0), Case(1)]).unwrap();
+    w.write("rats", "mood", vec![UncheckedCase(0), UncheckedCase(1)]).unwrap();
     w.write("ids", "", vec![4i64, 5, 6]).unwrap();
     let before = w.clone();
     let w = s.call("update", [w, 0.5.into()]).unwrap();
@@ -71,7 +71,7 @@ fn check(code: &str) {
     assert_eq!(before.read::<[f64; 3]>("places", "").unwrap(), [[1., 2., 3.], [4., 5., 6.]]);
     assert_eq!(w.read::<String>("rats", "name").unwrap(), ["ann!", "BOB!"]);
     assert_eq!(w.read::<f32>("rats", "at.y").unwrap(), [20., 50.]);
-    assert_eq!(w.read::<(i64, [f32; 3], bool, String, Case)>("rats", "").unwrap()[1], (8, [4., 50., 6.], true, "BOB!".into(), Case(1)));
+    assert_eq!(w.read::<(i64, [f32; 3], bool, String, UncheckedCase)>("rats", "").unwrap()[1], (8, [4., 50., 6.], true, "BOB!".into(), UncheckedCase(1)));
     assert_eq!(w.get("rats.1.mood").unwrap().object().case(), "angry");
     assert_eq!((w.len_at("rats").unwrap(), w.get("seen").unwrap().float()), (2, 15.));
     // Rows move, come and go.

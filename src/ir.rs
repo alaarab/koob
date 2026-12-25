@@ -6,7 +6,7 @@
 //! or returning it, takes a count of its own, and a variable gives its count back at the
 //! end of its block. When a variable is read for the last time in `x = f(x)` or
 //! `return f(x)`, its count moves along, so `f` can change the value in place.
-use crate::built::{within, Wanted};
+use crate::built::{of_enum, within, Name, Wanted};
 use crate::check::*;
 use crate::syntax::*;
 use std::rc::Rc;
@@ -228,10 +228,13 @@ pub(crate) fn wanted(p: &Program, names: &Names) -> Vec<(usize, Wanted)> {
         (i, Wanted { name: names.get(f.name).into(), line: f.line, params, ret: p.types.slots(sig.ret), names: all })
     }).collect()
 }
-/// For each slot of a type the field that it is, such as `at.x`, or nothing outside of a struct.
-fn paths(p: &Program, names: &Names, t: Ty) -> Vec<String> {
-    let Ty::Struct(s) = t else { return vec![String::new(); p.types.slots(t).len()] };
-    p.types.structs[s as usize].fields.iter().flat_map(|f| within(names.get(f.0), paths(p, names, f.1))).collect()
+/// What each slot of a type is called.
+fn paths(p: &Program, names: &Names, t: Ty) -> Vec<Name> {
+    match t {
+        Ty::Struct(s) => p.types.structs[s as usize].fields.iter().flat_map(|f| within(names.get(f.0), paths(p, names, f.1))).collect(),
+        Ty::Enum(e) => of_enum(p.types.enums[e as usize].cases.iter().map(|c| names.get(c.name).into()).collect(), p.types.slots(t).len()),
+        _ => vec![Name::default(); p.types.slots(t).len()],
+    }
 }
 /// A function that only calls the one of the program around it that `at` stands for.
 pub fn given_body(p: &Program, i: usize, at: i64) -> Body {

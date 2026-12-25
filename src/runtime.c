@@ -89,8 +89,8 @@ typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t 
 #define ITEM(o, d, i) (BYTES(o) + (i) * (d)->size)
 // The item that a slot is in, as a pointer to its reference.
 #define REF(item, k) (*(int64_t *)((item) + (k).at))
-// A literal's count starts here, and never gets to 0.
-#define FOREVER ((int64_t)1 << 40)
+// A literal's count starts here, and always stays below 0.
+#define FOREVER (-((int64_t)1 << 62))
 
 enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN };
 
@@ -247,7 +247,14 @@ RT COLD void rt_fail_index(int64_t i, int64_t len, int64_t loc) {
 // ones are cut from one big region. Resetting the region frees everything at once, which
 // is how a test that failed halfway is cleaned up.
 
-typedef struct Free { struct Free *next; } Free;
+// `size` is where an Obj has its length. It is below 0, and says what the block's size is.
+typedef struct Free { struct Free *next; _Alignas(8) int64_t size; } Free;
+#ifdef HOSTED
+_Static_assert(__builtin_offsetof(Free, size) == __builtin_offsetof(Obj, len), "a free block looks like one in use");
+#define MARK_FREE(f, k) ((f)->size = -(k))
+#else
+#define MARK_FREE(f, k) ((void)0)
+#endif
 static Free *free_lists[64];
 static char *region, *region_next, *region_end;
 static int64_t live;
@@ -281,7 +288,12 @@ static void *more_memory(size_t *size) {
 }
 #endif
 static size_t next_region = (size_t)1 << 18;
+// The regions that are full, each with a note at its start. `sweep` needs to find them.
+typedef struct Full { struct Full *next; char *end; } Full;
+static Full *full;
+enum { NOTE = 64 };
 static COLD void region_grow(size_t need) {
+    need += NOTE;
     size_t size = next_region > need ? next_region : need;
     char *at = more_memory(&size);
     if (!at && size > need) size = need, at = more_memory(&size);
@@ -291,10 +303,17 @@ static COLD void region_grow(size_t need) {
     for (int k = 40; k >= 6; k--)
         while (((uint64_t)(region_end - region_next) >> k)) {
             ((Free *)region_next)->next = free_lists[k];
+            MARK_FREE((Free *)region_next, k);
             free_lists[k] = (Free *)region_next;
             region_next += (size_t)((uint64_t)1 << k);
         }
-    region = region_next = at;
+    if (region) {
+        Full *old = (Full *)region;
+        old->next = full, old->end = region_next;
+        full = old;
+    }
+    region = at;
+    region_next = at + NOTE;
     region_end = at + size;
 }
 #elif defined(__wasm__)
@@ -371,11 +390,16 @@ static inline Obj *rt_alloc(size_t payload, const Desc *d, int64_t unit) {
     o->desc = d;
     return o;
 }
-static inline void rt_put(Obj *o) {
+// Which power of two the size of a block is.
+static inline int size_of(const Obj *o) {
     size_t size = sizeof(Obj) + o->cap * (o->desc ? o->desc->size : 1);
     // `cap` was rounded down, so this rounds back up to the block's size.
-    int k = size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
+    return size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
+}
+static inline void rt_put(Obj *o) {
+    int k = size_of(o);
     ((Free *)o)->next = free_lists[k];
+    MARK_FREE((Free *)o, k);
     free_lists[k] = (Free *)o;
     live--;
 }
@@ -406,6 +430,63 @@ RT COLD void rt_free(int64_t x) {
 RT void rt_release(int64_t x) {
     if (--OBJ(x)->count == 0) rt_free(x);
 }
+
+#ifdef HOSTED
+// ---- After a failure ----
+//
+// Code that fails leaves its values as they are, and counts that are too high. What the program
+// around it holds is counted a second time in the upper half of each count, so all that is still
+// needed can be found from there. This counts again how often each of those is referred to, and
+// frees the rest. It may only run between calls, when nothing else refers to a value.
+
+static void each_block_in(char *at, char *end, void (*f)(Obj *o, int k)) {
+    while (at < end) {
+        Obj *o = (Obj *)at;
+        int k = o->len < 0 ? (int)-o->len : size_of(o);
+        at += (size_t)1 << k;
+        if (o->len >= 0) f(o, k);
+    }
+}
+static void each_block(void (*f)(Obj *o, int k)) {
+#ifdef JIT
+    if (region) each_block_in(region, region_next, f);
+#else
+    for (Full *r = full; r; r = r->next) each_block_in((char *)r + NOTE, r->end, f);
+    if (region) each_block_in(region + NOTE, region_next, f);
+#endif
+}
+// Those whose items still have to be looked at, linked through `cap`. Blocks start at multiples
+// of 64, so the size fits next to the link, and gives `cap` back.
+static Obj *found;
+static void find_later(Obj *o, int k) { o->cap = VAL(found) | k, found = o; }
+static void count_outside(Obj *o, int k) {
+    int64_t n = o->count >> 32;
+    o->count = n << 32 | n;
+    if (n) find_later(o, k);
+}
+static void free_unused(Obj *o, int k) {
+    (void)k;
+    if (o->count == 0) rt_put(o);
+}
+void jit_sweep(void) {
+    each_block(count_outside);
+    while (found) {
+        Obj *o = found;
+        const Desc *d = o->desc;
+        int k = o->cap & 63;
+        found = OBJ(o->cap - k);
+        o->cap = (((int64_t)1 << k) - (int64_t)sizeof(Obj)) / (d ? d->size : 1);
+        if (!d || !d->refs) continue;
+        for (int64_t i = 0; i < o->len; i++)
+            for (int64_t j = 0; j < d->slots; j++)
+                if (IS_REF(d->kinds[j].kind)) {
+                    Obj *c = OBJ(REF(ITEM(o, d, i), d->kinds[j]));
+                    if (c->count >= 0 && c->count++ == 0) find_later(c, size_of(c));
+                }
+    }
+    each_block(free_unused);
+}
+#endif
 
 // ---- Lists ----
 
@@ -1624,7 +1705,7 @@ RT void rt_picture(int64_t name, double x, double y, double w, double h, double 
     int k = (name >> 4 ^ size) & 63;
     if (known[k].name != name || known[k].size != size) {
         host_find_picture(BYTES(o), o->len, size, s->spot);
-        if (o->count < FOREVER / 2) return;
+        if (o->count >= 0) return;
         known[k].name = name, known[k].size = size;
         memcpy(known[k].spot, s->spot, sizeof s->spot);
     }
@@ -2357,19 +2438,24 @@ int64_t jit_live(void) { return live; }
 #endif
 
 #ifdef JIT
+static void empty_heap(void) {
+    memset(free_lists, 0, sizeof free_lists);
+    if (region) region_next = region, region_end = region + region_limit;
+#ifdef _WIN32
+    region_end = region_next;
+#endif
+    live = 0;
+}
 // Runs f from a clean start. `fakes` holds a flag and a starting value for each effect.
 int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out) {
     for (int i = 0; i < 8; i++) fake[i] = fakes[2 * i], fake_state[i] = fakes[2 * i + 1];
     fake_file_count = 0;
     seed = fake[1] ? (uint64_t)fake_state[1] ^ 0x5bd1e995 : 0;
-    memset(free_lists, 0, sizeof free_lists);
     region_limit = memory;
-    if (region) region_next = region, region_end = region + region_limit;
+    empty_heap();
 #ifdef _WIN32
-    region_end = region_next;
     jit_steps = INT64_MAX;
 #endif
-    live = 0;
     trap_address = 0;
     static int64_t value;
     int code = JUMP_HERE(env);
@@ -2387,6 +2473,9 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
         out->leaked = live;
         out->value = value;
     }
+    // What is left refers to code that is about to go. The texts in the report stay as they are
+    // until the next call.
+    empty_heap();
     fflush(stdout);
     return code;
 }

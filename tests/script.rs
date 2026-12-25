@@ -179,9 +179,8 @@ fn script() {
     });
     let live = Script::live();
     assert!(s.call("broken", [w.clone()]).unwrap_err().contains("there is no item 99 in a list or string of 3"));
-    // The failed call can't clean up, but it doesn't harm what was there.
-    assert!(Script::live() >= live);
-    let lost = Script::live() - live;
+    // The failed call leaves nothing behind, and doesn't harm what was there.
+    assert_eq!(Script::live(), live);
 
     // A script can't hang the program.
     assert!(s.call("forever", [1.into()]).unwrap_err().ends_with(":28: took too long"));
@@ -215,9 +214,106 @@ fn script() {
     s.call("update", [n, 1.0.into()]).unwrap();
 
     drop((w, start));
-    // What the failed call lost still holds on to the three names and the three lists of hits.
-    assert_eq!(Script::live(), lost + 6);
+    assert_eq!(Script::live(), 0);
     std::fs::remove_dir_all(dir).unwrap();
+    failures();
+}
+
+const MATCH: &str = r#"
+enum Order { Wait, Go(int[], string) }
+type Unit = { id: int, name: string, path: int[], order: Order, bag: Record<string, int[]> }
+type World = { tick: int, units: Unit[], log: string[], groups: Unit[][] }
+function start(): World { let w: World = { tick: 0, units: [], log: [], groups: [] }; for (let i = 0; i < 12; i++) spawn(w); return w }
+function spawn(ref w: World) {
+  const n = w.tick * 10 + w.units.length
+  w.units.push({ id: n, name: `unit ${n}`, path: [n], order: Order.Wait, bag: { "gold": [n] } })
+}
+function update(w: World): World {
+  w.tick++
+  for (const u of w.units) {
+    u.path.push(w.tick)
+    u.order = u.id % 2 == 0 ? Order.Go(u.path, u.name) : Order.Wait
+    u.bag[`${w.tick % 3}`] = [...u.path, u.id]
+    if (u.path.length > 4) u.path.shift()
+  }
+  w.units = w.units.filter(u => (u.id + w.tick) % 7 != 0)
+  while (w.units.length < 12) spawn(w)
+  w.groups = [w.units.slice(0, 2), w.units.sortBy(u => -u.id)]
+  w.log = [...w.log.slice(-3), w.units.map(u => u.name).join(" ")]
+  return w
+}
+function broken(w: World): World { let next = update(w); next.units[0].id = [1, 2][w.units.length]; return next }
+function peek(w: World, names: string[]): string { return names[w.tick] + names[w.units.length] }
+function said(name: string): string { return name + `${name.length}`.slice(0, 1) + [name][name.length] }
+"#;
+
+/// Calls that fail at any moment, while Rust holds other states. Nothing may be lost or harmed.
+fn failures() {
+    let dir = folder("failures", MATCH);
+    let mut s = Script::load(&dir).unwrap();
+    let mut states = vec![s.call("start", []).unwrap()];
+    for i in 0..8 {
+        states.push(s.call("update", [states[i].clone()]).unwrap());
+    }
+    // Rust also holds parts of them.
+    let parts = [states[8].get("units").unwrap(), states[8].get("groups.1.2").unwrap(), states[3].get("units.0.order").unwrap()];
+    let all = |v: &[Value]| v.iter().map(|x| (x.hash(), format!("{x:?}"))).collect::<Vec<_>>();
+    let (want, want_parts, live) = (all(&states), all(&parts), Script::live());
+    // Each time, the call gets a little further before it has to stop.
+    let mut stopped = 0;
+    for limit in 0.. {
+        s.limit = limit;
+        let i = limit as usize % 8;
+        let result = s.call("update", [states[i].clone()]);
+        s.limit = 1_000_000;
+        match result {
+            Ok(w) if i == 7 => {
+                assert!(w == states[8]);
+                break;
+            }
+            Ok(w) => assert!(w == states[i + 1]),
+            Err(_) => stopped += 1,
+        }
+        assert_eq!(Script::live(), live, "after {limit} steps");
+        // A state that only the failed call had.
+        let mut own = s.call("update", [states[i].clone()]).unwrap();
+        own.set("units.1.path", vec![1i64, 2]).unwrap();
+        assert!(s.call("broken", [own]).is_err());
+        assert_eq!(Script::live(), live, "after {limit} steps");
+    }
+    assert!(stopped > 50, "{stopped}");
+    assert!(all(&states) == want && all(&parts) == want_parts);
+
+    let quick = s.quick::<String, String>("said").unwrap();
+    let mut fail = || {
+        assert!(s.call("broken", [states[8].clone()]).is_err());
+        assert!(s.call("peek", [states[0].clone(), vec!["a", "b"].into()]).is_err());
+        assert!(quick.call("someone".into()).is_err());
+    };
+    (0..100).for_each(|_| fail());
+    let before = memory();
+    (0..10_000).for_each(|_| fail());
+    let grown = memory() - before;
+    assert!(grown < 1000, "10,000 failures took {grown} kB");
+    assert_eq!(Script::live(), live);
+    assert!(all(&states) == want && all(&parts) == want_parts);
+    // What the counts say is still right, so a state that nothing else holds can go on in place.
+    drop(parts);
+    while let Some(w) = states.pop() {
+        s.call("update", [w]).unwrap();
+        assert!(all(&states) == want[..states.len()]);
+    }
+    assert_eq!(Script::live(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// How much memory this program has, in kB. Windows has no such command.
+fn memory() -> i64 {
+    if cfg!(windows) {
+        return 0;
+    }
+    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
 }
 
 /// A file outside of the folder is part of the program when something imports from it, also when it changes.

@@ -1,7 +1,7 @@
 """Runs the checks, side by side: usage: python3 tests/run.py [SECONDS OF FUZZING] [WORD]
 
 With a word, only the checks with that in their name run."""
-import concurrent.futures, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+import concurrent.futures, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
 root = pathlib.Path(__file__).resolve().parent.parent
 name = re.search(r'^name = "(.+)"', (root / "Cargo.toml").read_text(), re.M)[1]
@@ -11,10 +11,53 @@ word = sys.argv[2] if len(sys.argv) > 2 else ""
 seed = time.time_ns() // 10**9 % 10**6
 
 
+# How many seconds a check may take. One that hangs says where, and the others go on.
+LIMIT = float(os.environ.get("LIMIT", 600))
+check = threading.local()
+
+
+def start(cmd, **more):
+    """Starts a program in a group of its own, so that what it starts can be found and stopped too."""
+    return subprocess.Popen([str(c) for c in cmd], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, **more)
+
+
+def finish(p):
+    """What a program printed. If the check takes too long, it says what each of its threads was doing."""
+    try:
+        return p.communicate(timeout=max(1, check.end - time.time()))
+    except subprocess.TimeoutExpired:
+        print(f"HANGS {check.name}: {' '.join(p.args)}\n{stacks(p.pid)}", flush=True)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = p.communicate(timeout=30)
+        raise AssertionError(f"not done after {LIMIT:.0f} s, the stacks are above\n" + (out + err)[-1500:])
+
+
+def stacks(group):
+    """The processes of a group, and the stacks of all their threads."""
+    ask = lambda *cmd: subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=120).stdout
+    lines = ask("ps", "-A", "-o", "pid=,pgid=,stat=,etime=,args=").splitlines()
+    mine = [l for l in lines if l.split()[1] == str(group)]
+    out = "\n".join(mine)
+    for pid in (l.split()[0] for l in mine):
+        try:
+            if sys.platform == "darwin":
+                out += f"\n--- {pid}\n" + ask("sample", pid, "1", "-mayDie")
+            else:
+                # On GitHub only root may look into a process that it didn't start.
+                out += f"\n--- {pid}\n" + ask(*(["sudo", "-n"] if os.environ.get("CI") else []), "gdb", "-p", pid, "-batch", "-ex", "thread apply all bt")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            out += f"\n--- {pid}: {e}"
+    return out
+
+
 def run(*cmd, code=0):
-    r = subprocess.run([str(c) for c in cmd], cwd=root, capture_output=True, text=True)
-    assert r.returncode == code, (r.stdout + r.stderr)[-1500:]
-    return r.stdout
+    p = start(cmd)
+    out, err = finish(p)
+    assert p.returncode == code, (out + err)[-1500:]
+    return out
 
 
 def tests(path):
@@ -149,7 +192,7 @@ def errors():
             path.write_text(code + "\n")
             for file, text in zip(more[::2], more[1::2]):
                 (pathlib.Path(d) / f"{file}.{name}").write_text(text + "\n")
-            got = subprocess.run([compiler, "test", d if more else path], capture_output=True, text=True).stdout
+            got = finish(start([compiler, "test", d if more else path]))[0]
         assert f":{want.strip()}" in got, f"{code}\ngives\n{got}"
     return f"{len(all_of_it)} programs"
 
@@ -190,14 +233,14 @@ def play(game):
 
 def built_in():
     """Also without the optimizer, in a folder of its own, so that nothing has to be built twice."""
-    check = ("cargo", "run", "-q", "--release", "--manifest-path", "tests/built/Cargo.toml", "--bin", "check")
-    plain = subprocess.Popen(check, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "SKIP_OPTIMIZER": "1", "CARGO_TARGET_DIR": str(root / "tests/built/target/plain")})
+    built = ("cargo", "run", "-q", "--release", "--manifest-path", "tests/built/Cargo.toml", "--bin", "check")
+    plain = start(built, env={**os.environ, "SKIP_OPTIMIZER": "1", "CARGO_TARGET_DIR": str(root / "tests/built/target/plain")})
     try:
-        out = run(*check, "--features", "live").strip()
+        out = run(*built, "--features", "live").strip()
         # The same build has the test of values that Rust holds.
-        out += ". " + run(*check[:-1], "copies", "--features", "live", "--", str(seed), "3000").splitlines()[0].split(" moved")[0] + " moved"
+        out += ". " + run(*built[:-1], "copies", "--features", "live", "--", str(seed), "3000").splitlines()[0].split(" moved")[0] + " moved"
     finally:
-        text = "".join(plain.communicate())
+        text = "".join(finish(plain))
     assert plain.returncode == 0, "without the optimizer: " + text[-1500:]
     return out + ", and without the optimizer"
 
@@ -266,9 +309,16 @@ jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
 jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--test", "script", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state").strip().splitlines()[-1]
 
+
+def timed(name, job):
+    check.name, check.end = name, time.time() + LIMIT
+    print(f"      {name} starts", flush=True)
+    return job()
+
+
 failed = skips = 0
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
-    todo = {pool.submit(j): n for n, j in jobs.items() if word in n}
+    todo = {pool.submit(timed, n, j): n for n, j in jobs.items() if word in n}
     for f in concurrent.futures.as_completed(todo):
         failed += f.exception() is not None
         skipped = not f.exception() and str(f.result()).startswith("skipped")

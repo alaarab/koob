@@ -350,6 +350,7 @@ macro_rules! fields {
 ///
 /// They can be a field in `fields!`, a part of a tuple, or stand alone. If a case holds something, this is the first part of
 /// the enum's value, and what all of its cases hold comes after it. An `UncheckedCase` instead only has the number.
+/// Write 0 or "" where a case holds nothing: values that differ there aren't equal, even if the code never sees it.
 #[macro_export]
 macro_rules! cases {
     ($($(#[$about:meta])* $see:vis enum $name:ident { $($(#[$on:meta])* $case:ident),+ $(,)? })+) => {$(

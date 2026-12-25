@@ -442,9 +442,7 @@ impl Gen<'_, '_, '_> {
         let (line, flags) = (self.line.unwrap_or(-1), MemFlagsData::trusted());
         let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
         let steps = self.b.ins().load(I64, flags, at, 0);
-        let any = self.b.ins().icmp(IntCC::SignedGreaterThan, end, i);
-        let (n, zero) = (self.b.ins().isub(end, i), self.b.ins().iconst(I64, 0));
-        let n = self.b.ins().select(any, n, zero);
+        let n = self.bin(ir::Bin::Distance, end, i);
         // The difference can need all 64 bits, without a sign.
         let over = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, n, steps);
         let left = self.b.ins().isub(steps, n);
@@ -729,8 +727,14 @@ impl Gen<'_, '_, '_> {
                 let whole = self.b.ins().band_imm_s(up, -(1i64 << k));
                 return self.b.ins().isub(a, whole);
             }
-            AddFast => return i.iadd(a, b),
-            SubFast => return i.isub(a, b),
+            Distance => {
+                let any = i.icmp(IntCC::SignedGreaterThan, a, b);
+                let n = self.b.ins().isub(a, b);
+                let zero = self.b.ins().iconst(I64, 0);
+                return self.b.ins().select(any, n, zero);
+            }
+            AddFast | AddWrap => return i.iadd(a, b),
+            SubFast | SubWrap => return i.isub(a, b),
             MulFast => return i.imul(a, b),
             And => return i.band(a, b),
             Or => return i.bor(a, b),

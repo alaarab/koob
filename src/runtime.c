@@ -645,10 +645,15 @@ RT int64_t rt_push(int64_t x, int64_t d) {
 }
 // Makes room for n more items.
 RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
-    if (n <= 0) return x;
+    if (n == 0) return x;
     Obj *o = OBJ(x);
-    if (n >> 40) rt_fail(MEMORY, -1);
-    if (o->count != 1 || o->len + n > o->cap) o = list_copy(o, (const Desc *)(uintptr_t)d, n);
+    const Desc *desc = (const Desc *)(uintptr_t)d;
+    if ((uint64_t)n >> 40) rt_fail(MEMORY, -1);
+    if (o->count != 1 || o->len + n > o->cap) {
+        uint64_t limit = (uint64_t)1 << (sizeof(size_t) == 4 ? 31 : 40);
+        if ((uint64_t)(o->len + n) > (limit - sizeof(Obj)) / desc->size) rt_fail(MEMORY, -1);
+        o = list_copy(o, desc, n);
+    }
     o->len += n;
     return VAL(o);
 }

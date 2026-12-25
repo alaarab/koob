@@ -75,8 +75,21 @@ fn pick(items: &[Item], me: &Item, had: i64) -> i64 {
 /// One test, because `Script::live` counts what every script in the program has.
 #[test]
 fn lists() {
+    push_range();
     right_lists();
     wrong_lists();
+}
+
+fn push_range() {
+    let s = load("range", "function range(start: int, end: int): int[] {
+        let xs = [7]
+        for (let i = start; i < end; i++) xs.push(i)
+        return xs
+    }");
+    let range = s.quick::<(i64, i64), Vec<i64>>("range").unwrap();
+    assert_eq!(range.call((i64::MAX, i64::MIN)).unwrap(), [7]);
+    assert_eq!(range.call((i64::MIN, i64::MIN + 2)).unwrap(), [7, i64::MIN, i64::MIN + 1]);
+    assert_eq!(range.call((-1, 2)).unwrap(), [7, -1, 0, 1]);
 }
 
 fn right_lists() {

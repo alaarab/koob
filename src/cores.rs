@@ -303,15 +303,15 @@ fn room(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
                         let end = *end.get_or_insert_with(|| limit(f, &x, &l, &mut out));
                         let [n, d, len, base, new, at] = [0; 6].map(|_| f.reg(false));
                         out.extend([
-                            Inst::Bin(Bin::SubFast, n, end, l.i, 0),
+                            Inst::Bin(Bin::Distance, n, end, l.i, 0),
                             Inst::Desc(d, desc),
                             Inst::Len(len, list),
-                            Inst::Bin(Bin::SubFast, base, len, l.i, 0),
+                            Inst::Bin(Bin::SubWrap, base, len, l.i, 0),
                             Inst::Runtime(Some(new), "extend", vec![list, d, n]),
                             Inst::Copy(list, new),
                         ]);
                         let Inst::KnownItem(to, _, _, size) = x[k + 3] else { unreachable!() };
-                        x.splice(k..k + 4, [Inst::Bin(Bin::AddFast, at, base, l.i, 0), Inst::KnownItem(to, list, at, size)]);
+                        x.splice(k..k + 4, [Inst::Bin(Bin::AddWrap, at, base, l.i, 0), Inst::KnownItem(to, list, at, size)]);
                     }
                 }
                 out.push(Inst::Loop(x));
@@ -535,7 +535,7 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
             }
             match f.defs.get(&r) {
                 Some(Inst::Copy(_, a)) => r = *a,
-                Some(Inst::Bin(Bin::AddFast | Bin::Add, _, a, b, _)) => {
+                Some(Inst::Bin(Bin::AddFast | Bin::Add | Bin::AddWrap, _, a, b, _)) => {
                     let other = if *a == l.i { *b } else if *b == l.i { *a } else { return None };
                     return f.int(other).map(Base::Int).or((writes[other as usize] == 0).then_some(Base::Reg(other)));
                 }
@@ -670,7 +670,8 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, sums: &[R], id: usize, plain:
     let done = f.reg(false);
     out.extend([
         Inst::Int(done, 0),
-        Inst::Bin(Bin::SubFast, rounds, end, l.i, 0),
+        // Counts above i64::MAX also take the serial path. The workers use signed counts.
+        Inst::Bin(Bin::Distance, rounds, end, l.i, 0),
         Inst::Int(enough, enough_rounds(cost(code, plain))),
         Inst::Bin(Bin::Gt, many, rounds, enough, 0),
     ]);

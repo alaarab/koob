@@ -19,6 +19,8 @@ pub enum Bin {
     Add, Sub, Mul, Div, Rem,
     // These are for numbers that are known to be fine.
     AddFast, SubFast, MulFast, DivFast, RemFast,
+    /// A loop's unsigned trip count (end minus start, or zero) and its wrapping index offsets.
+    Distance, AddWrap, SubWrap,
     /// On all 64 bits. A shift is by 0 to 63, and to the right it keeps the sign.
     And, Or, Xor, Left, Right,
     Eq, Ne, Lt, Le, Gt, Ge,

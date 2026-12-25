@@ -30,7 +30,7 @@ game has been tried. The only Amper game with Koob in it is the practice game, a
 | 3D | Missing in Koob | Amper draws in 3D, and Koob only says where things are. Koob has no shaders, meshes or cameras. | Test: the practice game's 3D arena drew in a browser |
 | Sound | Partly | Rules can ask Amper to play or stop a sound by name. Koob can't mix or load sound itself, apart from simple tones on its own web pages. | Code. No test plays a sound through Amper. |
 | Network | Partly | Koob has no network. Amper sends the data. The practice game predicts moves with Koob rules and stayed correct with simulated packet loss. Its conversion between Koob and Amper's network types is written by hand. | Test, here, in one process. Never between two computers. |
-| Replays | Partly | The same input gives the same bits. A Koob state can be copied and compared, but there is no way to save one to a file or send it. | Test, here and GitHub, and code |
+| Replays | Partly | The same input gives the same bits. A Koob state can be copied, compared, and saved as bytes for a file or another computer. Newer code can read them, with fields and cases matched by name. Nothing in Amper uses that yet. | Test, here and GitHub |
 | Browser | Partly | Rules give the same bits in Chromium, Firefox and WebKit. The practice game ran in Chromium here with WebGL 2, and the player moved. | Test. Not tried: the game in Firefox, Safari or with WebGPU. |
 | Android | Partly | Rules give the same bits in the emulator (x86). For ARM phones they are only built. No Amper game with Koob was built for Android. | Test, GitHub |
 | iPhone | Partly | The same: the simulator on an Intel Mac, and only built for real iPhones. | Test, GitHub |

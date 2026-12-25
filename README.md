@@ -274,11 +274,22 @@ end in `.koob`.
 
 ## From Rust
 
+Use `Script::load` and `Script::load_with` only for trusted code. Rules can read and write files, wait for
+input or sleep with the permissions of the host program. The step limit cannot interrupt those operations.
+`Script::load_restricted` rejects rules that declare effects, including in imports and on reload.
+It still compiles native code, follows imports and shares the host's memory. Run untrusted rules in a
+separate process with its own file permissions and resource limits.
+
 `Script` in `src/script.rs` loads a file or folder, calls its functions, and reads and changes
 their values by path. A `Vec` becomes a list. `reload` compiles again after a save, and `adopt` carries the running
 state over to the new code. `limit` stops a script that never returns, after the same number of
 steps on every machine. Each `Script` has memory of its own, so a server can run one for each match, all
 at once on several threads.
+
+A shared tree can have many more paths than nodes. Adoption copies each shared list once.
+Hashing visits every path. A script call can hash up to `limit` list item slots, including one
+unit per eight bytes of nested text, with lists nested up to 256 deep. In Rust,
+`value.try_hash(limit)` returns `None` if the budget runs out. `value.hash()` has no limit.
 
 `declare function raycast(from: Vec3, length: number): number { return -1 }` is a function that the
 program around the code can put its own in place of, with `Engine::give` and `Script::load_with`. Calling it

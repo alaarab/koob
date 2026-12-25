@@ -143,6 +143,9 @@ impl<T: Flat + 'static> Args for &[T] {
     fn takes(out: &mut Takes) {
         out.big(Some(Rows::new::<T>));
     }
+    fn wrong(_: &&[T], bigs: &mut std::slice::Iter<Big>) -> bool {
+        !matches!(bigs.next(), Some(Big(Kind::List(_))))
+    }
     fn fill(items: &[T], bigs: &mut std::slice::Iter<Big>, to: &mut Sink) {
         let Some(Big(Kind::List(rows))) = bigs.next() else { unreachable!() };
         to.next(unsafe { rows.list(items) });
@@ -639,17 +642,17 @@ impl Version {
 fn place(path: &str) -> String {
     if path.is_empty() { "this".into() } else { format!("`{path}`") }
 }
-impl Object {
+impl Lookup<'_> {
     /// Finds a list, and its number among the types of lists.
-    unsafe fn list(&mut self, path: &str, unique: bool) -> Result<(u32, Place), String> {
-        let (ty, at) = self.find(path, unique)?;
+    unsafe fn list(&self, path: &str) -> Result<(u32, Place), String> {
+        let (ty, at) = self.find(path)?;
         if let Ty::List(l) = ty { Ok((l, at)) } else { Err(format!("{} is {}, not a list", place(path), self.version.show(ty))) }
     }
     /// Reaches a field of a list's items. `field` can be "" for whole items.
-    unsafe fn column<T: Flat, R>(&mut self, list: &str, field: &str, change: bool, f: impl FnOnce(Column) -> Result<R, String>) -> Result<R, String> {
-        let (l, at) = self.list(list, change)?;
-        let v = &self.version;
-        if change {
+    unsafe fn column<T: Flat, R>(&self, list: &str, field: &str, f: impl FnOnce(Column) -> Result<R, String>) -> Result<R, String> {
+        let (l, at) = self.list(list)?;
+        let v = self.version;
+        if self.access == Access::Write {
             at.set(0, rt_unique(at.get(0), v.code().desc(l)));
         }
         let x = at.get(0);
@@ -677,7 +680,7 @@ impl Value {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
         unsafe {
-            let (ty, at) = (*(o as *const Object as *mut Object)).find(path, false)?;
+            let (ty, at) = o.lookup().find(path)?;
             if let Ty::List(_) | Ty::Map(_) = ty { Ok(len_of(at.get(0))) } else { Err(format!("{} isn't a list", place(path))) }
         }
     }
@@ -686,12 +689,7 @@ impl Value {
     pub fn read<T: Flat>(&self, list: &str, field: &str) -> Result<Vec<T>, String> {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
-        unsafe {
-            // Nothing changes without `change`.
-            (*(o as *const Object as *mut Object)).column::<T, _>(list, field, false, |c| {
-                Ok(c.read())
-            })
-        }
+        unsafe { o.lookup().column::<T, _>(list, field, |c| Ok(c.read())) }
     }
     /// Changes one field of all items of a list. If the field's name is empty, the items take
     /// the place of what the list had. Otherwise there has to be one for each item.
@@ -703,13 +701,13 @@ impl Value {
         let _heap = version.heap.lock();
         unsafe { o.change(|o| {
             if field.is_empty() {
-                let (l, at) = o.list(list, true)?;
+                let (l, at) = o.list(list)?;
                 let new = Rows::new::<T>(&version, l)?.list(&items);
                 rt_release(at.get(0));
                 at.set(0, new);
                 return Ok(());
             }
-            o.column::<T, _>(list, field, true, |c| {
+            o.column::<T, _>(list, field, |c| {
                 if c.len != items.len() {
                     return Err(format!("{} has {} items, not {}", place(list), c.len, items.len()));
                 }
@@ -725,12 +723,13 @@ impl Value {
         let version = o.version.clone();
         let _heap = version.heap.lock();
         unsafe { o.change(|o| {
-            let (l, at) = o.list(list, true)?;
-            let v = &o.version;
+            let (l, at) = o.list(list)?;
+            let v = o.version;
             let (old, item) = (at.get(0), v.lists[l as usize]);
             if let Some(i) = rows.iter().flatten().find(|&&i| i >= len_of(old)) {
                 return Err(format!("there is no item `{i}` in a list of {}", len_of(old)));
             }
+            let empty = if rows.contains(&None) { v.default_slots(item)? } else { vec![] };
             let new = rt_list(v.code().desc(l), rows.len() as i64);
             let (from, to, kinds) = (v.items(old, item), v.items(new, item), v.slots(item));
             for (k, row) in rows.iter().enumerate() {
@@ -740,7 +739,7 @@ impl Value {
                         retain(&kinds, &slots);
                         slots
                     }
-                    None => v.empty(item),
+                    None => empty.clone(),
                 };
                 to(k).set_all(&slots);
             }
@@ -785,6 +784,8 @@ pub struct Quick<A, R> {
     call: Call,
     /// Which slots of the arguments the function doesn't take over, and that hold a text or a list.
     held: Vec<usize>,
+    /// Which argument slots need rounding before the call, even without optimization.
+    singles: Vec<usize>,
     params: usize,
     /// The arguments that are lists or whole values, in order, and the same for the results.
     bigs: [Vec<Big>; 2],
@@ -819,7 +820,15 @@ impl Script {
         let v = &self.version;
         let f = v.functions.get(name).ok_or_else(|| format!("there is no function `{name}`"))?;
         let slots = f.params.iter().flat_map(|&(ty, own)| v.slots(ty).into_iter().map(move |s| (s, own)));
-        let held = slots.enumerate().filter(|(_, (s, own))| s.is_ref() && !own).map(|(k, _)| k).collect();
+        let (mut held, mut singles) = (vec![], vec![]);
+        for (k, (slot, own)) in slots.enumerate() {
+            if slot.is_ref() && !own {
+                held.push(k);
+            }
+            if v.single && slot == Slot::Float {
+                singles.push(k);
+            }
+        }
         let (mut a, mut r) = (Takes::default(), Takes::default());
         A::takes(&mut a);
         R::gives(&mut r);
@@ -827,7 +836,7 @@ impl Script {
         let (takes, _) = v.matching(&params, a).map_err(|why| format!("`{name}` takes {why}"))?;
         let (gives, ret) = v.matching(&f.gives, r).map_err(|why| format!("`{name}` returns {why}"))?;
         let params = params.iter().map(|&t| v.count(t)).sum();
-        Ok(Quick { version: v.clone(), call: f.call, held, params, bigs: [takes, gives], ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
+        Ok(Quick { version: v.clone(), call: f.call, held, singles, params, bigs: [takes, gives], ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
     }
 }
 impl Version {
@@ -889,6 +898,9 @@ impl<A: Args, R: Gives> Quick<A, R> {
         }
         let _heap = self.version.heap.lock();
         A::fill(args, &mut self.bigs[0].iter(), &mut Sink(from[..self.params].iter_mut()));
+        for &k in &self.singles {
+            from[k] = (f64::from_bits(from[k] as u64) as f32 as f64).to_bits() as i64;
+        }
         let mut report = Report::empty();
         let failed = unsafe { jit_call(self.call, self.limit, self.version.given.as_ptr(), from.as_ptr(), to.as_mut_ptr(), &mut report) } != 0;
         if failed {

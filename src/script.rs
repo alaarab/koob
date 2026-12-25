@@ -101,7 +101,7 @@ extern "C" {
     fn rt_hash_int(h: i64, x: i64) -> i64;
     fn rt_hash_float(h: i64, x: f64) -> i64;
     fn rt_hash_text(h: i64, x: i64) -> i64;
-    fn jit_hash_list(h: i64, x: i64) -> i64;
+    fn jit_hash_list(h: i64, x: i64, left: *mut i64) -> i64;
 }
 
 /// Where all values of a script are. It isn't safe to use from two threads at once, so everything
@@ -225,8 +225,8 @@ pub(crate) struct Struct {
 }
 pub(crate) struct Enum {
     pub name: String,
-    /// Each case's name, and the type and first slot of each value that it holds.
-    pub cases: Vec<(String, Vec<(Ty, usize)>)>,
+    /// Each case's name and the storage type, first slot and boxing of each payload.
+    pub cases: Vec<(String, Vec<(Ty, usize, bool)>)>,
     pub slots: Vec<Slot>,
 }
 impl Enum {
@@ -324,10 +324,11 @@ impl Version {
         let name = |s: Sym| names.plain(s);
         let heap = Heap::new()?;
         let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
-        let functions = all.iter().enumerate().filter(|(_, &i)| !p.is_made(i)).map(|(k, &i)| {
+        let functions = all.iter().enumerate().filter_map(|(k, &i)| {
+            let entry = p.entry_name(i)?;
             let s = &p.signatures[i];
             let params = s.params.iter().map(|q| (q.1, q.2)).collect();
-            (name(p.funcs[i].1.name), Function { call: code.call(k), params, gives: s.all() })
+            Some((entry.to_string(), Function { call: code.call(k), params, gives: s.all() }))
         });
         Ok(Version {
             heap,
@@ -343,7 +344,7 @@ impl Version {
             }).collect(),
             enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
                 name: p.shown(e.name, crate::check::Global::Enum(i)),
-                cases: e.cases.iter().map(|c| (name(c.name), c.fields.clone())).collect(),
+                cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
                 slots: e.slots.to_vec(),
             }).collect(),
             maps: (0..p.types.map_count()).map(|m| (p.types.map(m).into(), p.types.map_lists(m))).collect(),
@@ -405,6 +406,24 @@ impl Version {
             Ty::Text => "string".into(),
             Ty::Never | Ty::Empty => unreachable!(),
         }
+    }
+    /// A zeroed value or a partially migrated case can lack a required recursive child.
+    /// Check inline fields here. Lists are checked when their items are made.
+    unsafe fn complete(&self, t: Ty, at: Place) -> bool {
+        match t {
+            Ty::Struct(s) => self.structs[s as usize].fields.iter().all(|f| self.complete(f.1, at.part(f.2))),
+            Ty::Enum(e) => self.enums[e as usize].cases[at.get(0) as usize].1.iter().all(|&(t, i, boxed)| {
+                if boxed { len_of(at.get(i)) == 1 } else { self.complete(t, at.part(i)) }
+            }),
+            _ => true,
+        }
+    }
+    fn default_slots(&self, t: Ty) -> Result<Vec<i64>, String> {
+        let slots = self.empty(t);
+        if !unsafe { self.complete(t, Place::new(slots.as_ptr(), slots.len())) } {
+            return Err(format!("{} needs a value for a recursive case", self.show(t)));
+        }
+        Ok(slots)
     }
     /// What `[]`, 0, false and "" are for each type.
     fn empty(&self, t: Ty) -> Vec<i64> {
@@ -504,15 +523,37 @@ impl Value {
             _ => Err(format!("{self:?} has no `{path}`")),
         }
     }
-    /// The same number that `hash` gives in the code.
+    /// The same number that `hash` gives in the code. This visits every occurrence of
+    /// shared data. Use `try_hash` to bound that work.
     pub fn hash(&self) -> i64 {
-        match self {
+        self.hash_in(None).expect("this has no hash until the code has it")
+    }
+    /// The same hash with a work limit. Each slot and each eight bytes of text cost one.
+    /// Returns None for inputs without a hash, or if that is more than the limit.
+    pub fn try_hash(&self, limit: i64) -> Option<i64> {
+        self.hash_in(Some(limit))
+    }
+    fn hash_in(&self, mut left: Option<i64>) -> Option<i64> {
+        let charge = |left: &mut Option<i64>, n: usize| {
+            if let Some(budget) = left {
+                if *budget < n as i64 {
+                    return None;
+                }
+                *budget -= n as i64;
+            }
+            Some(())
+        };
+        if !matches!(self, Value::Unit | Value::Object(_)) {
+            charge(&mut left, 1)?;
+        }
+        Some(match self {
             Value::Unit => 0,
             Value::Int(x) => unsafe { rt_hash_int(0, *x) },
             Value::Bool(x) => unsafe { rt_hash_int(0, *x as i64) },
             Value::Float(x) => unsafe { rt_hash_float(0, *x) },
             // This looks like a text of the code, without being in a heap.
             Value::Text(s) => {
+                charge(&mut left, s.len().div_ceil(8))?;
                 let mut t = vec![0i64; HEADER / 8 + s.len().div_ceil(8)];
                 (t[0], t[1]) = (-1, s.len() as i64);
                 unsafe {
@@ -520,17 +561,32 @@ impl Value {
                     rt_hash_text(0, t.as_ptr() as i64)
                 }
             }
-            Value::List(_) | Value::Case(..) => panic!("this has no hash until the code has it"),
+            Value::List(_) | Value::Case(..) => return None,
             // What a value holds never changes while it does, so this needs no lock.
-            Value::Object(o) => o.version.slots(o.ty).iter().zip(&o.slots).fold(0, |h, (k, &x)| unsafe {
-                match k {
-                    Slot::Int | Slot::Byte => rt_hash_int(h, x),
-                    Slot::Float => rt_hash_float(h, f64::from_bits(x as u64)),
-                    Slot::Text => rt_hash_text(h, x),
-                    Slot::List(_) => jit_hash_list(h, x),
+            Value::Object(o) => {
+                charge(&mut left, o.slots.len())?;
+                let mut h = 0;
+                for (k, &x) in o.version.slots(o.ty).iter().zip(&o.slots) {
+                    unsafe {
+                        match k {
+                            Slot::Int | Slot::Byte => h = rt_hash_int(h, x),
+                            Slot::Float => h = rt_hash_float(h, f64::from_bits(x as u64)),
+                            Slot::Text => {
+                                charge(&mut left, len_of(x).div_ceil(8))?;
+                                h = rt_hash_text(h, x);
+                            }
+                            Slot::List(_) => {
+                                h = jit_hash_list(h, x, left.as_mut().map_or(std::ptr::null_mut(), |n| n));
+                                if left.is_some_and(|n| n < 0) {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
                 }
-            }),
-        }
+                h
+            }
+        })
     }
 }
 
@@ -568,7 +624,25 @@ unsafe fn text_of(x: i64) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Read,
+    CheckWrite,
+    Write,
+}
+
+/// Only `change` supplies a writable root, from an exclusive borrow of the slots.
+struct Lookup<'a> {
+    version: &'a Version,
+    ty: Ty,
+    root: Place,
+    access: Access,
+}
+
 impl Object {
+    fn lookup(&self) -> Lookup<'_> {
+        Lookup { version: &self.version, ty: self.ty, root: Place::new(self.slots.as_ptr(), self.slots.len()), access: Access::Read }
+    }
     /// Takes over what the slots refer to.
     unsafe fn with(version: &Arc<Version>, ty: Ty, slots: Vec<i64>) -> Object {
         hold(&version.slots(ty), &slots);
@@ -587,10 +661,11 @@ impl Object {
     }
     /// Lets `f` change the slots, which only count once in the meantime. What nothing else refers
     /// to then has a count of 1, and can be changed in place.
-    unsafe fn change<T>(&mut self, f: impl FnOnce(&mut Object) -> T) -> T {
+    unsafe fn change<T>(&mut self, f: impl FnOnce(Lookup) -> T) -> T {
         let kinds = self.version.slots(self.ty);
         let_go(&kinds, &self.slots);
-        let result = f(self);
+        let root = Place::new(self.slots.as_mut_ptr(), self.slots.len());
+        let result = f(Lookup { version: &self.version, ty: self.ty, root, access: Access::Write });
         hold(&kinds, &self.slots);
         result
     }
@@ -621,12 +696,14 @@ impl Object {
         let Ty::Enum(e) = self.ty else { return "" };
         &self.version.enums[e as usize].cases[self.slots[0] as usize].0
     }
+}
 
-    /// Where a path leads: a type, and the place of its slots. "" leads to the value itself. If `unique`, every list
+impl Lookup<'_> {
+    /// Where a path leads: a type, and the place of its slots. "" leads to the value itself. On a write, every list
     /// on the way is made safe to change.
-    unsafe fn find(&mut self, path: &str, unique: bool) -> Result<(Ty, Place), String> {
-        let v = &self.version;
-        let (mut ty, mut at) = (self.ty, Place::new(self.slots.as_mut_ptr(), self.slots.len()));
+    unsafe fn find(&self, path: &str) -> Result<(Ty, Place), String> {
+        let (v, access) = (self.version, self.access);
+        let (mut ty, mut at) = (self.ty, self.root.clone());
         for part in path.split('.').filter(|_| !path.is_empty()) {
             match ty {
                 Ty::Struct(s) => {
@@ -640,12 +717,20 @@ impl Object {
                     let f = part.parse().ok().and_then(|i: usize| fields.get(i));
                     let f = f.ok_or_else(|| format!("`{name}` holds no value `{part}`"))?;
                     (ty, at) = (f.0, at.part(f.1));
+                    if f.2 {
+                        let Ty::List(l) = ty else { unreachable!() };
+                        if access == Access::Write {
+                            at.set(0, rt_unique(at.get(0), v.code().desc(l)));
+                        }
+                        ty = v.lists[l as usize];
+                        at = v.items(at.get(0), ty)(0);
+                    }
                 }
                 Ty::List(l) => {
                     let len = len_of(at.get(0));
                     let i = part.parse().ok().filter(|&i: &usize| i < len);
                     let i = i.ok_or_else(|| format!("there is no item `{part}` in a list of {len}"))?;
-                    if unique {
+                    if access == Access::Write {
                         at.set(0, rt_unique(at.get(0), v.code().desc(l)));
                     }
                     ty = v.lists[l as usize];
@@ -653,7 +738,10 @@ impl Object {
                 }
                 Ty::Map(m) => {
                     let ([key, item], lists) = v.maps[m as usize];
-                    if let Some(k) = ["keys", "values"].iter().position(|&n| n == part).filter(|_| !unique) {
+                    if let Some(k) = ["keys", "values"].iter().position(|&n| n == part) {
+                        if access != Access::Read {
+                            return Err(format!("the map's `{part}` list is read-only"));
+                        }
                         (ty, at) = (Ty::List(lists[k]), at.part(k));
                         continue;
                     }
@@ -674,7 +762,7 @@ impl Object {
                         return Err(format!("there is no key `{part}` in the map"));
                     }
                     let values = at.part(1);
-                    if unique {
+                    if access == Access::Write {
                         values.set(0, rt_unique(values.get(0), v.code().desc(lists[1])));
                     }
                     ty = item;
@@ -685,11 +773,13 @@ impl Object {
         }
         Ok((ty, at))
     }
+}
+
+impl Object {
     pub fn get(&self, path: &str) -> Result<Value, String> {
         let _heap = self.version.heap.lock();
         unsafe {
-            // Only a search that isn't `unique` starts here, so nothing changes.
-            let (ty, at) = (*(self as *const Object as *mut Object)).find(path, false)?;
+            let (ty, at) = self.lookup().find(path)?;
             Ok(read(&self.version, ty, &at.all(self.version.count(ty))))
         }
     }
@@ -700,10 +790,11 @@ impl Object {
         let _heap = version.heap.lock();
         unsafe {
             // The first search finds mistakes before anything is copied.
-            let (ty, _) = self.find(path, false)?;
+            let (ty, _) = Lookup { access: Access::CheckWrite, ..self.lookup() }.find(path)?;
             let new = lower(&version, ty, to.into(), &mut later)?;
             self.change(|o| {
-                let (_, at) = o.find(path, true)?;
+                let (dest, at) = o.find(path)?;
+                assert_eq!(dest, ty);
                 release(&o.version.slots(ty), &at.all(new.len()));
                 at.set_all(&new);
                 Ok(())
@@ -750,8 +841,10 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value, later: &mut Vec<Object>) -> 
             };
             let mut slots = v.empty(ty);
             slots[0] = i as i64;
-            for (k, &(t, at)) in e.cases[i].1.iter().enumerate() {
-                match lower(v, t, std::mem::replace(&mut items[k], Value::Unit), later) {
+            for (k, &(t, at, boxed)) in e.cases[i].1.iter().enumerate() {
+                let field = std::mem::replace(&mut items[k], Value::Unit);
+                let stored = if boxed { Value::List(vec![field]) } else { field };
+                match lower(v, t, stored, later) {
                     Ok(x) => {
                         release(&v.slots(t), &slots[at..at + x.len()]);
                         slots[at..at + x.len()].copy_from_slice(&x);
@@ -918,6 +1011,8 @@ pub struct Script {
     stamps: Vec<Stamp>,
     #[cfg_attr(not(live), allow(dead_code))]
     engine: Engine,
+    #[cfg_attr(not(live), allow(dead_code))]
+    restricted: bool,
     /// The files that the code is from and that aren't at `path`.
     #[cfg_attr(not(live), allow(dead_code))]
     more: Vec<PathBuf>,
@@ -992,13 +1087,38 @@ fn outside(path: &PathBuf, more: &[(PathBuf, [u8; 32])]) -> Result<Vec<Stamp>, S
 static START: Once = Once::new();
 #[cfg(live)]
 /// The code, and the files that it is from which aren't at `path`.
-fn compile(path: &PathBuf, engine: &Engine) -> Result<(Arc<Version>, Vec<(PathBuf, [u8; 32])>), String> {
-    START.call_once(|| jit::init(&[]));
+fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Version>, Vec<(PathBuf, [u8; 32])>), String> {
+    START.call_once(jit::init_script);
     roomy(|| {
         let mut p = Project::open(&path.to_string_lossy(), false);
         p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
         let mut version = None;
-        p.checked(|program| version = Some(Version::new(program, program.names, engine, (0..program.funcs.len()).collect())))?;
+        p.checked(|program| {
+            // Include private functions, unused generic definitions and imported files.
+            // The prelude defines Math.random, which restricted scripts can't call.
+            if restricted {
+                let mut effects = 0;
+                for (file, f) in program.funcs.iter() {
+                    if *file != 0 {
+                        effects |= f.uses;
+                    }
+                }
+                for (file, g) in &program.generics {
+                    if let (1.., crate::check::Generic::Func(f)) = (*file, g) {
+                        effects |= f.uses;
+                    }
+                }
+                for (_, test) in &program.tests {
+                    effects |= test.uses;
+                }
+                if effects != 0 {
+                    version = Some(Err(format!("restricted scripts cannot use {}", crate::syntax::effect_names(effects))));
+                    return;
+                }
+            }
+            let all = (0..program.funcs.len()).filter(|&i| !restricted || program.funcs[i].1.uses == 0).collect();
+            version = Some(Version::new(program, program.names, engine, all));
+        })?;
         Ok((Arc::new(version.unwrap()?), p.outside_read()))
     })
 }
@@ -1018,7 +1138,7 @@ impl Script {
     pub fn built(code: Built, engine: Engine) -> Result<Script, String> {
         let (version, files) = Version::built(code, &engine)?;
         let stamps = files.into_iter().map(Stamp::fixed).collect();
-        Ok(Script { stamps, version: Arc::new(version), limit: LIMIT, path: None, engine, more: vec![] })
+        Ok(Script { stamps, version: Arc::new(version), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
     }
 
     /// The functions whose names start with `space` in a program that is open already, with
@@ -1034,7 +1154,7 @@ impl Script {
             version = Some(Version::new(program, program.names, &engine, funcs));
         })?;
         let stamps = p.file_names().into_iter().skip(1).map(Stamp::fixed).collect();
-        Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, more: vec![] })
+        Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
     }
     /// How much of `limit` the last call took.
     #[cfg(live)]
@@ -1042,24 +1162,33 @@ impl Script {
         self.limit - unsafe { (*self.version.heap.run).steps }
     }
 
-    /// Compiles a source file, or a folder of them. An error says what is wrong, and where.
+    /// Compiles a trusted source file or folder. Scripts can access host files, input and the clock.
+    /// The step limit cannot interrupt blocking host operations.
     pub fn load(path: impl Into<PathBuf>) -> Result<Script, String> {
         Script::load_with(path, Engine::default())
     }
-    /// The same for code that calls functions in Rust.
+    /// Compiles rules that declare no effects. Checks imports and later reloads too.
+    /// This still runs native code in this process and imposes no memory limit.
+    pub fn load_restricted(path: impl Into<PathBuf>) -> Result<Script, String> {
+        Script::load_rules(path.into(), Engine::default(), true)
+    }
+    /// Like `load` for trusted code that calls functions in Rust.
     pub fn load_with(path: impl Into<PathBuf>, engine: Engine) -> Result<Script, String> {
-        let path = path.into();
+        Script::load_rules(path.into(), engine, false)
+    }
+    fn load_rules(path: PathBuf, engine: Engine, restricted: bool) -> Result<Script, String> {
         #[cfg(live)]
         {
             // Before the files are read, so a change right after that is seen.
             let mut all = stamps(&path, &[])?;
-            let (version, more) = compile(&path, &engine)?;
+            let (version, more) = compile(&path, &engine, restricted)?;
             all.extend(outside(&path, &more)?);
             let more = more.into_iter().map(|m| m.0).collect();
-            return Ok(Script { stamps: all, version, limit: LIMIT, path: Some(path), engine, more });
+            return Ok(Script { stamps: all, version, limit: LIMIT, path: Some(path), engine, restricted, more });
         }
         #[cfg(not(live))]
         {
+            let _ = restricted;
             drop(engine);
             Err(format!("{}: this program can only run code that was built into it", path.display()))
         }
@@ -1071,7 +1200,9 @@ impl Script {
         Ok(self.reload_with(|_| Ok(()))?.is_some())
     }
     /// The same, but `check` can still refuse the new code, and the old code stays in use then.
-    /// This is the place to carry the state over with `adopt`.
+    /// Build the next state and function bindings together here, for example by returning
+    /// `Ok((next.adopt(&state)?, next.quick::<Value, Value>("step")?))`.
+    /// A failed compile or check leaves the file stamps and dependencies alone too.
     pub fn reload_with<T>(&mut self, check: impl FnOnce(&Script) -> Result<T, String>) -> Result<Option<T>, String> {
         #[cfg(live)]
         if let Some(path) = &self.path {
@@ -1080,13 +1211,17 @@ impl Script {
                 self.stamps = new;
                 return Ok(None);
             }
-            self.stamps = new.clone();
-            let (version, more) = compile(path, &self.engine)?;
+            let (version, more) = compile(path, &self.engine, self.restricted)?;
             new.retain(|s| !self.more.contains(&s.path));
             new.extend(outside(path, &more)?);
-            (self.stamps, self.more) = (new, more.into_iter().map(|m| m.0).collect());
-            let old = std::mem::replace(&mut self.version, version);
-            return check(self).map(Some).inspect_err(|_| self.version = old);
+            let candidate = Script {
+                path: self.path.clone(), version, limit: self.limit, stamps: new,
+                engine: self.engine.clone(), restricted: self.restricted,
+                more: more.into_iter().map(|m| m.0).collect(),
+            };
+            let accepted = check(&candidate)?;
+            *self = candidate;
+            return Ok(Some(accepted));
         }
         drop(check);
         Ok(None)
@@ -1156,7 +1291,7 @@ impl Script {
         let i = self.version.structs.iter().position(|s| s.name == name);
         let ty = Ty::Struct(i.ok_or_else(|| format!("there is no struct `{name}`"))? as u32);
         let _heap = self.version.heap.lock();
-        Ok(Value::Object(unsafe { Object::with(&self.version, ty, self.version.empty(ty)) }))
+        Ok(Value::Object(unsafe { Object::with(&self.version, ty, self.version.default_slots(ty)?) }))
     }
 
     /// Carries a value over from an earlier version of the code. Fields are matched by name.
@@ -1183,7 +1318,11 @@ impl Script {
             Some(x) => unsafe { lower(&self.version, ty, x, &mut later)? },
         };
         unsafe {
-            carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, Place::new(slots.as_mut_ptr(), slots.len()));
+            let dest = Place::new(slots.as_mut_ptr(), slots.len());
+            if !carry(&mut HashMap::new(), from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, dest.clone()) || !to.complete(ty, dest) {
+                release(&to.slots(ty), &slots);
+                return Err("a recursive case is missing its child after reload".into());
+            }
             Ok(Value::Object(Object::with(&self.version, ty, slots)))
         }
     }
@@ -1199,29 +1338,49 @@ impl Script {
 }
 
 impl Version {
-    /// This version's type with the same name as another version's.
+    /// A name can stay the same when an enum becomes a struct, also inside a list or map.
+    fn compatible(&self, t: Ty, other: &Version, u: Ty) -> bool {
+        match (t, u) {
+            (Ty::Struct(_), Ty::Struct(_)) | (Ty::Enum(_), Ty::Enum(_)) => self.show(t) == other.show(u),
+            (Ty::List(x), Ty::List(y)) => self.compatible(self.lists[x as usize], other, other.lists[y as usize]),
+            (Ty::Map(x), Ty::Map(y)) => self.maps[x as usize].0.into_iter().zip(other.maps[y as usize].0)
+                .all(|(k, l)| self.compatible(k, other, l)),
+            _ => t == u,
+        }
+    }
+    /// This version's type with the same name and kind as another version's.
     fn like(&self, other: &Version, t: Ty) -> Option<Ty> {
         let name = other.show(t);
         match t {
             Ty::Struct(_) => self.structs.iter().position(|s| s.name == name).map(|i| Ty::Struct(i as u32)),
             Ty::Enum(_) => self.enums.iter().position(|e| e.name == name).map(|i| Ty::Enum(i as u32)),
-            Ty::List(_) => (0..self.lists.len() as u32).map(Ty::List).find(|&l| self.show(l) == name),
-            Ty::Map(_) => (0..self.maps.len() as u32).map(Ty::Map).find(|&m| self.show(m) == name),
+            Ty::List(_) => (0..self.lists.len() as u32).map(Ty::List).find(|&l| self.compatible(l, other, t)),
+            Ty::Map(_) => (0..self.maps.len() as u32).map(Ty::Map).find(|&m| self.compatible(m, other, t)),
             _ => Some(t),
         }
     }
 }
 
-/// Fills in what it can at `to`, which holds an empty value.
-unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) {
-    if a.show(ta) != b.show(tb) {
-        return;
+/// Fills in what it can at `to`. The first copy of a list or text stays owned by its
+/// destination for the rest of adoption. Later occurrences only need another reference.
+unsafe fn carry(copied: &mut HashMap<(i64, Ty), i64>, a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
+    if !a.compatible(ta, b, tb) {
+        return true;
     }
+    if matches!(tb, Ty::List(_) | Ty::Text) {
+        if let Some(&new) = copied.get(&(from.get(0), tb)) {
+            rt_retain(new);
+            rt_release(to.get(0));
+            to.set(0, new);
+            return true;
+        }
+    }
+    let mut complete = true;
     match (ta, tb) {
         (Ty::Struct(x), Ty::Struct(y)) => {
             for (name, t, at) in &b.structs[y as usize].fields {
                 if let Some(f) = a.structs[x as usize].fields.iter().find(|f| f.0 == *name) {
-                    carry(a, f.1, from.part(f.2), b, *t, to.part(*at));
+                    complete &= carry(copied, a, f.1, from.part(f.2), b, *t, to.part(*at));
                 }
             }
         }
@@ -1232,10 +1391,12 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
             let (old_at, new_at) = (a.items(from.get(0), x), b.items(new, item));
             for i in 0..len {
                 new_at(i).set_all(&b.empty(item));
-                carry(a, x, old_at(i), b, item, new_at(i));
+                complete &= carry(copied, a, x, old_at(i), b, item, new_at(i));
+                complete &= b.complete(item, new_at(i));
             }
             rt_release(to.get(0));
             to.set(0, new);
+            copied.insert((from.get(0), tb), new);
         }
         // An enum whose cases moved would leave its keys out of order, so such a map starts empty.
         (Ty::Map(x), Ty::Map(y)) => {
@@ -1243,28 +1404,34 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
             let cases = |v: &Version, t: Ty| if let Ty::Enum(e) = t { v.enums[e as usize].cases.iter().map(|c| c.0.clone()).collect() } else { vec![] };
             if cases(b, to_key[0]).starts_with(&cases(a, from_key[0])) {
                 for k in 0..2 {
-                    carry(a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
+                    complete &= carry(copied, a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
                 }
             }
         }
         (Ty::Enum(x), Ty::Enum(y)) => {
             let (name, had) = &a.enums[x as usize].cases[from.get(0) as usize];
-            let Some(i) = b.enums[y as usize].find(name) else { return };
+            let Some(i) = b.enums[y as usize].find(name) else { return true };
             let kinds = b.slots(tb);
             release(&kinds, &to.all(kinds.len()));
             to.set_all(&b.empty(tb));
             to.set(0, i as i64);
             for (f, t) in had.iter().zip(&b.enums[y as usize].cases[i].1) {
-                carry(a, f.0, from.part(f.1), b, t.0, to.part(t.1));
+                if f.2 == t.2 {
+                    complete &= carry(copied, a, f.0, from.part(f.1), b, t.0, to.part(t.1));
+                }
             }
         }
         // A text may be a literal in the old code, so this makes a new one.
         (Ty::Text, Ty::Text) => {
             rt_release(to.get(0));
             let x = from.get(0);
-            to.set(0, jit_text((x as usize + HEADER) as *const u8, len_of(x) as i64));
+            let new = jit_text((x as usize + HEADER) as *const u8, len_of(x) as i64);
+            to.set(0, new);
+            copied.insert((x, tb), new);
         }
         (Ty::Float, Ty::Float) if b.single => to.set(0, (f64::from_bits(from.get(0) as u64) as f32 as f64).to_bits() as i64),
-        _ => to.set(0, from.get(0)),
+        (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Float, Ty::Float) => to.set(0, from.get(0)),
+        _ => {}
     }
+    complete
 }

@@ -22,7 +22,7 @@ use std::sync::{mpsc::Sender, Mutex};
 pub type Entry = extern "C" fn() -> i64;
 
 extern "C" {
-    fn jit_init(argc: i32, argv: *const *const c_char);
+    fn jit_init(argc: i32, argv: *const *const c_char, timers: i32);
     fn jit_run(f: Entry, fakes: *const i64, timeout_ms: i64, memory: i64, out: *mut Report) -> i32;
     /// What compiled code uses of the heap that `jit_run` has.
     fn jit_first() -> *mut Run;
@@ -36,7 +36,13 @@ pub fn init(args: &[String]) {
         .iter()
         .map(|a| std::ffi::CString::new(a.as_str()).unwrap().into_raw() as *const c_char)
         .collect();
-    unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr()) }
+    unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr(), 1) }
+}
+
+/// Embedded calls count steps and never arm the command's wall-clock timer.
+pub fn init_script() {
+    crate::script::shared();
+    unsafe { jit_init(0, std::ptr::null(), 0) }
 }
 
 pub enum Outcome {

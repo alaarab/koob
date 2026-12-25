@@ -1219,17 +1219,17 @@ static Equal *equal_slot(Equal *table, size_t cap, Obj *a, Obj *b) {
 
 // With a second list this compares, otherwise it hashes, in the original slot order.
 // A shared subtree compares just once per pair. Its hash depends on everything that
-// preceded it, so count each visit against the script's step limit instead.
+// preceded it, so count each visit instead: against the script's steps, or against what
+// Rust allows in `left`, which is below zero afterwards if that wasn't enough.
 typedef struct { Obj *a, *b; int64_t i, k; } Visit;
-static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside) {
+static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left) {
     Visit local[16], *stack = local;
     size_t depth = 1, room = 16, count = 0, cap = 0;
     Equal *seen = NULL;
-    Run *run = NULL;
 #ifdef HOSTED
-    if (!outside) run = &HEAP->run;
+    if (!outside) left = &HEAP->run.steps;
 #ifdef JIT
-    if (HEAP == &first) run = NULL;
+    if (!outside && HEAP == &first) left = NULL;
 #endif
 #endif
     stack[0] = (Visit){a, b, 0, 0};
@@ -1248,10 +1248,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside) {
                     v->i = a->len;
                 }
             } else {
-                if (run) {
-                    if (run->steps <= a->len) rt_fail(TIMEOUT, -1);
-                    run->steps -= a->len + 1;
-                }
+                if (left && (*left -= a->len + 1) < 0) goto over;
                 h = rt_hash_int(h, a->len);
             }
         }
@@ -1288,19 +1285,23 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside) {
         } else if (b) {
             if (kind == 2 ? !rt_text_eq(p, q) : IS_FLOAT(kind) ? as_float(p) != as_float(q) : p != q) { h = 0; break; }
         } else {
-            if (run && kind == 2 && (run->steps -= OBJ(p)->len / 8) < 0) rt_fail(TIMEOUT, -1);
+            if (left && kind == 2 && (*left -= OBJ(p)->len / 8) < 0) goto over;
             h = kind == 2 ? rt_hash_text(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p)) : rt_hash_int(h, p);
         }
+    }
+    if (0) {
+over:
+        if (!outside) rt_fail(TIMEOUT, -1);
     }
     if (stack != local) walk_free(outside, stack, room * sizeof(Visit));
     if (cap) walk_free(outside, seen, cap * sizeof(Equal));
     return h;
 }
-RT int64_t rt_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 0); }
-RT int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0); }
+RT int64_t rt_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 0, NULL); }
+RT int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0, NULL); }
 #ifdef HOSTED
-int64_t jit_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 1); }
-int64_t jit_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 1); }
+int64_t jit_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 1, NULL); }
+int64_t jit_hash_list(int64_t h, int64_t x, int64_t *left) { return walk_lists(OBJ(x), NULL, h, 1, left); }
 #endif
 
 // Sorting works on pairs: a number that comes earlier for an item that comes earlier, and
@@ -2603,9 +2604,10 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *e) {
 #endif
     return EXCEPTION_CONTINUE_EXECUTION;
 }
-void jit_init(int argc, char **argv) {
+void jit_init(int argc, char **argv, int timers) {
     arg_count = argc, arg_list = argv;
     add_alt_stack();
+    (void)timers;
     AddVectoredExceptionHandler(1, on_exception);
 }
 static HANDLE timer;
@@ -2675,14 +2677,15 @@ static void on_signal(int sig, siginfo_t *info, void *context) {
     sigaction(sig, &before[sig], NULL);
     raise(sig);
 }
-void jit_init(int argc, char **argv) {
+void jit_init(int argc, char **argv, int timers) {
     arg_count = argc, arg_list = argv;
     add_alt_stack();
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_signal;
     sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_NODEFER;
-    int sigs[] = {SIGILL, SIGFPE, SIGSEGV, SIGBUS, SIGALRM};
+    int sigs[] = {SIGILL, SIGFPE, SIGSEGV, SIGBUS};
+    if (timers) sigaction(SIGALRM, &sa, &before[SIGALRM]);
     for (unsigned i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, &before[sigs[i]]);
 }
 static void set_timer(int64_t ms) {

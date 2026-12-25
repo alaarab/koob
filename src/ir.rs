@@ -1271,8 +1271,8 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             Kind::Text(s) => {
                 if let Ty::Enum(i) = e.ty.get() {
-                    let r = self.int(self.text_case(i, s));
-                    return self.val(e.ty.get(), r);
+                    // Other cases of it can hold values.
+                    return self.case_of(i, self.p.names.find(s).unwrap(), vec![]);
                 }
                 let r = self.reg(false);
                 self.emit(Inst::Text(r, s.clone()));
@@ -2249,24 +2249,39 @@ impl<'p, 'a> Lower<'p, 'a> {
         let want = es[0].ty.get();
         if let (Ty::Map(m), Special::Has | Special::Get) = (want, s) {
             let (key, value) = self.p.types.map(m);
-            let vals = self.all_with(es, &[want, key, value][..es.len()], |i| i == 2);
+            let depth = self.live.len();
+            let mut vals = self.all(&es[..2], &[want, key]);
+            // What comes after `??` can change what the map or the key is in, or leave the function.
+            if es[2..].iter().any(|e| self.has_block(e)) {
+                for v in &mut vals {
+                    let own = self.own(std::mem::replace(v, Val { ty: Ty::Unit, regs: vec![], owned: false }));
+                    *v = Val { regs: self.copy(&own), ..own };
+                    self.live.push(Live { name: None, ty: v.ty, regs: v.regs.clone(), owned: true });
+                }
+            }
             let at = self.find_key(vals[0].regs[0], &vals[1]);
             let missing = self.negative(at);
             let out = if s == Special::Has {
                 let r = self.un(Un::Not, missing);
                 self.val(Ty::Bool, r)
             } else {
-                let out = self.copy(&vals[2]);
+                let out = self.fresh(value);
+                let old = std::mem::take(&mut self.movable);
+                let (other, _) = self.inside(|l| {
+                    let v = l.owned(es[2], value);
+                    l.write(&Home::Regs(out.clone()), &v.regs);
+                });
+                self.movable = old;
                 let (code, _) = self.inside(|l| {
-                    l.done(&vals[2]);
                     let to = l.known_item(l.p.types.map_lists(m)[1], vals[0].regs[1], at);
                     let v = l.read(&to, value);
                     l.retain(&v);
                     l.write(&Home::Regs(out.clone()), &v.regs);
                 });
-                self.emit(Inst::If(missing, vec![], code));
+                self.emit(Inst::If(missing, other, code));
                 Val { ty: value, regs: out, owned: true }
             };
+            self.live.truncate(depth);
             self.done(&vals[0]);
             self.done(&vals[1]);
             return out;

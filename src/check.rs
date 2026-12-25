@@ -324,6 +324,8 @@ pub struct Program<'a> {
     pub generics: Vec<(usize, Generic<'a>)>,
     /// What was made out of them so far, for these types.
     made: RefCell<HashMap<(usize, Vec<Ty>), Global>>,
+    /// Those whose types are being looked at.
+    asking: RefCell<Vec<(usize, Vec<Ty>)>>,
     /// The same the other way around.
     from: RefCell<HashMap<Global, (usize, Vec<Ty>)>>,
     /// What stands for a type parameter while a definition is checked. All that is known about it
@@ -539,13 +541,20 @@ impl<'a> Program<'a> {
             return Ok(Some(g));
         }
         let g = &self.generics[k].1;
-        // After them come the functions that it gets.
-        self.allowed(g, &types[..types.len().min(g.types().len())], line)?;
+        let this = (k, types.to_vec());
+        if self.asking.borrow().contains(&this) {
+            return err(line, format!("what `{}` allows depends on itself", self.names.get(g.name())));
+        }
         if self.depth(types) > 12 || self.made.borrow().len() > 20_000 {
             let name = self.names.get(g.name());
             let what = if types.iter().any(|&t| self.as_given(t).is_some()) { "function each time, so there is no end to the functions" } else { "type each time, so there is no end to the types" };
             return err(line, format!("`{name}` leads to itself with another {what} it needs"));
         }
+        // After them come the functions that it gets.
+        self.asking.borrow_mut().push(this);
+        let ok = self.allowed(g, &types[..types.len().min(g.types().len())], line);
+        self.asking.borrow_mut().pop();
+        ok?;
         Ok(None)
     }
     fn remember(&self, k: usize, types: Vec<Ty>, g: Global) {
@@ -941,6 +950,7 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         enums: Grow::default(),
         generics: vec![],
         made: RefCell::default(),
+        asking: RefCell::default(),
         from: RefCell::default(),
         stand_ins: RefCell::default(),
         laid: cell::Cell::default(),
@@ -1548,6 +1558,13 @@ impl<'p, 'a> Checker<'p, 'a> {
             (Pattern::Any(name), _) => {
                 if arm.patterns.len() > 1 && name.is_some() {
                     return err(arm.line, "patterns that share an arm can't name values".into());
+                }
+                if let (Some(n), Ty::Enum(i)) = (name, t) {
+                    let e = &p.types.enums[i as usize];
+                    if e.find(*n).is_some() {
+                        let (n, e) = (p.names.get(*n), p.names.get(e.name));
+                        return err(arm.line, format!("`{n}` names any value here, but it is also a case of `{e}`. Write `{e}.{n}` for the case, or use another name"));
+                    }
                 }
                 self.vars.extend(name.map(|n| (n, t, false)));
                 Ok(())
@@ -2648,8 +2665,9 @@ impl<'p, 'a> Checker<'p, 'a> {
                 if let (Kind::Text(_), Ty::Enum(_), true) = (&a.kind, tb, *op != Op::Add) {
                     ta = self.expr(a, tb)?;
                 }
-                if ta == Ty::Empty {
+                if ta == Ty::Empty && matches!(tb, Ty::List(_) | Ty::Map(_)) {
                     ta = tb;
+                    a.ty.set(tb);
                 }
                 match (ta, tb) {
                     (Ty::Int, Ty::Int) if *op == Op::Div && !whole => {
@@ -2901,11 +2919,13 @@ impl<'p, 'a> Checker<'p, 'a> {
                             return err(e.line, format!("`{name}` doesn't work on {}{hint}", p.show(t)));
                         }
                         if let Some(b) = args.get(1) {
-                            if (t, self.expr(b, t)?) == (Ty::Int, Ty::Float) {
+                            // Only once. With many arguments, each is a part of the one before.
+                            let tb = self.expr(b, t)?;
+                            if (t, tb) == (Ty::Int, Ty::Float) {
                                 to_float(&args[0]);
                                 return Ok(Ty::Float);
                             }
-                            self.value(b, t, "the second argument")?;
+                            self.becomes(b, tb, t, "the second argument")?;
                         }
                         if matches!(s, Special::Print | Special::Text) {
                             self.shows(t);

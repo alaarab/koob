@@ -8,6 +8,7 @@ from enough import Enough
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rng = random.Random(seed)
 N, FILES, CONSTS = 40, 4, 6
+ENDS = ["return ", "return; ", "return\n", ""]
 
 
 def expr(i, clock, depth=0):
@@ -37,7 +38,9 @@ def func(i):
     clock = i >= N // 2
     uses = " uses Clock" if clock else ""
     a, b = expr(i, clock), expr(i, clock)
-    return f"function f{i}(n: int): int{uses} {{ if (n <= 0) return {rng.randrange(9)}; const a = {a}; const b = {b}; return (a + b) % 1000 }}"
+    # What follows `return` on its line belongs to it, and what comes after a `;` or on the next line never runs.
+    end = f"function up{i}(ref x: int) {{ x++ }}\nfunction end{i}(ref x: int) {{ {rng.choice(ENDS)}up{i}(x) }}\n"
+    return end + f"function f{i}(n: int): int{uses} {{ if (n <= 0) return {rng.randrange(9)}; const a = {a}; let b = {b}; end{i}(b); return (a + b) % 1000 }}"
 
 
 def test(i):
@@ -107,7 +110,7 @@ while enough.more(edits=edits):
             flips += previous is not None and previous != want
             previous = want
             i = rng.randrange(N)
-            kind = rng.randrange(8)
+            kind = rng.randrange(9)
             if kind == 0:
                 funcs[i] = func(i)
             elif kind == 1:
@@ -121,6 +124,8 @@ while enough.more(edits=edits):
                 apply = f"function apply(n: int, f: (n: int) => int): int {{ return {rng.choice(['f(n)', 'f(f(n) % 5)', 'f(n + 1)'])} }}"
             elif kind == 5:
                 picks = rng.randrange(FILES)
+            elif kind == 8:
+                funcs[i] = re.sub(r"(function end.*?\{ )(return[; \n]+)?(?=up)", lambda m: m[1] + rng.choice(ENDS), funcs[i], flags=re.S)
             elif kind == 6:
                 owns[i % FILES] = rng.randrange(9)
             else:

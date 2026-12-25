@@ -246,3 +246,115 @@ c`.length).toBe(5)
   expect(`${xs.map(x => { return `<${x}>` }).join(`${","}`)}`).toBe("<1>,<2>")
   expect(`${match (xs.length) { 2 => "}", _ => "{" }}\``).toBe("}`")
 })
+
+function pick(ref i: int): int { i++; return i - 1 }
+test("the place of a change is looked up once", () => {
+  let i = 0
+  let rows = [[3, 1, 2], [6, 5, 4], [9, 8, 7]]
+  const last = rows[pick(i)].pop()
+  expect(last == 2 && i == 1 && rows == [[3, 1], [6, 5, 4], [9, 8, 7]])
+  const first = rows[pick(i)].shift()
+  expect(first == 6 && i == 2 && rows == [[3, 1], [5, 4], [9, 8, 7]])
+  rows[pick(i)].splice(0, 2)
+  expect(i == 3 && rows == [[3, 1], [5, 4], [7]])
+  i = 0
+  rows[pick(i)].splice(0, 1)
+  rows[pick(i)].sort()
+  expect(i == 2 && rows == [[1], [4, 5], [7]])
+  i = 1
+  rows[pick(i)].sort().reverse()
+  expect(i == 2 && rows == [[1], [5, 4], [7]])
+  i = 1
+  rows[pick(i)].sort((a, b) => a * 2 - b)
+  expect(i == 2 && rows[2] == [7])
+  i = 1
+  for (const x of rows[pick(i)]) x += 10
+  expect(i == 2 && rows[0] == [1] && rows[1].length == 2 && rows[1][0] + rows[1][1] == 29)
+  i = 0
+  expect(rows[pick(i)].pop() + 1 == 2 && i == 1 && rows[0] == [])
+  let k = 0
+  let two = [[1, 2], [3, 4]]
+  for (const x of two[k]) { x += 10; k = 1 }
+  expect(two == [[11, 12], [3, 4]])
+})
+enum Maybe { Nothing, Got(int) }
+test("an inner variable with the name of an item is another one", () => {
+  let xs = [1, 2]
+  for (const x of xs) { { let x = 100; x++ }; x++ }
+  expect(xs == [2, 3])
+  for (const x of xs) { let xs = [50, 60]; x += 5; xs[0] = 1 }
+  expect(xs == [7, 8])
+  for (const x of xs) {
+    x++
+    expect([5].map(x => x * 2) == [10])
+    const y = match (Maybe.Got(9)) { Got(x) => x, Nothing => 0 }
+    expect(y == 9)
+    for (const x of [1]) expect(x == 1)
+  }
+  expect(xs == [8, 9])
+})
+test("`return` ends one round of `forEach`", () => {
+  let n = 0
+  const xs = [1, 2, 3]
+  xs.forEach(x => { if (x == 2) return; n += x })
+  expect(n == 4)
+  n = 0
+  xs.forEach(x => {
+    for (let i = 0; i < 5; i++) { for (const k of [1, 2]) { if (i == 1) return; n++ } }
+    n += 100
+  })
+  expect(n == 6)
+  xs.forEach(x => { while (true) { n += x; if (n > 0) return }; n += 100 })
+  expect(n == 12)
+  xs.forEach(x => { xs.forEach(y => { if (y == 2) return; n += y }); n += 100 })
+  expect(n == 324)
+  let ys = [1, 2, 3]
+  ys.forEach(y => { if (y == 2) return; y *= 10 })
+  expect(ys == [10, 2, 30])
+})
+test("a loop that changes its items doesn't go through new ones", () => {
+  let xs = [1, 2]
+  for (const x of xs) { x++; xs.push(x) }
+  expect(xs == [2, 3, 2, 3])
+  for (const x of xs) { x++; xs.pop() }
+  expect(xs == [3, 4])
+})
+function down(a: int, b: int): int { return b - a }
+function far(a: int, b: int): int { return a * 2 - b * 3 + b }
+test("sorting by a function with a name", () => {
+  let xs = [2, 3, 1]
+  expect(xs.sort(down) == [3, 2, 1] && xs.sort(far) == [1, 2, 3])
+  xs.sort(down)
+  expect(xs == [3, 2, 1])
+  const sortI = 2
+  const sortFrom = 1
+  xs.sort((a, b) => (a - b) * sortI * sortFrom)
+  expect(xs == [1, 2, 3])
+})
+test("places from the end", () => {
+  const xs = [10, 20, 30]
+  const k = -1
+  const zero = 0
+  expect(xs.at(k) == 30 && xs.at(-zero) == 10 && xs.at(-3) == 10 && xs.at(1) == 20 && "abc".at(k) == "c")
+  let i = 0
+  expect(xs.at(pick(i) - 1) == 30 && i == 1)
+  for (const n of [-9, -2, -1, 0, 1, 2, 3, 9]) {
+    let one = xs
+    let some = xs
+    const count = 1
+    one.splice(n, 1)
+    some.splice(n, count)
+    expect(one == some)
+  }
+  let ys = xs
+  ys.splice(-1, 1)
+  expect(ys == [10, 20])
+})
+test("what comes after `??` only runs if it is needed", () => {
+  let m: Record<string, int[]> = { a: [1] }
+  let i = 0
+  const none: int[] = []
+  expect((m["a"] ?? [pick(i)]) == [1] && i == 0 && (m["b"] ?? [pick(i)]) == [0] && i == 1)
+  const sizes: Record<string, int> = { a: 1 }
+  expect((sizes["a"] ?? none[0]) == 1)
+})

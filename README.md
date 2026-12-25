@@ -274,6 +274,12 @@ end in `.koob`.
 
 ## From Rust
 
+Use `Script::load` and `Script::load_with` only for trusted code. Rules can read and write files, wait for
+input or sleep with the permissions of the host program. The step limit cannot interrupt those operations.
+`Script::load_restricted` rejects rules that declare effects, including in imports and on reload.
+It still compiles native code, follows imports and shares the host's memory. Run untrusted rules in a
+separate process with its own file permissions and resource limits.
+
 `Script` in `src/script.rs` loads a file or folder, calls its functions, and reads and changes
 their values by path. A `Vec` becomes a list. `reload` compiles again after a save, and `adopt` carries the running
 state over to the new code. `limit` stops a script that never returns, after the same number of

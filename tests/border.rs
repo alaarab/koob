@@ -98,3 +98,27 @@ fn changing_an_enum_to_a_struct_preserves_the_new_defaults() {
     assert_eq!(s.adopt_into(&old, Some(base.clone())).unwrap(), base);
     assert!(s.adopt(&old.get("more").unwrap()).is_err());
 }
+
+#[test]
+fn restricted_load_checks_all_rules_on_every_reload() {
+    let rules = Rules::new("effects", "function f(): int { return 1 }");
+    let mut s = Script::load_restricted(&rules.0).unwrap();
+    assert!(s.signature("Math.random").is_none());
+    for (effect, code) in [
+        ("Files", "function unused<T>(x: T): T uses Files { return x }"),
+        ("Clock", "function wait() uses Clock { sleep(1) }"),
+        ("Console", "function input(): string uses Console { return readInput() }"),
+    ] {
+        rules.write(code);
+        assert!(Script::load_restricted(&rules.0).err().unwrap().contains(effect));
+        assert!(s.reload().unwrap_err().contains(effect));
+        assert_eq!(s.call("f", []).unwrap().int(), 1);
+    }
+    rules.write("import { n } from \"./other\"\nfunction f(): int { return n() }");
+    std::fs::write(rules.0.join(format!("other.{NAME}")), r#"
+        export function n(): int { return 2 }
+        function unused() uses Files { writeFile("x", "") }
+    "#).unwrap();
+    assert!(s.reload().unwrap_err().contains("Files"));
+    assert_eq!(rules.load().call("f", []).unwrap().int(), 2);
+}

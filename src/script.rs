@@ -957,6 +957,8 @@ pub struct Script {
     stamps: Vec<Stamp>,
     #[cfg_attr(not(live), allow(dead_code))]
     engine: Engine,
+    #[cfg_attr(not(live), allow(dead_code))]
+    restricted: bool,
     /// The files that the code is from and that aren't at `path`.
     #[cfg_attr(not(live), allow(dead_code))]
     more: Vec<PathBuf>,
@@ -1031,13 +1033,38 @@ fn outside(path: &PathBuf, more: &[(PathBuf, [u8; 32])]) -> Result<Vec<Stamp>, S
 static START: Once = Once::new();
 #[cfg(live)]
 /// The code, and the files that it is from which aren't at `path`.
-fn compile(path: &PathBuf, engine: &Engine) -> Result<(Arc<Version>, Vec<(PathBuf, [u8; 32])>), String> {
+fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Version>, Vec<(PathBuf, [u8; 32])>), String> {
     START.call_once(|| jit::init(&[]));
     roomy(|| {
         let mut p = Project::open(&path.to_string_lossy(), false);
         p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
         let mut version = None;
-        p.checked(|program| version = Some(Version::new(program, program.names, engine, (0..program.funcs.len()).collect())))?;
+        p.checked(|program| {
+            // Include private functions, unused generic definitions and imported files.
+            // The prelude defines Math.random, which restricted scripts can't call.
+            if restricted {
+                let mut effects = 0;
+                for (file, f) in program.funcs.iter() {
+                    if *file != 0 {
+                        effects |= f.uses;
+                    }
+                }
+                for (file, g) in &program.generics {
+                    if let (1.., crate::check::Generic::Func(f)) = (*file, g) {
+                        effects |= f.uses;
+                    }
+                }
+                for (_, test) in &program.tests {
+                    effects |= test.uses;
+                }
+                if effects != 0 {
+                    version = Some(Err(format!("restricted scripts cannot use {}", crate::syntax::effect_names(effects))));
+                    return;
+                }
+            }
+            let all = (0..program.funcs.len()).filter(|&i| !restricted || program.funcs[i].1.uses == 0).collect();
+            version = Some(Version::new(program, program.names, engine, all));
+        })?;
         Ok((Arc::new(version.unwrap()?), p.outside_read()))
     })
 }
@@ -1057,7 +1084,7 @@ impl Script {
     pub fn built(code: Built, engine: Engine) -> Result<Script, String> {
         let (version, files) = Version::built(code, &engine)?;
         let stamps = files.into_iter().map(Stamp::fixed).collect();
-        Ok(Script { stamps, version: Arc::new(version), limit: LIMIT, path: None, engine, more: vec![] })
+        Ok(Script { stamps, version: Arc::new(version), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
     }
 
     /// The functions whose names start with `space` in a program that is open already, with
@@ -1073,7 +1100,7 @@ impl Script {
             version = Some(Version::new(program, program.names, &engine, funcs));
         })?;
         let stamps = p.file_names().into_iter().skip(1).map(Stamp::fixed).collect();
-        Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, more: vec![] })
+        Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
     }
     /// How much of `limit` the last call took.
     #[cfg(live)]
@@ -1081,24 +1108,33 @@ impl Script {
         self.limit - unsafe { (*self.version.heap.run).steps }
     }
 
-    /// Compiles a source file, or a folder of them. An error says what is wrong, and where.
+    /// Compiles a trusted source file or folder. Scripts can access host files, input and the clock.
+    /// The step limit cannot interrupt blocking host operations.
     pub fn load(path: impl Into<PathBuf>) -> Result<Script, String> {
         Script::load_with(path, Engine::default())
     }
-    /// The same for code that calls functions in Rust.
+    /// Compiles rules that declare no effects. Checks imports and later reloads too.
+    /// This still runs native code in this process and imposes no memory limit.
+    pub fn load_restricted(path: impl Into<PathBuf>) -> Result<Script, String> {
+        Script::load_rules(path.into(), Engine::default(), true)
+    }
+    /// Like `load` for trusted code that calls functions in Rust.
     pub fn load_with(path: impl Into<PathBuf>, engine: Engine) -> Result<Script, String> {
-        let path = path.into();
+        Script::load_rules(path.into(), engine, false)
+    }
+    fn load_rules(path: PathBuf, engine: Engine, restricted: bool) -> Result<Script, String> {
         #[cfg(live)]
         {
             // Before the files are read, so a change right after that is seen.
             let mut all = stamps(&path, &[])?;
-            let (version, more) = compile(&path, &engine)?;
+            let (version, more) = compile(&path, &engine, restricted)?;
             all.extend(outside(&path, &more)?);
             let more = more.into_iter().map(|m| m.0).collect();
-            return Ok(Script { stamps: all, version, limit: LIMIT, path: Some(path), engine, more });
+            return Ok(Script { stamps: all, version, limit: LIMIT, path: Some(path), engine, restricted, more });
         }
         #[cfg(not(live))]
         {
+            let _ = restricted;
             drop(engine);
             Err(format!("{}: this program can only run code that was built into it", path.display()))
         }
@@ -1120,7 +1156,7 @@ impl Script {
                 return Ok(None);
             }
             self.stamps = new.clone();
-            let (version, more) = compile(path, &self.engine)?;
+            let (version, more) = compile(path, &self.engine, self.restricted)?;
             new.retain(|s| !self.more.contains(&s.path));
             new.extend(outside(path, &more)?);
             (self.stamps, self.more) = (new, more.into_iter().map(|m| m.0).collect());

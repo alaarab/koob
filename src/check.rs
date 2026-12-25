@@ -1800,6 +1800,9 @@ impl<'p, 'a> Checker<'p, 'a> {
             return format!(". Write `{e}.{name}`");
         }
         let last = name.rsplit('.').next().unwrap();
+        if last == "test" {
+            return ". A test goes next to functions, and not inside of one. There are no regular expressions".into();
+        }
         let known = match last {
             "find" => "`list.filter(x => ...)[0]`, or `findIndex`, which gives -1 if there is none",
             "concat" => "`[...a, ...b]` for lists, and `a + b` for strings",
@@ -1811,7 +1814,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             "Array" | "fill" => "`let list: int[] = []` and `push` in a loop",
             "flat" | "flatMap" => "a loop with `list = [...list, ...more]`",
             "lastIndexOf" => "a loop from the end",
-            "match" | "test" | "exec" | "search" => "`includes`, `indexOf` and `split`. There are no regular expressions",
+            "match" | "exec" | "search" => "`includes`, `indexOf` and `split`. There are no regular expressions",
             "substr" => "`slice(from, to)`",
             "trimStart" | "trimEnd" | "trimLeft" | "trimRight" => "`trim()`",
 "chars" => "`s.split(\"\")`",

@@ -419,3 +419,21 @@ test("`of` next to `<` and line breaks", () => {
     += 1
   expect(n == 5 && of == 5 )
 })
+
+type Label = { type: string, test: int }
+const type = "a"
+function test(type: Label, by: int): int { return type.test * by }
+function kind(type: string, test: (type: string) => int): int { return test(type) }
+test("`type` and `test` are names like any other", () => {
+  expect(type == "a" && test({ type, test: 2 }, 3) == 6)
+  let type = 3
+  type += 1
+  type
+    -= 2
+  const map: Record<int, string> = { [type]: "two" }
+  expect(type in map && type <4 && [1, 2].map(type => type + 1) == [2, 3] && `${type}` == "2")
+  for (const type of [5, 6]) { for (let test = 0; test < type; test++) {} }
+  const label: Label = { type: "b", test: 7 }
+  const { type: name, test } = label
+  expect(name + test == "b7" && kind("four", type => type.length) == 4)
+})

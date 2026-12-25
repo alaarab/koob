@@ -1752,15 +1752,40 @@ static void after_overflow(void) {
     _resetstkoflw();
 #endif
 }
-static int try_rounds(Slot *args, int64_t from, int64_t to) {
+static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
+#ifdef JIT
+    thread.trap_address = 0;
+#endif
     int code = JUMP_HERE(rounds_env);
     if (code == 0) {
         in_rounds = 1;
-        job.rounds(VAL(args), from, to);
+        rounds(VAL(args), from, to);
     }
     in_rounds = 0;
     if (code == STACK) after_overflow();
     return code;
+}
+// An unbounded total tells the caller to replay the loop with its original sums.
+static void replay(Slot *out, int64_t m) {
+#ifdef JIT
+    thread.trap_address = 0;
+#endif
+    for (int64_t k = 0; k < m; k += 2) out[k].i = 0, out[k + 1].f = HUGE_VAL;
+}
+// A timing sample can fail after a sum would already have overflowed. Only the
+// original loop knows which came first. Never overwrite an outer jump target.
+static int direct(Rounds rounds, Slot *args, int64_t n, int64_t m, int64_t from, int64_t to) {
+    if (!m) {
+        rounds(VAL(args), from, to);
+        return 1;
+    }
+    if (!in_rounds) {
+        int code = try_rounds(rounds, args, from, to);
+        if (!code) return 1;
+        if (code == TIMEOUT) rt_fail(code, fail_loc);
+    }
+    replay(args + n, m);
+    return 0;
 }
 static void share_job(void) {
     int64_t n = job.arg_count, m = job.sum_count;
@@ -1770,7 +1795,7 @@ static void share_job(void) {
     for (;;) {
         int64_t from = (job.next += job.piece) - job.piece;
         if (from >= job.to || from > job.failed_at) break;
-        int code = try_rounds(args, from, job.to - from < job.piece ? job.to : from + job.piece);
+        int code = try_rounds(job.rounds, args, from, job.to - from < job.piece ? job.to : from + job.piece);
         if (code) {
             lock(&job_lock);
             if (from < job.failed_at) {
@@ -1858,7 +1883,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         come_back();
     }
     if (helper_limit == 0 || in_rounds) {
-        rounds(at, from, to);
+        direct(rounds, args, n, m, from, to);
         return;
     }
     memset(sums, 0, sizeof sums);
@@ -1866,7 +1891,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
     int64_t piece = (to - from) / 256 + 1, start = nanoseconds(), first = from, took = 0;
     while (from < to && took < 4000 && !share_all) {
         int64_t end = to - from < piece ? to : from + piece;
-        rounds(at, from, end);
+        if (!direct(rounds, args, n, m, from, end)) return;
         add_sums(sums, args + n, m);
         from = end, piece *= 2;
         took = nanoseconds() - start;
@@ -1879,7 +1904,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
     }
     if (rest < 40000 || !helper_count) {
         if (from < to) {
-            rounds(at, from, to);
+            if (!direct(rounds, args, n, m, from, to)) return;
             add_sums(sums, args + n, m);
         }
     } else {
@@ -1913,7 +1938,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
 #endif
             rt_fail(job.code, job.loc);
         }
-        if (job.code) for (int64_t k = 1; k < m; k += 2) sums[k].f = HUGE_VAL;
+        if (job.code) replay(sums, m);
     }
     memcpy(args + n, sums, m * sizeof *sums);
 }

@@ -106,6 +106,19 @@ count = failed = shared = built = 0
 with tempfile.TemporaryDirectory() as d:
     ext = pathlib.Path(compiler).name
     path = pathlib.Path(d) / f"p.{ext}"
+    # A private sum starts at zero and can get as far as the bad index.
+    # The original sum overflows first, even in a timing sample or on one core.
+    path.write_text("""function firstFailure(xs: int[]): int {
+  let sum = 9223372036854775807
+  for (let i = 0; i < 10000; i++) sum += xs[i]
+  return sum
+}
+function main() uses Console { console.log(firstFailure([1])) }
+""")
+    for cores in ["1", "2"]:
+        got = run(compiler, "run", path, MAX_CORES=cores)[0]
+        assert ":3: integer overflow" in got, got
+
     while enough.more(programs=count, built=built):
         out = []
         for _ in range(rnd.randrange(1, 7)):

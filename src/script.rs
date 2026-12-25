@@ -29,7 +29,7 @@ use {
     crate::check::Program,
     crate::hash,
     crate::jit,
-    crate::project::{find, reachable, roomy, Project},
+    crate::project::{find, reachable, roomy, settled, Project},
     crate::syntax::{Names, Sym},
 };
 
@@ -904,7 +904,7 @@ pub struct Script {
     /// How many calls and rounds of loops one `call` may take before it fails, so that a
     /// script can't hang the program. The count is the same on every machine.
     pub limit: i64,
-    stamps: Vec<(PathBuf, SystemTime, u64)>,
+    stamps: Vec<Stamp>,
     #[cfg_attr(not(live), allow(dead_code))]
     engine: Engine,
     /// The files that the code is from and that aren't at `path`.
@@ -913,42 +913,82 @@ pub struct Script {
 }
 
 /// Says why a call failed, and where, and frees what it left behind. The heap is locked.
-fn failure(v: &Version, files: &[(PathBuf, SystemTime, u64)], report: Report) -> String {
+fn failure(v: &Version, files: &[Stamp], report: Report) -> String {
     let why = why(v, files, report);
     unsafe { jit_sweep() };
     why
 }
-fn why(v: &Version, files: &[(PathBuf, SystemTime, u64)], report: Report) -> String {
+fn why(v: &Version, files: &[Stamp], report: Report) -> String {
     let why = report.why();
     match v.code().place(&report).and_then(|(f, line)| Some((files.get(f.checked_sub(1)?)?, line))) {
-        Some((file, line)) => format!("{}:{line}: {why}", file.0.display()),
+        Some((file, line)) => format!("{}:{line}: {why}", file.path.display()),
         None => why,
     }
 }
+/// What a file was like when it was read.
+#[derive(Clone)]
+struct Stamp {
+    path: PathBuf,
+    time: SystemTime,
+    size: u64,
+    /// The hash of what it holds, if another save could still have the same time.
+    #[cfg_attr(not(live), allow(dead_code))]
+    content: Option<[u8; 32]>,
+}
+impl Stamp {
+    /// For code that isn't loaded again.
+    fn fixed(path: String) -> Stamp {
+        Stamp { path: path.into(), time: SystemTime::UNIX_EPOCH, size: 0, content: None }
+    }
+    /// Whether this is still what the file holds, if `new` is what it is like now.
+    #[cfg(live)]
+    fn holds(&self, new: &Stamp) -> bool {
+        let same = (&self.path, self.time, self.size) == (&new.path, new.time, new.size);
+        same && self.content.is_none_or(|c| new.content.or_else(|| content(&new.path).ok()) == Some(c))
+    }
+}
+#[cfg(live)]
+fn content(path: &PathBuf) -> std::io::Result<[u8; 32]> {
+    Ok(*blake3::hash(&std::fs::read(path)?).as_bytes())
+}
 #[cfg(live)]
 /// `more` is what the files there import from somewhere else.
-fn stamps(path: &PathBuf, more: &[PathBuf]) -> Result<Vec<(PathBuf, SystemTime, u64)>, String> {
+fn stamps(path: &PathBuf, more: &[PathBuf]) -> Result<Vec<Stamp>, String> {
+    let stamp = |path: PathBuf| -> std::io::Result<Stamp> {
+        let m = std::fs::metadata(&path)?;
+        let time = m.modified()?;
+        let content = if settled(time) { None } else { Some(content(&path)?) };
+        Ok(Stamp { path, time, size: m.len(), content })
+    };
     let read = || -> std::io::Result<Vec<_>> {
         let mut files = vec![];
         find(path, &mut files)?;
         files.sort();
         files.extend(more.iter().filter(|f| f.is_file()).cloned());
-        files.into_iter().map(|f| std::fs::metadata(&f).and_then(|m| Ok((f, m.modified()?, m.len())))).collect()
+        files.into_iter().map(stamp).collect()
     };
     read().map_err(|e| format!("{}: {e}", path.display()))
+}
+/// The files that aren't at `path`. They are only known after the code was read, so what counts is
+/// what was read, and not what they hold now.
+#[cfg(live)]
+fn outside(path: &PathBuf, more: &[(PathBuf, [u8; 32])]) -> Result<Vec<Stamp>, String> {
+    let paths: Vec<PathBuf> = more.iter().map(|m| m.0.clone()).collect();
+    let all = stamps(path, &paths)?.into_iter();
+    Ok(all.filter_map(|s| more.iter().find(|m| m.0 == s.path).map(|m| Stamp { content: Some(m.1), ..s })).collect())
 }
 #[cfg(live)]
 static START: Once = Once::new();
 #[cfg(live)]
 /// The code, and the files that it is from which aren't at `path`.
-fn compile(path: &PathBuf, engine: &Engine) -> Result<(Arc<Version>, Vec<PathBuf>), String> {
+fn compile(path: &PathBuf, engine: &Engine) -> Result<(Arc<Version>, Vec<(PathBuf, [u8; 32])>), String> {
     START.call_once(|| jit::init(&[]));
     roomy(|| {
         let mut p = Project::open(&path.to_string_lossy(), false);
         p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
         let mut version = None;
         p.checked(|program| version = Some(Version::new(program, program.names, engine, (0..program.funcs.len()).collect())))?;
-        Ok((Arc::new(version.unwrap()?), p.outside()))
+        Ok((Arc::new(version.unwrap()?), p.outside_read()))
     })
 }
 
@@ -966,7 +1006,7 @@ impl Script {
     ///     let mut rules = Script::built(koob::built!("rules"), Engine::default())?;
     pub fn built(code: Built, engine: Engine) -> Result<Script, String> {
         let (version, files) = Version::built(code, &engine)?;
-        let stamps = files.into_iter().map(|f| (f.into(), SystemTime::UNIX_EPOCH, 0)).collect();
+        let stamps = files.into_iter().map(Stamp::fixed).collect();
         Ok(Script { stamps, version: Arc::new(version), limit: LIMIT, path: None, engine, more: vec![] })
     }
 
@@ -982,7 +1022,7 @@ impl Script {
             let funcs = reachable(&hash::hash(program).func_calls, roots.iter());
             version = Some(Version::new(program, program.names, &engine, funcs));
         })?;
-        let stamps = p.file_names().into_iter().skip(1).map(|f| (f.into(), SystemTime::UNIX_EPOCH, 0)).collect();
+        let stamps = p.file_names().into_iter().skip(1).map(Stamp::fixed).collect();
         Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, more: vec![] })
     }
     /// How much of `limit` the last call took.
@@ -1003,7 +1043,8 @@ impl Script {
             // Before the files are read, so a change right after that is seen.
             let mut all = stamps(&path, &[])?;
             let (version, more) = compile(&path, &engine)?;
-            all.extend(stamps(&path, &more)?.into_iter().filter(|s| more.contains(&s.0)));
+            all.extend(outside(&path, &more)?);
+            let more = more.into_iter().map(|m| m.0).collect();
             return Ok(Script { stamps: all, version, limit: LIMIT, path: Some(path), engine, more });
         }
         #[cfg(not(live))]
@@ -1024,16 +1065,15 @@ impl Script {
         #[cfg(live)]
         if let Some(path) = &self.path {
             let mut new = stamps(path, &self.more)?;
-            if new == self.stamps {
+            if new.len() == self.stamps.len() && self.stamps.iter().zip(&new).all(|(a, b)| a.holds(b)) {
+                self.stamps = new;
                 return Ok(None);
             }
             self.stamps = new.clone();
             let (version, more) = compile(path, &self.engine)?;
-            if more != self.more {
-                new.retain(|s| !self.more.contains(&s.0));
-                new.extend(stamps(path, &more)?.into_iter().filter(|s| more.contains(&s.0)));
-                (self.stamps, self.more) = (new, more);
-            }
+            new.retain(|s| !self.more.contains(&s.path));
+            new.extend(outside(path, &more)?);
+            (self.stamps, self.more) = (new, more.into_iter().map(|m| m.0).collect());
             let old = std::mem::replace(&mut self.version, version);
             return check(self).map(Some).inspect_err(|_| self.version = old);
         }

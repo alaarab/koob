@@ -543,6 +543,7 @@ def timed(name, job):
     print(f"      {name} starts", flush=True)
     return job()
 
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state").strip().splitlines()[-1]
 
 failed = skips = 0
 with concurrent.futures.ThreadPoolExecutor(4) as pool:

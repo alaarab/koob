@@ -428,6 +428,11 @@ enum Def {
     Unique(R),
     Load,
     Other,
+    /// What it held before the loop, or nothing yet.
+    Before,
+}
+fn in_loop(defs: &[Def]) -> impl Iterator<Item = &Def> {
+    defs.iter().filter(|d| !matches!(d, Def::Before))
 }
 
 const NOWHERE: R = R::MAX;
@@ -1038,13 +1043,17 @@ impl<'p, 'a> Opt<'p, 'a> {
             };
             defs.entry(r).or_default().push(def);
         });
+        // Where a round reads something before it writes it, that can still be from before the loop.
+        for r in Early::reads(&code, self.regs.len()) {
+            defs.entry(r).and_modify(|d| d.push(Def::Before));
+        }
 
         // A list that is only changed in place stays the same list, once nothing else holds it.
         let mut stable: Vec<R> = vec![];
         for &r in &watch {
             let one = |a: R| defs.get(&a).filter(|d| d.len() == 1).map(|d| d[0]);
             let same = |d: &Def| matches!(d, Def::Copy(u) if matches!(one(*u), Some(Def::Unique(l)) if l == r));
-            if self.get(r) != 0 && defs[&r].iter().all(same) {
+            if self.get(r) != 0 && in_loop(&defs[&r]).all(same) {
                 stable.push(r);
             }
         }
@@ -1161,11 +1170,67 @@ impl<'p, 'a> Opt<'p, 'a> {
                 _ => false,
             }
         }
-        let all = |up: bool| defs[&r].iter().all(|d| match *d {
+        let all = |up: bool| in_loop(&defs[&r]).all(|d| match *d {
             Def::Copy(a) => moves(self, a, r, up, defs, 0),
             _ => false,
         });
         (if all(true) { low } else { i64::MIN }, if all(false) { high } else { i64::MAX })
+    }
+}
+
+/// Finds what a round of a loop can read before it writes it.
+struct Early {
+    /// What has been written for sure, also in order.
+    done: Vec<bool>,
+    order: Vec<R>,
+    early: HashSet<R>,
+}
+impl Early {
+    fn reads(code: &[Inst], regs: usize) -> HashSet<R> {
+        let mut e = Early { done: vec![false; regs], order: vec![], early: HashSet::new() };
+        e.block(code);
+        e.early
+    }
+    fn write(&mut self, r: R) {
+        if !std::mem::replace(&mut self.done[r as usize], true) {
+            self.order.push(r);
+        }
+    }
+    /// Goes through code that may not run. Returns what it writes, or nothing if it leaves.
+    fn aside(&mut self, code: &[Inst]) -> Option<Vec<R>> {
+        let from = self.order.len();
+        let leaves = self.block(code);
+        let new = self.order.split_off(from);
+        new.iter().for_each(|&r| self.done[r as usize] = false);
+        (!leaves).then_some(new)
+    }
+    /// Returns whether the code always leaves the round.
+    fn block(&mut self, code: &[Inst]) -> bool {
+        for i in code {
+            let mut writes = vec![];
+            registers(&mut cores::shallow(i), &mut |r, w| {
+                if w {
+                    writes.push(*r);
+                } else if !self.done[*r as usize] {
+                    self.early.insert(*r);
+                }
+            });
+            writes.into_iter().for_each(|r| self.write(r));
+            match i {
+                Inst::If(_, x, y) => match (self.aside(x), self.aside(y)) {
+                    (None, None) => return true,
+                    (Some(x), None) | (None, Some(x)) => x.into_iter().for_each(|r| self.write(r)),
+                    (Some(x), Some(y)) => {
+                        let y: HashSet<R> = y.into_iter().collect();
+                        x.into_iter().filter(|r| y.contains(r)).for_each(|r| self.write(r));
+                    }
+                },
+                Inst::Loop(x) => drop(self.aside(x)),
+                Inst::Break | Inst::Continue | Inst::Return(_) => return true,
+                _ => {}
+            }
+        }
+        false
     }
 }
 

@@ -97,7 +97,7 @@ impl Func {
     }
 }
 /// The instruction without those inside it.
-fn shallow(i: &Inst) -> Inst {
+pub fn shallow(i: &Inst) -> Inst {
     match i {
         Inst::If(c, ..) => Inst::If(*c, vec![], vec![]),
         Inst::Loop(_) => Inst::Loop(vec![]),

@@ -89,11 +89,15 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     for (from, to) in [(0, i64::MAX), (i64::MIN, i64::MAX), (i64::MIN, 0), (-1, i64::MAX)] {
         writeln!(out, "{:?}", s.call("between", [from.into(), to.into()])).unwrap();
     }
+    let pull = s.quick::<([f32; 3], &[[f32; 3]]), [f32; 3]>("pull")?;
+    writeln!(out, "{:?}", pull.call(([0.3, 0.0, 0.0], &w.read("places", "")?))).unwrap();
     // Each of these fails, and nothing is lost by that.
+    let pick = s.quick::<(&[i64], i64), i64>("pick")?;
     s.limit = 1_000_000_000;
     let live = Script::live();
     for _ in 0..3 {
         writeln!(out, "{:?}", s.call("pick", [vec![1i64, 2].into(), 2.into()])).unwrap();
+        writeln!(out, "{:?} {:?}", pick.call((&[5, 6], 1)), pick.call((&[], 0))).unwrap();
         writeln!(out, "{:?}", s.call("grow", [i64::MAX.into()])).unwrap();
         writeln!(out, "{:?}", s.call("share", [1.into(), 0.into()])).unwrap();
         writeln!(out, "{:?}", s.call("wrong", [5.into()])).unwrap();

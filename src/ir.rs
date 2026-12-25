@@ -765,7 +765,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let v = self.owned(a, if *m == Method::Push { item } else { Ty::Int });
                     Val { regs: self.copy(&v), ..v }
                 });
-                let indices = self.place_indices(place);
+                let indices = self.place_indices(place, arg.as_ref());
                 let home = self.home(place, &mut indices.iter()).0;
                 self.done_all(&indices);
                 let old = self.read(&home, Ty::List(l)).regs[0];
@@ -933,8 +933,12 @@ impl<'p, 'a> Lower<'p, 'a> {
             _ => unreachable!(),
         }
     }
-    fn place_indices(&mut self, e: &'p Expr) -> Vec<Val> {
+    /// An index can leave the function or loop before the pending value is stored.
+    fn place_indices(&mut self, e: &'p Expr, pending: Option<&Val>) -> Vec<Val> {
         let depth = self.live.len();
+        if let Some(v) = pending {
+            self.live.push(Live { name: None, ty: v.ty, regs: v.regs.clone(), owned: v.owned });
+        }
         let v = self.indices(e);
         self.live.truncate(depth);
         v
@@ -983,7 +987,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         let depth = self.live.len();
         self.live.push(Live { name: None, ty, regs: regs.clone(), owned: true });
         // The key is an index like the others on the way there.
-        let mut indices = self.place_indices(x);
+        let mut indices = self.indices(x);
         let key = self.owned(i, self.p.types.map(m).0);
         let key = Val { regs: self.copy(&key), ..key };
         self.live.truncate(depth);
@@ -1026,10 +1030,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn remove_key(&mut self, place: &'p Expr, m: u32, key: &'p Expr, line: u32) {
         let key = self.owned(key, self.p.types.map(m).0);
         let key = Val { regs: self.copy(&key), ..key };
-        self.live.push(Live { name: None, ty: key.ty, regs: key.regs.clone(), owned: true });
-        let depth = self.live.len();
-        let mut indices = self.place_indices(place);
-        self.live.truncate(depth - 1);
+        let mut indices = self.place_indices(place, Some(&key));
         let home = self.home(place, &mut indices.iter()).0;
         let keys = self.read(&Self::map_part(&home, 0), Ty::Int).regs[0];
         let at = self.find_key(keys, &key);
@@ -1139,7 +1140,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             let v = Val { regs: self.copy(&v), ..v };
             // The indices could run code that changes what `v` borrows.
             let v = if ty == Ty::Text { self.own(v) } else { v };
-            let indices = self.place_indices(place);
+            let indices = self.place_indices(place, Some(&v));
             let home = self.home(place, &mut indices.iter()).0;
             self.done_all(&indices);
             let old = self.read(&home, ty);
@@ -1172,8 +1173,8 @@ impl<'p, 'a> Lower<'p, 'a> {
         if v.ty == Ty::Never {
             return;
         }
-        let regs = self.copy(&v);
-        let indices = self.place_indices(place);
+        let v = Val { regs: self.copy(&v), ..v };
+        let indices = self.place_indices(place, Some(&v));
         let home = self.home(place, &mut indices.iter()).0;
         self.done_all(&indices);
         let old = self.read(&home, ty);
@@ -1183,7 +1184,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 self.run("release", vec![old.regs[k]]);
             }
         }
-        self.write(&home, &regs);
+        self.write(&home, &v.regs);
     }
     /// A variable, or a field of one: its name, its position in `live`, and its slots.
     fn fixed_place(&self, e: &'p Expr) -> Option<(Sym, (usize, usize, usize))> {

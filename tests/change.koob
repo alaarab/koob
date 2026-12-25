@@ -358,3 +358,16 @@ test("what comes after `??` only runs if it is needed", () => {
   const sizes: Record<string, int> = { a: 1 }
   expect((sizes["a"] ?? none[0]) == 1)
 })
+
+function leaveIndex() {
+  let rows = [[0]]
+  rows[match (0) { 0 => { return }, _ => 0 }] = [1]
+}
+test("leaving an index releases the value waiting to be stored", () => {
+  leaveIndex()
+  let words = ["a"]
+  for (let i = 0; i < 2; i++) {
+    words[match (i) { 0 => { continue }, _ => 0 }] += "b" + i
+  }
+  expect(words == ["ab1"])
+})

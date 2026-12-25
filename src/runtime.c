@@ -106,7 +106,7 @@ static inline int let_go(Obj *o) { return COUNTS(o) && --o->count == 0; }
 
 // What compiled code inside a program in Rust uses of its heap.
 typedef struct {
-    // How many more loop rounds and calls the code may do, if it was compiled to count them.
+    // Steps left for calls, loop rounds and list hashing in a script.
     int64_t steps;
     // A function that calls others stops when its stack is below this.
     uintptr_t stack_end;
@@ -645,10 +645,15 @@ RT int64_t rt_push(int64_t x, int64_t d) {
 }
 // Makes room for n more items.
 RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
-    if (n <= 0) return x;
+    if (n == 0) return x;
     Obj *o = OBJ(x);
-    if (n >> 40) rt_fail(MEMORY, -1);
-    if (o->count != 1 || o->len + n > o->cap) o = list_copy(o, (const Desc *)(uintptr_t)d, n);
+    const Desc *desc = (const Desc *)(uintptr_t)d;
+    if ((uint64_t)n >> 40) rt_fail(MEMORY, -1);
+    if (o->count != 1 || o->len + n > o->cap) {
+        uint64_t limit = (uint64_t)1 << (sizeof(size_t) == 4 ? 31 : 40);
+        if ((uint64_t)(o->len + n) > (limit - sizeof(Obj)) / desc->size) rt_fail(MEMORY, -1);
+        o = list_copy(o, desc, n);
+    }
     o->len += n;
     return VAL(o);
 }
@@ -762,14 +767,63 @@ RT int64_t rt_slice(int64_t x, int64_t from, int64_t to) {
     from = text_place(from, o), to = text_place(to, o);
     return from < to ? text_from(BYTES(o) + from, to - from) : VAL(&rt_empty);
 }
+RT int64_t rt_slice_eq(int64_t x, int64_t from, int64_t to, int64_t y) {
+    Obj *a = OBJ(x), *b = OBJ(y);
+    from = text_place(from, a), to = text_place(to, a);
+    if (from >= to) return b->len == 0;
+    return to - from == b->len && !memcmp(BYTES(a) + from, BYTES(b), b->len);
+}
+// The two-way substring search splits the pattern at the later of its maximal
+// suffixes in the two byte orders. Return the split and the suffix's period.
+static int64_t suffix(const uint8_t *t, int64_t n, int reverse, int64_t *period) {
+    int64_t left = -1, right = 0, k = 1, p = 1;
+    while (right + k < n) {
+        uint8_t a = t[left + k], b = t[right + k];
+        if (a == b) {
+            if (k == p) right += p, k = 1;
+            else k++;
+        } else if ((a > b) != reverse) {
+            right += k, k = 1, p = right - left;
+        } else {
+            left = right++, k = p = 1;
+        }
+    }
+    *period = p;
+    return left + 1;
+}
 // Where y first is in x at or after `from`, or -1.
 RT int64_t rt_find(int64_t x, int64_t y, int64_t from) {
     Obj *a = OBJ(x), *b = OBJ(y);
     if (from < 0) from = 0;
     if (b->len == 0) return from < a->len ? from : a->len;
-    const char *s = BYTES(a), *t = BYTES(b);
-    for (int64_t i = from; i <= a->len - b->len; i++)
-        if (s[i] == t[0] && !memcmp(s + i, t, b->len)) return i;
+    const uint8_t *s = (const uint8_t *)BYTES(a), *t = (const uint8_t *)BYTES(b);
+    int64_t n = b->len, last = a->len - n;
+    if (from > last) return -1;
+    if (n <= 16) {
+        for (int64_t i = from; i <= last; i++)
+            if (s[i] == t[0] && !memcmp(s + i, t, n)) return i;
+        return -1;
+    }
+    int64_t p, q, cut = suffix(t, n, 0, &p), other = suffix(t, n, 1, &q);
+    if (other > cut) cut = other, p = q;
+    // If the period extends across the split, a shift by p preserves n-p matched bytes.
+    int64_t kept = 0, known = 0;
+    if (!memcmp(t, t + p, cut)) kept = n - p;
+    else p = (cut - 1 > n - cut ? cut - 1 : n - cut) + 1;
+    while (from <= last) {
+        int64_t k = cut > known ? cut : known;
+        while (k < n && s[from + k] == t[k]) k++;
+        if (k < n) {
+            from += k - cut + 1;
+            known = 0;
+        } else {
+            k = cut;
+            while (k > known && s[from + k - 1] == t[k - 1]) k--;
+            if (k <= known) return from;
+            from += p;
+            known = kept;
+        }
+    }
     return -1;
 }
 static struct { Obj o; char c[8]; } chars[128];
@@ -1106,31 +1160,17 @@ static inline int64_t cell_get(const char *at, int64_t kind) {
     return kind == 4 ? *(const uint8_t *)at : kind == 5 ? from_float(*(const float *)at) : *(const int64_t *)at;
 }
 
-// A NaN is unequal to itself, even inside a shared list. A nested list could hide
-// one too, unless it has the very same slots we're checking here.
-static int same_list_is_equal(const Desc *d) {
-    for (int64_t k = 0; k < d->slots; k++) {
-        const SlotKind *s = &d->kinds[k];
-        if (IS_FLOAT(s->kind) || (s->kind == 3 && s->inner != d)) return 0;
-    }
-    return 1;
+// Whether a NaN can be somewhere in such a list. `up` are the lists around it, because a type can hold itself.
+typedef struct Up { const Desc *d; const struct Up *up; } Up;
+static int has_floats(const Desc *d, const Up *up) {
+    for (const Up *u = up; u; u = u->up) if (u->d == d) return 0;
+    const Up here = {d, up};
+    for (int64_t k = 0; k < d->slots; k++)
+        if (IS_FLOAT(d->kinds[k].kind) || (d->kinds[k].kind == 3 && has_floats(d->kinds[k].inner, &here))) return 1;
+    return 0;
 }
-RT int64_t rt_list_eq(int64_t x, int64_t y) {
-    Obj *a = OBJ(x), *b = OBJ(y);
-    if (a->len != b->len) return 0;
-    if (a->len == 0) return 1;
-    const Desc *d = a->desc;
-    if (a == b && same_list_is_equal(d)) return 1;
-    if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) return !memcmp(BYTES(a), BYTES(b), a->len * d->size);
-    for (int64_t i = 0; i < a->len; i++)
-        for (int64_t k = 0; k < d->slots; k++) {
-            int64_t kind = d->kinds[k].kind, at = d->kinds[k].at;
-            int64_t p = cell_get(ITEM(a, d, i) + at, kind), q = cell_get(ITEM(b, d, i) + at, kind);
-            if (kind == 0 || kind == 4 ? p != q : IS_FLOAT(kind) ? as_float(p) != as_float(q)
-                : kind == 2 ? !rt_text_eq(p, q) : !rt_list_eq(p, q)) return 0;
-        }
-    return 1;
-}
+// A list is equal to itself, except for a NaN in it. That one is equal to nothing.
+static int same_list(const Obj *a, const Obj *b) { return a == b && (a->len == 0 || !has_floats(a->desc, NULL)); }
 RT int64_t rt_hash_int(int64_t h, int64_t x) {
     uint64_t z = ((uint64_t)h ^ (uint64_t)x) + 0x9e3779b97f4a7c15;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
@@ -1151,19 +1191,117 @@ RT int64_t rt_hash_text(int64_t h, int64_t x) {
     }
     return h;
 }
-RT int64_t rt_hash_list(int64_t h, int64_t x) {
-    Obj *o = OBJ(x);
-    h = rt_hash_int(h, o->len);
-    if (o->len == 0) return h;
-    const Desc *d = o->desc;
-    for (int64_t i = 0; i < o->len; i++)
-        for (int64_t k = 0; k < d->slots; k++) {
-            int64_t kind = d->kinds[k].kind, p = cell_get(ITEM(o, d, i) + d->kinds[k].at, kind);
-            h = kind == 0 || kind == 4 ? rt_hash_int(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p))
-                : kind == 2 ? rt_hash_text(h, p) : rt_hash_list(h, p);
+// Rust can compare or hash snapshots on any thread without holding a heap lock. In a
+// running program use its own blocks, so a failure also reclaims the traversal stack.
+static void *walk_space(int outside, size_t size) {
+#ifdef HOSTED
+    if (outside) {
+        void *p = host_memory(size);
+        if (!p) rt_fail(MEMORY, -1);
+        return p;
+    }
+#endif
+    return rt_alloc(size, NULL, 1) + 1;
+}
+static void walk_free(int outside, void *p, size_t size) {
+#ifdef HOSTED
+    if (outside) { host_memory_back(p, size); return; }
+#endif
+    rt_put((Obj *)p - 1);
+}
+
+typedef struct { Obj *a, *b; } Equal;
+static Equal *equal_slot(Equal *table, size_t cap, Obj *a, Obj *b) {
+    size_t k = rt_hash_int((uint64_t)VAL(a) * 31, VAL(b)) & (cap - 1);
+    while (table[k].a && (table[k].a != a || table[k].b != b)) k = (k + 1) & (cap - 1);
+    return &table[k];
+}
+
+// With a second list this compares, otherwise it hashes, in the original slot order.
+// A shared subtree compares just once per pair. Its hash depends on everything that
+// preceded it, so count each visit against the script's step limit instead.
+typedef struct { Obj *a, *b; int64_t i, k; } Visit;
+static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside) {
+    Visit local[16], *stack = local;
+    size_t depth = 1, room = 16, count = 0, cap = 0;
+    Equal *seen = NULL;
+    Run *run = NULL;
+#ifdef HOSTED
+    if (!outside) run = &HEAP->run;
+#ifdef JIT
+    if (HEAP == &first) run = NULL;
+#endif
+#endif
+    stack[0] = (Visit){a, b, 0, 0};
+    if (b) h = 1;
+    while (depth) {
+        Visit *v = &stack[depth - 1];
+        a = v->a, b = v->b;
+        const Desc *d = a->desc;
+        if (!v->i && !v->k) {
+            if (b) {
+                if (same_list(a, b)) { depth--; continue; }
+                if (a->len != b->len) { h = 0; break; }
+                if (!a->len || (cap && equal_slot(seen, cap, a, b)->a)) { depth--; continue; }
+                if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) {
+                    if (memcmp(BYTES(a), BYTES(b), a->len * d->size)) { h = 0; break; }
+                    v->i = a->len;
+                }
+            } else {
+                if (run) {
+                    if (run->steps <= a->len) rt_fail(TIMEOUT, -1);
+                    run->steps -= a->len + 1;
+                }
+                h = rt_hash_int(h, a->len);
+            }
         }
+        if (v->i == a->len || !d->slots) {
+            depth--;
+            // Only what is held in several places can come up again.
+            if (!b || !depth || (a->count == 1 && b->count == 1)) continue;
+            if (count * 2 == cap) {
+                size_t n = cap ? cap * 2 : 32;
+                Equal *more = walk_space(outside, n * sizeof(Equal));
+                memset(more, 0, n * sizeof(Equal));
+                for (size_t j = 0; j < cap; j++)
+                    if (seen[j].a) *equal_slot(more, n, seen[j].a, seen[j].b) = seen[j];
+                if (cap) walk_free(outside, seen, cap * sizeof(Equal));
+                seen = more, cap = n;
+            }
+            *equal_slot(seen, cap, a, b) = (Equal){a, b};
+            count++;
+            continue;
+        }
+        SlotKind slot = d->kinds[v->k];
+        int64_t kind = slot.kind;
+        int64_t p = cell_get(ITEM(a, d, v->i) + slot.at, kind);
+        int64_t q = b ? cell_get(ITEM(b, d, v->i) + slot.at, kind) : 0;
+        if (++v->k == d->slots) v->k = 0, v->i++;
+        if (kind == 3) {
+            if (depth == room) {
+                Visit *more = walk_space(outside, 2 * room * sizeof(Visit));
+                memcpy(more, stack, room * sizeof(Visit));
+                if (stack != local) walk_free(outside, stack, room * sizeof(Visit));
+                stack = more, room *= 2;
+            }
+            stack[depth++] = (Visit){OBJ(p), OBJ(q), 0, 0};
+        } else if (b) {
+            if (kind == 2 ? !rt_text_eq(p, q) : IS_FLOAT(kind) ? as_float(p) != as_float(q) : p != q) { h = 0; break; }
+        } else {
+            if (run && kind == 2 && (run->steps -= OBJ(p)->len / 8) < 0) rt_fail(TIMEOUT, -1);
+            h = kind == 2 ? rt_hash_text(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p)) : rt_hash_int(h, p);
+        }
+    }
+    if (stack != local) walk_free(outside, stack, room * sizeof(Visit));
+    if (cap) walk_free(outside, seen, cap * sizeof(Equal));
     return h;
 }
+RT int64_t rt_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 0); }
+RT int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0); }
+#ifdef HOSTED
+int64_t jit_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 1); }
+int64_t jit_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 1); }
+#endif
 
 // Sorting works on pairs: a number that comes earlier for an item that comes earlier, and
 // where the item was. Texts with the same first 8 bytes are compared in full.
@@ -1237,28 +1375,33 @@ RT int64_t rt_sort_by(int64_t x, int64_t desc, int64_t keys) {
     if (n < 2) return x;
     const Desc *d = (const Desc *)(uintptr_t)desc, *kd = OBJ(keys)->desc;
     int64_t kind = kd->kinds[0].kind;
-    if (x != keys) x = rt_unique(x, desc);
     Obj *o = OBJ(x), *temp = rt_alloc(n * 2 * sizeof(Pair), NULL, 1);
     Pair *a = (Pair *)(temp + 1);
     for (int64_t i = 0; i < n; i++) a[i].key = order_key(kind, cell_get(ITEM(OBJ(keys), kd, i), kind)), a[i].at = i;
     if (kind == 2 || n < FEW) merge_sort(a, a + n, n, kind == 2 ? SLOTS(OBJ(keys)) : NULL);
     else radix_sort((uint64_t *)a, (uint64_t *)(a + n), n, 2);
-    // The items move, so nothing has to be counted.
-    Obj *out = OBJ(rt_list(desc, n));
-    if (d->size == 8) for (int64_t i = 0; i < n; i++) SLOTS(out)[i] = SLOTS(o)[a[i].at];
-    else for (int64_t i = 0; i < n; i++) memcpy(ITEM(out, d, i), ITEM(o, d, a[i].at), d->size);
+    // Move unique items. Only a shared source needs another count of each nested value.
+    Obj *out = rt_alloc(n * d->size, d, d->size);
+    if (o->count != 1 && d->refs) {
+        for (int64_t i = 0; i < n; i++) copy_items(out, o, d, a[i].at, 1);
+    } else {
+        out->len = n;
+        if (d->size == 8) for (int64_t i = 0; i < n; i++) SLOTS(out)[i] = SLOTS(o)[a[i].at];
+        else for (int64_t i = 0; i < n; i++) memcpy(ITEM(out, d, i), ITEM(o, d, a[i].at), d->size);
+    }
     rt_put(temp);
-    rt_put(o);
+    if (let_go(o)) rt_put(o);
     return VAL(out);
 }
-// Sorts a list of numbers or texts, which is unique.
+// Sorts a list of numbers or texts. Only the in-place radix sort needs a unique list.
 RT int64_t rt_sort(int64_t x) {
     Obj *o = OBJ(x);
     int64_t n = o->len;
     if (n < 2) return x;
     if (o->desc->kinds[0].kind || n < FEW) return rt_sort_by(x, VAL(o->desc), x);
+    x = rt_unique(x, VAL(o->desc));
     Obj *spare = rt_alloc(n * 8, NULL, 1);
-    uint64_t *a = (uint64_t *)SLOTS(o);
+    uint64_t *a = (uint64_t *)SLOTS(OBJ(x));
     for (int64_t i = 0; i < n; i++) a[i] ^= (uint64_t)1 << 63;
     radix_sort(a, (uint64_t *)SLOTS(spare), n, 1);
     for (int64_t i = 0; i < n; i++) a[i] ^= (uint64_t)1 << 63;
@@ -1549,7 +1692,7 @@ static Bell job_ready = BELL_QUIET, job_done = BELL_QUIET;
 #ifndef _WIN32
 static pthread_t helpers[MAX_HELPERS];
 #endif
-static int helper_count = -1, share_all;
+static int helper_limit = -1, helper_count, share_all;
 static struct {
     Rounds rounds;
     const Slot *args;
@@ -1669,14 +1812,16 @@ static int64_t core_count(void) {
 #else
 static int64_t core_count(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
 #endif
-static COLD void start_helpers(void) {
+static COLD void configure_helpers(void) {
     const char *most = getenv("MAX_CORES");
     int64_t n = most ? atoi(most) : core_count();
-    helper_count = 0;
+    helper_limit = n <= 1 ? 0 : n > MAX_HELPERS ? MAX_HELPERS : (int)n - 1;
     // The tests do this, with pieces of one round.
     share_all = getenv("SHARE_ALL") != NULL;
+}
+static COLD void start_helpers(void) {
 #ifdef _WIN32
-    while (helper_count < n - 1 && helper_count < MAX_HELPERS) {
+    while (helper_count < helper_limit) {
         HANDLE t = CreateThread(NULL, 8 << 20, helper_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (!t) break;
         CloseHandle(t);
@@ -1687,18 +1832,20 @@ static COLD void start_helpers(void) {
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8 << 20);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    while (helper_count < n - 1 && helper_count < MAX_HELPERS && !pthread_create(&helpers[helper_count], &attr, helper, NULL)) helper_count++;
+    while (helper_count < helper_limit && !pthread_create(&helpers[helper_count], &attr, helper, NULL)) helper_count++;
+    pthread_attr_destroy(&attr);
 #endif
+    helper_limit = helper_count;
 }
 RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to) {
     Rounds rounds = (Rounds)(uintptr_t)f;
     Slot *args = (Slot *)(uintptr_t)at, sums[m + 1];
-    if (helper_count < 0) {
+    if (helper_limit < 0) {
         go_away();
-        start_helpers();
+        configure_helpers();
         come_back();
     }
-    if (helper_count == 0 || in_rounds) {
+    if (helper_limit == 0 || in_rounds) {
         rounds(at, from, to);
         return;
     }
@@ -1713,7 +1860,12 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         took = nanoseconds() - start;
     }
     double each = share_all ? 1e5 : (double)took / (from - first), rest = each * (to - from);
-    if (rest < 40000) {
+    if (rest >= 40000 && !helper_count) {
+        go_away();
+        start_helpers();
+        come_back();
+    }
+    if (rest < 40000 || !helper_count) {
         if (from < to) {
             rounds(at, from, to);
             add_sums(sums, args + n, m);
@@ -2709,7 +2861,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(given), F(unique), F(push), F(remove), F(last),
-    F(concat), F(text_eq), F(text_cmp), F(slice), F(char), F(int_text), F(bool_text), F(show), F(is_int),
+    F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),

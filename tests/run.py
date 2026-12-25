@@ -223,6 +223,13 @@ def guide():
     return f"{len(blocks)} programs"
 
 
+def runtime_work():
+    with tempfile.TemporaryDirectory() as d:
+        program = pathlib.Path(d) / "runtime"
+        subprocess.run(["clang", "-O2", "tests/runtime.c", "-pthread", "-lm", "-o", program], cwd=root, check=True, timeout=60)
+        return subprocess.check_output([program], text=True, timeout=15).strip()
+
+
 def speed():
     """An executable that isn't optimized is about three times as slow as `run`."""
     with tempfile.TemporaryDirectory() as d:
@@ -321,12 +328,13 @@ def windows_lines():
         return [run(compiler, "test", f"{d}/{f}.{name}", "--no-cache").strip() for f in ("language", "change")][1]
 jobs["line breaks of Windows"] = windows_lines
 jobs["speed of an executable"] = speed
+jobs["runtime work"] = runtime_work
 if shutil.which("node"):
     jobs["numbers as text"] = lambda: run("node", "tests/numbers.mjs", compiler, name).strip()
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--test", "script", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state").strip().splitlines()[-1]
 
 
 def timed(name, job):

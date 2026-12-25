@@ -75,8 +75,70 @@ fn pick(items: &[Item], me: &Item, had: i64) -> i64 {
 /// One test, because `Script::live` counts what every script in the program has.
 #[test]
 fn lists() {
+    push_range();
+    nested_lists();
+    empty_update();
     right_lists();
     wrong_lists();
+}
+
+fn push_range() {
+    let s = load("range", "function range(start: int, end: int): int[] {
+        let xs = [7]
+        for (let i = start; i < end; i++) xs.push(i)
+        return xs
+    }");
+    let range = s.quick::<(i64, i64), Vec<i64>>("range").unwrap();
+    assert_eq!(range.call((i64::MAX, i64::MIN)).unwrap(), [7]);
+    assert_eq!(range.call((i64::MIN, i64::MIN + 2)).unwrap(), [7, i64::MIN, i64::MIN + 1]);
+    assert_eq!(range.call((-1, 2)).unwrap(), [7, -1, 0, 1]);
+}
+
+fn nested_lists() {
+    let mut s = load("nested", "type Tree = { value: int, kids: Tree[] }
+        function tree(n: int, twice: boolean, leaf: int): Tree {
+            let t: Tree = { value: leaf, kids: [] }
+            for (let i = 0; i < n; i++) {
+                t = { value: i, kids: twice ? [t, t] : [t] }
+            }
+            return t
+        }
+        function same(a: Tree, b: Tree): boolean { return a == b }
+        function digest(a: Tree): int { return hash(a) }");
+    // The original depth-first order, including both visits to each shared child.
+    assert_eq!(s.call("tree", [2.into(), true.into(), 7.into()]).unwrap().hash(), 6049206558750535472);
+    for (n, twice) in [(200_000i64, false), (40, true)] {
+        let make = |x: i64| s.call("tree", [n.into(), twice.into(), x.into()]).unwrap();
+        let (a, b, c) = (make(7), make(7), make(8));
+        assert!(a == b && a != c);
+        assert!(s.call("same", [a.clone(), b]).unwrap().bool());
+        assert!(!s.call("same", [a.clone(), c]).unwrap().bool());
+        if twice {
+            let before = Script::live();
+            s.limit = 1000;
+            assert!(s.call("digest", [a.clone()]).unwrap_err().contains("took too long"));
+            assert_eq!(Script::live(), before);
+            s.limit = 100_000_000;
+        } else {
+            assert_eq!(s.call("digest", [a.clone()]).unwrap().int(), a.hash());
+        }
+    }
+}
+
+fn empty_update() {
+    let s = load("update", "function start(): int[] { return [1, 2, 3] }
+        function update(ref xs: int[], n: int, after: boolean) {
+            for (let i = 0; i < n; i++) xs[i] += 1
+            if (after) xs[0] = 9
+        }");
+    let xs = s.call("start", []).unwrap();
+    let before = Script::live();
+    let update = |n: i64, after: bool| s.call("update", [xs.clone(), n.into(), after.into()]).unwrap();
+    let unchanged = update(0, false);
+    assert_eq!(Script::live(), before);
+    assert_eq!(update(0, true).read::<i64>("", "").unwrap(), [9, 2, 3]);
+    assert_eq!(update(2, false).read::<i64>("", "").unwrap(), [2, 3, 3]);
+    assert_eq!(unchanged.read::<i64>("", "").unwrap(), [1, 2, 3]);
 }
 
 fn right_lists() {

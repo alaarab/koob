@@ -65,7 +65,10 @@ jobs:
           grep -q "took too long" fails.txt
       - name: Every check
         if: (success() || failure()) && runner.os != 'Windows' && matrix.os != 'macos-15-intel'
-        run: python3 tests/run.py 10
+        # gdb shows where a check hangs.
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q > /dev/null; sudo apt-get install -y -q gdb > /dev/null; fi
+          python3 tests/run.py 10
 
   browser:
     runs-on: ubuntu-24.04

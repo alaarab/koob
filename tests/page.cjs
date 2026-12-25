@@ -1,6 +1,8 @@
 // Clicks and types on a page at random, and checks after each step that the page, which only
 // changed where it had to, is the same as one that is made from nothing.
 const { chromium } = require(process.env.PLAYWRIGHT);
+// Fewer say too little, also on a busy computer.
+const LEAST = 500;
 (async () => {
   const [, , file, seconds] = process.argv;
   const browser = await chromium.launch({ executablePath: process.env.BROWSER });
@@ -10,7 +12,7 @@ const { chromium } = require(process.env.PLAYWRIGHT);
   page.on("console", m => m.type() === "error" && problems.push(m.text()));
   await page.goto("file://" + file);
   await page.waitForSelector("#page > *");
-  const result = await page.evaluate(async seconds => {
+  const result = await page.evaluate(async ([seconds, least]) => {
     let seed = Date.now() % 2147483647;
     const roll = n => (seed = seed * 48271 % 2147483647) % n;
     // The order of an element's attributes means nothing.
@@ -28,7 +30,7 @@ const { chromium } = require(process.env.PLAYWRIGHT);
     const first = seed, end = performance.now() + seconds * 1000;
     let steps = 0;
     const done = [];
-    while (performance.now() < end) {
+    while (performance.now() < end || steps < least) {
       const items = new Map([...host.querySelectorAll("li[data-id]")].map(x => [x.dataset.id, x]));
       const all = [...host.querySelectorAll("button, input, select, i")], x = all[roll(all.length)];
       // Many elements would make the steps slow, and few would leave little to compare.
@@ -50,11 +52,11 @@ const { chromium } = require(process.env.PLAYWRIGHT);
       if (steps % 100 === 0) await new Promise(r => setTimeout(r));
     }
     return { steps };
-  }, +seconds);
+  }, [+seconds, LEAST]);
   await browser.close();
   if (result.is || problems.length) {
     console.log(result, problems.slice(0, 3));
     process.exit(1);
   }
-  console.log(`the page was the same as a new one after each of ${result.steps} random steps`);
+  console.log(`the page was the same as a new one after each of ${result.steps} random steps (at least ${LEAST})`);
 })();

@@ -84,6 +84,14 @@ jobs:
           npm install --no-save playwright@1
           npx playwright install --with-deps chromium firefox webkit
           node tests/built/browsers.cjs page
+      - name: Pages and a game that change while they run
+        run: |
+          set -o pipefail
+          cargo build --release
+          export PLAYWRIGHT="$PWD/node_modules/playwright"
+          python3 tests/run.py 10 page | tee checks.txt
+          python3 tests/run.py 10 "changing a game" | tee -a checks.txt
+          if grep "^skip" checks.txt; then exit 1; fi
 
   threads:
     # Finds two threads that use the same memory without a lock, also if nothing goes wrong by it.
@@ -93,6 +101,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup component add rust-src
       - run: tests/built/tsan.sh 1 16
+      # Finds memory that is used after it was given back.
+      - run: tests/built/asan.sh 1 3000
 
   android:
     runs-on: ubuntu-24.04

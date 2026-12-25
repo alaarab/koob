@@ -5,6 +5,7 @@ left in memory. Every eighth program is also built with clang and compared.
 
 usage: fuzz_values.py COMPILER SEED SECONDS"""
 import os, pathlib, random, subprocess, sys, tempfile, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rng = random.Random(seed)
@@ -453,10 +454,10 @@ def run(*cmd):
 
 
 count = built = output = 0
-end = time.time() + seconds
+enough = Enough(seconds, programs=10, built=2)
 with tempfile.TemporaryDirectory() as d:
     source, python, exe = pathlib.Path(d, "p." + pathlib.Path(compiler).name), pathlib.Path(d, "p.py"), pathlib.Path(d, "p.out")
-    while time.time() < end:
+    while enough.more(programs=count, built=built):
         j, p = program()
         source.write_text(j)
         python.write_text(p)
@@ -478,4 +479,4 @@ with tempfile.TemporaryDirectory() as d:
                 sys.exit(f"seed {seed}, program {count}: `{name}` differs from Python. Kept in {keep}")
         count += 1
         output += want.count("\n")
-print(f"seed {seed}: {count} programs printed {output} lines, all as expected. {built} were also built with clang")
+print(f"seed {seed}: {count} programs printed {output} lines, all as expected. {built} were also built with clang {enough}")

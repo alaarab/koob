@@ -3,6 +3,7 @@ reports the same failures as a run without the cache.
 
 usage: fuzz_cache.py COMPILER SEED SECONDS"""
 import pathlib, random, re, subprocess, sys, tempfile, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rng = random.Random(seed)
@@ -67,8 +68,8 @@ def failures(d, *flags):
 
 
 edits = reused = flips = 0
-end = time.time() + seconds
-while time.time() < end:
+enough = Enough(seconds, edits=80)
+while enough.more(edits=edits):
     with tempfile.TemporaryDirectory() as d:
         funcs, tests = [func(i) for i in range(N)], [test(i) for i in range(N)]
         consts = [rng.randrange(10) for _ in range(CONSTS)]
@@ -124,4 +125,4 @@ while time.time() < end:
                 owns[i % FILES] = rng.randrange(9)
             else:
                 home[i] = rng.randrange(FILES)
-print(f"seed {seed}: {edits} edits, no mismatch. {flips} edits changed which tests fail. {reused / edits:.0f} of {N} results reused on average")
+print(f"seed {seed}: {edits} edits, no mismatch. {flips} edits changed which tests fail. {reused / edits:.0f} of {N} results reused on average {enough}")

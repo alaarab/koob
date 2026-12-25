@@ -28,6 +28,24 @@ So when you change any of this, ask each time:
 New syntax goes into its `NESTS` or `BLOCKS`, if something can be inside of it, and each mistake that people can
 make with it into `tests/errors.txt`.
 
+## Copies
+
+**Every value is its own copy.** After `b = a`, no change to one of them can be seen in the other, however deep it is.
+Lists, maps and texts share their memory until one of them changes, and each has a count of who holds it. Three things keep the rule:
+
+- What is kept is counted, and so is everything inside of a list whose items are copied: `own` in `src/ir.rs`, `list_copy` and `copy_items` in `src/runtime.c`.
+- Before a change, every list on the way to it is made `unique`: `home` in `src/ir.rs`, `find` in `src/script.rs`.
+- The optimizer leaves a `unique` out where it knows that nothing else holds the list. **So it has to know everything that shares:**
+  `retain`, a call that gives back a list, also through `ref`, a list that is stored, and whatever copies items (`COPIES` in `src/opt.rs`).
+  A new runtime function that copies items has to go in there.
+
+Values get shared by: `=` to a variable, a field, an item or a key; arguments, results and `ref`; objects and lists with values inside, `...`;
+`slice`, `filter`, `map`, `sort`, `sortBy`, `reverse`, `reduce`, `push`, `splice`, `Object.values`; enums and `match`; `for` over a list that changes;
+functions that get functions. In Rust: `clone`, `get`, `items`, `set`, `write`, `arrange`, `adopt`, and arguments that a call keeps.
+
+`tests/fuzz_copies.py` tries all of the language's ways with every kind of change, three deep and more, and `tests/built/src/copies.rs` those in
+Rust. Both also run where memory that was given back can't be used any more. A new way to share or to change something goes into them.
+
 ## Names
 
 The language's name comes from Cargo.toml. `rename.sh` changes it everywhere.

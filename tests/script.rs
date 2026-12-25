@@ -32,6 +32,7 @@ function deep(n: int): int { return deep(n + 1) + 1 }
 function forever(n: int): int { while (true) { } return n }
 function fib(n: int): int { return n < 2 ? n : fib(n - 1) + fib(n - 2) }
 function divide(a: int, b: int): int { return Math.trunc(a / b) }
+function rem(a: int, b: int): int { return a % b }
 "#;
 
 fn folder(name: &str, code: &str) -> PathBuf {
@@ -98,6 +99,10 @@ fn script() {
     assert_eq!(Script::live(), 0);
     let dir = folder("a", RULES);
     let mut s = Script::load(&dir).unwrap();
+
+    let why = s.call("rem", [i64::MIN.into(), (-1_i64).into()]).unwrap_err();
+    assert!(why.ends_with(":31: integer overflow, or division by zero"), "{why}");
+    assert_eq!(s.call("rem", [i64::MIN.into(), 3.into()]).unwrap().int(), -2);
 
     let start = s.call("start", [3.into()]).unwrap();
     let mut w = start.clone();

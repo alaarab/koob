@@ -1,5 +1,9 @@
 # Changes
 
+## Since 0.1.1
+
+- **New: a state can be saved.** `Value::save` makes bytes for a file or another computer, and `Script::restore` reads them, also after the code has changed: fields and cases are matched by name. Damaged bytes are an error.
+
 ## 0.1.1
 
 **Copies of the source that call themselves 0.1.0 can compute wrong results without an error, in two cases. Please update.** The first point below
@@ -9,4 +13,3 @@ says how. 0.1.0 was only the number in the source, and never a package.
 - **Changed: an enum in Rust needs names for its cases.** `koob::cases!` makes one, and its cases have to be those of the code. Before, two cases that changed places went unnoticed, because only their number was compared. `Case` is now called `UncheckedCase`, so that this has to be asked for, and a `bool` can't take the place of an enum any more.
 - If a type has a field that Rust doesn't know, or the other way round, the error names it.
 - **New: `quick` takes and gives a whole state**, as a `Value`, and lists that come back as a `Vec`. It can also call functions that return something and have `ref` parameters. In a rule with lists inside of lists, this took 2.4 times as long as Rust, where writing the lists, calling and reading them took far more.
-- **New: a state can be saved.** `Value::save` makes bytes for a file or another computer, and `Script::restore` reads them, also after the code has changed: fields and cases are matched by name. Damaged bytes are an error.

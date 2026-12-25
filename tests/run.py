@@ -202,6 +202,7 @@ jobs[f"watch {seed}"] = lambda: run(sys.executable, "tests/fuzz_watch.py", compi
 jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()
+    jobs[f"the same as in Python {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_reference.py", compiler, s, seconds).splitlines()[0]
 jobs["playing without a window"] = drive
 jobs["rules that bots try to break"] = bots
 

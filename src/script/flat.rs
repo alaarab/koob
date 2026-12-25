@@ -642,7 +642,7 @@ fn place(path: &str) -> String {
 impl Object {
     /// Finds a list, and its number among the types of lists.
     unsafe fn list(&mut self, path: &str, unique: bool) -> Result<(u32, Place), String> {
-        let (ty, at) = self.find(path, unique)?;
+        let (ty, at) = self.find(path, if unique { Access::Write } else { Access::Read })?;
         if let Ty::List(l) = ty { Ok((l, at)) } else { Err(format!("{} is {}, not a list", place(path), self.version.show(ty))) }
     }
     /// Reaches a field of a list's items. `field` can be "" for whole items.
@@ -677,7 +677,7 @@ impl Value {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
         unsafe {
-            let (ty, at) = (*(o as *const Object as *mut Object)).find(path, false)?;
+            let (ty, at) = (*(o as *const Object as *mut Object)).find(path, Access::Read)?;
             if let Ty::List(_) | Ty::Map(_) = ty { Ok(len_of(at.get(0))) } else { Err(format!("{} isn't a list", place(path))) }
         }
     }

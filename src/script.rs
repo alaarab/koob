@@ -568,6 +568,13 @@ unsafe fn text_of(x: i64) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Read,
+    CheckWrite,
+    Write,
+}
+
 impl Object {
     /// Takes over what the slots refer to.
     unsafe fn with(version: &Arc<Version>, ty: Ty, slots: Vec<i64>) -> Object {
@@ -622,9 +629,9 @@ impl Object {
         &self.version.enums[e as usize].cases[self.slots[0] as usize].0
     }
 
-    /// Where a path leads: a type, and the place of its slots. "" leads to the value itself. If `unique`, every list
+    /// Where a path leads: a type, and the place of its slots. "" leads to the value itself. On a write, every list
     /// on the way is made safe to change.
-    unsafe fn find(&mut self, path: &str, unique: bool) -> Result<(Ty, Place), String> {
+    unsafe fn find(&mut self, path: &str, access: Access) -> Result<(Ty, Place), String> {
         let v = &self.version;
         let (mut ty, mut at) = (self.ty, Place::new(self.slots.as_mut_ptr(), self.slots.len()));
         for part in path.split('.').filter(|_| !path.is_empty()) {
@@ -645,7 +652,7 @@ impl Object {
                     let len = len_of(at.get(0));
                     let i = part.parse().ok().filter(|&i: &usize| i < len);
                     let i = i.ok_or_else(|| format!("there is no item `{part}` in a list of {len}"))?;
-                    if unique {
+                    if access == Access::Write {
                         at.set(0, rt_unique(at.get(0), v.code().desc(l)));
                     }
                     ty = v.lists[l as usize];
@@ -653,7 +660,10 @@ impl Object {
                 }
                 Ty::Map(m) => {
                     let ([key, item], lists) = v.maps[m as usize];
-                    if let Some(k) = ["keys", "values"].iter().position(|&n| n == part).filter(|_| !unique) {
+                    if let Some(k) = ["keys", "values"].iter().position(|&n| n == part) {
+                        if access != Access::Read {
+                            return Err(format!("the map's `{part}` list is read-only"));
+                        }
                         (ty, at) = (Ty::List(lists[k]), at.part(k));
                         continue;
                     }
@@ -674,7 +684,7 @@ impl Object {
                         return Err(format!("there is no key `{part}` in the map"));
                     }
                     let values = at.part(1);
-                    if unique {
+                    if access == Access::Write {
                         values.set(0, rt_unique(values.get(0), v.code().desc(lists[1])));
                     }
                     ty = item;
@@ -689,7 +699,7 @@ impl Object {
         let _heap = self.version.heap.lock();
         unsafe {
             // Only a search that isn't `unique` starts here, so nothing changes.
-            let (ty, at) = (*(self as *const Object as *mut Object)).find(path, false)?;
+            let (ty, at) = (*(self as *const Object as *mut Object)).find(path, Access::Read)?;
             Ok(read(&self.version, ty, &at.all(self.version.count(ty))))
         }
     }
@@ -700,10 +710,11 @@ impl Object {
         let _heap = version.heap.lock();
         unsafe {
             // The first search finds mistakes before anything is copied.
-            let (ty, _) = self.find(path, false)?;
+            let (ty, _) = self.find(path, Access::CheckWrite)?;
             let new = lower(&version, ty, to.into(), &mut later)?;
             self.change(|o| {
-                let (_, at) = o.find(path, true)?;
+                let (dest, at) = o.find(path, Access::Write)?;
+                assert_eq!(dest, ty);
                 release(&o.version.slots(ty), &at.all(new.len()));
                 at.set_all(&new);
                 Ok(())

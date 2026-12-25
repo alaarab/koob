@@ -430,3 +430,12 @@ function start(): App { return { n: 0 } }
 function button(t: string, go: Handler): Html { return <button onClick={go}>{t}</button> }
 function view(app: App): Html { return <main>{button("y", () => app.n++)}</main> }
 => 4: this changes `app` while the page is shown. To do that later, name it first, as in `const go = () => app.count++`, or give it to something that starts with `on`
+---
+function f(of: int[]) { for (of of of) {} }
+=> 1: a loop over a list is `for (const x of list)`. Expected that, found `of`
+---
+function f(xs: int[]) { for (const x in xs) {} }
+=> 1: expected `of`. For the keys of a map, use `for (const key of Object.keys(map))`, found `in`
+---
+function f(xs: int[]) { for (const of xs) {} }
+=> 1: expected `=`, found `xs`

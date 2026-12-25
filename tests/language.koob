@@ -58,6 +58,14 @@ test("text", () => {
   expect(isInt("-12") && !isInt("1x") && !isInt("") && !isInt("9223372036854775808") && parseInt("-9223372036854775808") < 0)
   expect(isNumber("1.5e3") && isNumber("1.") && !isNumber(".") && parseFloat("-0.25") == -0.25 && Number("7") == 7 && Number.isNaN(Number("x")))
 })
+test("NaN compares the same in shared and copied lists", () => {
+  const a = [0 / 0]
+  const b = a
+  expect(a != b && a != a.slice(0))
+  const rows = [a]
+  expect(rows != rows && rows != rows.slice(0))
+  expect([0.0] == [-0.0])
+})
 test("a copy is separate", () => {
   const a = world()
   let b = a
@@ -141,6 +149,7 @@ test("a very deep value is freed without running out of stack", () => {
   let t: Tree = { value: 1, kids: [] }
   for (let i = 0; i < 200_000; i++) { t = { value: 1, kids: [t] } }
   expect(t.value == 1)
+  expect(t == t)
 })
 test("a function that leaves early", () => {
   expect(pick(9) == "big" && pick(1) == "small" && even(10) && !even(7))

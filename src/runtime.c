@@ -1100,12 +1100,21 @@ static inline int64_t cell_get(const char *at, int64_t kind) {
     return kind == 4 ? *(const uint8_t *)at : kind == 5 ? from_float(*(const float *)at) : *(const int64_t *)at;
 }
 
+// A NaN is unequal to itself, even inside a shared list. A nested list could hide
+// one too, unless it has the very same slots we're checking here.
+static int same_list_is_equal(const Desc *d) {
+    for (int64_t k = 0; k < d->slots; k++) {
+        const SlotKind *s = &d->kinds[k];
+        if (IS_FLOAT(s->kind) || (s->kind == 3 && s->inner != d)) return 0;
+    }
+    return 1;
+}
 RT int64_t rt_list_eq(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
-    if (a == b) return 1;
     if (a->len != b->len) return 0;
     if (a->len == 0) return 1;
     const Desc *d = a->desc;
+    if (a == b && same_list_is_equal(d)) return 1;
     if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) return !memcmp(BYTES(a), BYTES(b), a->len * d->size);
     for (int64_t i = 0; i < a->len; i++)
         for (int64_t k = 0; k < d->slots; k++) {

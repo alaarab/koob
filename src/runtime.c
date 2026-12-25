@@ -751,9 +751,15 @@ static inline int64_t place(int64_t i, int64_t len) {
     if (i < 0) i = i + len < 0 ? 0 : i + len;
     return i < len ? i : len;
 }
+// As with s[i], a slice takes the characters that start in its byte range.
+static int64_t text_place(int64_t i, const Obj *o) {
+    i = place(i, o->len);
+    while (i < o->len && (BYTES(o)[i] & 0xc0) == 0x80) i++;
+    return i;
+}
 RT int64_t rt_slice(int64_t x, int64_t from, int64_t to) {
     Obj *o = OBJ(x);
-    from = place(from, o->len), to = place(to, o->len);
+    from = text_place(from, o), to = text_place(to, o);
     return from < to ? text_from(BYTES(o) + from, to - from) : VAL(&rt_empty);
 }
 // Where y first is in x at or after `from`, or -1.
@@ -788,7 +794,7 @@ RT int64_t rt_char_at(int64_t x, int64_t i, int64_t loc) {
 // One character from its code point, as UTF-8.
 RT int64_t rt_char(int64_t c) {
     char b[4];
-    if (c < 0 || c > 0x10ffff) c = 0xfffd;
+    if (c < 0 || (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff) c = 0xfffd;
     if (c < 0x80) return b[0] = c, text_from(b, 1);
     if (c < 0x800) return b[0] = 0xc0 | c >> 6, b[1] = 0x80 | (c & 63), text_from(b, 2);
     if (c < 0x10000)
@@ -1100,12 +1106,21 @@ static inline int64_t cell_get(const char *at, int64_t kind) {
     return kind == 4 ? *(const uint8_t *)at : kind == 5 ? from_float(*(const float *)at) : *(const int64_t *)at;
 }
 
+// A NaN is unequal to itself, even inside a shared list. A nested list could hide
+// one too, unless it has the very same slots we're checking here.
+static int same_list_is_equal(const Desc *d) {
+    for (int64_t k = 0; k < d->slots; k++) {
+        const SlotKind *s = &d->kinds[k];
+        if (IS_FLOAT(s->kind) || (s->kind == 3 && s->inner != d)) return 0;
+    }
+    return 1;
+}
 RT int64_t rt_list_eq(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
-    if (a == b) return 1;
     if (a->len != b->len) return 0;
     if (a->len == 0) return 1;
     const Desc *d = a->desc;
+    if (a == b && same_list_is_equal(d)) return 1;
     if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) return !memcmp(BYTES(a), BYTES(b), a->len * d->size);
     for (int64_t i = 0; i < a->len; i++)
         for (int64_t k = 0; k < d->slots; k++) {
@@ -2078,7 +2093,7 @@ RT void rt_tone(double from, double to, double seconds, double volume) { host_to
 #endif
 RT int64_t rt_read_file(int64_t p, int64_t loc) { (void)p; rt_fail(IO, loc); }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) { (void)p, (void)s; rt_fail(IO, loc); }
-RT int64_t rt_file_exists(int64_t p) { (void)p; return 0; }
+RT int64_t rt_file_exists(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
 RT int64_t rt_read_input(void) { return VAL(&rt_empty); }
 RT int64_t rt_args(int64_t d) { (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
@@ -2087,6 +2102,7 @@ RT void rt_print_error(int64_t s) { rt_print(s); }
 static int arg_count;
 static char **arg_list;
 static LOCAL uint64_t seed;
+static LOCAL int seeded;
 #ifdef JIT
 // One entry for each effect: whether it is faked, and the fake's state.
 static int fake[8];
@@ -2147,8 +2163,11 @@ RT void rt_sleep(int64_t ms) {
 }
 // A number from 0 up to but not including n, or 0 if n isn't positive.
 RT int64_t rt_random(int64_t n) {
-    // Two threads can start at the same moment.
-    if (!seed) seed = real_now() * 1000003 ^ process_id() ^ (int64_t)(uintptr_t)&seed << 20;
+    if (!seeded) {
+        // Two threads can start at the same moment.
+        seed = real_now() * 1000003 ^ process_id() ^ (uint64_t)(uintptr_t)&seed << 20;
+        seeded = 1;
+    }
     seed += 0x9e3779b97f4a7c15;
     return n > 0 ? (uint64_t)rt_hash_int(0, seed) % n : 0;
 }
@@ -2196,6 +2215,10 @@ RT int64_t rt_args(int64_t d) {
     for (int i = 0; i < arg_count; i++) SLOTS(OBJ(l))[i] = text_from(arg_list[i], strlen(arg_list[i]));
     return l;
 }
+// A zero byte would end the path early in the system call. Refuse it in fake files too.
+static void check_path(int64_t p, int64_t loc) {
+    if (memchr(BYTES(OBJ(p)), 0, OBJ(p)->len)) rt_fail(IO, loc);
+}
 static const char *path_of(int64_t p, int64_t loc) {
     static LOCAL char b[4096];
     if (OBJ(p)->len >= (int64_t)sizeof b) rt_fail(IO, loc);
@@ -2211,6 +2234,7 @@ static int64_t *fake_file(int64_t p) {
 }
 #endif
 RT int64_t rt_read_file(int64_t p, int64_t loc) {
+    check_path(p, loc);
 #ifdef JIT
     if (FAKED(2)) {
         int64_t *f = fake_file(p);
@@ -2230,6 +2254,7 @@ RT int64_t rt_read_file(int64_t p, int64_t loc) {
     return s;
 }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
+    check_path(p, loc);
 #ifdef JIT
     if (FAKED(2)) {
         int64_t *f = fake_file(p);
@@ -2253,11 +2278,12 @@ RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
     if (fclose(f) || (int64_t)n != OBJ(s)->len) rt_fail(IO, loc);
     come_back();
 }
-RT int64_t rt_file_exists(int64_t p) {
+RT int64_t rt_file_exists(int64_t p, int64_t loc) {
+    check_path(p, loc);
 #ifdef JIT
     if (FAKED(2)) return fake_file(p) != NULL;
 #endif
-    return OBJ(p)->len < 4096 && exists(path_of(p, -1));
+    return OBJ(p)->len < 4096 && exists(path_of(p, loc));
 }
 static int64_t add_text(int64_t list, int64_t d, int64_t s) {
     list = rt_push(list, d);
@@ -2266,6 +2292,7 @@ static int64_t add_text(int64_t list, int64_t d, int64_t s) {
 }
 // The names in a folder, in order. A folder's own name ends in a slash.
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
+    check_path(p, loc);
     int64_t out = rt_empty_list();
 #ifdef JIT
     if (FAKED(2)) {
@@ -2341,6 +2368,7 @@ static void drawn(int64_t kind, double a, double b, double c, double d, double e
 RT void rt_play_game(int64_t game) {
     jit_played.game = game, jit_played.step = 0;
     seed = (uint64_t)game ^ 0x5bd1e995;
+    seeded = 1;
     fake_state[0] = 0;
     step_start = nanoseconds();
 }
@@ -2646,7 +2674,8 @@ Run *jit_first(void) { return &first.run; }
 int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out) {
     for (int i = 0; i < 8; i++) fake[i] = fakes[2 * i], fake_state[i] = fakes[2 * i + 1];
     fake_file_count = 0;
-    seed = fake[1] ? (uint64_t)fake_state[1] ^ 0x5bd1e995 : 0;
+    seeded = fake[1];
+    if (seeded) seed = (uint64_t)fake_state[1] ^ 0x5bd1e995;
     region_limit = memory;
     empty_heap();
     first.run.steps = INT64_MAX;

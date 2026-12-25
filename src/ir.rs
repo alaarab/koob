@@ -198,7 +198,7 @@ fn shape_of(p: &Program, t: Ty) -> String {
 }
 
 /// Builtins that take one more argument, the source location, because they can fail.
-const CAN_FAIL: [&str; 4] = ["read_file", "list_files", "write_file", "parse_int"];
+const CAN_FAIL: [&str; 5] = ["read_file", "list_files", "write_file", "file_exists", "parse_int"];
 
 /// Each runtime function's parameters and result. `true` stands for a Float.
 pub fn runtime_functions() -> Vec<(&'static str, Vec<bool>, Option<bool>)> {

@@ -33,7 +33,7 @@ and in folders inside it, is one program without imports (or [with them](#generi
 - `===` and `==` are the same, and compare contents. A NaN is unequal to itself, even inside a list. `const` freezes everything inside, so use `let` for what changes.
 - `for (const x of xs) x.n += 1` changes the items in the list, and so does `for (const x of xs) hurt(x)`. `for (const c of text)` goes over the characters of a string. Outside of such a head, `of` is a name like any other. So are `type` and `test`, but `match` is reserved.
 - **`int` and `number`** are two types. `let x = 0` is an int with 64 bits. `/` always gives a number, so divide ints with `Math.trunc(a / b)`
-  or `Math.floor(a / b)`, which are exact for all ints. `%` has the sign of the left side. Overflow and division by zero stop the program.
+  or `Math.floor(a / b)`, which are exact for all ints whose quotient fits. `%` has the sign of the left side. Integer overflow and integer division by zero stop the program.
 - **Bit operations** `& | ^ ~ << >>` work on all 64 bits, so mask 32-bit arithmetic: `h = Math.imul(h ^ c, 16777619) & 0xffffffff`. There is no `>>>`: with the mask, `>>` is enough.
 - **No null, undefined, exceptions, classes, regular expressions, `switch` or stored functions.** A missing key or a bad index stops
   the program, so check first (`key in map`, `i < xs.length`) or use `map[key] ?? 0`. For something that may fail, return an object
@@ -64,6 +64,31 @@ test("reading in order", () => {
   expect(!(i < 2 && next(i) == 1))
   const last = i == 2 ? ids[i] : ids[next(i)]
   expect(last == 30 && i == 2)
+})
+```
+
+## Numbers and identifiers
+
+Keep both sides of an ID comparison as `int`. Comparing an `int` with a `number` first converts the `int` to a `number`.
+Every integer from −2⁵³ through 2⁵³ fits exactly by default. With `const FLOAT_BITS = 32` that range shrinks to −2²⁴ through 2²⁴.
+Outside it, adjacent IDs can compare equal.
+
+`int(x)` truncates a `number` toward zero, clamps overflow to the nearest signed 64-bit limit and gives zero for NaN.
+Check the range before converting if you need an exact integer. For a wrapping 32-bit sum, mask both inputs and the result.
+
+```js
+const FLOAT_BITS = 32
+function fitsInt(x: number): boolean {
+  return x >= -9223372036854775808.0 && x < 9223372036854775808.0 && int(x) == x
+}
+function add32(a: int, b: int): int { return ((a & 0xffffffff) + (b & 0xffffffff)) & 0xffffffff }
+
+test("integer precision", () => {
+  const id = 16777217
+  expect(id != 16777216 && id == 16777216.0)
+  expect(fitsInt(-3.0) && !fitsInt(1.5) && !fitsInt(9223372036854775808.0))
+  expect(int(-2.9) == -2 && int(0 / 0) == 0)
+  expect(add32(0xffffffff, 2) == 1)
 })
 ```
 

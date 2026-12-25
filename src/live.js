@@ -101,7 +101,10 @@ function toggle() {
   playing = !playing;
   first.tapped = second.tapped = fired = false;
   // What came after this moment is forgotten once the player goes on from here.
-  if (playing) log.length = now;
+  if (playing) {
+    log.length = now;
+    saved = saved.filter(s => s.at <= now);
+  }
   show();
 }
 function again() {

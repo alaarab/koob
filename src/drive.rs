@@ -68,8 +68,8 @@ struct Writer {
     held: String,
     input: String,
     draws: bool,
-    /// The line of the first `input`.
-    first: Option<usize>,
+    /// Whether the code so far has an `input`. If it is of the game's own type, then only once the script says one.
+    has_input: bool,
     /// The time so far, if no `until` made it unknown.
     now: Option<i64>,
 }
@@ -124,7 +124,10 @@ impl Writer {
         }
         if out.is_empty() { Err("which key?".into()) } else { Ok(out) }
     }
-    fn play_to(&mut self, step: &str) {
+    fn play_to(&mut self, step: &str) -> Result<(), String> {
+        if !self.has_input {
+            return Err(format!("begin with what the player does, as in `0 input ...`, which takes the game's {}", self.input));
+        }
         let random = if self.random { format!("input = Play.random(input, step, {}); ", self.game) } else { String::new() };
         let after = &self.after;
         let mut release = String::new();
@@ -134,6 +137,7 @@ impl Writer {
             release = format!("if ({when}) {{ {} }}; ", self.key_state());
         }
         writeln!(self.main, "while (step < {step}) {{ {random}before = world; {}; step++; Play.step(); {}{release}broken = Play.rules(before, world); if (broken > 0) return broken; {after}}}", self.update, self.held).unwrap();
+        Ok(())
     }
     fn function(&mut self, line: usize, kind: &str, params: &str, returns: &str, body: &str) {
         self.lines[line] = format!("function Play.{}{line}({params}){returns} {{ {body} }}", kind.to_lowercase());
@@ -209,7 +213,7 @@ impl Writer {
                 writeln!(self.main, "if (step == last{line}) Play.never{line}(world)").unwrap();
                 self.lines[line] += &format!(" function Play.never{line}({own}) {{ expect({rest}) }}");
                 writeln!(self.main, "const next{line} = step + 1").unwrap();
-                self.play_to(&format!("next{line}"));
+                self.play_to(&format!("next{line}"))?;
                 self.main += "}\n";
                 self.now = None;
             }
@@ -221,7 +225,10 @@ impl Writer {
             "input" => {
                 needs("what the player does, as a value of the type that the game takes")?;
                 self.pressed.clear();
-                self.first.get_or_insert(line);
+                if !self.has_input {
+                    self.main += "let ";
+                    self.has_input = true;
+                }
                 self.function(line, "Input", &own, &format!(": {}", self.input.clone()), &format!("return {rest}"));
                 writeln!(self.main, "input = Play.input{line}(world)").unwrap();
             }
@@ -266,6 +273,10 @@ fn seconds(s: &str) -> Option<f64> {
 fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
     let mut w = Writer { update: game.update(), held: game.held().into(), input: game.input.clone(), draws: game.draws, ..Writer::default() };
     w.now = Some(0);
+    if game.keys {
+        w.main += "let input = noInput()\n";
+        w.has_input = true;
+    }
     let world = &game.world;
     w.lines.push(String::new());
     // Random input from the start also changes what the game itself does with chance.
@@ -287,7 +298,7 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
             if later {
                 if step > 0 {
                     writeln!(w.main, "const to{line} = step + {step}").unwrap();
-                    w.play_to(&format!("to{line}"));
+                    w.play_to(&format!("to{line}")).map_err(|e| Error(line, e))?;
                 }
                 w.now = w.now.map(|n| n + step);
             } else {
@@ -297,7 +308,7 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
                     _ => {}
                 }
                 if w.now != Some(step) {
-                    w.play_to(&step.to_string());
+                    w.play_to(&step.to_string()).map_err(|e| Error(line, e))?;
                 }
                 w.now = Some(step);
             }
@@ -308,14 +319,6 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
         }
         w.command(line, text, world).map_err(|e| Error(line, e))?;
     }
-    // Without the library's input, nobody knows what one looks like before the script says so.
-    let first = match (game.keys, w.first) {
-        (true, _) => "let input = noInput()".into(),
-        (_, Some(line)) => format!("let input = Play.input{line}(world)"),
-        // A rule can fail in start(), before the player has made a move.
-        (_, None) if w.now == Some(0) => String::new(),
-        _ => return Err(Error(1, format!("begin with what the player does, as in `0 input ...`, which takes the game's {}", game.input))),
-    };
     let main = format!(
         "{}{}function Play.time(step: int): string {{ return `${{(step / {STEPS}).toFixed(2)}} s ` }}
 function Play.main(): int uses Console, Canvas, Clock, Random {{
@@ -324,7 +327,6 @@ let world = start()
 let before = world
 let broken = Play.rules(before, world)
 if (broken > 0) return broken
-{first}
 let step = 0
 {}return 0\n}}\n",
         if game.keys { game.helpers() } else { String::new() },

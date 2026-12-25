@@ -1563,6 +1563,11 @@ RT double rt_pow(double x, double y) {
         return y < 0 ? 1 / r : r;
     }
     if (x == 0) return y > 0 ? 0 : __builtin_inf();
+    if (x < 0 && __builtin_isfinite(y) && y == __builtin_floor(y)) {
+        double r = rt_exp(y * rt_ln(-x));
+        // From 2^53 on, every number is even.
+        return __builtin_fabs(y) < 0x1p53 && ((int64_t)y & 1) ? -r : r;
+    }
     return rt_exp(y * rt_ln(x));
 }
 // A number from 0 up to 1 that looks random, and is always the same for the same n.

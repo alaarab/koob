@@ -97,6 +97,9 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
     if (h !== String(wasm.state_hash())) throw new Error("another state");
     return `an hour again in ${(u - t).toFixed(0)} ms, back to the middle in ${(v - u).toFixed(1)} ms, ${saved.length} copies of ${(wasm.memory.buffer.byteLength / 1e6).toFixed(1)} MB`;
   }));
+  // Going on from an earlier moment forgets the copies after it too.
+  await page.evaluate(() => { seek(30); toggle(); });
+  assert(await page.evaluate(() => saved.every(s => s.at <= 30)));
   // A Space tap fits entirely between two steps. Score it only on the fired edge.
   await edit(head, head + "\n  if (input.fired && !input.fire) world.score++", () => !problem);
   const tap = await page.evaluate(() => {

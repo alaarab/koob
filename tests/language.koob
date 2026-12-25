@@ -213,10 +213,17 @@ test("fake luck can start with a zero state", { Random: 0x5bd1e995 }, () => {
   expect(randomInt(1_000_000_000) == 194355700)
   expect(randomInt(1_000_000_000) == 471545679)
 })
+test("64-bit random keeps all 53 bits", { Random: 41913961 }, () => {
+  expect(Math.random() == 0.9999999743786807)
+})
 test("math", () => {
   expect(Math.abs(Math.sin(1) - 0.8414709848078965) < 1e-15 && Math.abs(Math.cos(1) - 0.5403023058681398) < 1e-15)
   expect(Math.abs(Math.atan2(-1, -1) + 2.356194490192345) < 1e-15 && Math.abs(Math.exp(1) - 2.718281828459045) < 1e-15)
   expect(Math.abs(Math.log(10) - 2.302585092994046) < 1e-15 && Math.pow(2, 10) == 1024 && Math.abs(Math.pow(2, 0.5) - Math.sqrt(2)) < 1e-15)
+  expect(Math.pow(-1, 1025) == -1 && Math.pow(-1, 1026) == 1)
+  expect(Math.pow(-1, -1025) == -1 && Math.pow(-1, -1026) == 1)
+  expect(Math.pow(-1, 1e100) == 1 && Number.isNaN(Math.pow(-1, 1025.5)))
+  expect(remainder(-1, -8) == 7 && remainder(-1, 8) == 7 && remainder(1, -8) == 1)
 })
 test("library", () => {
   expect("a,b,,c".split(",") == ["a", "b", "", "c"] && ["a", "b"].join("-") == "a-b" && "".split(",") == [""])

@@ -34,7 +34,7 @@ use {
 };
 
 mod flat;
-pub use flat::{names_within, Case, Engine, Flat, Part, Quick, Sink, Source};
+pub use flat::{names_within, Args, Case, Engine, Flat, Part, Quick, Rows, Sink, Source, Takes};
 #[cfg(any(target_family = "wasm", windows))]
 mod host;
 
@@ -611,12 +611,12 @@ impl Object {
         &self.version.enums[e as usize].cases[self.slots[0] as usize].0
     }
 
-    /// Where a path leads: a type, and the place of its slots. If `unique`, every list
+    /// Where a path leads: a type, and the place of its slots. "" leads to the value itself. If `unique`, every list
     /// on the way is made safe to change.
     unsafe fn find(&mut self, path: &str, unique: bool) -> Result<(Ty, Place), String> {
         let v = &self.version;
         let (mut ty, mut at) = (self.ty, Place::new(self.slots.as_mut_ptr(), self.slots.len()));
-        for part in path.split('.') {
+        for part in path.split('.').filter(|_| !path.is_empty()) {
             match ty {
                 Ty::Struct(s) => {
                     let s = &v.structs[s as usize];

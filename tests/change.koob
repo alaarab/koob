@@ -440,3 +440,35 @@ test("sorting compares later keys only for ties", () => {
   const ys = [["b"], ["a"]]
   expect(ys.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1])) == [["a"], ["b"]])
 })
+
+test("splice with a count of one uses the same bounds as slice", () => {
+  let xs = [[1], [2], [3]]
+  const old = xs
+  xs.splice(-1, 1)
+  expect(xs == [[1], [2]])
+  xs.splice(2, 1)
+  xs.splice(99, 1)
+  expect(xs == [[1], [2]])
+  xs.splice(-99, 1)
+  expect(xs == [[2]])
+  xs.splice(0, 1)
+  xs.splice(-1, 1)
+  expect(xs.length == 0 && old == [[1], [2], [3]])
+})
+
+test("list equality compares NaN even when the copies share memory", () => {
+  const a = [Number("x")]
+  const b = a
+  expect(a != b && a != b.slice(0))
+  const nested = [a]
+  expect(nested != nested.slice(0) && nested != nested)
+  expect([0.0, -0.0] == [-0.0, 0.0])
+})
+
+test("fixed digits do not overflow into a different whole number", () => {
+  expect(1e18.toFixed(2) == "1000000000000000000.00")
+  expect((-1e18).toFixed(3) == "-1000000000000000000.000")
+  expect(1234567890123.25.toFixed(8) == "1234567890123.25000000")
+  expect(9223372036854775808.0.toFixed(1) == "9223372036854775808.0")
+  expect(1.15.toFixed(1) == "1.2" && 9.999.toFixed(2) == "10.00")
+})

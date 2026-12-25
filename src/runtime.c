@@ -2456,9 +2456,10 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *e) {
 #endif
     return EXCEPTION_CONTINUE_EXECUTION;
 }
-void jit_init(int argc, char **argv) {
+void jit_init(int argc, char **argv, int timers) {
     arg_count = argc, arg_list = argv;
     add_alt_stack();
+    (void)timers;
     AddVectoredExceptionHandler(1, on_exception);
 }
 static HANDLE timer;
@@ -2528,14 +2529,15 @@ static void on_signal(int sig, siginfo_t *info, void *context) {
     sigaction(sig, &before[sig], NULL);
     raise(sig);
 }
-void jit_init(int argc, char **argv) {
+void jit_init(int argc, char **argv, int timers) {
     arg_count = argc, arg_list = argv;
     add_alt_stack();
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_signal;
     sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_NODEFER;
-    int sigs[] = {SIGILL, SIGFPE, SIGSEGV, SIGBUS, SIGALRM};
+    int sigs[] = {SIGILL, SIGFPE, SIGSEGV, SIGBUS};
+    if (timers) sigaction(SIGALRM, &sa, &before[SIGALRM]);
     for (unsigned i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, &before[sigs[i]]);
 }
 static void set_timer(int64_t ms) {

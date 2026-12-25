@@ -1089,7 +1089,7 @@ static START: Once = Once::new();
 #[cfg(live)]
 /// The code, and the files that it is from which aren't at `path`.
 fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Version>, Vec<(PathBuf, [u8; 32])>), String> {
-    START.call_once(|| jit::init(&[]));
+    START.call_once(jit::init_script);
     roomy(|| {
         let mut p = Project::open(&path.to_string_lossy(), false);
         p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;

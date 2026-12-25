@@ -47,6 +47,26 @@ and in folders inside it, is one program without imports (or [with them](#generi
   `s.split("")` gives the characters, so `s.split("").length` counts them. Strings compare with `<` in byte order.
 - Any function can be called with a dot: `xs.add(1)` is `add(xs, 1)`.
 
+## Evaluation order
+
+A call to a function you define evaluates its arguments once each, from left to right. In `a.f(b)`, `a` comes first.
+`&&` and `||` skip the right side when the left side decides the result. A conditional `c ? a : b` evaluates only the chosen branch.
+
+```js
+function next(ref i: int): int { const at = i; i++; return at }
+function pair(a: int, b: int): int[] { return [a, b] }
+
+test("reading in order", () => {
+  const ids = [10, 20, 30]
+  let i = 0
+  expect(ids[next(i)].pair(ids[next(i)])).toBe([10, 20])
+  expect(i == 2 || next(i) == 0)
+  expect(!(i < 2 && next(i) == 1))
+  const last = i == 2 ? ids[i] : ids[next(i)]
+  expect(last == 30 && i == 2)
+})
+```
+
 ## Enums and match
 
 ```js

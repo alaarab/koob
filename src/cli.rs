@@ -228,7 +228,7 @@ fn run(p: &mut Project) -> i32 {
 /// CLANG can name another one than the system's.
 fn clang(args: &[&str], source: &Path) -> bool {
     let program = std::env::var("CLANG").unwrap_or("clang".into());
-    let shared = ["-std=gnu11", "-w", "-fbracket-depth=100000", "-ffp-contract=off", "-fno-strict-aliasing", "-x", "c"];
+    let shared = ["-std=gnu11", "-w", "-fbracket-depth=100000", "-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing", "-x", "c"];
     match std::process::Command::new(&program).args(shared).arg(source).args(args).status() {
         Ok(s) => s.success(),
         Err(e) => {

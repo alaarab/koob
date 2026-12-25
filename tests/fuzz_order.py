@@ -111,12 +111,12 @@ class Writer:
                 scope.append(Var(name, py, ty, True))
             elif r < 0.35:
                 self.change(scope, a, b)
-            elif r < 0.42:
+            elif r < 0.41:
                 self.store(scope, a, b)
             elif r < 0.5 and (inside or back):
                 x, y = self.int(scope)
                 k = rnd.randrange(2, 4)
-                end = rnd.choice(["break", "continue"] * inside + ["return"] * 2 * back)
+                end = rnd.choice(["break", "continue"] * inside + ["return"] * (4 if inside else 2) * back)
                 self.used["return in a loop" if end == "return" and inside else end] += 1
                 a.append(f"if ({x} % {k} == 0) {end}")
                 b.append(f"if {y} % {k} == 0: {end}")
@@ -218,7 +218,7 @@ class Writer:
         else:
             v = rnd.choice(lists)
             x, y, length = v.name, v.py, f"{v.name}.length > 2"
-        kind = rnd.choice(["=", "+=", "-=", "push", "splice"]) if length else rnd.choice(["push", "splice"])
+        kind = rnd.choice(["=", "+=", "|=", "push", "splice"]) if length else rnd.choice(["push", "splice"])
         if kind == "push":
             value, got = self.act(scope, do)
             line = f"{x}.push({value})"

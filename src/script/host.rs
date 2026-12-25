@@ -49,7 +49,7 @@ unsafe extern "C" fn host_parse_float(s: *const u8, len: i64) -> f64 {
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod browser {
-    use crate::script::Call;
+    use crate::script::{Call, Run};
     use std::cell::Cell;
     use wasm_bindgen::{prelude::Closure, JsCast, JsValue};
 
@@ -62,20 +62,20 @@ mod browser {
         js_sys::Math::random()
     }
 
-    type Next = (Call, *const i64, *mut i64);
+    type Next = (Call, *const i64, *mut i64, *mut Run);
     thread_local! {
         static NEXT: Cell<Option<Next>> = const { Cell::new(None) };
         static RUN: js_sys::Function = Closure::<dyn Fn()>::new(|| {
-            let (f, args, result) = NEXT.take().unwrap();
-            f(args, result);
+            let (f, args, result, run) = NEXT.take().unwrap();
+            f(args, result, run);
         }).into_js_value().unchecked_into();
         static NOTHING: js_sys::Array = js_sys::Array::new();
     }
     /// Only JavaScript can end several functions at once here, so the call goes through it.
     /// That also ends a function that calls itself forever.
     #[no_mangle]
-    extern "C" fn host_guard(f: Call, args: *const i64, result: *mut i64) -> i32 {
-        NEXT.set(Some((f, args, result)));
+    extern "C" fn host_guard(f: Call, args: *const i64, result: *mut i64, run: *mut Run) -> i32 {
+        NEXT.set(Some((f, args, result, run)));
         RUN.with(|run| NOTHING.with(|none| js_sys::Reflect::apply(run, &JsValue::UNDEFINED, none))).is_err() as i32
     }
     #[no_mangle]
@@ -96,7 +96,7 @@ mod browser {
 /// Without JavaScript, a failure ends the whole program.
 #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
 mod alone {
-    use crate::script::Call;
+    use crate::script::{Call, Run};
 
     #[no_mangle]
     extern "C" fn host_now() -> f64 {
@@ -108,8 +108,8 @@ mod alone {
         (std::hash::RandomState::new().build_hasher().finish() >> 11) as f64 / (1u64 << 53) as f64
     }
     #[no_mangle]
-    extern "C" fn host_guard(f: Call, args: *const i64, result: *mut i64) -> i32 {
-        f(args, result);
+    extern "C" fn host_guard(f: Call, args: *const i64, result: *mut i64, run: *mut Run) -> i32 {
+        f(args, result, run);
         0
     }
     #[no_mangle]

@@ -12,10 +12,6 @@ const RUNTIME: &str = include_str!("runtime.c");
 /// What a `Part` uses of the runtime that the program around it has. Its functions follow.
 const PART: &str = r#"
 typedef union { int64_t i; double f; } Slot;
-typedef void (*Call)(const int64_t *, int64_t *);
-extern int64_t jit_steps;
-extern uintptr_t jit_stack_end;
-extern const int64_t *jit_given;
 _Noreturn void rt_fail(int64_t, int64_t);
 _Noreturn void rt_fail_index(int64_t, int64_t, int64_t);
 _Noreturn void rt_out_of_steps(int64_t);
@@ -26,14 +22,14 @@ void rt_free(int64_t);
 // The browser watches the stack.
 #define CHECK_STACK(line)
 #else
-#define CHECK_STACK(line) if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < jit_stack_end, 0)) rt_out_of_stack(line);
+#define CHECK_STACK(line) if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < run->stack_end, 0)) rt_out_of_stack(line);
 #endif
-#define COUNT_STEP(line) if (__builtin_expect(--jit_steps < 0, 0)) rt_out_of_steps(line);
+#define COUNT_STEP(line) if (__builtin_expect(--run->steps < 0, 0)) rt_out_of_steps(line);
 "#;
 /// These do the usual case without a call.
 const QUICK: &str = r#"
-static inline void quick_retain(int64_t x) { OBJ(x)->count++; }
-static inline void quick_release(int64_t x) { if (--OBJ(x)->count == 0) rt_free(x); }
+static inline void quick_retain(int64_t x) { keep(OBJ(x)); }
+static inline void quick_release(int64_t x) { if (let_go(OBJ(x))) rt_free(x); }
 static inline int64_t quick_unique(int64_t x, int64_t d) { return OBJ(x)->count == 1 ? x : rt_unique(x, d); }
 "#;
 
@@ -83,8 +79,9 @@ fn ret_type(r: &[bool]) -> String {
         _ => format!("struct ret_{}", r.iter().map(|&f| if f { 'f' } else { 'i' }).collect::<String>()),
     }
 }
-fn head(i: usize, b: &Body) -> String {
-    let params: Vec<String> = (0..b.params).map(|k| format!("{} r{k}", c_type(b.regs[k]))).collect();
+/// The functions of a `Part` hand on a pointer to what they need of the heap.
+fn head(i: usize, b: &Body, part: bool) -> String {
+    let params: Vec<String> = part.then(|| "Run *run".into()).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", c_type(b.regs[k])))).collect();
     let params = if params.is_empty() { "void".into() } else { params.join(", ") };
     format!("static {} f{i}({params})", ret_type(&b.returns))
 }
@@ -170,7 +167,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
         writeln!(s, "static struct {{ Obj o; uint8_t b[{}]; }} t{i} = {{{{FOREVER, {n}, {n}, {{NULL}}}}, {{{body}}}}};", n.max(1)).unwrap();
     }
     for (&i, b) in funcs.iter().zip(&bodies) {
-        writeln!(s, "{};", head(i, b)).unwrap();
+        writeln!(s, "{};", head(i, b, o.part)).unwrap();
     }
     if let Target::Page(page) = &target {
         let memo = funcs.iter().zip(&bodies).filter(|(i, _)| page.memo.contains(i));
@@ -183,7 +180,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
     match target {
         Target::Part(_) => {
             for (i, b) in funcs.iter().zip(&bodies) {
-                let args: Vec<String> = (0..b.params).map(|k| if b.regs[k] { format!("((const Slot *)a)[{k}].f") } else { format!("a[{k}]") }).collect();
+                let args: Vec<String> = std::iter::once("run".into()).chain((0..b.params).map(|k| if b.regs[k] { format!("((const Slot *)a)[{k}].f") } else { format!("a[{k}]") })).collect();
                 let call = format!("f{i}({})", args.join(", "));
                 let set = |k: usize, v: &str| if b.returns[k] { format!(" ((Slot *)r)[{k}].f = {v};") } else { format!(" r[{k}] = {v};") };
                 let body = match b.returns.len() {
@@ -191,7 +188,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
                     1 => set(0, &call),
                     n => format!(" {} x = {call};{}", ret_type(&b.returns), (0..n).map(|k| set(k, &format!("x.v{k}"))).collect::<String>()),
                 };
-                writeln!(s, "static void c{i}(const int64_t *a, int64_t *r) {{{body} }}").unwrap();
+                writeln!(s, "static void c{i}(const int64_t *a, int64_t *r, Run *run) {{{body} }}").unwrap();
             }
             let calls: Vec<String> = funcs.iter().map(|i| format!("c{i}")).collect();
             let descs: String = o.lists.iter().map(|l| format!("&d{l}, ")).collect();
@@ -291,7 +288,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
 
 impl Out {
     fn func(&mut self, i: usize, b: &Body) {
-        writeln!(self.code, "{} {{", head(i, b)).unwrap();
+        writeln!(self.code, "{} {{", head(i, b, self.part)).unwrap();
         for (float, zero) in [(false, "0"), (true, "0")] {
             let v: Vec<String> = (b.params..b.regs.len()).filter(|&k| b.regs[k] == float).map(|k| format!("r{k} = {zero}")).collect();
             if !v.is_empty() {
@@ -310,6 +307,7 @@ impl Out {
     }
     fn inst(&mut self, i: &Inst, b: &Body) {
         let list = |v: &[R]| v.iter().map(|r| format!("r{r}")).collect::<Vec<_>>().join(", ");
+        let pass = |v: &[R]| if !self.part { list(v) } else if v.is_empty() { "run".into() } else { format!("run, {}", list(v)) };
         let line = match i {
             Inst::Int(r, n) if *n == i64::MIN => format!("r{r} = -INT64_C({}) - 1;", i64::MAX),
             Inst::Int(r, n) => format!("r{r} = INT64_C({n});"),
@@ -385,12 +383,12 @@ impl Out {
                 format!("{{ struct ret_iii x = m{f}({});{sets} }}", list(args))
             }
             Inst::Call(outs, f, args) => match &outs[..] {
-                [] => format!("f{f}({});", list(args)),
-                [r] => format!("r{r} = f{f}({});", list(args)),
+                [] => format!("f{f}({});", pass(args)),
+                [r] => format!("r{r} = f{f}({});", pass(args)),
                 _ => {
                     let kinds: Vec<bool> = outs.iter().map(|&r| b.regs[r as usize]).collect();
                     let sets: String = outs.iter().enumerate().map(|(i, r)| format!(" r{r} = x.v{i};")).collect();
-                    format!("{{ {} x = f{f}({});{sets} }}", ret_type(&kinds), list(args))
+                    format!("{{ {} x = f{f}({});{sets} }}", ret_type(&kinds), pass(args))
                 }
             },
             Inst::Runtime(out, name, args) => {
@@ -406,7 +404,7 @@ impl Out {
                     let round = if self.single && b.regs[*r as usize] { "(double)(float)" } else { "" };
                     format!(" r{r} = {round}a[{}].{};", n + k, part(r))
                 }).collect();
-                format!("{{ Slot a[{}];{sets} rt_given(jit_given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, self.line)
+                format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, self.line)
             }
             Inst::Cores { f, args, from, to, outs } => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };

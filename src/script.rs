@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Once, Weak};
 use std::time::SystemTime;
 #[cfg(live)]
 use {
@@ -31,7 +31,6 @@ use {
     crate::jit,
     crate::project::{find, reachable, roomy, Project},
     crate::syntax::{Names, Sym},
-    std::sync::Once,
 };
 
 mod flat;
@@ -40,7 +39,15 @@ pub use flat::{Case, Engine, Flat, Quick};
 mod host;
 
 /// A function that takes its arguments from an array, and leaves its result in another.
-pub(crate) type Call = extern "C" fn(*const i64, *mut i64);
+pub(crate) type Call = extern "C" fn(*const i64, *mut i64, *mut Run);
+
+/// What compiled code uses of its heap. The runtime calls it the same, and has more after it.
+#[repr(C)]
+pub(crate) struct Run {
+    pub steps: i64,
+    pub stack_end: usize,
+    given: *const i64,
+}
 
 /// What the runtime says about a call that failed.
 #[repr(C)]
@@ -74,8 +81,10 @@ impl Report {
 
 extern "C" {
     fn jit_call(f: Call, steps: i64, given: *const i64, args: *const i64, result: *mut i64, out: *mut Report) -> i32;
-    #[cfg(live)]
-    static mut jit_steps: i64;
+    fn jit_heap() -> *mut Run;
+    fn jit_heap_free(heap: *mut Run);
+    fn jit_chars();
+    fn jit_enter(heap: *mut Run) -> *mut Run;
     fn jit_text(s: *const u8, len: i64) -> i64;
     fn jit_live() -> i64;
     fn jit_sweep();
@@ -93,11 +102,67 @@ extern "C" {
     fn rt_hash_list(h: i64, x: i64) -> i64;
 }
 
-/// The runtime has one heap, which isn't safe to use from two threads at once. Everything
-/// here that touches it holds this.
-static HEAP: Mutex<()> = Mutex::new(());
-fn heap() -> MutexGuard<'static, ()> {
-    HEAP.lock().unwrap_or_else(|e| e.into_inner())
+/// Where all values of a script are. It isn't safe to use from two threads at once, so everything
+/// here that touches it holds its lock. Different scripts have nothing in common.
+struct Heap {
+    lock: Mutex<()>,
+    run: *mut Run,
+}
+unsafe impl Send for Heap {}
+unsafe impl Sync for Heap {}
+/// The heaps that there are, for `Script::live`.
+static HEAPS: Mutex<Vec<Weak<Heap>>> = Mutex::new(vec![]);
+
+/// The runtime uses this heap on this thread until the end.
+struct Locked<'a> {
+    before: *mut Run,
+    _lock: MutexGuard<'a, ()>,
+}
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        unsafe { jit_enter(self.before) };
+    }
+}
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// Makes what all heaps share, before any code runs. After that it never changes.
+pub(crate) fn shared() {
+    static CHARS: Once = Once::new();
+    CHARS.call_once(|| unsafe { jit_chars() });
+}
+impl Heap {
+    fn new() -> Result<Arc<Heap>, String> {
+        let mut all = locked(&HEAPS);
+        shared();
+        let run = unsafe { jit_heap() };
+        if run.is_null() {
+            return Err("ran out of memory".into());
+        }
+        let heap = Arc::new(Heap { lock: Mutex::new(()), run });
+        all.retain(|h| h.strong_count() > 0);
+        all.push(Arc::downgrade(&heap));
+        Ok(heap)
+    }
+    fn lock(&self) -> Locked<'_> {
+        let _lock = locked(&self.lock);
+        Locked { before: unsafe { jit_enter(self.run) }, _lock }
+    }
+}
+impl Drop for Heap {
+    fn drop(&mut self) {
+        unsafe { jit_heap_free(self.run) };
+    }
+}
+
+/// Memory for the runtime. Its blocks have sizes and places that are multiples of 64.
+#[no_mangle]
+unsafe extern "C" fn host_memory(size: usize) -> *mut u8 {
+    std::alloc::Layout::from_size_align(size, 64).map_or(std::ptr::null_mut(), |l| std::alloc::alloc(l))
+}
+#[no_mangle]
+unsafe extern "C" fn host_memory_back(at: *mut u8, size: usize) {
+    std::alloc::dealloc(at, std::alloc::Layout::from_size_align_unchecked(size, 64));
 }
 
 /// Where an object's slots start, after its header.
@@ -201,6 +266,8 @@ impl Code {
 
 /// One version of the code. Values keep the version that made them alive.
 struct Version {
+    /// Where the values of this version are, and nothing else.
+    heap: Arc<Heap>,
     code: Option<Code>,
     structs: Vec<Struct>,
     enums: Vec<Enum>,
@@ -215,7 +282,7 @@ struct Version {
     /// Code that is a part of this program finds them here.
     given: Vec<i64>,
 }
-// The compiled code never changes, and it only runs while HEAP is locked.
+// The compiled code never changes, and it only runs while the heap is locked.
 unsafe impl Send for Version {}
 unsafe impl Sync for Version {}
 
@@ -236,6 +303,7 @@ impl Version {
             given.push(engine.find(w)?.ok_or_else(|| format!("the program around the code has to give it the function `{}`", w.name))?);
         }
         let v = Version {
+            heap: Heap::new()?,
             code: Some(Code::Built(b, a.locs)),
             structs: a.structs,
             enums: a.enums,
@@ -251,13 +319,15 @@ impl Version {
     #[cfg(live)]
     fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>) -> Result<Version, String> {
         let name = |s: Sym| names.plain(s);
-        let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names)?));
+        let heap = Heap::new()?;
+        let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
         let functions = all.iter().enumerate().filter(|(_, &i)| !p.is_made(i)).filter_map(|(k, &i)| {
             let s = &p.signatures[i];
             let params = s.params.iter().map(|q| (q.1, q.2)).collect();
             Some((name(p.funcs[i].1.name), Function { call: code.call(k), params, ret: s.gives()? }))
         });
         Ok(Version {
+            heap,
             _engine: engine.clone(),
             functions: functions.collect(),
             single: p.single,
@@ -425,19 +495,22 @@ impl Value {
     }
     /// The same number that `hash` gives in the code.
     pub fn hash(&self) -> i64 {
-        let _heap = heap();
         match self {
             Value::Unit => 0,
             Value::Int(x) => unsafe { rt_hash_int(0, *x) },
             Value::Bool(x) => unsafe { rt_hash_int(0, *x as i64) },
             Value::Float(x) => unsafe { rt_hash_float(0, *x) },
-            Value::Text(s) => unsafe {
-                let t = jit_text(s.as_ptr(), s.len() as i64);
-                let h = rt_hash_text(0, t);
-                rt_release(t);
-                h
-            },
+            // This looks like a text of the code, without being in a heap.
+            Value::Text(s) => {
+                let mut t = vec![0i64; HEADER / 8 + s.len().div_ceil(8)];
+                (t[0], t[1]) = (-1, s.len() as i64);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(s.as_ptr(), (t.as_mut_ptr() as *mut u8).add(HEADER), s.len());
+                    rt_hash_text(0, t.as_ptr() as i64)
+                }
+            }
             Value::List(_) | Value::Case(..) => panic!("this has no hash until the code has it"),
+            // What a value holds never changes while it does, so this needs no lock.
             Value::Object(o) => o.version.slots(o.ty).iter().zip(&o.slots).fold(0, |h, (k, &x)| unsafe {
                 match k {
                     Slot::Int | Slot::Byte => rt_hash_int(h, x),
@@ -450,7 +523,7 @@ impl Value {
     }
 }
 
-/// These need HEAP to be locked.
+/// These need the heap to be locked.
 unsafe fn retain(kinds: &[Slot], slots: &[i64]) {
     for (_, &x) in kinds.iter().zip(slots).filter(|(k, _)| k.is_ref()) {
         rt_retain(x);
@@ -511,13 +584,12 @@ impl Object {
     }
     /// How many items a list or a map has, and 0 for anything else.
     pub fn len(&self) -> usize {
-        let _heap = heap();
         if let Ty::List(_) | Ty::Map(_) = self.ty { unsafe { len_of(self.slots[0]) } } else { 0 }
     }
     /// All items of a list at once, which is quicker than asking for each.
     pub fn items(&self) -> Vec<Value> {
         let Ty::List(l) = self.ty else { return vec![] };
-        let _heap = heap();
+        let _heap = self.version.heap.lock();
         let item = self.version.lists[l as usize];
         let count = self.version.count(item);
         unsafe {
@@ -598,7 +670,7 @@ impl Object {
         Ok((ty, at))
     }
     pub fn get(&self, path: &str) -> Result<Value, String> {
-        let _heap = heap();
+        let _heap = self.version.heap.lock();
         unsafe {
             // Only a search that isn't `unique` starts here, so nothing changes.
             let (ty, at) = (*(self as *const Object as *mut Object)).find(path, false)?;
@@ -606,11 +678,14 @@ impl Object {
         }
     }
     pub fn set(&mut self, path: &str, to: impl Into<Value>) -> Result<(), String> {
-        let _heap = heap();
+        let version = self.version.clone();
+        // These go after the lock.
+        let mut later = vec![];
+        let _heap = version.heap.lock();
         unsafe {
             // The first search finds mistakes before anything is copied.
             let (ty, _) = self.find(path, false)?;
-            let new = lower(&self.version, ty, to.into())?;
+            let new = lower(&version, ty, to.into(), &mut later)?;
             self.change(|o| {
                 let (_, at) = o.find(path, true)?;
                 release(&o.version.slots(ty), &at.all(new.len()));
@@ -635,8 +710,9 @@ unsafe fn read(v: &Arc<Version>, ty: Ty, slots: &[i64]) -> Value {
         }
     }
 }
-/// Turns a value into slots, which own what they refer to.
-unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value) -> Result<Vec<i64>, String> {
+/// Turns a value into slots, which own what they refer to. The heap is locked. Objects from other
+/// heaps, which are a mistake, go to `later`. Dropping them here would wait for their lock.
+unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value, later: &mut Vec<Object>) -> Result<Vec<i64>, String> {
     let wrong = |found: &str| Err(format!("this has to be {}, not {found}", v.show(ty)));
     Ok(vec![match (ty, x) {
         (Ty::Int, Value::Int(x)) => x,
@@ -644,12 +720,12 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value) -> Result<Vec<i64>, String> 
         (Ty::Float, Value::Float(x)) if v.single => (x as f32 as f64).to_bits() as i64,
         (Ty::Float, Value::Float(x)) => x.to_bits() as i64,
         (Ty::Text, Value::Text(s)) => jit_text(s.as_ptr(), s.len() as i64),
-        (Ty::Enum(_), Value::Text(s)) => return lower(v, ty, Value::Case(s, vec![])),
+        (Ty::Enum(_), Value::Text(s)) => return lower(v, ty, Value::Case(s, vec![]), later),
         (Ty::Enum(e), Value::Case(s, mut items)) => {
             let e = &v.enums[e as usize];
             let Some(i) = e.find(&s).filter(|&i| e.cases[i].1.len() == items.len()) else {
                 let n = items.len();
-                items.into_iter().for_each(|x| forget(x));
+                items.into_iter().for_each(|x| forget(v, x, later));
                 return wrong(&match n {
                     0 => s,
                     1 => format!("{s} with 1 value"),
@@ -659,13 +735,13 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value) -> Result<Vec<i64>, String> 
             let mut slots = v.empty(ty);
             slots[0] = i as i64;
             for (k, &(t, at)) in e.cases[i].1.iter().enumerate() {
-                match lower(v, t, std::mem::replace(&mut items[k], Value::Unit)) {
+                match lower(v, t, std::mem::replace(&mut items[k], Value::Unit), later) {
                     Ok(x) => {
                         release(&v.slots(t), &slots[at..at + x.len()]);
                         slots[at..at + x.len()].copy_from_slice(&x);
                     }
                     Err(why) => {
-                        items.into_iter().for_each(|x| forget(x));
+                        items.into_iter().for_each(|x| forget(v, x, later));
                         release(&e.slots, &slots);
                         return Err(why);
                     }
@@ -680,13 +756,13 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value) -> Result<Vec<i64>, String> 
             let mut wrong = None;
             for (i, x) in items.into_iter().enumerate() {
                 let slots = match (&wrong, x) {
-                    (None, x) => lower(v, item, x).unwrap_or_else(|e| {
+                    (None, x) => lower(v, item, x, later).unwrap_or_else(|e| {
                         wrong = Some(e);
                         v.empty(item)
                     }),
-                    // Dropping an object would lock HEAP again.
+                    // Dropping an object would lock the heap again.
                     (Some(_), x) => {
-                        forget(x);
+                        forget(v, x, later);
                         v.empty(item)
                     }
                 };
@@ -700,40 +776,37 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value) -> Result<Vec<i64>, String> 
         }
         (_, x @ (Value::List(_) | Value::Case(..))) => {
             let what = if matches!(x, Value::List(_)) { "a list" } else { "a case" };
-            forget(x);
+            forget(v, x, later);
             return wrong(what);
         }
         (_, Value::Object(o)) => {
             if !Arc::ptr_eq(&o.version, v) {
-                return drop_unlocked(o, Err("this value is from before a reload. Pass it through `adopt` first".into()));
+                later.push(o);
+                return Err("this value is from before a reload. Pass it through `adopt` first".into());
             }
             if o.ty != ty {
                 let name = o.type_name();
-                return drop_unlocked(o, wrong(&name));
+                forget(v, Value::Object(o), later);
+                return wrong(&name);
             }
             return Ok(o.into_slots());
         }
         (_, x) => return wrong(&format!("{x:?}")),
     }])
 }
-/// Drops a value while HEAP is already locked.
-unsafe fn forget(x: Value) {
+/// Drops a value while the heap of `v` is locked.
+unsafe fn forget(v: &Arc<Version>, x: Value, later: &mut Vec<Object>) {
     match x {
-        Value::Object(o) => drop_unlocked(o, ()),
-        Value::List(items) | Value::Case(_, items) => items.into_iter().for_each(|x| forget(x)),
+        Value::Object(o) if Arc::ptr_eq(&o.version, v) => release(&v.slots(o.ty), &o.into_slots()),
+        Value::Object(o) => later.push(o),
+        Value::List(items) | Value::Case(_, items) => items.into_iter().for_each(|x| forget(v, x, later)),
         _ => {}
     }
-}
-/// Drops an object while HEAP is already locked.
-unsafe fn drop_unlocked<T>(o: Object, then: T) -> T {
-    let kinds = o.version.slots(o.ty);
-    release(&kinds, &o.into_slots());
-    then
 }
 
 impl Clone for Object {
     fn clone(&self) -> Object {
-        let _heap = heap();
+        let _heap = self.version.heap.lock();
         unsafe {
             retain(&self.version.slots(self.ty), &self.slots);
             Object::with(&self.version, self.ty, self.slots.clone())
@@ -744,7 +817,7 @@ impl Drop for Object {
     fn drop(&mut self) {
         // Slots that moved elsewhere leave this empty.
         if !self.slots.is_empty() {
-            let _heap = heap();
+            let _heap = self.version.heap.lock();
             let kinds = self.version.slots(self.ty);
             unsafe {
                 let_go(&kinds, &self.slots);
@@ -756,7 +829,6 @@ impl Drop for Object {
 impl PartialEq for Object {
     /// Values from different versions of the code are never equal.
     fn eq(&self, other: &Object) -> bool {
-        let _heap = heap();
         Arc::ptr_eq(&self.version, &other.version)
             && self.ty == other.ty
             && self.version.slots(self.ty).iter().zip(self.slots.iter().zip(&other.slots)).all(|(k, (&a, &b))| unsafe {
@@ -817,7 +889,8 @@ impl fmt::Debug for Object {
     }
 }
 
-/// A program that is loaded and ready to be called.
+/// A program that is loaded and ready to be called. Each has memory of its own, so several can run
+/// at once, each on its own thread. Calls to the same one wait for each other.
 pub struct Script {
     /// Where the code came from, if it can be loaded again.
     #[cfg_attr(not(live), allow(dead_code))]
@@ -834,7 +907,7 @@ pub struct Script {
     more: Vec<PathBuf>,
 }
 
-/// Says why a call failed, and where, and frees what it left behind. HEAP is locked.
+/// Says why a call failed, and where, and frees what it left behind. The heap is locked.
 fn failure(v: &Version, files: &[(PathBuf, SystemTime, u64)], report: Report) -> String {
     let why = why(v, files, report);
     unsafe { jit_sweep() };
@@ -910,7 +983,7 @@ impl Script {
     /// How much of `limit` the last call took.
     #[cfg(live)]
     pub(crate) fn taken(&self) -> i64 {
-        self.limit - unsafe { jit_steps }
+        self.limit - unsafe { (*self.version.heap.run).steps }
     }
 
     /// Compiles a source file, or a folder of them. An error says what is wrong, and where.
@@ -973,7 +1046,9 @@ impl Script {
         if f.params.len() != N {
             return Err(format!("`{name}` takes {} arguments, not {N}", f.params.len()));
         }
-        let _heap = heap();
+        // These go after the lock.
+        let mut later = vec![];
+        let _heap = v.heap.lock();
         let mut slots = vec![];
         // What this has to let go of when the call is over.
         let mut held = vec![];
@@ -981,8 +1056,8 @@ impl Script {
         for (i, (x, &(ty, own))) in args.into_iter().zip(&f.params).enumerate() {
             match (&wrong, x) {
                 // Dropping an object locks the heap, so nothing here may do that.
-                (Some(_), x) => unsafe { forget(x) },
-                (None, x) => match unsafe { lower(v, ty, x) } {
+                (Some(_), x) => unsafe { forget(v, x, &mut later) },
+                (None, x) => match unsafe { lower(v, ty, x, &mut later) } {
                     Ok(s) => {
                         if !own {
                             held.extend(v.slots(ty).iter().zip(&s).filter(|(k, _)| k.is_ref()).map(|(_, &x)| x));
@@ -1019,7 +1094,7 @@ impl Script {
     pub fn make(&self, name: &str) -> Result<Value, String> {
         let i = self.version.structs.iter().position(|s| s.name == name);
         let ty = Ty::Struct(i.ok_or_else(|| format!("there is no struct `{name}`"))? as u32);
-        let _heap = heap();
+        let _heap = self.version.heap.lock();
         Ok(Value::Object(unsafe { Object::with(&self.version, ty, self.version.empty(ty)) }))
     }
 
@@ -1036,10 +1111,15 @@ impl Script {
         }
         let (from, to) = (&*o.version, &*self.version);
         let ty = to.like(from, o.ty).ok_or_else(|| format!("there is no {} any more", o.type_name()))?;
-        let _heap = heap();
+        let mut later = vec![];
+        // Always in the same order, so that two threads can't wait for each other.
+        let old_first = Arc::as_ptr(&from.heap) < Arc::as_ptr(&to.heap);
+        let _old = old_first.then(|| locked(&from.heap.lock));
+        let _heap = to.heap.lock();
+        let _old = (!old_first).then(|| locked(&from.heap.lock));
         let mut slots = match base {
             None => to.empty(ty),
-            Some(x) => unsafe { lower(&self.version, ty, x)? },
+            Some(x) => unsafe { lower(&self.version, ty, x, &mut later)? },
         };
         unsafe {
             carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, Place::new(slots.as_mut_ptr(), slots.len()));
@@ -1049,8 +1129,11 @@ impl Script {
 
     /// How many lists and texts are in memory now, in all scripts together.
     pub fn live() -> i64 {
-        let _heap = heap();
-        unsafe { jit_live() }
+        let all: Vec<_> = locked(&HEAPS).iter().filter_map(Weak::upgrade).collect();
+        all.iter().map(|h| {
+            let _heap = h.lock();
+            unsafe { jit_live() }
+        }).sum()
     }
 }
 

@@ -5,7 +5,7 @@ use crate::script::{Call, Enum, Function, Struct};
 use std::collections::HashMap;
 
 /// Goes up when what `build` writes changes.
-pub(crate) const FORMAT: i64 = 1;
+pub(crate) const FORMAT: i64 = 2;
 
 /// The end of the C that `build` writes.
 #[repr(C)]

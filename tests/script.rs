@@ -244,6 +244,10 @@ function update(w: World): World {
 }
 function broken(w: World): World { let next = update(w); next.units[0].id = [1, 2][w.units.length]; return next }
 function peek(w: World, names: string[]): string { return names[w.tick] + names[w.units.length] }
+function endless(n: int): int { let all: int[] = []; while (true) all.push(n); return all.length }
+function past(n: int): int { const all = [n, n]; return all[n + 2] }
+function below(n: int): int { expect(n < 0); return n }
+function same(n: int): int { expect(`${n}!`).toBe(`${n}?`); return n }
 function said(name: string): string { return name + `${name.length}`.slice(0, 1) + [name][name.length] }
 "#;
 
@@ -289,12 +293,23 @@ fn failures() {
         assert!(s.call("broken", [states[8].clone()]).is_err());
         assert!(s.call("peek", [states[0].clone(), vec!["a", "b"].into()]).is_err());
         assert!(quick.call("someone".into()).is_err());
+        for name in ["past", "below", "same"] {
+            assert!(s.call(name, [5.into()]).is_err());
+        }
     };
     (0..100).for_each(|_| fail());
     let before = memory();
     (0..10_000).for_each(|_| fail());
     let grown = memory() - before;
     assert!(grown < 1000, "10,000 failures took {grown} kB");
+    // This one has 16 MB in the end, and each time the same.
+    s.limit = 1_000_000;
+    let mut endless = || assert!(s.call("endless", [1.into()]).unwrap_err().contains("took too long"));
+    (0..3).for_each(|_| endless());
+    let before = memory();
+    (0..100).for_each(|_| endless());
+    let grown = memory() - before;
+    assert!(grown < 1000, "100 calls that didn't end took {grown} kB");
     assert_eq!(Script::live(), live);
     assert!(all(&states) == want && all(&parts) == want_parts);
     // What the counts say is still right, so a state that nothing else holds can go on in place.

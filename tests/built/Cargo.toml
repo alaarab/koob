@@ -18,6 +18,10 @@ crate-type = ["cdylib", "rlib"]
 name = "check"
 path = "src/main.rs"
 
+[[bin]]
+name = "threads"
+path = "src/threads.rs"
+
 [dependencies]
 koob = { path = "../..", default-features = false }
 

@@ -42,8 +42,9 @@ and in folders inside it, is one program without imports (or [with them](#generi
 - **Effects are declared**: `function save(): string uses Files, Console`. Every function that calls such a function needs them too.
 - A `const` outside of a function can only be a number, a string, `true` or `false`.
 - One `let` for each variable. No `for ... in`, `do`, or destructuring of lists.
-- Strings are UTF-8 and **count bytes**. `s[i]` is the character that starts at byte i, or `""` in the middle of one. `s.split("")` gives the
-  characters, so `s.split("").length` counts them. Strings compare with `<` in byte order.
+- Strings are UTF-8 and **count bytes**. `s[i]` is the character that starts at byte i, or `""` in the middle of one. A slice takes the characters
+  that start in its byte range, so `"é".slice(0, 1)` is `"é"`. `String.fromCodePoint` gives `"�"` for an invalid Unicode scalar.
+  `s.split("")` gives the characters, so `s.split("").length` counts them. Strings compare with `<` in byte order.
 - Any function can be called with a dot: `xs.add(1)` is `add(xs, 1)`.
 
 ## Enums and match

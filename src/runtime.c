@@ -751,9 +751,15 @@ static inline int64_t place(int64_t i, int64_t len) {
     if (i < 0) i = i + len < 0 ? 0 : i + len;
     return i < len ? i : len;
 }
+// As with s[i], a slice takes the characters that start in its byte range.
+static int64_t text_place(int64_t i, const Obj *o) {
+    i = place(i, o->len);
+    while (i < o->len && (BYTES(o)[i] & 0xc0) == 0x80) i++;
+    return i;
+}
 RT int64_t rt_slice(int64_t x, int64_t from, int64_t to) {
     Obj *o = OBJ(x);
-    from = place(from, o->len), to = place(to, o->len);
+    from = text_place(from, o), to = text_place(to, o);
     return from < to ? text_from(BYTES(o) + from, to - from) : VAL(&rt_empty);
 }
 // Where y first is in x at or after `from`, or -1.
@@ -788,7 +794,7 @@ RT int64_t rt_char_at(int64_t x, int64_t i, int64_t loc) {
 // One character from its code point, as UTF-8.
 RT int64_t rt_char(int64_t c) {
     char b[4];
-    if (c < 0 || c > 0x10ffff) c = 0xfffd;
+    if (c < 0 || (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff) c = 0xfffd;
     if (c < 0x80) return b[0] = c, text_from(b, 1);
     if (c < 0x800) return b[0] = 0xc0 | c >> 6, b[1] = 0x80 | (c & 63), text_from(b, 2);
     if (c < 0x10000)

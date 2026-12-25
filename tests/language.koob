@@ -58,6 +58,18 @@ test("text", () => {
   expect(isInt("-12") && !isInt("1x") && !isInt("") && !isInt("9223372036854775808") && parseInt("-9223372036854775808") < 0)
   expect(isNumber("1.5e3") && isNumber("1.") && !isNumber(".") && parseFloat("-0.25") == -0.25 && Number("7") == 7 && Number.isNaN(Number("x")))
 })
+test("a slice takes whole characters at their starting bytes", () => {
+  const s = "aé😀z"
+  expect("é".slice(0, 1) == "é" && "é".slice(1) == "")
+  expect(s.slice(2, -3) == "😀" && s.slice(4, 6) == "")
+  for (let i = 0; i < s.length; i++) {
+    expect(s.slice(i, i + 1) == s[i])
+    expect(s.slice(0, i) + s.slice(i) == s)
+  }
+  expect(!"é".startsWith("a") && !"é".endsWith("a"))
+  expect(String.fromCodePoint(0xd800) == "�" && String.fromCodePoint(0xdfff) == "�")
+  expect(String.fromCodePoint(0xd7ff) != "�" && String.fromCodePoint(0xe000) != "�")
+})
 test("NaN compares the same in shared and copied lists", () => {
   const a = [0 / 0]
   const b = a

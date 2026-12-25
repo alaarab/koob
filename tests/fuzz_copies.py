@@ -230,7 +230,7 @@ class Body:
         if t[0] == "list":
             ways.update({
                 "slice": f"{c}.slice(0)", "spread": f"[...{c}]", "filter": f"{c}.filter(y => true)", "map": f"{c}.map(y => y)", "sort": f"{c}.sort((a, b) => 0)",
-                "sortBy": f"{c}.sortBy(y => 1)", "pushed one by one": f"built{n}({c})", "joined": f"[...{c}, ...{c}].slice(0, {c}.length)",
+                "sortBy": f"{c}.sortBy(y => 1)", "pushed one by one": f"built{n}({c})", "appended to nothing": f"[...[], ...{c}]", "joined": f"[...{c}, ...{c}].slice(0, {c}.length)",
             })
         if t[0] == "text":
             ways = {k: ways[k] for k in ("assigned", "returned", "chosen", "matched")}
@@ -238,7 +238,7 @@ class Body:
             ways["object spread"] = f"{{ ...{c}, {t[2][0][0]}: {c}.{t[2][0][0]} }}"
         how = "object spread" if t[0] == "struct" and rnd.random() < 0.3 else rnd.choice(sorted(ways))
         if t[0] == "list" and rnd.random() < 0.5:
-            how = rnd.choice(["slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "joined"])
+            how = rnd.choice(["slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "appended to nothing", "joined"])
         shapes["shared: " + how] += 1
         return ways[how]
 
@@ -620,7 +620,7 @@ def main():
 
 
 ALL = ["shared: " + s for s in ("assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "among a map's values", "looked up", "in a list and out", "reduced",
-    "slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "joined", "object spread", "into a part of something", "with a function that changes its own",
+    "slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "appended to nothing", "joined", "object spread", "into a part of something", "with a function that changes its own",
     "given back through ref", "into a new variable")] + ["changed: " + s for s in ("in place", "through ref", "to another part", "to something new", "in a loop over it", "push", "insert",
     "pop or splice", "key deleted", "key set", "the first one", "the copy", "inside of a part that is shared")] + ["changed three deep or more", "shared in loops", "a list of its own that goes into another one",
     "a list turned", "a list sorted", "a list longer", "a list doubled", "a list fewer",

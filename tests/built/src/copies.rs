@@ -164,7 +164,11 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
         }
     }
     assert!(rounds < 1000 || p.ways.len() == WAYS.len() && p.ways.values().all(|&n| n as usize > rounds / 30), "{:?}", p.ways);
-    p.all.iter().map(|w| format!("{:x} ", w.0.hash())).collect()
+    let out = p.all.iter().map(|w| format!("{:x} ", w.0.hash())).collect();
+    // Without any value, the scripts have nothing in memory. This has to come before they go, with all they have.
+    drop(p);
+    assert_eq!(Script::live(), 0, "something is left in memory");
+    out
 }
 
 fn main() {
@@ -172,7 +176,6 @@ fn main() {
     let (seed, rounds) = (number(1, 1), number(2, 3000) as usize);
     let parts = || Script::built(built!("copies"), Engine::default()).unwrap();
     let result = play(parts(), parts(), seed, rounds, |s| *s = parts());
-    assert_eq!(Script::live(), 0, "something is left in memory");
     println!("built in: {rounds} changes, and no other value moved. {result}");
     if Script::LIVE {
         let folder = std::env::temp_dir().join(format!("copies-{}", std::process::id()));
@@ -189,7 +192,6 @@ fn main() {
         });
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(live, result, "the live code has another result");
-        assert_eq!(Script::live(), 0, "something is left in memory");
         println!("loaded live: the same after {version} reloads");
     }
 }

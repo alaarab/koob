@@ -321,3 +321,27 @@ fn snapshot_sequences() {
     }
     assert!(counts.iter().all(|&count| count > 0), "{counts:?}");
 }
+
+#[test]
+fn migrate_state_and_bind_the_next_tick_together() {
+    let code = r#"
+        type World = { n: int }
+        function start(): World { return { n: 10 } }
+        function step(w: World): World { w.n += 1; return w }
+    "#;
+    let rules = Rules::new("tick", code);
+    let mut s = rules.load();
+    let world = s.call("start", []).unwrap();
+    let bind = |next: &Script| Ok((next.adopt(&world)?, next.quick::<Value, Value>("step")?));
+
+    rules.write(&code.replace("function step(", "function renamed("));
+    assert!(s.reload_with(bind).is_err());
+    assert_eq!(s.call("step", [world.clone()]).unwrap().get("n").unwrap().int(), 11);
+    // The same candidate can still be accepted with a different binding.
+    let (state, tick) = s.reload_with(|next| {
+        Ok((next.adopt(&world)?, next.quick::<Value, Value>("renamed")?))
+    }).unwrap().unwrap();
+    assert!(tick.call(world).is_err());
+    assert_eq!(tick.call(state).unwrap().get("n").unwrap().int(), 11);
+    assert!(s.signature("step").is_none());
+}

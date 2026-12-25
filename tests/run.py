@@ -192,6 +192,17 @@ never("outside", (s: number) => s > 1)
     return "found, simplified and played again"
 
 
+def copy_coverage():
+    from fuzz_copies import coverage
+    windows = coverage(0, None)
+    assert windows.more(programs=19, with_checked_memory=0)
+    assert not windows.more(programs=20, with_checked_memory=0)
+    checked = coverage(0, "clang")
+    assert checked.more(programs=20, with_checked_memory=4)
+    assert not checked.more(programs=20, with_checked_memory=5)
+    return "require memory checks where supported"
+
+
 def watch_replays():
     """Changing only a replay must update the test result."""
     import queue, threading
@@ -337,6 +348,7 @@ for s in (seed, seed + 1):
     jobs[f"broken source {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_source.py", compiler, s, seconds).strip()
 jobs[f"random maps {seed}"] = lambda: run(sys.executable, "tests/fuzz_maps.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
+jobs["copy coverage limits"] = copy_coverage
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()

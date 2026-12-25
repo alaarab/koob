@@ -9,8 +9,6 @@ Usage: python3 tests/fuzz_copies.py COMPILER SEED SECONDS"""
 import collections, copy, os, pathlib, random, re, subprocess, sys, tempfile, time
 from enough import Enough
 
-compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
-rnd = random.Random(seed)
 shapes = collections.Counter()
 FLAGS = "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-sanitize=alignment,shift,signed-integer-overflow,function -DCHECK_MEMORY -g -O0"
 
@@ -607,13 +605,19 @@ def checking(d):
     sys.exit("no clang here can check memory, which needs its address sanitizer")
 
 
+def coverage(seconds, clang):
+    if clang is None:
+        return Enough(seconds, programs=20)
+    return Enough(seconds, programs=20, with_checked_memory=5)
+
+
 def main():
     count, checked = 0, 0
-    name = pathlib.Path(compiler).name
+    name = pathlib.Path(compiler).stem
     with tempfile.TemporaryDirectory() as d:
         clang = checking(pathlib.Path(d))
         # Looking for one can take longer than all the rest.
-        enough = Enough(seconds, programs=20, with_checked_memory=5)
+        enough = coverage(seconds, clang)
         path = pathlib.Path(d) / f"p.{name}"
         while enough.more(programs=count, with_checked_memory=checked):
             code, want = program()
@@ -635,7 +639,8 @@ def main():
                     k = next((k for k, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
                     also = ", ".join(h for h, x in ways.items() if x != want)
                     sys.exit(f"{keep} is wrong {also}. Line {k + 1} is\n{chr(10).join(got[k:k + 1])}\nand should be\n{want[k:k + 1]}")
-    print(f"seed {seed}: in {count} programs, no copy changed with what it was made from. {checked} ran with checked memory {enough}")
+    memory = "memory checks skipped on Windows" if clang is None else f"{checked} ran with checked memory"
+    print(f"seed {seed}: in {count} programs, no copy changed with what it was made from. {memory} {enough}")
     print("  " + ", ".join(f"{v} {k}" for k, v in shapes.most_common()))
     rare = [k for k in ALL if shapes[k] < count / 10]
     assert count < 50 or not rare, f"these shapes got rare: {rare}"
@@ -648,4 +653,7 @@ ALL = ["shared: " + s for s in ("assigned", "returned", "matched", "chosen", "th
     "a list turned", "a list sorted", "a list longer", "a list doubled", "a list fewer",
     "named twice in a return", "named twice in its own new value",
     "changed while in use: loop", "changed while in use: arm", "changed while in use: beside", "changed while in use: operand"]
-main()
+if __name__ == "__main__":
+    compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+    rnd = random.Random(seed)
+    main()

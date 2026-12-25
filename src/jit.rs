@@ -91,7 +91,7 @@ impl Data {
             let mut b = vec![0u64; 4 + s.len().div_ceil(8)].into_boxed_slice();
             unsafe {
                 let len = s.len() as i64;
-                let head = Literal { count: 1 << 40, len, cap: len, desc: std::ptr::null() };
+                let head = Literal { count: -(1 << 62), len, cap: len, desc: std::ptr::null() };
                 (b.as_mut_ptr() as *mut Literal).write(head);
                 std::ptr::copy_nonoverlapping(s.as_ptr(), b.as_mut_ptr().add(4) as *mut u8, s.len());
             }

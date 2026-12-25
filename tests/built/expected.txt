@@ -37,6 +37,6 @@ Err("parts/parts.koob:50: integer overflow, or division by zero")
 Err("parts/parts.koob:53: this expectation is false: the left side is 10, and the right is 7")
 Err("parts/parts.koob:54: there is no such key in the map")
 Err("parts/parts.koob:52: took too long")
-6 more in memory
+0 more in memory
 Ok(2)
 Ok(false) Some((["World", "number"], "World"))

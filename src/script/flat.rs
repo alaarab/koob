@@ -300,7 +300,7 @@ impl Value {
         }
         let Value::Object(o) = self else { return self.list().map(|_| ()) };
         let _heap = heap();
-        unsafe {
+        unsafe { o.change(|o| {
             let c = o.column::<T>(list, field, true)?;
             if c.len != items.len() {
                 return Err(format!("`{list}` has {} items, not {}", c.len, items.len()));
@@ -318,15 +318,15 @@ impl Value {
                 at.set_all(&slots);
                 at.at = at.at.add(c.step);
             }
-        }
-        Ok(())
+            Ok(())
+        }) }
     }
     /// Makes a new list out of an old one's items: which item goes in each place, or `None`
     /// for one in which every number is 0, and every text and list empty.
     pub fn arrange(&mut self, list: &str, rows: &[Option<usize>]) -> Result<(), String> {
         let Value::Object(o) = self else { return self.list().map(|_| ()) };
         let _heap = heap();
-        unsafe {
+        unsafe { o.change(|o| {
             let (ty, at) = o.find(list, true)?;
             let v = &o.version;
             let Ty::List(l) = ty else { return Err(format!("`{list}` is {}, not a list", v.show(ty))) };
@@ -349,8 +349,8 @@ impl Value {
             }
             rt_release(old);
             at.set(0, new);
-        }
-        Ok(())
+            Ok(())
+        }) }
     }
 }
 
@@ -429,10 +429,10 @@ impl<A: Flat, R: Flat> Quick<A, R> {
         args.give(&mut Sink(from[..self.params].iter_mut()));
         let mut report = Report::empty();
         let failed = unsafe { jit_call(self.call, self.limit, self.version.given.as_ptr(), from.as_ptr(), to.as_mut_ptr(), &mut report) } != 0;
-        self.held.iter().for_each(|&k| unsafe { rt_release(from[k]) });
         if failed {
-            return Err(why(&self.version, &self.stamps, report));
+            return Err(failure(&self.version, &self.stamps, report));
         }
+        self.held.iter().for_each(|&k| unsafe { rt_release(from[k]) });
         let result = R::take(&mut Source(to.iter()));
         unsafe { release(&self.ret, &to[..self.ret.len()]) };
         Ok(result)

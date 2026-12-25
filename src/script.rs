@@ -78,6 +78,7 @@ extern "C" {
     static mut jit_steps: i64;
     fn jit_text(s: *const u8, len: i64) -> i64;
     fn jit_live() -> i64;
+    fn jit_sweep();
     fn rt_retain(x: i64);
     fn rt_release(x: i64);
     fn rt_list(desc: i64, len: i64) -> i64;
@@ -460,14 +461,49 @@ unsafe fn release(kinds: &[Slot], slots: &[i64]) {
         rt_release(x);
     }
 }
+/// What a value in Rust refers to is counted a second time in the upper half of its count, so that
+/// a call that failed can be cleaned up after. References of the code, and those of the functions
+/// here while they work on something, only count once. Literals have counts below 0 and stay forever.
+const HELD: i64 = 1 << 32;
+unsafe fn hold(kinds: &[Slot], slots: &[i64]) {
+    count_held(kinds, slots, HELD)
+}
+unsafe fn let_go(kinds: &[Slot], slots: &[i64]) {
+    count_held(kinds, slots, -HELD)
+}
+unsafe fn count_held(kinds: &[Slot], slots: &[i64], by: i64) {
+    for (_, &x) in kinds.iter().zip(slots).filter(|(k, _)| k.is_ref()) {
+        let count = x as *mut i64;
+        if *count >= 0 {
+            *count += by;
+        }
+    }
+}
 unsafe fn text_of(x: i64) -> String {
     let bytes = std::slice::from_raw_parts((x as usize + HEADER) as *const u8, len_of(x));
     String::from_utf8_lossy(bytes).into_owned()
 }
 
 impl Object {
-    fn with(version: &Arc<Version>, ty: Ty, slots: Vec<i64>) -> Object {
+    /// Takes over what the slots refer to.
+    unsafe fn with(version: &Arc<Version>, ty: Ty, slots: Vec<i64>) -> Object {
+        hold(&version.slots(ty), &slots);
         Object { version: version.clone(), ty, slots }
+    }
+    /// Gives the slots away, and leaves nothing to drop.
+    unsafe fn into_slots(mut self) -> Vec<i64> {
+        let slots = std::mem::take(&mut self.slots);
+        let_go(&self.version.slots(self.ty), &slots);
+        slots
+    }
+    /// Lets `f` change the slots, which only count once in the meantime. What nothing else refers
+    /// to then has a count of 1, and can be changed in place.
+    unsafe fn change<T>(&mut self, f: impl FnOnce(&mut Object) -> T) -> T {
+        let kinds = self.version.slots(self.ty);
+        let_go(&kinds, &self.slots);
+        let result = f(self);
+        hold(&kinds, &self.slots);
+        result
     }
     /// The name of its type.
     pub fn type_name(&self) -> String {
@@ -575,11 +611,13 @@ impl Object {
             // The first search finds mistakes before anything is copied.
             let (ty, _) = self.find(path, false)?;
             let new = lower(&self.version, ty, to.into())?;
-            let (_, at) = self.find(path, true)?;
-            release(&self.version.slots(ty), &at.all(new.len()));
-            at.set_all(&new);
+            self.change(|o| {
+                let (_, at) = o.find(path, true)?;
+                release(&o.version.slots(ty), &at.all(new.len()));
+                at.set_all(&new);
+                Ok(())
+            })
         }
-        Ok(())
     }
 }
 
@@ -665,7 +703,7 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value) -> Result<Vec<i64>, String> 
             forget(x);
             return wrong(what);
         }
-        (_, Value::Object(mut o)) => {
+        (_, Value::Object(o)) => {
             if !Arc::ptr_eq(&o.version, v) {
                 return drop_unlocked(o, Err("this value is from before a reload. Pass it through `adopt` first".into()));
             }
@@ -673,7 +711,7 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value) -> Result<Vec<i64>, String> 
                 let name = o.type_name();
                 return drop_unlocked(o, wrong(&name));
             }
-            return Ok(std::mem::take(&mut o.slots));
+            return Ok(o.into_slots());
         }
         (_, x) => return wrong(&format!("{x:?}")),
     }])
@@ -687,16 +725,19 @@ unsafe fn forget(x: Value) {
     }
 }
 /// Drops an object while HEAP is already locked.
-unsafe fn drop_unlocked<T>(mut o: Object, then: T) -> T {
-    release(&o.version.slots(o.ty), &std::mem::take(&mut o.slots));
+unsafe fn drop_unlocked<T>(o: Object, then: T) -> T {
+    let kinds = o.version.slots(o.ty);
+    release(&kinds, &o.into_slots());
     then
 }
 
 impl Clone for Object {
     fn clone(&self) -> Object {
         let _heap = heap();
-        unsafe { retain(&self.version.slots(self.ty), &self.slots) };
-        Object::with(&self.version, self.ty, self.slots.clone())
+        unsafe {
+            retain(&self.version.slots(self.ty), &self.slots);
+            Object::with(&self.version, self.ty, self.slots.clone())
+        }
     }
 }
 impl Drop for Object {
@@ -704,7 +745,11 @@ impl Drop for Object {
         // Slots that moved elsewhere leave this empty.
         if !self.slots.is_empty() {
             let _heap = heap();
-            unsafe { release(&self.version.slots(self.ty), &self.slots) };
+            let kinds = self.version.slots(self.ty);
+            unsafe {
+                let_go(&kinds, &self.slots);
+                release(&kinds, &self.slots);
+            }
         }
     }
 }
@@ -789,7 +834,12 @@ pub struct Script {
     more: Vec<PathBuf>,
 }
 
-/// Says why a call failed, and where.
+/// Says why a call failed, and where, and frees what it left behind. HEAP is locked.
+fn failure(v: &Version, files: &[(PathBuf, SystemTime, u64)], report: Report) -> String {
+    let why = why(v, files, report);
+    unsafe { jit_sweep() };
+    why
+}
 fn why(v: &Version, files: &[(PathBuf, SystemTime, u64)], report: Report) -> String {
     let why = report.why();
     match v.code().place(&report).and_then(|(f, line)| Some((files.get(f.checked_sub(1)?)?, line))) {
@@ -951,12 +1001,12 @@ impl Script {
         let mut out = vec![0i64; v.count(f.ret)];
         let mut report = Report::empty();
         let failed = unsafe { jit_call(f.call, self.limit, v.given.as_ptr(), slots.as_ptr(), out.as_mut_ptr(), &mut report) } != 0;
-        held.iter().for_each(|&x| unsafe { rt_release(x) });
         if failed {
-            return Err(why(v, &self.stamps, report));
+            return Err(failure(v, &self.stamps, report));
         }
+        held.iter().for_each(|&x| unsafe { rt_release(x) });
         Ok(match f.ret {
-            Ty::List(_) | Ty::Map(_) | Ty::Struct(_) | Ty::Enum(_) => Value::Object(Object::with(v, f.ret, out)),
+            Ty::List(_) | Ty::Map(_) | Ty::Struct(_) | Ty::Enum(_) => Value::Object(unsafe { Object::with(v, f.ret, out) }),
             _ => unsafe {
                 let x = read(v, f.ret, &out);
                 release(&v.slots(f.ret), &out);
@@ -970,7 +1020,7 @@ impl Script {
         let i = self.version.structs.iter().position(|s| s.name == name);
         let ty = Ty::Struct(i.ok_or_else(|| format!("there is no struct `{name}`"))? as u32);
         let _heap = heap();
-        Ok(Value::Object(Object::with(&self.version, ty, self.version.empty(ty))))
+        Ok(Value::Object(unsafe { Object::with(&self.version, ty, self.version.empty(ty)) }))
     }
 
     /// Carries a value over from an earlier version of the code. Fields are matched by name.
@@ -991,8 +1041,10 @@ impl Script {
             None => to.empty(ty),
             Some(x) => unsafe { lower(&self.version, ty, x)? },
         };
-        unsafe { carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, Place::new(slots.as_mut_ptr(), slots.len())) };
-        Ok(Value::Object(Object::with(&self.version, ty, slots)))
+        unsafe {
+            carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, Place::new(slots.as_mut_ptr(), slots.len()));
+            Ok(Value::Object(Object::with(&self.version, ty, slots)))
+        }
     }
 
     /// How many lists and texts are in memory now, in all scripts together.

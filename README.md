@@ -405,7 +405,6 @@ browser each time, and varies by 20% from run to run:
   order takes a second.
 - A program can't mix 32-bit and 64-bit decimals.
 - No real phone has run it yet, only Android's emulator and the iPhone simulator.
-- A call from Rust that fails loses the memory it was using.
 - No debugger or packages. The editor support has no completion, renaming or formatting.
 
 `./rename.sh NAME` renames the language.

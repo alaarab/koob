@@ -1715,8 +1715,9 @@ static struct {
     Rounds rounds;
     const Slot *args;
     Slot *sums;
-    int64_t arg_count, sum_count, to, piece;
-    _Atomic(int64_t) next, failed_at;
+    int64_t arg_count, sum_count, from, to, piece;
+    _Atomic(uint64_t) next;
+    _Atomic(int64_t) failed_at;
     int code;
     int64_t loc, a, b;
     uintptr_t trap;
@@ -1799,8 +1800,11 @@ static void share_job(void) {
     memcpy(args, job.args, n * sizeof *args);
     memset(sums, 0, sizeof sums);
     for (;;) {
-        int64_t from = (job.next += job.piece) - job.piece;
-        if (from >= job.to || from > job.failed_at) break;
+        // An offset, because the place itself could go past the largest int.
+        uint64_t offset = (job.next += job.piece) - job.piece;
+        if (offset >= (uint64_t)(job.to - job.from)) break;
+        int64_t from = job.from + (int64_t)offset;
+        if (from > job.failed_at) break;
         int code = try_rounds(job.rounds, args, from, job.to - from < job.piece ? job.to : from + job.piece);
         if (code) {
             lock(&job_lock);
@@ -1899,7 +1903,8 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         int64_t end = to - from < piece ? to : from + piece;
         if (!direct(rounds, args, n, m, from, end)) return;
         add_sums(sums, args + n, m);
-        from = end, piece *= 2;
+        from = end;
+        piece = piece > (to - from) / 2 ? to - from : piece * 2;
         took = nanoseconds() - start;
     }
     double each = share_all ? 1e5 : (double)took / (from - first), rest = each * (to - from);
@@ -1922,7 +1927,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         lock(&job_lock);
         job.rounds = rounds, job.args = args, job.sums = sums, job.arg_count = n, job.sum_count = m, job.to = to, job.piece = piece;
         job.code = 0;
-        job.next = from;
+        job.from = from, job.next = 0;
         job.failed_at = INT64_MAX;
         job.turn++;
         ring(&job_ready);

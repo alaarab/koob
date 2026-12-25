@@ -119,6 +119,22 @@ function main() uses Console { console.log(firstFailure([1])) }
         got = run(compiler, "run", path, MAX_CORES=cores)[0]
         assert ":3: integer overflow" in got, got
 
+    # The last worker claim goes past the end, which can be the largest int.
+    path.write_text("""function odds(lo: int, hi: int): int {
+  let sum = 0
+  for (let i = lo; i < hi; i++) sum += (i & 1)
+  return sum
+}
+function main() uses Console {
+  const high = 9223372036854775807
+  const low = -9223372036854775807 - 1
+  console.log(odds(high - 40, high), odds(high, low))
+}
+""")
+    got = subprocess.run([compiler, "run", path], capture_output=True, text=True, timeout=20,
+                         env={**os.environ, "MAX_CORES": "2", "SHARE_ALL": "1", "SHOW_CODE": "1"})
+    assert got.returncode == 0 and got.stdout.strip() == "20 0" and "Cores {" in got.stderr, got
+
     while enough.more(programs=count, built=built):
         out = []
         for _ in range(rnd.randrange(1, 7)):

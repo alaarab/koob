@@ -33,6 +33,7 @@ mod c;
 pub fn folder(name: &str, path: impl AsRef<Path>) -> Result<(), String> {
     let path = path.as_ref();
     println!("cargo:rerun-if-changed={}", path.display());
+    println!("cargo:rerun-if-env-changed=SKIP_OPTIMIZER");
     let var = |name: &str| std::env::var(name).map_err(|_| format!("only a build script can do this, because it needs {name}"));
     // Two packages in one program can use the same name.
     let id: String = format!("built_{}_{name}", var("CARGO_PKG_NAME")?).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();

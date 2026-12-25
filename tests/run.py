@@ -120,75 +120,108 @@ RULE
 
 def bots():
     """Bots find what breaks a rule, and what is left of their game is as short as it can be."""
+    def call(*args, code=0):
+        return run(compiler, *args, code=code, timeout=15)
+
+    def broken(replay, why):
+        saved = replay.read_bytes()
+        cached = call("test", d, code=1)
+        assert f"FAIL {replay}" in cached and why in cached, cached
+        assert replay.read_bytes() == saved
+        uncached = call("test", d, "--no-cache", code=1)
+        # Only the summary with the pass counts and times may differ.
+        assert cached.splitlines()[:-1] == uncached.splitlines()[:-1], (cached, uncached)
+        assert replay.read_bytes() == saved
+        return cached
+
+    def fixed(total):
+        out = call("test", d)
+        counts = re.search(r"0 failed, (\d+) passed, (\d+) cached", out)
+        assert counts and sum(map(int, counts.groups())) == total, out
+        assert f"0 failed, 0 passed, {total} cached" in call("test", d)
+        assert f"0 failed, {total} passed, 0 cached" in call("test", d, "--no-cache")
+        return out
+
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
         code = d / f"main.{name}"
         write = lambda line, rule: code.write_text(COUNTER.replace("LINE", line).replace("RULE", rule))
         far = 'never("too far", (s: State) => s.at > 20)'
         write("", far)
-        out = run(compiler, "test", d, code=1)
+        out = call("test", d, code=1)
         # It takes seven steps of 3 to get there.
         assert 'FAIL never "too far"' in out and f"{code}:14: this was true after 7 steps" in out, out
         replay = d / "replays/too-far.play"
         assert replay.read_text().count("input") == 1 and "by: 3, jump: false" in replay.read_text(), replay.read_text()
-        out = run(compiler, "test", d, code=1)
+        out = broken(replay, 'never "too far"')
         assert f"FAIL {replay}" in out and f"{code}:14: never" in out and len(list(d.glob("replays/*"))) == 1, out
-        assert f"{code}:14: never" in run(compiler, "drive", d, replay, code=1)
+        assert f"{code}:14: never" in call("drive", d, replay, code=1)
         write("s.at = Math.min(s.at, 20)", far)
-        out = run(compiler, "test", d)
+        out = fixed(2)
         assert "0 failed, 2 passed" in out, out
-        assert "0 failed, 0 passed, 2 cached" in run(compiler, "test", d)
+        assert "0 failed, 0 passed, 2 cached" in call("test", d)
         # A rule about two states.
         write("s.at = Math.min(s.at, 20)", far + '\nnever("back by three", (a: State, b: State) => b.at == a.at - 3)')
-        assert "this was true after 1 step\n    before: { at: 0, held: 0 }\n    after:  { at: -3, held: 0 }" in run(compiler, "test", d, code=1)
+        assert "this was true after 1 step\n    before: { at: 0, held: 0 }\n    after:  { at: -3, held: 0 }" in call("test", d, code=1)
+        broken(d / "replays/back-by-three.play", 'never "back by three"')
+        write("s.at = Math.min(s.at, 20)", far + '\nnever("back by three", (a: State, b: State) => false)')
+        fixed(4)
         shutil.rmtree(d / "replays")
         # Mistakes in the game itself: a wrong index, and a loop that never ends.
         for line, at, why in [("s.at += [1, 2][s.held + 0]", 11, "there is no item 2 in a list or string of 2, after 2 steps"), ("while (s.held == 2) s.at = 0", 8, "took too long, after 2 steps")]:
             write(line, 'never("nothing", (s: State) => false)')
-            out = run(compiler, "test", d, code=1)
+            out = call("test", d, code=1)
             assert why in out and f"{code}:{at}: " in out, out
             replay, = (d / "replays").glob("*.play")
-            again = run(compiler, "test", d, code=1, timeout=15)
+            again = broken(replay, why.split(", after")[0])
             assert f"FAIL {replay}" in again and why.split(", after")[0] in again, again
+            write("", 'never("nothing", (s: State) => false)')
+            fixed(2)
             shutil.rmtree(d / "replays")
         # A fault in the initial state needs no input, even with a custom move type.
         write("", 'never("initial", (s: State) => s.at == 0)')
-        assert "this was true after 0 steps" in run(compiler, "test", d, code=1, timeout=15)
+        assert "this was true after 0 steps" in call("test", d, code=1)
         replay = d / "replays/initial.play"
         assert "input" not in replay.read_text()
-        out = run(compiler, "test", d, code=1, timeout=15)
+        out = broken(replay, 'never "initial"')
         assert f"FAIL {replay}" in out and 'never "initial", but this was true' in out, out
-        write("", 'never("initial", (s: State) => false)')
-        assert "0 failed, 2 passed" in run(compiler, "test", d, timeout=15)
+        write("", 'never("initial", (s: State) => s.held < 0)')
+        assert "0 failed, 2 passed" in fixed(2)
         replay.write_text("+0.1 show world\n")
-        assert "begin with what the player does" in run(compiler, "drive", d, replay, code=1, timeout=15)
+        assert "begin with what the player does" in call("drive", d, replay, code=1)
         shutil.rmtree(d / "replays")
         # A bot that fails cannot supply a move for a replay.
         write("", far)
         code.write_text(code.read_text().replace("return { by:", "expect(false); return { by:"))
-        for args in [("test", d), ("drive", d, "--random", "1")]:
-            out = run(compiler, *args, code=1, timeout=15)
+        for args in [("test", d), ("test", d, "--no-cache"), ("drive", d, "--random", "1")]:
+            out = call(*args, code=1)
             assert f"{code}:6: this expectation is false" in out and "To see it again" not in out, out
             assert not list((d / "replays").glob("*.play"))
+        write("s.at = Math.min(s.at, 20)", far)
+        fixed(1)
         for rule, why in [("", None), ('never("x", (s: int) => s > 1)', 'has to take the State after a step'), ('never("x", (s: State) => s.at)', ""), (far + "\n" + far, "there are two rules with this name")]:
             write("", rule)
-            assert why is None or why in run(compiler, "test", d, code=1)
+            assert why is None or why in call("test", d, code=1)
         code.write_text(COUNTER.replace("LINE", "").replace("RULE", far).replace("function bot", "function other"))
-        assert "`function bot(state: State, seed: int): Push`" in run(compiler, "test", d, code=1)
+        assert "`function bot(state: State, seed: int): Push`" in call("test", d, code=1)
     # Only the generated bot reads the dimensions.
     for dimension in ("WIDTH", "HEIGHT"):
         with tempfile.TemporaryDirectory() as d:
-            code = pathlib.Path(d) / f"main.{name}"
+            d = pathlib.Path(d)
+            code = d / f"main.{name}"
             code.write_text("""const WIDTH = 1
 const HEIGHT = 1
 function start(): number { return 0 }
 function update(s: number, input: Input): number { return Math.max(input.x, input.y) }
 never("outside", (s: number) => s > 1)
 """)
-            assert "1 passed" in run(compiler, "test", d, timeout=15)
-            assert "1 cached" in run(compiler, "test", d, timeout=15)
+            assert "1 passed" in call("test", d)
+            assert "1 cached" in call("test", d)
             code.write_text(code.read_text().replace(f"{dimension} = 1", f"{dimension} = 100"))
-            assert 'FAIL never "outside"' in run(compiler, "test", d, code=1, timeout=15)
+            assert 'FAIL never "outside"' in call("test", d, code=1)
+            broken(d / "replays/outside.play", 'never "outside"')
+            code.write_text(code.read_text().replace("Math.max(input.x, input.y)", "Math.min(1.0, Math.max(input.x, input.y))"))
+            fixed(2)
     return "found, simplified and played again"
 
 

@@ -432,3 +432,11 @@ test("showing a map literal evaluates its entries", () => {
   expect(q.length == 0)
   expect("m=" + { "x": [1, 2] } == "m={ \"x\": [1, 2] }")
 })
+
+test("sorting compares later keys only for ties", () => {
+  let xs = [[2], [1], [3, 2], [3, 1]]
+  xs.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  expect(xs == [[1], [2], [3, 1], [3, 2]])
+  const ys = [["b"], ["a"]]
+  expect(ys.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1])) == [["a"], ["b"]])
+})

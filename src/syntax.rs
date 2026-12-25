@@ -1127,7 +1127,6 @@ impl<'a> Parser<'a, '_> {
             }
             Kind::Block(b) => Kind::Block(self.discard(b)),
             Kind::Match(x, arms) => Kind::Match(x, arms.into_iter().map(|a| Arm { body: self.discard(a.body), ..a }).collect()),
-            // `[3, 1].sort()` is a value, and `list.sort()` on its own changes the list.
             Kind::Method(f, args) => {
                 let mut kind = Kind::Method(f, args);
                 if let Some(place) = self.sorted(&kind) {
@@ -2302,30 +2301,69 @@ impl<'a> Parser<'a, '_> {
         while let Kind::Bin(Op::Or, x, y) = &parts[0].kind {
             parts.splice(0..1, [&**x, &**y]);
         }
+        // Sorting once per key would run calls and index lookups even when
+        // earlier keys differ. Compare those keys in order during the merge.
+        fn field(e: &Expr) -> bool {
+            match &e.kind {
+                Kind::Var(_) => true,
+                Kind::Field(x, _) => field(x),
+                _ => false,
+            }
+        }
         let mut keys = vec![];
-        let other = |p: &mut Self| p.merge(line, args[0].clone(), a, b, body);
-        for part in parts {
+        let mut lazy = false;
+        for part in &parts {
             let (x, y, text) = match &part.kind {
                 Kind::Bin(Op::Sub, x, y) => (&**x, &**y, false),
                 Kind::Method(f, v) if v.len() == 2 && self.names.get(*f) == "localeCompare" => (&v[0], &v[1], true),
                 _ => {
-                    *e = other(self);
+                    *e = self.merge(line, args[0].clone(), a, b, body);
                     return Ok(());
                 }
             };
-            keys.push(if same_but(x, a, y, b) {
-                Kind::Each(vec![a], Box::new(x.clone()))
-            } else if same_but(x, b, y, a) && !text {
-                Kind::Each(vec![b], new(Kind::Neg(Box::new(x.clone()))))
-            } else {
-                *e = other(self);
+            let desc = !same_but(x, a, y, b);
+            if desc && (text || !same_but(x, b, y, a)) {
+                *e = self.merge(line, args[0].clone(), a, b, body);
                 return Ok(());
-            });
+            }
+            lazy |= !field(x);
+            keys.push((x, y, desc));
+        }
+        if lazy && keys.len() > 1 {
+            let order = self.made_up();
+            let mut stmts = vec![Stmt { line, kind: StmtKind::Let {
+                name: order, mutable: true, ty: None, value: *new(Kind::Int(0)),
+            } }];
+            for (x, y, _) in keys {
+                let [l, r] = [self.made_up(), self.made_up()];
+                let mut compare = vec![];
+                for (name, value) in [(l, x), (r, y)] {
+                    let kind = StmtKind::Let { name, mutable: false, ty: None, value: value.clone() };
+                    compare.push(Stmt { line: value.line, kind });
+                }
+                let choose = |op, n, rest| {
+                    let test = new(Kind::Bin(op, new(Kind::Var(l)), new(Kind::Var(r))));
+                    *new(Kind::If(test, value_block(*new(Kind::Int(n))), Some(value_block(rest))))
+                };
+                let sign = choose(Op::Lt, -1, choose(Op::Gt, 1, *new(Kind::Int(0))));
+                compare.push(Stmt { line, kind: StmtKind::Assign(*new(Kind::Var(order)), None, sign) });
+                let tied = new(Kind::Bin(Op::Eq, new(Kind::Var(order)), new(Kind::Int(0))));
+                let next = Kind::If(tied, Block { stmts: compare, tail: None }, None);
+                stmts.push(Stmt { line, kind: StmtKind::Expr(*new(next)) });
+            }
+            let result = new(Kind::Block(Block { stmts, tail: Some(new(Kind::Var(order))) }));
+            *e = self.merge(line, args[0].clone(), a, b, &result);
+            return Ok(());
         }
         // Sorting keeps the order of equal items, so what counts most comes last.
         let by = self.names.intern("sortBy");
         let mut list = args[0].clone();
-        for key in keys.into_iter().rev() {
+        for (x, _, desc) in keys.into_iter().rev() {
+            let key = if desc {
+                Kind::Each(vec![b], new(Kind::Neg(Box::new(x.clone()))))
+            } else {
+                Kind::Each(vec![a], Box::new(x.clone()))
+            };
             list = *new(Kind::Method(by, vec![list, *new(key)]));
         }
         *e = list;

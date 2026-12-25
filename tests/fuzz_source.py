@@ -3,6 +3,7 @@ a line or with the results of the tests, and never crash or hang.
 
 usage: fuzz_source.py COMPILER SEED SECONDS"""
 import concurrent.futures, pathlib, random, re, subprocess, sys, tempfile, threading, time
+from enough import Enough
 
 compiler, seed, seconds = pathlib.Path(sys.argv[1]).resolve(), int(sys.argv[2]), float(sys.argv[3])
 name = compiler.stem
@@ -107,7 +108,7 @@ lock, count = threading.Lock(), 0
 def work(k):
     global count
     path = pathlib.Path(d) / f"{k}.{name}"
-    while time.time() < end:
+    while enough.more(programs=count):
         with lock:
             source = make()
             count += 1
@@ -119,9 +120,9 @@ def work(k):
             return f"{keep}: {why}"
 
 
-end = time.time() + seconds
+enough = Enough(seconds, programs=300)
 with tempfile.TemporaryDirectory() as d, concurrent.futures.ThreadPoolExecutor(2) as pool:
     bad = [b for b in pool.map(work, range(2)) if b]
 if bad:
     sys.exit("\n\n".join(bad))
-print(f"seed {seed}: the compiler answered all of {count} broken or random programs")
+print(f"seed {seed}: the compiler answered all of {count} broken or random programs {enough}")

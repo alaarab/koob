@@ -2,6 +2,7 @@
 
 usage: fuzz_maps.py COMPILER SEED SECONDS"""
 import copy, pathlib, random, subprocess, sys, tempfile, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rng = random.Random(seed)
@@ -108,10 +109,10 @@ def run(*cmd):
 
 
 count = 0
-end = time.time() + seconds
+enough = Enough(seconds, programs=20, built=1)
 with tempfile.TemporaryDirectory() as d:
     source, exe = pathlib.Path(d, "p." + pathlib.Path(compiler).name), pathlib.Path(d, "p.out")
-    while time.time() < end:
+    while enough.more(programs=count, built=(count + 19) // 20):
         code, want = program()
         source.write_text(code)
         got = {"run": run(compiler, "run", source)}
@@ -125,4 +126,4 @@ with tempfile.TemporaryDirectory() as d:
                 (keep / "want.txt").write_text(want)
                 sys.exit(f"seed {seed}, program {count}: `{how}` is wrong. Kept in {keep}")
         count += 1
-print(f"seed {seed}: {count} programs, all as expected")
+print(f"seed {seed}: {count} programs, all as expected {enough}")

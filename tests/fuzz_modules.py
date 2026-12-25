@@ -2,6 +2,7 @@
 
 usage: fuzz_modules.py COMPILER SEED SECONDS"""
 import pathlib, random, re, subprocess, sys, tempfile, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -35,9 +36,9 @@ def outcome(path):
 
 programs = ["tests/language", "tests/trees", "tests/change", "tests/generics", "tests/functions", "tests/lists", "examples/json/json", "examples/squeeze/squeeze", "examples/rocks/rocks", "examples/todo/todo", "examples/count/count"]
 wants = {}
-end = time.time() + seconds
+enough = Enough(seconds, programs=20)
 count = files = decoys = 0
-while time.time() < end:
+while enough.more(programs=count):
     program = rnd.choice(programs)
     source = root / f"{program}.{ext}"
     if program not in wants:
@@ -92,4 +93,4 @@ while time.time() < end:
             pathlib.Path(d).mkdir(exist_ok=True)
             sys.exit(f"{program} in {n} files, which are in {keep}:\n{e}")
     count += 1
-print(f"seed {seed}: {count} programs did the same in {files} files, with {decoys} other things of the same names")
+print(f"seed {seed}: {count} programs did the same in {files} files, with {decoys} other things of the same names {enough}")

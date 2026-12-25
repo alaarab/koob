@@ -3,6 +3,7 @@ type is written out for each type that it is used with. Both have to say the sam
 
 usage: fuzz_generics.py COMPILER SEED SECONDS"""
 import os, pathlib, random, re, subprocess, sys, tempfile, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -166,11 +167,11 @@ def run(code, d, name, **env):
     return re.sub(r"\b(Maybe|Tree)\d+", r"\1", r.stdout + r.stderr) + str(r.returncode)
 
 
-end = time.time() + seconds
+enough = Enough(seconds, programs=100)
 count = lines = 0
 library = generic()
 with tempfile.TemporaryDirectory() as d:
-    while time.time() < end:
+    while enough.more(programs=count):
         body = "\n  ".join(statement(i) for i in range(rnd.randrange(3, 20)))
         plain = Plain()
         method = lambda m: "." + plain.type(m[1] + "<" + m[2] + ">")
@@ -192,4 +193,4 @@ with tempfile.TemporaryDirectory() as d:
             sys.exit(f"seed {seed}, program {count} differs. Both are in {tempfile.gettempdir()}\nwithout type parameters:\n{want[-600:]}\nwith:\n{got[-600:]}")
         count += 1
         lines += want.count("\n")
-print(f"seed {seed}: {count} programs with type parameters printed the same {lines} lines as those without")
+print(f"seed {seed}: {count} programs with type parameters printed the same {lines} lines as those without {enough}")

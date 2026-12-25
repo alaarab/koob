@@ -1,0 +1,62 @@
+// What src/copies.rs changes. Lists are in objects in lists in objects, and parts get shared between values.
+type Leaf = { n: int, name: string, xs: int[] }
+enum Maybe { Nothing, One(Leaf), Many(Leaf[]) }
+type Mid = { on: boolean, leaves: Leaf[], by: Record<string, int[]> }
+type World = { id: int, mids: Mid[], grid: int[][][], maybe: Maybe, names: string[], spare: Leaf }
+
+function leaf(n: int): Leaf { return { n, name: `leaf ${n}`, xs: [n, n + 1] } }
+function mid(n: int): Mid { return { on: n % 2 == 0, leaves: [leaf(n), leaf(n + 1)], by: { a: [n], b: [n, n] } } }
+function start(n: int): World {
+  return { id: n, mids: [mid(n), mid(n + 1)], grid: [[[n, 1], [2]], [[3], [4, n]]], maybe: Maybe.One(leaf(n)), names: [`w${n}`, "both"], spare: leaf(n + 9) }
+}
+// Shares parts of a value with each other, or with parts of another one.
+function combine(ref w: World, from: World, how: int) {
+  if (how == 0) w.mids = from.mids.slice(0)
+  if (how == 1) w.mids[0] = from.mids[1]
+  if (how == 2) w.mids[0].leaves = [...from.mids[1].leaves, from.spare]
+  if (how == 3) w.grid[0] = from.grid[1].filter(x => x.length > 0)
+  if (how == 4) w.maybe = Maybe.Many(from.mids[0].leaves)
+  if (how == 5) w.spare = match (from.maybe) { One(l) => l, Many(all) => all[0], Nothing => from.spare }
+  if (how == 6) w.mids[0].by["a"] = from.spare.xs
+  if (how == 7) w.names = from.names.map(x => x)
+  if (how == 8) w.grid = w.grid.map(x => from.grid[0])
+  if (how == 9) w.spare = from.mids[1].leaves.sortBy(x => -x.n)[0]
+}
+function change(ref w: World, how: int, n: int) {
+  if (how == 0) w.mids[0].leaves[0].xs[0] = n
+  if (how == 1) w.mids[1].leaves[1].xs.push(n)
+  if (how == 2) w.grid[0][0][0] += n
+  if (how == 3) for (const m of w.mids) for (const l of m.leaves) l.n += n
+  if (how == 4) w.mids[0].by["a"][0] = n
+  if (how == 5) w.names[0] += `${n}`
+  if (how == 6) w.spare.xs[0] = n
+  if (how == 7) w.maybe = match (w.maybe) {
+    Many(all) => { let own = all; own[0].xs[0] = n; Maybe.Many(own) }
+    One(l) => { let own = l; own.xs[0] += n; Maybe.One(own) }
+    Nothing => Maybe.One(leaf(n))
+  }
+  if (how == 8) for (const x of w.grid) x[0][0] = n
+  if (how == 9) w.mids[1].by[`k${n % 3}`] = w.mids[0].leaves[0].xs
+}
+function both(w: World, from: World, how: int, then: int, n: int): World {
+  let own = w
+  combine(own, from, how)
+  change(own, then, n)
+  return own
+}
+// Changes what it got, and then fails.
+function fails(w: World, from: World, how: int, then: int): int {
+  let own = both(w, from, how, then, 1)
+  for (let k = 0; k < 10; k++) change(own, k, 5)
+  return own.names[own.names.length].length
+}
+// These keep their own copy of what Rust gives.
+type Row = { a: int, b: int }
+function rows(given: Row[], n: int): int {
+  let own = given
+  let two = own.slice(0)
+  if (own.length > 0) own[0].a = n
+  own.push({ a: n, b: n })
+  for (const r of two) r.b += n
+  return own.sum(r => r.a) * 1000 + two.sum(r => r.b)
+}

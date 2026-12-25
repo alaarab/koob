@@ -302,6 +302,19 @@ RT COLD void rt_fail_index(int64_t i, int64_t len, int64_t loc) {
 // ones are cut from one big region. Resetting the region frees everything at once, which
 // is how a test that failed halfway is cleaned up.
 
+// With CHECK_MEMORY and the address sanitizer, a block can't be used after it was given back. It
+// isn't used for something else either, so that a mistake can't find new values there.
+#ifdef CHECK_MEMORY
+#include <sanitizer/asan_interface.h>
+#define FORBID(at, size) __asan_poison_memory_region(at, size)
+#define ALLOW(at, size) __asan_unpoison_memory_region(at, size)
+#define UNCHECKED __attribute__((no_sanitize("address"), noinline))
+#else
+#define FORBID(at, size) ((void)0)
+#define ALLOW(at, size) ((void)0)
+#define UNCHECKED
+#endif
+
 // `size` is where an Obj has its length. It is below 0, and says what the block's size is.
 typedef struct Free { struct Free *next; _Alignas(8) int64_t size; } Free;
 #ifdef HOSTED
@@ -431,6 +444,7 @@ static inline Obj *rt_alloc(size_t payload, const Desc *d, int64_t unit) {
         h->region_next += n;
     }
     Obj *o = (Obj *)f;
+    ALLOW(o, (size_t)1 << k);
     h->live++;
     o->count = 1;
     o->len = 0;
@@ -446,9 +460,14 @@ static inline int size_of(const Obj *o) {
 }
 static inline void put(Heap *h, Obj *o) {
     int k = size_of(o);
+#ifdef CHECK_MEMORY
+    MARK_FREE((Free *)o, k);
+    FORBID(o, (size_t)1 << k);
+#else
     ((Free *)o)->next = h->free_lists[k];
     MARK_FREE((Free *)o, k);
     h->free_lists[k] = (Free *)o;
+#endif
     h->live--;
 }
 static inline void rt_put(Obj *o) { put(HEAP, o); }
@@ -489,7 +508,7 @@ RT void rt_release(int64_t x) {
 // needed can be found from there. This counts again how often each of those is referred to, and
 // frees the rest. It may only run between calls, when nothing else refers to a value.
 
-static void each_block_in(char *at, char *end, void (*f)(Obj *o, int k)) {
+static UNCHECKED void each_block_in(char *at, char *end, void (*f)(Obj *o, int k)) {
     while (at < end) {
         Obj *o = (Obj *)at;
         int k = o->len < 0 ? (int)-o->len : size_of(o);

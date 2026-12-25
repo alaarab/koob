@@ -5,6 +5,7 @@ with its optimizer, without it, and now and then after clang. So a fault that is
 It also counts the shapes that the optimizer treats specially, and fails if one of them gets rare.
 Usage: python3 tests/fuzz_reference.py COMPILER SEED SECONDS"""
 import collections, math, os, pathlib, random, re, struct, subprocess, sys, tempfile, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -14,6 +15,8 @@ HEAD = """type S = { a: int, on: boolean, x: number, xs: int[] }
 function show(xs: int[]): string { let s = "["; for (const x of xs) s += `${x} `; return s + "]" }
 function showS(s: S): string { return `{${s.a} ${s.on ? 1 : 0} ${hash(s.x)} ${show(s.xs)}}` }
 function showA(l: S[]): string { let s = ""; for (const x of l) s += showS(x); return s }
+function give(ref to: S[], l: S[], n: int) { if (n > 0) give(to, l, n - 1); else to = l.slice(0) }
+function part(l: S[], n: int): S[] { return n > 0 ? part(l, n - 1) : l.slice(0) }
 """
 
 
@@ -395,19 +398,33 @@ class Gen:
         i, k = rnd.choice(places), rnd.choice(places)
         self.line(pad, f"if ({l}.length > 1) {{", f"if len({l}) > 1:")
         pad += 1
-        part, py = ("", "") if t == "ints" else rnd.choice([(".a", "['a']")] + [(".xs.length", "['xs']")] * 2)
+        part, py = ("", "") if t == "ints" else rnd.choice([(".a", "['a']")] + [(".xs.length", "['xs']")] * 4)
         see = lambda x, j: (f"{x}[{j[0]}]{part}", f"len({x}[{j[1]}]{py})" if "length" in part else f"{x}[{j[1]}]{py}")
         add = lambda e: self.line(pad, f"{total} = ({total} % 1000) * 3 + {e[0]} % 1000", f"{total} = rem({total}, 1000, @) * 3 + rem({e[1]}, 1000, @)")
+        # Only `push` looks whether a list is shared. Nothing else hides what the optimizer thinks.
+        inside = part == ".xs.length" and rnd.random() < 0.6
+        if inside:
+            for j in dict.fromkeys((i, k)):
+                e = self.small(0)
+                self.line(pad, f"{l}[{j[0]}].xs = [{e[0]}, 1]", f"{l}[{j[1]}]['xs'] = [{e[1]}, 1]")
+            self.line(pad, f"{l}[{i[0]}].xs[1] = 2", f"put({l}[{i[1]}]['xs'], 1, 2, @)")
+            see = lambda x, j: (f"{x}[{j[0]}].xs[0]", f"at({x}[{j[1]}]['xs'], 0, @)")
         copy = self.name("v")
         if rnd.random() < 0.6:
             shapes["lists shared by a copy"] += 1
             if t == "list":
                 shapes["lists in lists shared by a copy"] += 1
-            self.line(pad, f"const {copy} = {l}", f"{copy} = cp({l})")
+            ways = [l, f"{l}.slice(0)"] + [f"[...{l}]", f"{l}.filter(x => x.a == x.a)", f"part({l}, 2)", "give"] * (t == "list")
+            how = rnd.choice(ways)
+            if how == "give":
+                self.line(pad, f"let {copy}: S[] = []", "")
+                self.line(pad, f"give({copy}, {l}, 1)", f"{copy} = cp({l})")
+            else:
+                self.line(pad, f"const {copy} = {how}", f"{copy} = cp({l})")
         else:
             copy = None
         first = self.name("v")
-        if part == ".xs.length" and rnd.random() < 0.5:
+        if part == ".xs.length" and not inside and rnd.random() < 0.5:
             # A list of its own that goes into the item, and from there into the copy.
             self.line(pad, f"let {first}: int[] = [{total} % 7]", f"{first} = [rem({total}, 7, @)]")
             self.line(pad, f"{first}.push(1)", f"{first}.append(1)")
@@ -430,7 +447,9 @@ class Gen:
         if how == "for":
             add(see(l, i))
         e = self.small(1)
-        if part == ".xs.length":
+        if inside:
+            self.line(pad, f"{l}[{k[0]}].xs[0] = {e[0]}", f"put({l}[{k[1]}]['xs'], 0, {e[1]}, @)")
+        elif part == ".xs.length":
             self.line(pad, f"if ({l}[{k[0]}].xs.length < 30) {l}[{k[0]}].xs.push({e[0]})", f"if len({l}[{k[1]}]['xs']) < 30: {l}[{k[1]}]['xs'].append({e[1]})")
         else:
             self.line(pad, f"{l}[{k[0]}]{part} = {e[0]}", f"{l}[{k[1]}]{py} = {e[1]}")
@@ -652,11 +671,11 @@ def run(*cmd, **env):
 
 def main():
     global single
-    end, count, failed, built, slow = time.time() + seconds, 0, 0, 0, 0
+    enough, count, failed, built, slow = Enough(seconds, programs=100, built=2), 0, 0, 0, 0
     name = pathlib.Path(compiler).name
     with tempfile.TemporaryDirectory() as d:
         path = pathlib.Path(d) / f"p.{name}"
-        while time.time() < end:
+        while enough.more(programs=count, built=built):
             g = Gen()
             for _ in range(rnd.randrange(2, 6)):
                 g.function()
@@ -675,7 +694,7 @@ def main():
             count += 1
             failed += want[1] is not None
             ways = {"without the optimizer": run(compiler, "run", path, SKIP_OPTIMIZER="1"), "with the optimizer": run(compiler, "run", path)}
-            if rnd.random() < 0.04:
+            if count % 25 == 1:
                 built += 1
                 out = subprocess.run([compiler, "build", str(path), "-o", f"{d}/built"], capture_output=True, text=True)
                 ways["built with clang"] = run(f"{d}/built") if out.returncode == 0 else ([out.stderr], None)
@@ -690,7 +709,7 @@ def main():
                     k = next((k for k, (a, b) in enumerate(zip(got[0], want[0])) if a != b), min(len(got[0]), len(want[0])))
                     also = ", ".join(h for h, x in ways.items() if x != want)
                     sys.exit(f"{keep} is wrong {also}. Line {k + 1} is\n{got[0][k:k + 1]} {got[1]}\nand should be\n{want[0][k:k + 1]} {want[1]}")
-    print(f"seed {seed}: {count} programs did what they do in Python, with and without the optimizer. {failed} stopped with a failure, {built} were also built with clang, and {slow} took too long")
+    print(f"seed {seed}: {count} programs did what they do in Python, with and without the optimizer. {failed} stopped with a failure, {built} were also built with clang, and {slow} took too long {enough}")
     print("  " + ", ".join(f"{v} {k}" for k, v in shapes.most_common()))
     rare = [k for k in ALL if shapes[k] < count / 10]
     assert count < 50 or not rare, f"these shapes got rare: {rare}"

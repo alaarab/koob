@@ -39,3 +39,38 @@ test("a map can be written out", () => {
   expect(deep[3]["y"].name == "p2" && deep[1].length == 1)
   expect(Object.values({ "x": 1, "y": 2 }).map(v => v * 2) == [2, 4])
 })
+
+type Row = { a: int, xs: int[] }
+function copied(ref to: Row[], l: Row[], n: int) {
+  if (n > 0) copied(to, l, n - 1)
+  else to = l.slice(0)
+}
+function same(ref to: Row[], l: Row[], n: int) {
+  if (n > 0) same(to, l, n - 1)
+  else to = l
+}
+test("a list in a list is only shared until one of them changes", () => {
+  let l: Row[] = [{ a: 1, xs: [] }, { a: 2, xs: [] }]
+  l[0].xs = [1, 2, 3]
+  l[0].xs[1] = 5
+  const cut = l.slice(0, 1)
+  l[0].xs[0] = 6
+  expect(cut[0].xs == [1, 5, 3] && l[0].xs == [6, 5, 3])
+  let to: Row[] = []
+  copied(to, l, 2)
+  l[0].xs[0] = 7
+  expect(to[0].xs == [6, 5, 3] && l[0].xs == [7, 5, 3])
+  same(to, l, 2)
+  l[0].xs[0] = 8
+  expect(to[0].xs == [7, 5, 3] && l[0].xs == [8, 5, 3])
+  let grid = [[1, 2], [3]]
+  grid[0][0] = 4
+  const rows = grid.slice(0)
+  grid[0][1] = 5
+  expect(rows == [[4, 2], [3]] && grid == [[4, 5], [3]])
+  for (let i = 0; i < 3; i++) {
+    const before = grid.slice(0)
+    grid[0][0] += 1
+    expect(before[0][0] + 1 == grid[0][0])
+  }
+})

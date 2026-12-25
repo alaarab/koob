@@ -168,10 +168,16 @@ def speed():
     """An executable that isn't optimized is about three times as slow as `run`."""
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "build", "bench/speed/lang", "-o", f"{d}/native")
-        # Every second line is a time in milliseconds.
-        now, built = [[int(n) for n in out.split()[1::2]] for out in (run(compiler, "run", "bench/speed/lang"), run(f"{d}/native"))]
-    assert sum(built) < 1.5 * sum(now), f"{built} ms, and {now} ms with `run`"
-    return f"{built} ms, and {now} ms with `run`"
+        times = [], []
+        # Other checks run at the same time, so only the fastest of a few runs says something.
+        for _ in range(5):
+            for all, out in zip(times, (run(f"{d}/native"), run(compiler, "run", "bench/speed/lang"))):
+                # Every second line is a time in milliseconds.
+                all.append([int(n) for n in out.split()[1::2]])
+            built, now = [[min(t) for t in zip(*all)] for all in times]
+            if sum(built) < 1.5 * sum(now):
+                return f"{built} ms, and {now} ms with `run`"
+    raise AssertionError(f"{built} ms, and {now} ms with `run`")
 
 
 def play(game):
@@ -188,6 +194,8 @@ def built_in():
     plain = subprocess.Popen(check, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "SKIP_OPTIMIZER": "1", "CARGO_TARGET_DIR": str(root / "tests/built/target/plain")})
     try:
         out = run(*check, "--features", "live").strip()
+        # The same build has the test of values that Rust holds.
+        out += ". " + run(*check[:-1], "copies", "--features", "live", "--", str(seed), "3000").splitlines()[0].split(" moved")[0] + " moved"
     finally:
         text = "".join(plain.communicate())
     assert plain.returncode == 0, "without the optimizer: " + text[-1500:]
@@ -211,6 +219,8 @@ jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()
 jobs[f"programs split into files {seed}"] = lambda: run(sys.executable, "tests/fuzz_modules.py", compiler, seed, seconds).strip()
 jobs[f"watch {seed}"] = lambda: run(sys.executable, "tests/fuzz_watch.py", compiler, seed, seconds).strip()
+for s in (seed, seed + 1):
+    jobs[f"copies stay copies {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_copies.py", compiler, s, seconds).splitlines()[0]
 jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()
@@ -256,10 +266,14 @@ jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
 jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--test", "script", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists").strip().splitlines()[-1]
 
-failed = 0
+failed = skips = 0
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
     todo = {pool.submit(j): n for n, j in jobs.items() if word in n}
     for f in concurrent.futures.as_completed(todo):
         failed += f.exception() is not None
-        print("FAIL" if f.exception() else "ok  ", f"{todo[f]}: {f.exception() or f.result()}", flush=True)
-sys.exit(failed > 0)
+        skipped = not f.exception() and str(f.result()).startswith("skipped")
+        skips += skipped
+        print("FAIL" if f.exception() else "skip" if skipped else "ok  ", f"{todo[f]}: {f.exception() or f.result()}", flush=True)
+print(f"{len(todo) - failed - skips} passed, {failed} failed, {skips} skipped")
+# Nothing that passed is no success.
+sys.exit(failed > 0 or skips == len(todo))

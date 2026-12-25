@@ -212,6 +212,11 @@ fn state() {
             assert!(other.call(bad).err().unwrap().starts_with("a `Value` here isn't what the function takes"));
         }
 
+        // The memory of the old code goes with it, so this counts before.
+        drop(world);
+        assert_eq!(Script::live(), before, "something is left in memory");
+        let world = s.call("start", [2.into()]).unwrap();
+
         // A value of the old code needs `adopt`, and the old function still takes it.
         std::fs::write(dir.join(format!("rules.{NAME}")), CODE.replace("w.now += 5", "w.now += 6 ")).unwrap();
         assert!(s.reload().unwrap());

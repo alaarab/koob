@@ -277,7 +277,8 @@ end in `.koob`.
 `Script` in `src/script.rs` loads a file or folder, calls its functions, and reads and changes
 their values by path. A `Vec` becomes a list. `reload` compiles again after a save, and `adopt` carries the running
 state over to the new code. `limit` stops a script that never returns, after the same number of
-steps on every machine. Each `Script` has memory of its own, so a server can run one for each match, all
+steps on every machine. `save` turns a value into bytes for a file or another computer, and `Script::restore` reads them, also
+after the code has changed. Each `Script` has memory of its own, so a server can run one for each match, all
 at once on several threads.
 
 `declare function raycast(from: Vec3, length: number): number { return -1 }` is a function that the

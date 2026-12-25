@@ -21,9 +21,9 @@ movement: 72 lines, tests included. Whatever this file says about real games is 
 | Area | State | What that means | How we know |
 |---|---|---|---|
 | Language | Partly | Enough for rules: types, enums, lists, maps, generics, modules, and functions that take functions. No stored functions, no bytes or other small ints, no threads, and one size of decimals for a whole program. | Test, here. The last three are new. |
-| Compiler | Partly | Random programs gave the same results with and without the optimizer, on one core and on several. The random tests found two bugs in the first days, both fixed the same day. About 170,000 random programs since then found none. | Test, here and GitHub |
+| Compiler | Partly | It has computed wrong results without an error in two cases, see "Two wrong results without an error" below. Both are fixed, and random programs are now also compared with the same ones in Python. NIGHT | Test, here and GitHub |
 | Speed, 64-bit decimals | Ready | `koob build` on one core takes from 0.3 to 2.9 times as long as plain Rust in 11 programs. Maps of words and recursion are the slow ones. | Measured |
-| Speed inside Amper | Partly | A tick of 2,000 made-up units takes 0.05 ms, which is plenty. A heavy loop with 32-bit decimals takes 3.4 ms built in, the same as in Rust. Loaded live it takes 6.4 ms, 1.9 times as long, because the compiler for live code doesn't use vector instructions. Live loading is for development, so that is left as it is. Rules inside a Rust program never use more than one core. | Measured on the M4, one core. On Linux it was only measured before the change: 25 ms built in, 72 ms live, 7.4 ms in Rust. And code |
+| Speed inside Amper | Partly | A tick of 2,000 made-up units takes 0.05 ms, which is plenty. A heavy loop with 32-bit decimals takes 3.4 ms built in, the same as in Rust. On Linux with an x86 processor and gcc, a change for gcc brought it from 8.6 to 5.9 ms. That computer was very busy, so these two only compare with each other, and how it compares with Rust there is still open. On the M4, loaded live it takes 6.4 ms, 1.9 times as long, because the compiler for live code doesn't use vector instructions. Live loading is for development, so that is left as it is. Rules inside a Rust program never use more than one core. | Measured on the M4, one core. On Linux it was only measured before the change: 25 ms built in, 72 ms live, 7.4 ms in Rust. And code |
 | Memory | Ready | An hour of play stayed level, and the slowest tick took about 1 ms. A tick that fails gives back all the memory it used: 600 failed ticks leave nothing behind. | Test and measured |
 | Graphics card | Missing | Rules can't use it. An experiment on the branch `graphics-card` gave exactly the same results as the processor on an NVIDIA RTX 3080 and an Apple M4, and in 236 random programs on a simulated card. Data doesn't stay on the card between two loops yet, and that is the open point. It isn't in Amper. | Test and measured |
 | 3D | Missing in Koob | Amper draws in 3D, and Koob only says where things are. Koob has no shaders, meshes or cameras. | Test: the practice game's 3D arena drew in a browser |
@@ -38,6 +38,63 @@ movement: 72 lines, tests included. Whatever this file says about real games is 
 | Calls to Rust | Partly | Rules can call functions that the game offers, with numbers and texts. A panic there becomes an error with a line. Where Rust can't catch panics, as in browsers, it ends the game. Such a function must not use Koob itself. | Test, here |
 | Tools | Partly | Tests, live reload, bots that look for broken rules, playing without a window, and marks for errors in the editor. No debugger, profiler, packages, renaming or completion. Amper's script panel only knows Rhai. | Test for what is there, and code |
 | Error messages | Ready, with one gap | File, line and a hint. 104 typical mistakes are tested. A failure at run time gives one line, not the calls that led there. | Test, here |
+
+### Two wrong results without an error
+
+Both were in the optimizer, both from the first public version, 0.1.0, until 25 December 2026, and both in loaded and built-in rules.
+Both were found in one night.
+
+**A loop took a variable for unchanged that had changed.** Code that compared it later took the wrong way. It needed a variable that
+gets its value from a second one, where the second one is only sometimes written in the loop, from the first. This printed `one`, and `last` is 3:
+
+```ts
+let hp = 3
+let last = 1
+for (const x of [1, 2, 3]) {
+  const before = last
+  if (x > 5) hp = before
+  last = hp
+}
+console.log(last == 1 ? "one" : "three")
+```
+
+A random test for something else, functions as arguments, met it after about 28,000 programs (fixed in pull request 11).
+
+**A copy changed with what it was made from.** It needed a list whose items hold lists, a `slice` of it or a copy that came back through
+`ref`, and then a direct write to an inner list. After this, `before[0].xs[0]` was 9 as well:
+
+```ts
+type Unit = { xs: int[] }
+let units: Unit[] = [{ xs: [] }]
+units[0].xs = [1, 2, 3]
+units[0].xs[1] = 5
+const before = units.slice(0)
+units[0].xs[0] = 9
+```
+
+It was found while asking why no test noticed some faults that had been planted in the optimizer on purpose (fixed in pull request 14).
+
+**Why the tests had missed them:** they never made such programs. So the many random programs that had passed said nothing about it.
+
+**What changed since:**
+
+- `tests/fuzz_reference.py` writes each random program twice, for Koob and for Python, so a mistake that all of the compiler shares shows up too.
+- `tests/fuzz_copies.py` shares values in every way that the language has and changes one side in every way, three deep and more. A part of
+  the programs runs in checked memory. `tests/built/src/copies.rs` does the same with values that Rust holds.
+- Each of them counts what it makes, and fails if one kind gets rare.
+- The tests were tested: 81 faults were planted in the compiler, the runtime and the code for Rust, one at a time. The tests find 68 of
+  them, most within 20 programs. The other 13 are all in the optimizer, and change no result as far as we can tell:
+  - Two take an exact product for one of 32 bits. It is only read where it gets rounded, and writing it into 32 bits rounds it the same way.
+  - Three leave out that `unique`, `push` and `insert` can share what is inside of a list. They only copy a list that is shared already, and that was noticed before.
+  - Two leave out the same for `sortBy`, which holds on to its list first, and that is noticed.
+  - Four leave out that a loop shares lists. A loop that changes an inner list also writes it back, and that alone makes the optimizer forget it.
+  - One keeps what was found out inside of an `if`, about values that nothing after it can reach. One changes an order that only decides how much is left out.
+
+  These are reasons, not a formal proof. With nine of the 13, the compiler made exactly the same code for 3,500 random programs.
+
+**What to conclude:** a wrong result without an error is the worst fault that a language can have. Two in one night means that there may be
+more. Compare rules with the Rust version on recorded matches before you trust them, and build them once with `SKIP_OPTIMIZER=1` to
+compare Koob with itself.
 
 ## 2. What a game can use today
 
@@ -94,8 +151,8 @@ it again when two real games have shipped with Koob rules.
 
 ## 5. The five biggest risks
 
-1. **It is new.** No player has used it, and everything known about it comes from tests written along with it. Random
-   tests found two compiler bugs in the first days, so expect more.
+1. **It is new, and it has computed wrong results.** No player has used it, and everything known about it comes from tests
+   written along with it. Four compiler bugs were found in the first days, two of them silent. Expect more.
 2. **A difference between two devices would break online matches and replays.** Results were the same on every system
    that was tried, but no real phone has run it, and nothing has played between two different computers.
 3. **Koob and Amper only know each other from one small game.** A real game may need something that is missing, or that is
@@ -109,7 +166,7 @@ it again when two real games have shipped with Koob rules.
 
 Start with what would hurt most. All commands run from this repository's folder and need Rust and clang.
 
-**1. The same bits on real devices.** Nobody has done this. It prints `54 lines are the same`, or the first difference.
+**1. The same bits on real devices.** Nobody has done this. It prints `58 lines are the same`, or the first difference.
 
 ```
 cargo run --release --features live --manifest-path tests/built/Cargo.toml --bin check       # Linux, Mac, Windows
@@ -145,6 +202,8 @@ seeds than 1. Here they ran for a few hours at most.
 
 ```
 cargo build --release
+python3 tests/fuzz_reference.py target/release/koob 1 28800  # the same program in Python
+python3 tests/fuzz_copies.py target/release/koob 1 28800     # copies that have to stay copies
 python3 tests/fuzz_opt.py target/release/koob 1 28800        # with and without the optimizer
 python3 tests/fuzz_cores.py target/release/koob 1 28800      # one core and several
 python3 tests/fuzz_values.py target/release/koob 1 28800     # against Python

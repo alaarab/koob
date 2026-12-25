@@ -702,7 +702,7 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, sums: &[R], id: usize, plain:
     out.push(Inst::If(done, vec![], vec![]));
     Body { regs, single: vec![], params: 3, returns: vec![], code: inner }
 }
-fn rename(code: &mut [Inst], f: &mut impl FnMut(&mut R, bool)) {
+pub(super) fn rename(code: &mut [Inst], f: &mut impl FnMut(&mut R, bool)) {
     for i in code {
         registers(i, f);
         match i {

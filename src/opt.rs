@@ -25,7 +25,7 @@ const ARITHMETIC: i64 = 2;
 
 /// How many instructions a function may have to be copied into its callers.
 const SMALL: usize = 60;
-/// How many a function may grow to by that.
+/// How many instructions or registers a function may grow to by that.
 const LARGE: usize = 6000;
 
 /// Runtime functions whose result depends on nothing but their arguments.
@@ -214,7 +214,7 @@ fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, total: &mut usize, fi
             Inst::Call(outs, f, args) => {
                 let copy = find(f).filter(|g| {
                     let n = size(&g.code);
-                    n <= SMALL && *total + n <= LARGE
+                    n <= SMALL && *total + n <= LARGE && regs.len() + g.regs.len() <= LARGE
                 });
                 let first = regs.len() as R;
                 let Some(code) = copy.and_then(|g| without_return(&g.code, &outs, first)) else {
@@ -285,6 +285,48 @@ fn remove_unused(b: &mut Body) {
     let mut uses = vec![0u32; b.regs.len()];
     count(&mut b.code, &mut uses);
     while sweep(&mut b.code, &mut uses) {}
+
+    // Callers copy the whole register table. Keep the parameters in order and number the
+    // rest as we see them, including unused results of calls that have to stay.
+    let mut regs = b.regs[..b.params].to_vec();
+    let mut names = uses;
+    names.fill(NOWHERE);
+    cores::rename(&mut b.code, &mut |r, _| {
+        let k = *r as usize;
+        if k >= b.params {
+            if names[k] == NOWHERE {
+                names[k] = regs.len() as R;
+                regs.push(b.regs[k]);
+            }
+            *r = names[k];
+        }
+    });
+    b.regs = regs;
+}
+
+#[test]
+fn inlining_keeps_only_live_registers() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("identity", "function identity(x: int): int { return x }");
+    project.checked(|p| {
+        let identity = || Body { params: 1, regs: vec![false], single: vec![], returns: vec![false], code: vec![Inst::Return(vec![0])] };
+        let mut previous = identity();
+        for _ in 0..25 {
+            let mut next = identity();
+            next.regs.extend([false, false]);
+            next.code = vec![Inst::Call(vec![1], 0, vec![0]), Inst::Call(vec![2], 0, vec![1]), Inst::Return(vec![2])];
+            inline(&mut next, &|_| Some(&previous));
+            body(p, &mut next);
+            assert_eq!(next.regs.len(), 1);
+            assert!(!has_calls(&next.code));
+            previous = next;
+        }
+        let mut caller = identity();
+        caller.regs.resize(LARGE, false);
+        caller.code.insert(0, Inst::Call(vec![1], 0, vec![0]));
+        inline(&mut caller, &|_| Some(&previous));
+        assert!(has_calls(&caller.code));
+    }).unwrap();
 }
 fn count(code: &mut [Inst], uses: &mut [u32]) {
     for i in code {

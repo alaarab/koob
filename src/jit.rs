@@ -13,7 +13,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc};
 use crate::opt;
 pub(crate) use crate::script::Call;
-use crate::script::Report;
+use crate::script::{Report, Run};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::rc::Rc;
@@ -24,13 +24,14 @@ pub type Entry = extern "C" fn() -> i64;
 extern "C" {
     fn jit_init(argc: i32, argv: *const *const c_char);
     fn jit_run(f: Entry, fakes: *const i64, timeout_ms: i64, memory: i64, out: *mut Report) -> i32;
-    static mut jit_steps: i64;
-    static mut jit_stack_end: usize;
+    /// What compiled code uses of the heap that `jit_run` has.
+    fn jit_first() -> *mut Run;
     fn jit_symbol(i: i64, address: *mut *const u8) -> *const c_char;
 }
 
 /// `args` are what the program sees as its arguments.
 pub fn init(args: &[String]) {
+    crate::script::shared();
     let list: Vec<*const c_char> = args
         .iter()
         .map(|a| std::ffi::CString::new(a.as_str()).unwrap().into_raw() as *const c_char)
@@ -176,8 +177,9 @@ fn param(float: bool) -> AbiParam {
 }
 
 /// What a program that runs the code from inside itself needs.
-#[derive(Default)]
 pub struct Embed {
+    /// The heap that the code uses. It has to stay as long as the code.
+    pub(crate) run: *mut Run,
     /// Functions of that program that take the place of some of these, by address.
     pub given: HashMap<usize, i64>,
 }
@@ -185,7 +187,7 @@ pub struct Embed {
 /// `embed` adds what is needed to call each function from outside.
 pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>) -> Code {
     let callable = embed.is_some();
-    let given = embed.unwrap_or_default().given;
+    let (run, given) = embed.map_or_else(|| (unsafe { jit_first() }, HashMap::new()), |e| (e.run, e.given));
     let mut flags = settings::builder();
     let mut set = |k, v| flags.set(k, v).unwrap();
     set("opt_level", if optimize { "speed" } else { "none" });
@@ -297,7 +299,7 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
             // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
-            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, float: &body.regs, loops: vec![], line, watch };
+            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, float: &body.regs, loops: vec![], line, watch, run };
             g.stack(&body.code);
             g.step();
             g.code(&body.code);
@@ -309,7 +311,7 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
         }
         for (&i, body) in funcs.iter().zip(&bodies).filter(|_| callable) {
             let mut cx = Context::new();
-            cx.func.signature = sig(&module, &[false; 2], &[]);
+            cx.func.signature = sig(&module, &[false; 3], &[]);
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
@@ -369,6 +371,7 @@ struct Gen<'x, 'p, 'a> {
     /// The location of the function, if its steps count.
     line: Option<i64>,
     watch: Watch,
+    run: *mut Run,
 }
 
 /// What a function does in each call and in each round of a loop, to stop when it takes too long.
@@ -404,7 +407,7 @@ impl Gen<'_, '_, '_> {
         }
         let line = self.line.unwrap_or(-1);
         let flags = MemFlagsData::trusted();
-        let at = self.b.ins().iconst(I64, &raw const jit_steps as i64);
+        let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
         let n = self.b.ins().load(I64, flags, at, 0);
         let n = if self.watch == Watch::Count {
             let n = self.b.ins().iadd_imm_s(n, -1);
@@ -419,7 +422,7 @@ impl Gen<'_, '_, '_> {
     /// Fails if the stack is almost full. A function that calls no other can't fill it.
     fn stack(&mut self, code: &[Inst]) {
         let Some(line) = self.line.filter(|_| opt::has_calls(code)) else { return };
-        let at = self.b.ins().iconst(I64, &raw const jit_stack_end as i64);
+        let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).stack_end } as i64);
         let end = self.b.ins().load(I64, MemFlagsData::trusted(), at, 0);
         let here = self.b.ins().get_stack_pointer(I64);
         let over = self.b.ins().icmp(IntCC::UnsignedLessThan, here, end);
@@ -594,8 +597,21 @@ impl Gen<'_, '_, '_> {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
                 if *name == "retain" {
                     let n = self.b.ins().load(I64, flags, args[0], 0);
+                    // Threads share some literals, which have counts below 0.
+                    let shared = self.watch == Watch::Count;
+                    let after = shared.then(|| {
+                        let (counts, after) = (self.b.create_block(), self.b.create_block());
+                        let literal = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
+                        self.b.ins().brif(literal, after, &[], counts, &[]);
+                        self.b.switch_to_block(counts);
+                        after
+                    });
                     let n = self.b.ins().iadd_imm_s(n, 1);
                     self.b.ins().store(flags, n, args[0], 0);
+                    if let Some(after) = after {
+                        self.b.ins().jump(after, &[]);
+                        self.b.switch_to_block(after);
+                    }
                     return;
                 }
                 self.call(self.ids.runtime[name], &args, out.as_slice());

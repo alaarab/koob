@@ -73,7 +73,7 @@ class Types:
         self.code.append(f"function looked{n}(x: {name}): {name} {{ let m: Record<string, {name}> = {{}}; m[\"k\"] = x; return m[\"k\"] ?? x }}")
         self.code.append(f"function beside{n}(ref to: {name}, from: {name}, n: int): string {{ {self.edit(t, 'to')}; return show{n}(from) + show{n}(to) }}")
         self.code.append(f"function changed{n}(ref x: {name}, n: int): {name} {{ {self.edit(t, 'x')}; return x }}")
-        self.code.append(f"function arm{n}(x: {name}, n: int): string {{ let m = Maybe.Some(x); return match (m) {{ Some(y) => {{ m = Maybe.Two(1, both{n}(y, y, 1)); let own = y; {self.edit(t, 'own')}; show{n}(y) + show{n}(own) }}, _ => \"\" }} }}")
+        self.code.append(f"function arm{n}(x: {name}, n: int): string {{ let m = Maybe.Some(both{n}(x, x, 1)); return match (m) {{ Some(y) => {{ m = Maybe.Two(1, both{n}(y, y, 1)); let own = y; {self.edit(t, 'own')}; show{n}(y) + show{n}(own) }}, _ => \"\" }} }}")
         self.code.append(f"function pair{n}(x: {name}, n: int): {name}[] {{ let own = x; {self.edit(t, 'own')}; return [own, own] }}")
         self.code.append(f"function two{n}(x: {name}, n: int): string {{ let t = pair{n}(x, n); edit{n}(t[n % 2], n); return show{n}(t[0]) + show{n}(t[1]) }}")
         if kind == "list":
@@ -424,7 +424,11 @@ class Body:
             self.do(f"for (const {y} of {p.code}) {{ edit{k}({p.code}, {nc}); {p.code}.push({y}); console.log(show{i}({y})) }}", loop)
             return self.say(p)
         if how == "arm":
-            return self.do(f"console.log(arm{k}({p.code}, {nc}))", lambda e: e["say"].append(show(t, p.get(e)) + show(t, edited(t, old(e), n))))
+            def arm(e):
+                # Only the variable holds this one.
+                y = edited(t, old(e), 1)
+                e["say"].append(show(t, y) + show(t, edited(t, y, n)))
+            return self.do(f"console.log(arm{k}({p.code}, {nc}))", arm)
         if how == "beside":
             def beside(e):
                 had = show(t, p.get(e))

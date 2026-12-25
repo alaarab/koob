@@ -88,8 +88,8 @@ and with new seeds each time:
 | Broken or random source | 488,740 | an answer each time, no crash |
 | Edits while the program is watched, or with results kept | 146,985 | none |
 
-The first round didn't write down its numbers for the first two rows, so they are missing here. In the last round the run was paused for five minutes,
-because the disk was almost full, and two programs ran past their time limit in that pause. The tests reported both as different. Each was then run nine more
+The first round didn't write down its numbers for the first two rows, so they are missing here. In the last round the run was paused twice,
+because the disk was almost full, and two programs ran past their time limit in the second pause, of five minutes. The tests reported both as different. Each was then run nine more
 times, with and without the optimizer and on several cores, and gave the right result every time.
 
 What changed since then is only at the border to Rust: 3,500 random programs still compile to exactly the same code, for `run` and for `build`.

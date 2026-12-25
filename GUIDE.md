@@ -111,7 +111,8 @@ function example(): number { return area(Shape.Group([Shape.Dot, Shape.Box(2, 3)
 
 - An enum can hold itself, as in `enum Expr { Num(number), Add(Expr, Expr) }`. A type can hold itself only through an enum, a list or a map:
   `type Node = { key: int, left: Tree, right: Tree }` and `enum Tree { Leaf, Branch(Node) }`.
-- `match` also takes numbers and strings: `match (word) { "a" | "b" => 1` then `_ => 0 }`. It covers every case, or has `_`. No patterns inside patterns.
+- `match` also takes numbers and strings: `match (word) { "a" | "b" => 1` then `_ => 0 }`. It covers every case, or has `_`. No patterns inside patterns. A name in a
+  pattern fits every value, so one that is also a case of the enum, such as `win =>` with a case `win`, is an error. Write `Outcome.win`.
 
 ## Generics and modules
 
@@ -165,18 +166,19 @@ test("find", () => {
 
 Everything there is. A name from JavaScript that isn't here doesn't exist. Your own function can have the name of one of these functions, and then takes its place.
 
-- **Lists**: `length`, `push(x)`, `pop()`, `shift()`, `splice(i, count, ...items)` (a statement; `splice(i, 0, x)` inserts), `slice(from, to)`, `at(-1)` (the last item), `map`, `filter`, `some`, `every`,
+- **Lists**: `length`, `push(x)`, `pop()`, `shift()`, `splice(i, count, ...items)` (a statement; `splice(i, 0, x)` inserts, and past the end nothing is left to remove), `slice(from, to)`, `at(-1)` (the last item), `map`, `filter`, `some`, `every`,
   `findIndex(x => ...)` (or -1), `indexOf(x)`, `includes(x)`, `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
   `join(",")`. The functions in them take one value, never the index.
 - **Sorting** gives a new list and keeps the order of equal items. `sortBy(x => key)`, where the key is a number or a string; `-key` for high to low.
   `sort()` for numbers and strings. For several keys: `ps.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))`. Any other comparison works too.
+  In `splice`, `slice` and `at`, a negative place counts from the end, as in TypeScript, also if it is in a variable.
 - **Maps**, `Record<string, T>` or `Record<int, T>`: `m[k]`, `m[k] = v`, `m[k] ?? other`, `k in m`, `delete m[k]`, `m.length`, `Object.keys(m)` and
   `Object.values(m)`, both ordered by key from low to high.
 - **Strings**: `length`, `slice(from, to)`, `substring`, `charAt(i)`, `indexOf(part, from)`, `includes`, `startsWith`, `endsWith`, `split(by)`, `lines()`, `words()` (split at white space),
   `trim()`, `replace` (the first), `replaceAll`, `repeat(n)`, `padStart(n, " ")`, `padEnd`, `toLowerCase`, `toUpperCase`, `charCodeAt(i)`,
   `String.fromCodePoint(n)`, and for one character `isDigit(c)`, `isLetter(c)` (a to z), `isSpace(c)`.
 - **Numbers**: `isInt(s)` and `isNumber(s)` say if a string is one, then `parseInt(s)` and `parseFloat(s)` read it.
-  Both stop the program at a string that is none. `Number(s)` gives `NaN` for it instead.
+  Both stop the program at a string that is none. For one, `Number("bad")` gives `NaN` instead.
   `String(x)`, `x.toFixed(2)`, `int(x)`, `Math.floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `atan2`, `exp`, `log`, `hypot`, `sign`, `imul`, `PI`,
   `clamp(x, low, high)`, `remainder(a, b)` (never negative).
 - **Console**: `console.log(a, b)`, `console.error(s)`, `readInput()` (all of standard input as a string), `args()`.

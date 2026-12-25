@@ -401,7 +401,7 @@ def guide():
     blocks = re.findall(r"```js\n(.*?)```", text, re.S)
     # Check the non-finite results as written next to the operators and library calls.
     examples = re.findall(r"`([^`\n]+)` gives `(NaN|-?Infinity)`", text)
-    assert {"1 / 0", "-1 / 0", "0 / 0", 'parseFloat("bad")'} <= {expr for expr, _ in examples}
+    assert {"1 / 0", "-1 / 0", "0 / 0", 'Number("bad")'} <= {expr for expr, _ in examples}
     checks = "".join(f'  expect(String({expr})).toBe("{value}")\n' for expr, value in examples)
     blocks.append('test("non-finite numbers", () => {\n' + checks + '})\n')
     # The other README snippets are signatures or fragments of a larger program.

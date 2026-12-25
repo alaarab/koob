@@ -12,8 +12,20 @@ says how. 0.1.0 was only the number in the source, and never a package.
   `splice` and `sort` called `next` more than once. In a loop that changes its items, an inner variable with the item's name changed the item, and
   items that the loop added were gone through too. What comes after `??` ran even if it wasn't needed. After `return;` in front of a call became
   `return` with that call, `koob test` could take the old result from its cache.
-- **Changed:** `splice(i, 1)` and `at(i)` count from the end if `i` is negative, also if `i` is a variable, and `splice` past the end does nothing. Before,
-  both depended on how it was written. In a `match`, a name that is also a case of the enum is an error, because it fits every value.
+- **Fixed: wrong results in rare places.** `NaN` in lists that share memory, `remainder` with a negative second number, loops that end at the largest or
+  smallest `int`, `%` of very small numbers in the browser, `toFixed` of large numbers, and an object or map that is written right into a string and calls something.
+- **Changed, all as in TypeScript:** `splice(i, 1)` and `at(i)` count from the end if `i` is negative, also if `i` is a variable, and `splice` past the
+  end does nothing. Before, both depended on how it was written. After `sort((a, b) => a.x - b.x || a.y - b.y)` the second part runs only for items that are equal in the first.
+- **Changed:** in a `match`, a name that is also a case of the enum is an error, because it fits every value. Write `Outcome.win`.
+- **Changed:** `slice` of a string gives whole characters, those that start in its range. Before, it could cut one apart.
+- **Changed:** `parseFloat` stops at a string that isn't a number, as the guide always said and `parseInt` does. `Number(s)` gives `NaN` for it.
+- **New for Rust: `Script::load_restricted`** refuses rules that use the console, files, the clock or random numbers, in imports and after a change too.
+- **New for Rust: `Value::try_hash`** gives up after as much work as you allow. Hashing counts as steps inside of a script, and `==` looks only once at what is shared.
+- **Changed for Rust:** implementing the traits for the arguments of built-in code, and `Built::at`, are `unsafe`, because a wrong one breaks memory.
+- Fixed at the border with Rust: enums that hold themselves could be cut apart, a changed type could mix up new fields, `quick` rounded single-precision numbers differently
+  from `call`, a failed reload wasn't tried again, and loading a script took over the program's own alarm.
+- Fixed in the tools: a saved replay can't hang every later test, a failing bot says where, paths work in the editor on Windows, and `rename.sh` stops before it overwrites a file.
+- Faster: searching long texts that repeat, sorting lists that are shared, `startsWith` and `endsWith`, and compiling long conditions and chains of small functions.
 - Fixed: `sort` with the name of a function, a string next to an enum whose cases hold values, `[] ==` a type with fields, `Math.max` with many values and a
   type parameter that depends on itself made the compiler crash or stand still. A loop that `break` inside of a value leaves counts as one that ends.
 - **Changed: an enum in Rust needs names for its cases.** `koob::cases!` makes one, and its cases have to be those of the code. Before, two cases that changed places went unnoticed, because only their number was compared. `Case` is now called `UncheckedCase`, so that this has to be asked for, and a `bool` can't take the place of an enum any more.

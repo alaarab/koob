@@ -224,6 +224,13 @@ class Gen:
                 self.block(pad + 1, d - 1, loop)
             self.put(pad, "}")
         elif k < 0.93 and d > 0:
+            if rnd.random() < 0.1 and self.pick("S[]"):
+                # Sums that a C compiler can work on with several items at once.
+                x, s, l = self.name("x"), self.name("s"), self.pick("S[]")
+                self.put(pad, f"let {s} = 0.0")
+                skip = rnd.choice(["", f"if ({x}.x < {self.expr('number', 0)}) continue; "])
+                self.put(pad, f"for (const {x} of {l}) {{ {skip}const a = {x}.x - {self.expr('number', 0)}; {s} += a / Math.sqrt(a * a + {rnd.choice(['0.01', '1', x + '.x'])}) }}")
+                return self.vars.append((s, "number", True))
             i = self.name("i")
             lists = [t for t in ("int[]", "S[]", "boolean[]") if self.pick(t)]
             r = rnd.random()
@@ -295,7 +302,7 @@ with tempfile.TemporaryDirectory() as d:
         for _ in range(rnd.randrange(1, 5)):
             g.func()
         g.func(main=True)
-        path.write_text(HEAD + "\n".join(g.out) + "\n")
+        path.write_text(rnd.choice(["", "const FLOAT_BITS = 32\n"]) + HEAD + "\n".join(g.out) + "\n")
         want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
         if want == "slow":
             continue

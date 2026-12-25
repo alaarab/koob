@@ -7,7 +7,7 @@
 //! value. That finds work that was already done. The walk also knows the range of each Int,
 //! and which lists nothing else holds, which makes many checks unnecessary.
 use crate::check::{Cell, Program};
-use crate::cores;
+use crate::{cores, single};
 use crate::ir::{Bin, Body, Inst, Spot, Un, R};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -83,8 +83,11 @@ pub fn program(p: &Program, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Bod
     for &k in &order {
         cores::body(done[k].as_mut().unwrap(), &plain, share.then_some(first), &mut chunks);
     }
-    for t in tests {
+    for t in tests.iter_mut() {
         cores::body(t, &plain, share.then_some(first), &mut chunks);
+    }
+    if p.single {
+        done.iter_mut().flatten().chain(tests).chain(&mut chunks).for_each(single::body);
     }
     if std::env::var_os("SHOW_CODE").is_some() {
         for (b, i) in done.iter().zip(funcs) {
@@ -166,6 +169,10 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
         Inst::Cores { args, from, to, outs, .. } => {
             args.iter_mut().chain([from, to]).for_each(|r| f(r, false));
             outs.iter_mut().for_each(|r| f(r, true));
+        }
+        Inst::Rounds(a, b) => {
+            f(a, false);
+            f(b, false);
         }
         Inst::If(c, ..) => f(c, false),
         Inst::Return(v) => v.iter_mut().for_each(|r| f(r, false)),
@@ -715,7 +722,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 out.push(Inst::Given(outs, f, args));
             }
             // These come after this walk.
-            Inst::Cores { .. } => unreachable!(),
+            Inst::Cores { .. } | Inst::Rounds(..) => unreachable!(),
             Inst::Return(v) => out.push(Inst::Return(v.into_iter().map(|r| self.best(r)).collect())),
         }
     }

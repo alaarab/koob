@@ -76,6 +76,19 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     writeln!(out, "{:?}", s.call("shuffle", [1.into()])).unwrap();
     let quick = s.quick::<(i64, i64), i64>("share")?;
     writeln!(out, "{:?} {:?} {:?}", quick.call((-7, 2)), quick.call((7, 0)), quick.call((i64::MIN, -1))).unwrap();
+    let places = w.get("places")?;
+    let mut at = s.make("Vec3")?;
+    at.set("x", 0.3)?;
+    let pulled = s.call("pull", [at.clone(), places.clone()])?;
+    writeln!(out, "{pulled:?} {:016x}, {} steps", pulled.hash(), steps(s, "pull", || [at.clone(), places.clone()])).unwrap();
+    let low = || [places.clone(), 4.5.into()];
+    writeln!(out, "{:?}, {} steps", s.call("skips", low())?, steps(s, "skips", low)).unwrap();
+    for (from, to) in [(0, 1000), (3, 3), (4, 3), (-7, -2), (i64::MAX, i64::MIN), (i64::MAX - 3, i64::MAX)] {
+        writeln!(out, "{:?}, {} steps", s.call("between", [from.into(), to.into()])?, steps(s, "between", || [from.into(), to.into()])).unwrap();
+    }
+    for (from, to) in [(0, i64::MAX), (i64::MIN, i64::MAX), (i64::MIN, 0), (-1, i64::MAX)] {
+        writeln!(out, "{:?}", s.call("between", [from.into(), to.into()])).unwrap();
+    }
     // Each of these fails, and nothing is lost by that.
     s.limit = 1_000_000_000;
     let live = Script::live();

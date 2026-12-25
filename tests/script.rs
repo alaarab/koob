@@ -32,6 +32,7 @@ function deep(n: int): int { return deep(n + 1) + 1 }
 function forever(n: int): int { while (true) { } return n }
 function fib(n: int): int { return n < 2 ? n : fib(n - 1) + fib(n - 2) }
 function divide(a: int, b: int): int { return Math.trunc(a / b) }
+function rem(a: int, b: int): int { return a % b }
 "#;
 
 fn folder(name: &str, code: &str) -> PathBuf {
@@ -93,10 +94,15 @@ fn cases() {
 fn script() {
     deep_code_in_a_small_thread();
     imports();
+    shared_tree();
     cases();
     assert_eq!(Script::live(), 0);
     let dir = folder("a", RULES);
     let mut s = Script::load(&dir).unwrap();
+
+    let why = s.call("rem", [i64::MIN.into(), (-1_i64).into()]).unwrap_err();
+    assert!(why.ends_with(":31: integer overflow, or division by zero"), "{why}");
+    assert_eq!(s.call("rem", [i64::MIN.into(), 3.into()]).unwrap().int(), -2);
 
     let start = s.call("start", [3.into()]).unwrap();
     let mut w = start.clone();
@@ -362,4 +368,25 @@ fn deep_code_in_a_small_thread() {
         let e = load(name, value).err().unwrap();
         assert!(e.contains("too long") || e.contains("too deeply"), "{e}");
     }
+}
+
+/// Each level adds one list, including after migration.
+fn shared_tree() {
+    let dir = folder("shared-tree", r#"
+        type Tree = { n: int, kids: Tree[] }
+        function tree(): Tree {
+            let t: Tree = { n: 0, kids: [] }
+            for (let i = 0; i < 12; i++) t = { n: i, kids: [t, t] }
+            return t
+        }
+    "#);
+    let tree = Script::load(&dir).unwrap().call("tree", []).unwrap();
+    let next = Script::load(&dir).unwrap();
+    let before = Script::live();
+    let mut adopted = next.adopt(&tree).unwrap();
+    assert_eq!(Script::live() - before, 12);
+    assert_eq!(adopted.hash(), tree.hash());
+    adopted.set("kids.0.kids.0.n", 100).unwrap();
+    assert_eq!(adopted.get("kids.1.kids.0.n").unwrap().int(), 9);
+    std::fs::remove_dir_all(dir).unwrap();
 }

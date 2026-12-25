@@ -64,6 +64,21 @@ fn play(out: &mut String, name: &str, s: &mut Script) -> Result<(), String> {
 }
 
 fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
+    assert_eq!(s.quick::<f64, f64>("identity")?.call(16_777_217.0)?, 16_777_216.0);
+    let mut expr = s.call("negative", [])?;
+    assert!(expr.arrange("0", &[]).is_err());
+    assert_eq!(expr.get("0.0")?.int(), 7);
+    #[cfg(target_arch = "wasm32")]
+    {
+        // The reservation alone must fail, before any stores or the loop's step limit.
+        let limit = s.limit;
+        s.limit = 16;
+        for n in [1_i64 << 29, 1 << 28] {
+            let why = s.call("fill", [0.into(), n.into()]).unwrap_err();
+            assert!(why.ends_with("ran out of memory"), "{why}");
+        }
+        s.limit = limit;
+    }
     let mut w = s.call("start", [])?;
     for _ in 0..500 {
         w = s.call("update", [w, 0.01f32.into()])?;

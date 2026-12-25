@@ -1,0 +1,113 @@
+// Simulate a shared FIFO line at a bank. Input rows are
+// customer, arrival minute, service duration, maximum wait.
+// Customers leave if service would start after their deadline.
+type Visit = { name: string, arrival: int, duration: int, patience: int }
+type Stats = { events: string[], waits: int[], lost: int, close: int }
+
+function simulate(visits: Visit[], desks: int): Stats {
+  let free: int[] = []
+  for (let i = 0; i < desks; i++) free.push(0)
+  let s: Stats = { events: [], waits: [], lost: 0, close: 0 }
+  for (const v of visits.sortBy(v => v.arrival)) {
+    // Reserve the earliest possible start. An abandonment never
+    // occupies a desk or delays the next customer.
+    let desk = 0
+    for (let i = 1; i < desks; i++) {
+      if (free[i] < free[desk]) desk = i
+    }
+    const start = Math.max(v.arrival, free[desk])
+    const wait = start - v.arrival
+    if (wait > v.patience) {
+      s.lost++
+      s.events.push(`${v.name} left at ${v.arrival + v.patience}`)
+    } else {
+      free[desk] = start + v.duration
+      s.close = Math.max(s.close, free[desk])
+      s.waits.push(wait)
+      s.events.push(`${v.name} desk ${desk + 1} ${start}-${free[desk]}`)
+    }
+  }
+  return s
+}
+
+function valid(a: string[]): boolean {
+  if (a.length != 4) return false
+  for (const token of a.slice(1)) {
+    if (!isInt(token)) return false
+    const n = parseInt(token)
+    if (n < 0 || n > 1000000) return false
+  }
+  return parseInt(a[2]) > 0
+}
+
+function percentile(waits: int[]): int {
+  if (waits.length == 0) return 0
+  const position = Math.ceil(waits.length * 0.95)
+  return waits.sort()[position - 1]
+}
+
+function main() uses Console {
+  const a = args()
+  if (a.length != 1 || !isInt(a[0])) {
+    console.error("usage: queue DESKS")
+    return
+  }
+  const desks = parseInt(a[0])
+  if (desks < 1 || desks > 100) {
+    console.error("expected 1..100 desks")
+    return
+  }
+  let visits: Visit[] = []
+  for (const row of readInput().lines()) {
+    const fields = row.words()
+    if (fields.length == 0) continue
+    if (!valid(fields)) {
+      console.error("expected name arrival duration patience")
+      return
+    }
+    visits.push({
+      name: fields[0],
+      arrival: parseInt(fields[1]),
+      duration: parseInt(fields[2]),
+      patience: parseInt(fields[3])
+    })
+  }
+  const s = simulate(visits, desks)
+  for (const event of s.events) console.log(event)
+  console.log("served", s.waits.length, "lost", s.lost)
+  console.log("95th percentile wait", percentile(s.waits))
+  console.log("last finish", s.close)
+}
+
+function sample(): Visit[] {
+  return [
+    { name: "C", arrival: 2, duration: 2, patience: 3 },
+    { name: "A", arrival: 0, duration: 5, patience: 0 },
+    { name: "B", arrival: 0, duration: 1, patience: 1 }
+  ]
+}
+
+test("abandonment and exact deadline", () => {
+  const s = simulate(sample(), 1)
+  expect(s.waits).toBe([0, 3])
+  expect(s.events[1]).toBe("B left at 1")
+  expect(s.close).toBe(7)
+})
+
+test("parallel desks", () => {
+  const s = simulate(sample(), 2)
+  expect(s.lost).toBe(0)
+  expect(s.close).toBe(5)
+  expect(percentile(s.waits)).toBe(0)
+})
+
+test("nearest rank", () => {
+  expect(percentile([4, 0, 1])).toBe(4)
+  expect(percentile([])).toBe(0)
+})
+
+test("validate duration and patience", () => {
+  expect(!valid("A 1 0 2".words()))
+  expect(!valid("A 1 2 -1".words()))
+  expect(valid("A 0 5 0".words()))
+})

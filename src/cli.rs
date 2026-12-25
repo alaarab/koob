@@ -65,7 +65,7 @@ fn create(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-const TIMEOUT_MS: i64 = 2000;
+pub const TIMEOUT_MS: i64 = 2000;
 /// How much memory a test may use, and a program.
 const TEST_MEMORY: i64 = 1 << 30;
 pub const MEMORY: i64 = 1 << 36;
@@ -323,12 +323,14 @@ pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut the
     use notify::Watcher;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut w = notify::recommended_watcher(tx).map_err(std::io::Error::other)?;
-    w.watch(&p.dir, notify::RecursiveMode::Recursive).map_err(std::io::Error::other)?;
+    // A single source file has a replays folder next to it.
+    let dir = if p.dir.is_file() { p.dir.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")) } else { &p.dir };
+    w.watch(dir, notify::RecursiveMode::Recursive).map_err(std::io::Error::other)?;
     let mut seen = None;
     let mut outside = std::collections::HashSet::new();
     loop {
         let start = Instant::now();
-        let now = Some(also(&p.dir));
+        let now = Some((p.replay_hashes(), also(&p.dir)));
         let changed = std::mem::replace(&mut seen, now) != seen;
         // An editor can replace a file by deleting it first, so a failed read isn't fatal.
         let read = p.refresh();

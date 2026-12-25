@@ -1,0 +1,32 @@
+function main() uses Console {
+  const a = args()
+  if (a.length == 0 || !isInt(a[0])) {
+    console.log("usage: twentyone TABLE [h/s/d/p/f] [next hand ...]")
+    return
+  }
+  let t = start()
+  t.seed = parseInt(a[0])
+  if (t.seed < 1 || t.seed > 65535) {
+    console.log("table must be 1..65535")
+    return
+  }
+  let plays = a.slice(1)
+  if (plays.length == 0) plays.push("")
+  for (const moves of plays) {
+    if (t.stage == "over") break
+    t.stage = "bet"
+    deal(t, shoe(t.seed + t.round), 10)
+    for (const key of moves) {
+      if (t.stage != "play") break
+      if (!allowed(t, key)) {
+        console.error("illegal move " + key)
+        return
+      }
+      action(t, key)
+    }
+    console.log("dealer", visible(t))
+    for (const h of t.hands) console.log(h.cards, score(h.cards), h.status)
+    console.log(outcome(t), "bank", t.bank)
+    if (t.stage == "play") break
+  }
+}

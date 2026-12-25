@@ -76,7 +76,8 @@ typedef struct { int64_t kind, at; union { const Desc *inner; int64_t pad; }; } 
 // What a list holds: how many slots an item has, how many of them refer to an Obj, how many
 // bytes it takes, and for each slot its kind, and how far into the item it is.
 // Kinds: 0 Int, 1 Float, 2 Text, 3 list, 4 an Int in a byte, 5 a Float in 32 bits.
-struct Desc { int64_t slots, refs, size; const SlotKind *kinds; };
+// `floats` says whether a decimal, and so a NaN, can be anywhere in it, also in lists inside.
+struct Desc { int64_t slots, refs, size; const SlotKind *kinds; int64_t floats; };
 #define IS_REF(kind) ((kind) >> 1 == 1)
 #define IS_FLOAT(kind) ((kind) == 1 || (kind) == 5)
 typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t pad; }; } Obj;
@@ -91,7 +92,7 @@ typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t 
 // A literal's count starts here, and always stays below 0.
 #define FOREVER (-((int64_t)1 << 62))
 
-enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN };
+enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT };
 
 // Threads share literals, and code inside a program in Rust can run on several. So it leaves
 // their counts alone.
@@ -106,7 +107,7 @@ static inline int let_go(Obj *o) { return COUNTS(o) && --o->count == 0; }
 
 // What compiled code inside a program in Rust uses of its heap.
 typedef struct {
-    // How many more loop rounds and calls the code may do, if it was compiled to count them.
+    // Steps left for calls, loop rounds and list hashing in a script.
     int64_t steps;
     // A function that calls others stops when its stack is below this.
     uintptr_t stack_end;
@@ -184,6 +185,7 @@ static const char *rt_reason(int64_t code) {
     case TIMEOUT: return "took too long";
     case MEMORY: return "ran out of memory";
     case NUMBER: return "this string isn't a whole number";
+    case BAD_FLOAT: return "this string isn't a number";
     case IO: return "a file can't be read or written";
     case KEY: return "there is no such key in the map";
     case GIVEN: return "a function of the program around this one failed";
@@ -224,6 +226,12 @@ typedef jmp_buf Jump;
 typedef sigjmp_buf Jump;
 #define JUMP_HERE(at) sigsetjmp(at, 0)
 #define JUMP(at, code) siglongjmp(at, (int)(code))
+#endif
+#if defined(JIT) && !defined(_WIN32)
+// Some functions of the system hold a lock, such as the one of `malloc`. A test that ends inside of one, because its time or its stack
+// ran out, would leave it locked, and the next test waits for it forever. So the code around them says when it is away. Time that runs
+// out meanwhile only counts, and ends the test on the way back.
+static LOCAL volatile int away, late;
 #endif
 // While several cores share a loop, a failure only ends the rounds that a core is doing.
 static LOCAL volatile int in_rounds = 0;
@@ -267,6 +275,9 @@ COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 #else
 COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
     fail_loc = loc;
+#if defined(JIT) && !defined(_WIN32)
+    away = late = 0;
+#endif
     if (in_rounds) JUMP(rounds_env, code);
     if (!thread.active) fprintf(stderr, "%s\n", rt_reason(code)), abort();
     JUMP(*thread.env, code);
@@ -289,6 +300,26 @@ static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 // `expect` outside of tests stops the program.
 static COLD void rt_expect(int64_t loc) { rt_fail(EXPECT, loc); }
 static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b);
+#endif
+
+#if defined(JIT) && !defined(_WIN32)
+// The room they need has to be there before.
+static __attribute__((noinline)) void use_stack(void) {
+    volatile char room[32 * 1024];
+    for (int i = sizeof room - 1; i >= 0; i -= 4096) room[i] = 0;
+}
+static void go_away(void) {
+    use_stack();
+    away++;
+}
+static void come_back(void) {
+    if (--away || !late) return;
+    late = 0;
+    rt_fail(TIMEOUT, -1);
+}
+#else
+#define go_away() ((void)0)
+#define come_back() ((void)0)
 #endif
 
 RT COLD void rt_fail_index(int64_t i, int64_t len, int64_t loc) {
@@ -337,6 +368,7 @@ typedef struct Full Full;
 struct Full { Full *next; char *end; size_t size; };
 enum { NOTE = 64 };
 static COLD void add_region(Heap *h, size_t need) {
+    if (need > (size_t)-1 - NOTE) rt_fail(MEMORY, -1);
     need += NOTE;
     size_t size = h->next_region > need ? h->next_region : need;
     char *at = host_memory(size);
@@ -382,13 +414,16 @@ static int memcmp(const void *a, const void *b, size_t n) {
 }
 static COLD void region_grow(size_t need) {
     if (!first.region) first.region = first.region_next = (char *)(((uintptr_t)&__heap_base + 63) & ~(uintptr_t)63);
-    size_t have = __builtin_wasm_memory_size(0) << 16, want = (size_t)first.region_next + need;
+    uint64_t have = (uint64_t)__builtin_wasm_memory_size(0) << 16;
+    uint64_t want = (uint64_t)(uintptr_t)first.region_next + need;
+    if (want > (size_t)-1) rt_fail(MEMORY, -1);
     if (want > have) {
-        size_t more = ((want - have) >> 16) + 1, extra = have >> 17;
+        size_t more = (want - have + 65535) >> 16, extra = have >> 17;
         if (__builtin_wasm_memory_grow(0, more + extra) == (size_t)-1 && __builtin_wasm_memory_grow(0, more) == (size_t)-1)
             rt_fail(MEMORY, -1);
     }
-    first.region_end = (char *)(__builtin_wasm_memory_size(0) << 16);
+    have = (uint64_t)__builtin_wasm_memory_size(0) << 16;
+    first.region_end = (char *)(uintptr_t)(have > (size_t)-1 ? (size_t)-1 : have);
 }
 #else
 static size_t region_limit = (size_t)1 << 36;
@@ -430,10 +465,12 @@ static COLD void region_grow(size_t need) {
 #endif
 #endif
 
-static inline Obj *rt_alloc(size_t payload, const Desc *d, int64_t unit) {
-    size_t size = payload + sizeof(Obj);
-    if ((uint64_t)payload >> 40) rt_fail(MEMORY, -1);
-    int k = size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
+// The entire block, rounded up to a power of two, must fit in size_t.
+static inline Obj *rt_alloc(uint64_t payload, const Desc *d, int64_t unit) {
+    if (payload > (INT64_C(1) << 40) - sizeof(Obj)) rt_fail(MEMORY, -1);
+    uint64_t size = payload + sizeof(Obj);
+    int k = size <= 64 ? 6 : 64 - __builtin_clzll(size - 1);
+    if (k >= 8 * sizeof(size_t)) rt_fail(MEMORY, -1);
     Heap *h = HEAP;
     Free *f = h->free_lists[k];
     if (f) h->free_lists[k] = f->next;
@@ -555,16 +592,21 @@ void jit_sweep(void) {
 
 // ---- Lists ----
 
+static inline Obj *list_alloc(const Desc *d, int64_t len) {
+    uint64_t bytes;
+    if (len < 0 || __builtin_mul_overflow((uint64_t)len, (uint64_t)d->size, &bytes)) rt_fail(MEMORY, -1);
+    return rt_alloc(bytes, d, d->size);
+}
 RT int64_t rt_list(int64_t d, int64_t len) {
     const Desc *desc = (const Desc *)(uintptr_t)d;
     if (len == 0) return VAL(&rt_empty);
-    Obj *o = rt_alloc(len * desc->size, desc, desc->size);
+    Obj *o = list_alloc(desc, len);
     o->len = len;
     return VAL(o);
 }
 static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
     int64_t unit = d->size;
-    Obj *n = rt_alloc((o->len + room) * unit, d, unit);
+    Obj *n = list_alloc(d, o->len + room);
     n->len = o->len;
     memcpy(SLOTS(n), SLOTS(o), o->len * unit);
     if (o->count == 1) {
@@ -616,10 +658,15 @@ RT int64_t rt_push(int64_t x, int64_t d) {
 }
 // Makes room for n more items.
 RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
-    if (n <= 0) return x;
+    if (n == 0) return x;
     Obj *o = OBJ(x);
-    if (n >> 40) rt_fail(MEMORY, -1);
-    if (o->count != 1 || o->len + n > o->cap) o = list_copy(o, (const Desc *)(uintptr_t)d, n);
+    const Desc *desc = (const Desc *)(uintptr_t)d;
+    if ((uint64_t)n >> 40) rt_fail(MEMORY, -1);
+    if (o->count != 1 || o->len + n > o->cap) {
+        uint64_t limit = (uint64_t)1 << (sizeof(size_t) == 4 ? 31 : 40);
+        if ((uint64_t)(o->len + n) > (limit - sizeof(Obj)) / desc->size) rt_fail(MEMORY, -1);
+        o = list_copy(o, desc, n);
+    }
     o->len += n;
     return VAL(o);
 }
@@ -661,7 +708,7 @@ RT int64_t rt_slice_list(int64_t x, int64_t desc, int64_t from, int64_t to) {
     Obj *o = OBJ(x);
     from = place(from, o->len), to = place(to, o->len);
     if (from >= to) return VAL(&rt_empty);
-    Obj *n = rt_alloc((to - from) * d->size, d, d->size);
+    Obj *n = list_alloc(d, to - from);
     copy_items(n, o, d, from, to - from);
     return VAL(n);
 }
@@ -722,19 +769,74 @@ static inline int64_t place(int64_t i, int64_t len) {
     if (i < 0) i = i + len < 0 ? 0 : i + len;
     return i < len ? i : len;
 }
+// As with s[i], a slice takes the characters that start in its byte range.
+static int64_t text_place(int64_t i, const Obj *o) {
+    i = place(i, o->len);
+    while (i < o->len && (BYTES(o)[i] & 0xc0) == 0x80) i++;
+    return i;
+}
 RT int64_t rt_slice(int64_t x, int64_t from, int64_t to) {
     Obj *o = OBJ(x);
-    from = place(from, o->len), to = place(to, o->len);
+    from = text_place(from, o), to = text_place(to, o);
     return from < to ? text_from(BYTES(o) + from, to - from) : VAL(&rt_empty);
+}
+RT int64_t rt_slice_eq(int64_t x, int64_t from, int64_t to, int64_t y) {
+    Obj *a = OBJ(x), *b = OBJ(y);
+    from = text_place(from, a), to = text_place(to, a);
+    if (from >= to) return b->len == 0;
+    return to - from == b->len && !memcmp(BYTES(a) + from, BYTES(b), b->len);
+}
+// The two-way substring search splits the pattern at the later of its maximal
+// suffixes in the two byte orders. Return the split and the suffix's period.
+static int64_t suffix(const uint8_t *t, int64_t n, int reverse, int64_t *period) {
+    int64_t left = -1, right = 0, k = 1, p = 1;
+    while (right + k < n) {
+        uint8_t a = t[left + k], b = t[right + k];
+        if (a == b) {
+            if (k == p) right += p, k = 1;
+            else k++;
+        } else if ((a > b) != reverse) {
+            right += k, k = 1, p = right - left;
+        } else {
+            left = right++, k = p = 1;
+        }
+    }
+    *period = p;
+    return left + 1;
 }
 // Where y first is in x at or after `from`, or -1.
 RT int64_t rt_find(int64_t x, int64_t y, int64_t from) {
     Obj *a = OBJ(x), *b = OBJ(y);
     if (from < 0) from = 0;
     if (b->len == 0) return from < a->len ? from : a->len;
-    const char *s = BYTES(a), *t = BYTES(b);
-    for (int64_t i = from; i <= a->len - b->len; i++)
-        if (s[i] == t[0] && !memcmp(s + i, t, b->len)) return i;
+    const uint8_t *s = (const uint8_t *)BYTES(a), *t = (const uint8_t *)BYTES(b);
+    int64_t n = b->len, last = a->len - n;
+    if (from > last) return -1;
+    if (n <= 16) {
+        for (int64_t i = from; i <= last; i++)
+            if (s[i] == t[0] && !memcmp(s + i, t, n)) return i;
+        return -1;
+    }
+    int64_t p, q, cut = suffix(t, n, 0, &p), other = suffix(t, n, 1, &q);
+    if (other > cut) cut = other, p = q;
+    // If the period extends across the split, a shift by p preserves n-p matched bytes.
+    int64_t kept = 0, known = 0;
+    if (!memcmp(t, t + p, cut)) kept = n - p;
+    else p = (cut - 1 > n - cut ? cut - 1 : n - cut) + 1;
+    while (from <= last) {
+        int64_t k = cut > known ? cut : known;
+        while (k < n && s[from + k] == t[k]) k++;
+        if (k < n) {
+            from += k - cut + 1;
+            known = 0;
+        } else {
+            k = cut;
+            while (k > known && s[from + k - 1] == t[k - 1]) k--;
+            if (k <= known) return from;
+            from += p;
+            known = kept;
+        }
+    }
     return -1;
 }
 static struct { Obj o; char c[8]; } chars[128];
@@ -759,7 +861,7 @@ RT int64_t rt_char_at(int64_t x, int64_t i, int64_t loc) {
 // One character from its code point, as UTF-8.
 RT int64_t rt_char(int64_t c) {
     char b[4];
-    if (c < 0 || c > 0x10ffff) c = 0xfffd;
+    if (c < 0 || (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff) c = 0xfffd;
     if (c < 0x80) return b[0] = c, text_from(b, 1);
     if (c < 0x800) return b[0] = 0xc0 | c >> 6, b[1] = 0x80 | (c & 63), text_from(b, 2);
     if (c < 0x10000)
@@ -887,11 +989,27 @@ static int float_ok(const Obj *o) {
     }
     return i == n;
 }
-RT int64_t rt_float_text(double x) { char b[64]; int n = float_text(x, b, 0); return text_from(b, n); }
-RT int64_t rt_single_text(double x) { char b[64]; int n = float_text(x, b, 1); return text_from(b, n); }
+static int64_t text_of_float(double x, int single) {
+    char b[64];
+    go_away();
+    int n = float_text(x, b, single);
+    come_back();
+    return text_from(b, n);
+}
+RT int64_t rt_float_text(double x) { return text_of_float(x, 0); }
+RT int64_t rt_single_text(double x) { return text_of_float(x, 1); }
 RT int64_t rt_is_float(int64_t x) { return float_ok(OBJ(x)); }
 RT double rt_parse_float(int64_t x) {
-    return float_ok(OBJ(x)) ? float_parse(BYTES(OBJ(x)), OBJ(x)->len) : __builtin_nan("");
+    if (!float_ok(OBJ(x))) return __builtin_nan("");
+    go_away();
+    double y = float_parse(BYTES(OBJ(x)), OBJ(x)->len);
+    come_back();
+    return y;
+}
+RT double rt_checked_float(int64_t x, int64_t loc) {
+    double y = rt_parse_float(x);
+    if (y != y) rt_fail(BAD_FLOAT, loc);
+    return y;
 }
 
 // ---- The text of any value ----
@@ -1060,22 +1178,8 @@ static inline int64_t cell_get(const char *at, int64_t kind) {
     return kind == 4 ? *(const uint8_t *)at : kind == 5 ? from_float(*(const float *)at) : *(const int64_t *)at;
 }
 
-RT int64_t rt_list_eq(int64_t x, int64_t y) {
-    Obj *a = OBJ(x), *b = OBJ(y);
-    if (a == b) return 1;
-    if (a->len != b->len) return 0;
-    if (a->len == 0) return 1;
-    const Desc *d = a->desc;
-    if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) return !memcmp(BYTES(a), BYTES(b), a->len * d->size);
-    for (int64_t i = 0; i < a->len; i++)
-        for (int64_t k = 0; k < d->slots; k++) {
-            int64_t kind = d->kinds[k].kind, at = d->kinds[k].at;
-            int64_t p = cell_get(ITEM(a, d, i) + at, kind), q = cell_get(ITEM(b, d, i) + at, kind);
-            if (kind == 0 || kind == 4 ? p != q : IS_FLOAT(kind) ? as_float(p) != as_float(q)
-                : kind == 2 ? !rt_text_eq(p, q) : !rt_list_eq(p, q)) return 0;
-        }
-    return 1;
-}
+// A list is equal to itself, except for a NaN in it. That one is equal to nothing.
+static int same_list(const Obj *a, const Obj *b) { return a == b && (a->len == 0 || !a->desc->floats); }
 RT int64_t rt_hash_int(int64_t h, int64_t x) {
     uint64_t z = ((uint64_t)h ^ (uint64_t)x) + 0x9e3779b97f4a7c15;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
@@ -1096,19 +1200,118 @@ RT int64_t rt_hash_text(int64_t h, int64_t x) {
     }
     return h;
 }
-RT int64_t rt_hash_list(int64_t h, int64_t x) {
-    Obj *o = OBJ(x);
-    h = rt_hash_int(h, o->len);
-    if (o->len == 0) return h;
-    const Desc *d = o->desc;
-    for (int64_t i = 0; i < o->len; i++)
-        for (int64_t k = 0; k < d->slots; k++) {
-            int64_t kind = d->kinds[k].kind, p = cell_get(ITEM(o, d, i) + d->kinds[k].at, kind);
-            h = kind == 0 || kind == 4 ? rt_hash_int(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p))
-                : kind == 2 ? rt_hash_text(h, p) : rt_hash_list(h, p);
+// Rust can compare or hash snapshots on any thread without holding a heap lock. In a
+// running program use its own blocks, so a failure also reclaims the traversal stack.
+static void *walk_space(int outside, size_t size) {
+#ifdef HOSTED
+    if (outside) {
+        void *p = host_memory(size);
+        if (!p) rt_fail(MEMORY, -1);
+        return p;
+    }
+#endif
+    return rt_alloc(size, NULL, 1) + 1;
+}
+static void walk_free(int outside, void *p, size_t size) {
+#ifdef HOSTED
+    if (outside) { host_memory_back(p, size); return; }
+#endif
+    rt_put((Obj *)p - 1);
+}
+
+typedef struct { Obj *a, *b; } Equal;
+static Equal *equal_slot(Equal *table, size_t cap, Obj *a, Obj *b) {
+    size_t k = rt_hash_int((uint64_t)VAL(a) * 31, VAL(b)) & (cap - 1);
+    while (table[k].a && (table[k].a != a || table[k].b != b)) k = (k + 1) & (cap - 1);
+    return &table[k];
+}
+
+// With a second list this compares, otherwise it hashes, in the original slot order.
+// A shared subtree compares just once per pair. Its hash depends on everything that
+// preceded it, so count each visit instead: against the script's steps, or against what
+// Rust allows in `left`, which is below zero afterwards if that wasn't enough.
+typedef struct { Obj *a, *b; int64_t i, k; } Visit;
+static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left) {
+    Visit local[16], *stack = local;
+    size_t depth = 1, room = 16, count = 0, cap = 0;
+    Equal *seen = NULL;
+#ifdef HOSTED
+    if (!outside) left = &HEAP->run.steps;
+#ifdef JIT
+    if (!outside && HEAP == &first) left = NULL;
+#endif
+#endif
+    stack[0] = (Visit){a, b, 0, 0};
+    if (b) h = 1;
+    while (depth) {
+        Visit *v = &stack[depth - 1];
+        a = v->a, b = v->b;
+        const Desc *d = a->desc;
+        if (!v->i && !v->k) {
+            if (b) {
+                if (same_list(a, b)) { depth--; continue; }
+                if (a->len != b->len) { h = 0; break; }
+                if (!a->len || (cap && equal_slot(seen, cap, a, b)->a)) { depth--; continue; }
+                if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) {
+                    if (memcmp(BYTES(a), BYTES(b), a->len * d->size)) { h = 0; break; }
+                    v->i = a->len;
+                }
+            } else {
+                if (left && (*left -= a->len + 1) < 0) goto over;
+                h = rt_hash_int(h, a->len);
+            }
         }
+        if (v->i == a->len || !d->slots) {
+            depth--;
+            // Only what is held in several places can come up again.
+            if (!b || !depth || (a->count == 1 && b->count == 1)) continue;
+            if (count * 2 == cap) {
+                size_t n = cap ? cap * 2 : 32;
+                Equal *more = walk_space(outside, n * sizeof(Equal));
+                memset(more, 0, n * sizeof(Equal));
+                for (size_t j = 0; j < cap; j++)
+                    if (seen[j].a) *equal_slot(more, n, seen[j].a, seen[j].b) = seen[j];
+                if (cap) walk_free(outside, seen, cap * sizeof(Equal));
+                seen = more, cap = n;
+            }
+            *equal_slot(seen, cap, a, b) = (Equal){a, b};
+            count++;
+            continue;
+        }
+        SlotKind slot = d->kinds[v->k];
+        int64_t kind = slot.kind;
+        int64_t p = cell_get(ITEM(a, d, v->i) + slot.at, kind);
+        int64_t q = b ? cell_get(ITEM(b, d, v->i) + slot.at, kind) : 0;
+        if (++v->k == d->slots) v->k = 0, v->i++;
+        if (kind == 3) {
+            if (depth == room) {
+                Visit *more = walk_space(outside, 2 * room * sizeof(Visit));
+                memcpy(more, stack, room * sizeof(Visit));
+                if (stack != local) walk_free(outside, stack, room * sizeof(Visit));
+                stack = more, room *= 2;
+            }
+            stack[depth++] = (Visit){OBJ(p), OBJ(q), 0, 0};
+        } else if (b) {
+            if (kind == 2 ? !rt_text_eq(p, q) : IS_FLOAT(kind) ? as_float(p) != as_float(q) : p != q) { h = 0; break; }
+        } else {
+            if (left && kind == 2 && (*left -= OBJ(p)->len / 8) < 0) goto over;
+            h = kind == 2 ? rt_hash_text(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p)) : rt_hash_int(h, p);
+        }
+    }
+    if (0) {
+over:
+        if (!outside) rt_fail(TIMEOUT, -1);
+    }
+    if (stack != local) walk_free(outside, stack, room * sizeof(Visit));
+    if (cap) walk_free(outside, seen, cap * sizeof(Equal));
     return h;
 }
+RT int64_t rt_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 0, NULL); }
+RT int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0, NULL); }
+#ifdef HOSTED
+int64_t jit_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 1, NULL); }
+int64_t jit_hash_list(int64_t h, int64_t x, int64_t *left) { return walk_lists(OBJ(x), NULL, h, 1, left); }
+#endif
 
 // Sorting works on pairs: a number that comes earlier for an item that comes earlier, and
 // where the item was. Texts with the same first 8 bytes are compared in full.
@@ -1182,28 +1385,33 @@ RT int64_t rt_sort_by(int64_t x, int64_t desc, int64_t keys) {
     if (n < 2) return x;
     const Desc *d = (const Desc *)(uintptr_t)desc, *kd = OBJ(keys)->desc;
     int64_t kind = kd->kinds[0].kind;
-    if (x != keys) x = rt_unique(x, desc);
     Obj *o = OBJ(x), *temp = rt_alloc(n * 2 * sizeof(Pair), NULL, 1);
     Pair *a = (Pair *)(temp + 1);
     for (int64_t i = 0; i < n; i++) a[i].key = order_key(kind, cell_get(ITEM(OBJ(keys), kd, i), kind)), a[i].at = i;
     if (kind == 2 || n < FEW) merge_sort(a, a + n, n, kind == 2 ? SLOTS(OBJ(keys)) : NULL);
     else radix_sort((uint64_t *)a, (uint64_t *)(a + n), n, 2);
-    // The items move, so nothing has to be counted.
-    Obj *out = OBJ(rt_list(desc, n));
-    if (d->size == 8) for (int64_t i = 0; i < n; i++) SLOTS(out)[i] = SLOTS(o)[a[i].at];
-    else for (int64_t i = 0; i < n; i++) memcpy(ITEM(out, d, i), ITEM(o, d, a[i].at), d->size);
+    // Move unique items. Only a shared source needs another count of each nested value.
+    Obj *out = rt_alloc(n * d->size, d, d->size);
+    if (o->count != 1 && d->refs) {
+        for (int64_t i = 0; i < n; i++) copy_items(out, o, d, a[i].at, 1);
+    } else {
+        out->len = n;
+        if (d->size == 8) for (int64_t i = 0; i < n; i++) SLOTS(out)[i] = SLOTS(o)[a[i].at];
+        else for (int64_t i = 0; i < n; i++) memcpy(ITEM(out, d, i), ITEM(o, d, a[i].at), d->size);
+    }
     rt_put(temp);
-    rt_put(o);
+    if (let_go(o)) rt_put(o);
     return VAL(out);
 }
-// Sorts a list of numbers or texts, which is unique.
+// Sorts a list of numbers or texts. Only the in-place radix sort needs a unique list.
 RT int64_t rt_sort(int64_t x) {
     Obj *o = OBJ(x);
     int64_t n = o->len;
     if (n < 2) return x;
     if (o->desc->kinds[0].kind || n < FEW) return rt_sort_by(x, VAL(o->desc), x);
+    x = rt_unique(x, VAL(o->desc));
     Obj *spare = rt_alloc(n * 8, NULL, 1);
-    uint64_t *a = (uint64_t *)SLOTS(o);
+    uint64_t *a = (uint64_t *)SLOTS(OBJ(x));
     for (int64_t i = 0; i < n; i++) a[i] ^= (uint64_t)1 << 63;
     radix_sort(a, (uint64_t *)SLOTS(spare), n, 1);
     for (int64_t i = 0; i < n; i++) a[i] ^= (uint64_t)1 << 63;
@@ -1230,7 +1438,7 @@ RT double rt_fmod(double x, double y) {
     while (a >= b) {
         double c = b;
         // The biggest b * 2^n that isn't above a.
-        while (c <= a / 2) c *= 2;
+        while (c + c <= a) c += c;
         a -= c;
     }
     return __builtin_copysign(a, x);
@@ -1347,6 +1555,11 @@ RT double rt_pow(double x, double y) {
         return y < 0 ? 1 / r : r;
     }
     if (x == 0) return y > 0 ? 0 : __builtin_inf();
+    if (x < 0 && __builtin_isfinite(y) && y == __builtin_floor(y)) {
+        double r = rt_exp(y * rt_ln(-x));
+        // From 2^53 on, every number is even.
+        return __builtin_fabs(y) < 0x1p53 && ((int64_t)y & 1) ? -r : r;
+    }
     return rt_exp(y * rt_ln(x));
 }
 // A number from 0 up to 1 that looks random, and is always the same for the same n.
@@ -1494,13 +1707,14 @@ static Bell job_ready = BELL_QUIET, job_done = BELL_QUIET;
 #ifndef _WIN32
 static pthread_t helpers[MAX_HELPERS];
 #endif
-static int helper_count = -1, share_all;
+static int helper_limit = -1, helper_count, share_all;
 static struct {
     Rounds rounds;
     const Slot *args;
     Slot *sums;
-    int64_t arg_count, sum_count, to, piece;
-    _Atomic(int64_t) next, failed_at;
+    int64_t arg_count, sum_count, from, to, piece;
+    _Atomic(uint64_t) next;
+    _Atomic(int64_t) failed_at;
     int code;
     int64_t loc, a, b;
     uintptr_t trap;
@@ -1542,15 +1756,40 @@ static void after_overflow(void) {
     _resetstkoflw();
 #endif
 }
-static int try_rounds(Slot *args, int64_t from, int64_t to) {
+static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
+#ifdef JIT
+    thread.trap_address = 0;
+#endif
     int code = JUMP_HERE(rounds_env);
     if (code == 0) {
         in_rounds = 1;
-        job.rounds(VAL(args), from, to);
+        rounds(VAL(args), from, to);
     }
     in_rounds = 0;
     if (code == STACK) after_overflow();
     return code;
+}
+// An unbounded total tells the caller to replay the loop with its original sums.
+static void replay(Slot *out, int64_t m) {
+#ifdef JIT
+    thread.trap_address = 0;
+#endif
+    for (int64_t k = 0; k < m; k += 2) out[k].i = 0, out[k + 1].f = HUGE_VAL;
+}
+// A timing sample can fail after a sum would already have overflowed. Only the
+// original loop knows which came first. Never overwrite an outer jump target.
+static int direct(Rounds rounds, Slot *args, int64_t n, int64_t m, int64_t from, int64_t to) {
+    if (!m) {
+        rounds(VAL(args), from, to);
+        return 1;
+    }
+    if (!in_rounds) {
+        int code = try_rounds(rounds, args, from, to);
+        if (!code) return 1;
+        if (code == TIMEOUT) rt_fail(code, fail_loc);
+    }
+    replay(args + n, m);
+    return 0;
 }
 static void share_job(void) {
     int64_t n = job.arg_count, m = job.sum_count;
@@ -1558,9 +1797,12 @@ static void share_job(void) {
     memcpy(args, job.args, n * sizeof *args);
     memset(sums, 0, sizeof sums);
     for (;;) {
-        int64_t from = (job.next += job.piece) - job.piece;
-        if (from >= job.to || from > job.failed_at) break;
-        int code = try_rounds(args, from, job.to - from < job.piece ? job.to : from + job.piece);
+        // An offset, because the place itself could go past the largest int.
+        uint64_t offset = (job.next += job.piece) - job.piece;
+        if (offset >= (uint64_t)(job.to - job.from)) break;
+        int64_t from = job.from + (int64_t)offset;
+        if (from > job.failed_at) break;
+        int code = try_rounds(job.rounds, args, from, job.to - from < job.piece ? job.to : from + job.piece);
         if (code) {
             lock(&job_lock);
             if (from < job.failed_at) {
@@ -1614,14 +1856,16 @@ static int64_t core_count(void) {
 #else
 static int64_t core_count(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
 #endif
-static COLD void start_helpers(void) {
+static COLD void configure_helpers(void) {
     const char *most = getenv("MAX_CORES");
     int64_t n = most ? atoi(most) : core_count();
-    helper_count = 0;
+    helper_limit = n <= 1 ? 0 : n > MAX_HELPERS ? MAX_HELPERS : (int)n - 1;
     // The tests do this, with pieces of one round.
     share_all = getenv("SHARE_ALL") != NULL;
+}
+static COLD void start_helpers(void) {
 #ifdef _WIN32
-    while (helper_count < n - 1 && helper_count < MAX_HELPERS) {
+    while (helper_count < helper_limit) {
         HANDLE t = CreateThread(NULL, 8 << 20, helper_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (!t) break;
         CloseHandle(t);
@@ -1632,15 +1876,21 @@ static COLD void start_helpers(void) {
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8 << 20);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    while (helper_count < n - 1 && helper_count < MAX_HELPERS && !pthread_create(&helpers[helper_count], &attr, helper, NULL)) helper_count++;
+    while (helper_count < helper_limit && !pthread_create(&helpers[helper_count], &attr, helper, NULL)) helper_count++;
+    pthread_attr_destroy(&attr);
 #endif
+    helper_limit = helper_count;
 }
 RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to) {
     Rounds rounds = (Rounds)(uintptr_t)f;
     Slot *args = (Slot *)(uintptr_t)at, sums[m + 1];
-    if (helper_count < 0) start_helpers();
-    if (helper_count == 0 || in_rounds) {
-        rounds(at, from, to);
+    if (helper_limit < 0) {
+        go_away();
+        configure_helpers();
+        come_back();
+    }
+    if (helper_limit == 0 || in_rounds) {
+        direct(rounds, args, n, m, from, to);
         return;
     }
     memset(sums, 0, sizeof sums);
@@ -1648,15 +1898,21 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
     int64_t piece = (to - from) / 256 + 1, start = nanoseconds(), first = from, took = 0;
     while (from < to && took < 4000 && !share_all) {
         int64_t end = to - from < piece ? to : from + piece;
-        rounds(at, from, end);
+        if (!direct(rounds, args, n, m, from, end)) return;
         add_sums(sums, args + n, m);
-        from = end, piece *= 2;
+        from = end;
+        piece = piece > (to - from) / 2 ? to - from : piece * 2;
         took = nanoseconds() - start;
     }
     double each = share_all ? 1e5 : (double)took / (from - first), rest = each * (to - from);
-    if (rest < 40000) {
+    if (rest >= 40000 && !helper_count) {
+        go_away();
+        start_helpers();
+        come_back();
+    }
+    if (rest < 40000 || !helper_count) {
         if (from < to) {
-            rounds(at, from, to);
+            if (!direct(rounds, args, n, m, from, to)) return;
             add_sums(sums, args + n, m);
         }
     } else {
@@ -1668,7 +1924,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         lock(&job_lock);
         job.rounds = rounds, job.args = args, job.sums = sums, job.arg_count = n, job.sum_count = m, job.to = to, job.piece = piece;
         job.code = 0;
-        job.next = from;
+        job.from = from, job.next = 0;
         job.failed_at = INT64_MAX;
         job.turn++;
         ring(&job_ready);
@@ -1690,7 +1946,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
 #endif
             rt_fail(job.code, job.loc);
         }
-        if (job.code) for (int64_t k = 1; k < m; k += 2) sums[k].f = HUGE_VAL;
+        if (job.code) replay(sums, m);
     }
     memcpy(args + n, sums, m * sizeof *sums);
 }
@@ -2034,7 +2290,7 @@ RT void rt_tone(double from, double to, double seconds, double volume) { host_to
 #endif
 RT int64_t rt_read_file(int64_t p, int64_t loc) { (void)p; rt_fail(IO, loc); }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) { (void)p, (void)s; rt_fail(IO, loc); }
-RT int64_t rt_file_exists(int64_t p) { (void)p; return 0; }
+RT int64_t rt_file_exists(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
 RT int64_t rt_read_input(void) { return VAL(&rt_empty); }
 RT int64_t rt_args(int64_t d) { (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
@@ -2043,6 +2299,7 @@ RT void rt_print_error(int64_t s) { rt_print(s); }
 static int arg_count;
 static char **arg_list;
 static LOCAL uint64_t seed;
+static LOCAL int seeded;
 #ifdef JIT
 // One entry for each effect: whether it is faked, and the fake's state.
 static int fake[8];
@@ -2096,26 +2353,35 @@ RT void rt_sleep(int64_t ms) {
         if (__builtin_add_overflow(fake_state[0], ms, &fake_state[0])) fake_state[0] = INT64_MAX;
         return;
     }
+    go_away();
     fflush(stdout);
+    come_back();
     wait_ms(ms);
 }
 // A number from 0 up to but not including n, or 0 if n isn't positive.
 RT int64_t rt_random(int64_t n) {
-    // Two threads can start at the same moment.
-    if (!seed) seed = real_now() * 1000003 ^ process_id() ^ (int64_t)(uintptr_t)&seed << 20;
+    if (!seeded) {
+        // Two threads can start at the same moment.
+        seed = real_now() * 1000003 ^ process_id() ^ (uint64_t)(uintptr_t)&seed << 20;
+        seeded = 1;
+    }
     seed += 0x9e3779b97f4a7c15;
     return n > 0 ? (uint64_t)rt_hash_int(0, seed) % n : 0;
 }
 RT void rt_print(int64_t s) {
     if (FAKED(3)) return;
+    go_away();
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
     putchar('\n');
+    come_back();
 }
 RT void rt_print_error(int64_t s) {
     if (FAKED(3)) return;
+    go_away();
     fflush(stdout);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stderr);
     fputc('\n', stderr);
+    come_back();
 }
 static int64_t read_all(FILE *f) {
     Obj *o = text_new(4000);
@@ -2133,12 +2399,22 @@ static int64_t read_all(FILE *f) {
         }
     }
 }
-RT int64_t rt_read_input(void) { return FAKED(3) ? VAL(&rt_empty) : read_all(stdin); }
+RT int64_t rt_read_input(void) {
+    if (FAKED(3)) return VAL(&rt_empty);
+    go_away();
+    int64_t s = read_all(stdin);
+    come_back();
+    return s;
+}
 RT int64_t rt_args(int64_t d) {
     if (FAKED(3)) return VAL(&rt_empty);
     int64_t l = rt_list(d, arg_count);
     for (int i = 0; i < arg_count; i++) SLOTS(OBJ(l))[i] = text_from(arg_list[i], strlen(arg_list[i]));
     return l;
+}
+// A zero byte would end the path early in the system call. Refuse it in fake files too.
+static void check_path(int64_t p, int64_t loc) {
+    if (memchr(BYTES(OBJ(p)), 0, OBJ(p)->len)) rt_fail(IO, loc);
 }
 static const char *path_of(int64_t p, int64_t loc) {
     static LOCAL char b[4096];
@@ -2155,6 +2431,7 @@ static int64_t *fake_file(int64_t p) {
 }
 #endif
 RT int64_t rt_read_file(int64_t p, int64_t loc) {
+    check_path(p, loc);
 #ifdef JIT
     if (FAKED(2)) {
         int64_t *f = fake_file(p);
@@ -2163,15 +2440,18 @@ RT int64_t rt_read_file(int64_t p, int64_t loc) {
         return *f;
     }
 #endif
+    go_away();
     FILE *f = open_file(path_of(p, loc), "rb");
     if (!f) rt_fail(IO, loc);
     int64_t s = read_all(f);
     int bad = ferror(f);
     fclose(f);
     if (bad) rt_fail(IO, loc);
+    come_back();
     return s;
 }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
+    check_path(p, loc);
 #ifdef JIT
     if (FAKED(2)) {
         int64_t *f = fake_file(p);
@@ -2188,16 +2468,19 @@ RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
         return;
     }
 #endif
+    go_away();
     FILE *f = open_file(path_of(p, loc), "wb");
     if (!f) rt_fail(IO, loc);
     size_t n = fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, f);
     if (fclose(f) || (int64_t)n != OBJ(s)->len) rt_fail(IO, loc);
+    come_back();
 }
-RT int64_t rt_file_exists(int64_t p) {
+RT int64_t rt_file_exists(int64_t p, int64_t loc) {
+    check_path(p, loc);
 #ifdef JIT
     if (FAKED(2)) return fake_file(p) != NULL;
 #endif
-    return OBJ(p)->len < 4096 && exists(path_of(p, -1));
+    return OBJ(p)->len < 4096 && exists(path_of(p, loc));
 }
 static int64_t add_text(int64_t list, int64_t d, int64_t s) {
     list = rt_push(list, d);
@@ -2206,6 +2489,7 @@ static int64_t add_text(int64_t list, int64_t d, int64_t s) {
 }
 // The names in a folder, in order. A folder's own name ends in a slash.
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
+    check_path(p, loc);
     int64_t out = rt_empty_list();
 #ifdef JIT
     if (FAKED(2)) {
@@ -2242,6 +2526,7 @@ RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
     } while (FindNextFileW(f, &e));
     FindClose(f);
 #else
+    go_away();
     DIR *f = opendir(path_of(p, loc));
     if (!f) rt_fail(IO, loc);
     for (struct dirent *e; (e = readdir(f));) {
@@ -2254,6 +2539,7 @@ RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
         out = add_text(out, d, name);
     }
     closedir(f);
+    come_back();
 #endif
     return rt_sort(out);
 }
@@ -2279,6 +2565,7 @@ static void drawn(int64_t kind, double a, double b, double c, double d, double e
 RT void rt_play_game(int64_t game) {
     jit_played.game = game, jit_played.step = 0;
     seed = (uint64_t)game ^ 0x5bd1e995;
+    seeded = 1;
     fake_state[0] = 0;
     step_start = nanoseconds();
 }
@@ -2361,9 +2648,10 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *e) {
 #endif
     return EXCEPTION_CONTINUE_EXECUTION;
 }
-void jit_init(int argc, char **argv) {
+void jit_init(int argc, char **argv, int timers) {
     arg_count = argc, arg_list = argv;
     add_alt_stack();
+    (void)timers;
     AddVectoredExceptionHandler(1, on_exception);
 }
 static HANDLE timer;
@@ -2375,43 +2663,73 @@ static void set_timer(int64_t ms) {
 }
 #else
 static struct sigaction before[32];
-static void on_signal(int sig, siginfo_t *info, void *context) {
+#ifdef __APPLE__
+// A jump out of a handler would leave macOS believing that the thread still runs on the handler's stack. The next time the stack runs
+// out, it would then have no other one. So the handler returns, and the thread goes on in here.
+static LOCAL int end_code;
+static _Noreturn void landed(void) {
+    if (in_rounds) JUMP(rounds_env, end_code);
+    JUMP(*thread.env, end_code);
+}
+static void end_with(int code, void *context) {
+    end_code = code;
+    // Where the stack ran out, what is above is free to use, because it all ends. Elsewhere, there is room below.
+#define PLACE(sp) (((sp) + (code == STACK ? 64 * 1024 : -512)) & ~(uintptr_t)15)
+#ifdef __aarch64__
+    _STRUCT_ARM_THREAD_STATE64 *at = &((ucontext_t *)context)->uc_mcontext->__ss;
+    __darwin_arm_thread_state64_set_sp(*at, PLACE(__darwin_arm_thread_state64_get_sp(*at)));
+    __darwin_arm_thread_state64_set_pc_fptr(*at, landed);
+#else
+    _STRUCT_X86_THREAD_STATE64 *at = &((ucontext_t *)context)->uc_mcontext->__ss;
+    // As a call leaves it.
+    at->__rsp = PLACE(at->__rsp) - 8;
+    at->__rip = (uintptr_t)landed;
+#endif
+}
+#else
+static void end_with(int code, void *context) {
     (void)context;
+    if (in_rounds) JUMP(rounds_env, code);
+    JUMP(*thread.env, code);
+}
+#endif
+static void on_signal(int sig, siginfo_t *info, void *context) {
     if (sig == SIGALRM) {
-        if (in_rounds) {
+        // After a second it is waiting for something that may never come, such as input.
+        if (away && (thread.active || in_rounds) && late++ < 100) return;
+        away = late = 0;
+        if (sharing && !in_rounds) stop_helpers();
+        else if (thread.active || in_rounds) {
             fail_loc = -1;
-            JUMP(rounds_env, TIMEOUT);
-        }
-        if (sharing) stop_helpers();
-        else if (thread.active) {
-            fail_loc = -1;
-            JUMP(*thread.env, TIMEOUT);
+            end_with(TIMEOUT, context);
         }
         return;
     }
     if (thread.active || in_rounds) {
         fail_loc = -1;
+        away = late = 0;
         int code = STACK;
         if (sig != SIGSEGV && sig != SIGBUS) {
             // For these two, the address is that of the instruction.
             thread.trap_address = (uintptr_t)info->si_addr;
             code = ARITHMETIC;
         }
-        if (in_rounds) JUMP(rounds_env, code);
-        JUMP(*thread.env, code);
+        end_with(code, context);
+        return;
     }
     // It isn't ours, so it goes to whoever was here before.
     sigaction(sig, &before[sig], NULL);
     raise(sig);
 }
-void jit_init(int argc, char **argv) {
+void jit_init(int argc, char **argv, int timers) {
     arg_count = argc, arg_list = argv;
     add_alt_stack();
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_signal;
     sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_NODEFER;
-    int sigs[] = {SIGILL, SIGFPE, SIGSEGV, SIGBUS, SIGALRM};
+    int sigs[] = {SIGILL, SIGFPE, SIGSEGV, SIGBUS};
+    if (timers) sigaction(SIGALRM, &sa, &before[SIGALRM]);
     for (unsigned i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, &before[sigs[i]]);
 }
 static void set_timer(int64_t ms) {
@@ -2555,7 +2873,8 @@ Run *jit_first(void) { return &first.run; }
 int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out) {
     for (int i = 0; i < 8; i++) fake[i] = fakes[2 * i], fake_state[i] = fakes[2 * i + 1];
     fake_file_count = 0;
-    seed = fake[1] ? (uint64_t)fake_state[1] ^ 0x5bd1e995 : 0;
+    seeded = fake[1];
+    if (seeded) seed = (uint64_t)fake_state[1] ^ 0x5bd1e995;
     region_limit = memory;
     empty_heap();
     first.run.steps = INT64_MAX;
@@ -2589,8 +2908,8 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(given), F(unique), F(push), F(remove), F(last),
-    F(concat), F(text_eq), F(text_cmp), F(slice), F(char), F(int_text), F(bool_text), F(show), F(is_int),
-    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(list_eq), F(hash_int), F(hash_float),
+    F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
+    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),
     F(file_exists), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_record), F(play_picture), F(expect), F(expect_values),

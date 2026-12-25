@@ -40,15 +40,22 @@ function Math.imul(a: int, b: int): int {
   const product = signed * (((b & 0xffffffff) ^ 0x80000000) - 0x80000000)
   return ((product & 0xffffffff) ^ 0x80000000) - 0x80000000
 }
-function Math.random(): number uses Random { return randomInt(9007199254740992) / 9007199254740992 }
+function Math.random(): number uses Random {
+  const draw = randomInt(9007199254740992) / 9007199254740992
+  // With 32 bits, a draw can be rounded up to 1. This is the number before it.
+  return draw == 1 ? 16777215 / 16777216 : draw
+}
 function Number.isNaN(x: number): boolean { return x != x }
 function clamp(x: number, low: number, high: number): number { return Math.max(low, Math.min(x, high)) }
 function lerp(a: number, b: number, t: number): number { return a + (b - a) * t }
 function distance(ax: number, ay: number, bx: number, by: number): number { return Math.hypot(bx - ax, by - ay) }
 // Like `%`, but never negative.
 function remainder(a: int, b: int): int {
+  // The smallest int divided by -1 overflows, but the remainder is zero.
+  if (b == -1) return 0
   const r = a % b
-  return r < 0 ? r + b : r
+  if (r >= 0) return r
+  return b < 0 ? r - b : r + b
 }
 
 function rgb(r: int, g: int, b: int): int { return r * 65536 + g * 256 + b }
@@ -168,8 +175,43 @@ function shift_case(s: string, first: int, by: int): string {
 function toFixed(x: number, digits: int = 0): string {
   let scale = 1
   for (let i = 0; i < digits; i++) scale *= 10
-  const n = Math.floor(Math.abs(x) * scale + 0.5)
-  const whole = (x < 0 && n > 0 ? "-" : "") + Math.trunc(n / scale)
-  if (digits == 0) return whole
-  return whole + "." + String(n % scale).padStart(digits, "0")
+  let magnitude = Math.abs(x)
+  if (magnitude - magnitude != 0) return String(x)
+  // Above the range of int the number is already whole. Halving it is exact.
+  // Put the factors of two back in groups of 18 decimal digits.
+  if (magnitude >= 9223372036854775808.0) {
+    let halves = 0
+    while (magnitude >= 9223372036854775808.0) { magnitude /= 2; halves++ }
+    const base = 1000000000000000000
+    const n = int(magnitude)
+    let parts = [n % base, Math.trunc(n / base)]
+    for (let i = 0; i < halves; i++) {
+      let carry = 0
+      for (let j = 0; j < parts.length; j++) {
+        const twice = parts[j] * 2 + carry
+        parts[j] = twice % base
+        carry = Math.trunc(twice / base)
+      }
+      if (carry > 0) parts.push(carry)
+    }
+    let text = (x < 0 ? "-" : "") + parts.pop()
+    while (parts.length > 0) text += String(parts.pop()).padStart(18, "0")
+    return digits == 0 ? text : text + "." + "0".repeat(digits)
+  }
+  let whole = Math.trunc(magnitude)
+  let fraction = 0
+  // Keep the usual rounding for small values. Once half a unit no longer
+  // fits, scale just the fraction so the whole part keeps all its digits.
+  const single = 16777216.0 + 1 == 16777216
+  if (magnitude * scale < (single ? 4194304.0 : 4503599627370496.0)) {
+    const n = Math.floor(magnitude * scale + 0.5)
+    whole = Math.trunc(n / scale)
+    fraction = n % scale
+  } else {
+    fraction = Math.round((magnitude - whole) * scale)
+    if (fraction >= scale) { whole++; fraction = 0 }
+  }
+  const text = (x < 0 && (whole > 0 || fraction > 0) ? "-" : "") + whole
+  if (digits == 0) return text
+  return text + "." + String(fraction).padStart(digits, "0")
 }

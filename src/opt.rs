@@ -25,13 +25,13 @@ const ARITHMETIC: i64 = 2;
 
 /// How many instructions a function may have to be copied into its callers.
 const SMALL: usize = 60;
-/// How many a function may grow to by that.
+/// How many instructions or registers a function may grow to by that.
 const LARGE: usize = 6000;
 
 /// Runtime functions whose result depends on nothing but their arguments.
-const SAME_AGAIN: [&str; 18] = [
+const SAME_AGAIN: [&str; 19] = [
     "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "to_int", "text_eq", "text_cmp", "is_int", "is_float", "hash_int",
-    "hash_float", "hash_text", "empty_list", "find_int", "find_text",
+    "hash_float", "hash_text", "empty_list", "find_int", "find_text", "slice_eq",
 ];
 /// The ones that can copy the items of a list, so that two lists hold what is in them. The list's
 /// description is their second argument.
@@ -214,7 +214,7 @@ fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, total: &mut usize, fi
             Inst::Call(outs, f, args) => {
                 let copy = find(f).filter(|g| {
                     let n = size(&g.code);
-                    n <= SMALL && *total + n <= LARGE
+                    n <= SMALL && *total + n <= LARGE && regs.len() + g.regs.len() <= LARGE
                 });
                 let first = regs.len() as R;
                 let Some(code) = copy.and_then(|g| without_return(&g.code, &outs, first)) else {
@@ -285,6 +285,48 @@ fn remove_unused(b: &mut Body) {
     let mut uses = vec![0u32; b.regs.len()];
     count(&mut b.code, &mut uses);
     while sweep(&mut b.code, &mut uses) {}
+
+    // Callers copy the whole register table. Keep the parameters in order and number the
+    // rest as we see them, including unused results of calls that have to stay.
+    let mut regs = b.regs[..b.params].to_vec();
+    let mut names = uses;
+    names.fill(NOWHERE);
+    cores::rename(&mut b.code, &mut |r, _| {
+        let k = *r as usize;
+        if k >= b.params {
+            if names[k] == NOWHERE {
+                names[k] = regs.len() as R;
+                regs.push(b.regs[k]);
+            }
+            *r = names[k];
+        }
+    });
+    b.regs = regs;
+}
+
+#[test]
+fn inlining_keeps_only_live_registers() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("identity", "function identity(x: int): int { return x }");
+    project.checked(|p| {
+        let identity = || Body { params: 1, regs: vec![false], single: vec![], returns: vec![false], code: vec![Inst::Return(vec![0])] };
+        let mut previous = identity();
+        for _ in 0..25 {
+            let mut next = identity();
+            next.regs.extend([false, false]);
+            next.code = vec![Inst::Call(vec![1], 0, vec![0]), Inst::Call(vec![2], 0, vec![1]), Inst::Return(vec![2])];
+            inline(&mut next, &|_| Some(&previous));
+            body(p, &mut next);
+            assert_eq!(next.regs.len(), 1);
+            assert!(!has_calls(&next.code));
+            previous = next;
+        }
+        let mut caller = identity();
+        caller.regs.resize(LARGE, false);
+        caller.code.insert(0, Inst::Call(vec![1], 0, vec![0]));
+        inline(&mut caller, &|_| Some(&previous));
+        assert!(has_calls(&caller.code));
+    }).unwrap();
 }
 fn count(code: &mut [Inst], uses: &mut [u32]) {
     for i in code {
@@ -534,48 +576,50 @@ impl<'p, 'a> Opt<'p, 'a> {
     }
     /// Learns from a condition that turned out to be true or false.
     fn assume(&mut self, v: V, yes: bool) {
-        self.narrow(v, yes as i64, yes as i64);
-        match self.says[v as usize] {
-            Says::Nothing => {}
-            Says::Not(a) => self.assume(a, !yes),
-            Says::Both(a, b) if yes => {
-                self.assume(a, true);
-                self.assume(b, true);
+        // A named condition may be used by both sides of many later conditions.
+        // Follow each implication once per assumption, in left-to-right order.
+        let mut todo = vec![(v, yes)];
+        let mut seen = HashSet::<_, BuildHasherDefault<Mix>>::default();
+        while let Some((v, yes)) = todo.pop() {
+            if !seen.insert((v, yes)) {
+                continue;
             }
-            Says::Either(a, b) if !yes => {
-                self.assume(a, false);
-                self.assume(b, false);
+            self.narrow(v, yes as i64, yes as i64);
+            match (self.says[v as usize], yes) {
+                (Says::Compare(op, a, b), _) => self.assume_comparison(op, a, b, yes),
+                (Says::Not(a), _) => todo.push((a, !yes)),
+                (Says::Both(a, b), true) | (Says::Either(a, b), false) => todo.extend([(b, yes), (a, yes)]),
+                _ => {}
             }
-            Says::Both(..) | Says::Either(..) => {}
-            Says::Compare(op, a, b) => {
-                let ((al, ah), (bl, bh)) = (self.range[a as usize], self.range[b as usize]);
-                match (op, yes) {
-                    (Bin::Lt, true) | (Bin::Ge, false) => self.add_less(a, b),
-                    (Bin::Gt, true) | (Bin::Le, false) => self.add_less(b, a),
-                    (Bin::Le, true) | (Bin::Gt, false) => {
-                        self.narrow(a, i64::MIN, bh);
-                        self.narrow(b, al, i64::MAX);
+        }
+    }
+    fn assume_comparison(&mut self, op: Bin, a: V, b: V, yes: bool) {
+        let ((al, ah), (bl, bh)) = (self.range[a as usize], self.range[b as usize]);
+        match (op, yes) {
+            (Bin::Lt, true) | (Bin::Ge, false) => self.add_less(a, b),
+            (Bin::Gt, true) | (Bin::Le, false) => self.add_less(b, a),
+            (Bin::Le, true) | (Bin::Gt, false) => {
+                self.narrow(a, i64::MIN, bh);
+                self.narrow(b, al, i64::MAX);
+            }
+            (Bin::Ge, true) | (Bin::Lt, false) => {
+                self.narrow(a, bl, i64::MAX);
+                self.narrow(b, i64::MIN, ah);
+            }
+            (Bin::Eq, true) | (Bin::Ne, false) => {
+                self.narrow(a, bl, bh);
+                self.narrow(b, al, ah);
+            }
+            (Bin::Ne, true) | (Bin::Eq, false) => {
+                // Only an end of a range can go.
+                for (x, y) in [(a, b), (b, a)] {
+                    if let Some(n) = self.known(y) {
+                        let (l, h) = self.range[x as usize];
+                        self.narrow(x, l.saturating_add((l == n) as i64), h.saturating_sub((h == n) as i64));
                     }
-                    (Bin::Ge, true) | (Bin::Lt, false) => {
-                        self.narrow(a, bl, i64::MAX);
-                        self.narrow(b, i64::MIN, ah);
-                    }
-                    (Bin::Eq, true) | (Bin::Ne, false) => {
-                        self.narrow(a, bl, bh);
-                        self.narrow(b, al, ah);
-                    }
-                    (Bin::Ne, true) | (Bin::Eq, false) => {
-                        // Only an end of a range can go.
-                        for (x, y) in [(a, b), (b, a)] {
-                            if let Some(n) = self.known(y) {
-                                let (l, h) = self.range[x as usize];
-                                self.narrow(x, l.saturating_add((l == n) as i64), h.saturating_sub((h == n) as i64));
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
+            _ => {}
         }
     }
     fn forget_from(&mut self, n: usize) {
@@ -897,7 +941,7 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
         if let (Some(r), true) = (r, SAME_AGAIN.contains(&name)) {
             let v = self.number(Key::Runtime(name, vals));
-            if matches!(name, "text_eq" | "is_int" | "is_float") {
+            if matches!(name, "text_eq" | "slice_eq" | "is_int" | "is_float") {
                 self.narrow(v, 0, 1);
             }
             return self.give(out, r, v, Inst::Runtime(Some(r), name, args));
@@ -909,7 +953,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 self.mine.remove(&vals[0]);
             }
             _ if COPIES.contains(&name) && self.descs.get(&vals[1]).is_none_or(|&l| self.holds_refs(l)) => self.shares += 1,
-            "sort_by" => self.shares += 1,
+            "sort_by" | "sort" => self.shares += 1,
             _ => {}
         }
         let Some(r) = r else { return };
@@ -1026,6 +1070,28 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
     }
 
+    /// Repeat a side-effect-free loop condition in fresh registers before the loop.
+    /// A call, a checked operation or a more complicated condition stays in the loop.
+    fn entry(&mut self, out: &mut Vec<Inst>, code: &[Inst]) -> Option<R> {
+        let at = code.iter().position(|i| !matches!(i, Inst::Int(..) | Inst::Len(..) | Inst::Copy(..)
+            | Inst::Bin(Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge | Bin::Eq | Bin::Ne, ..)))?;
+        let Inst::If(c, yes, no) = &code[at] else { return None };
+        if !yes.is_empty() || !matches!(no[..], [Inst::Break]) {
+            return None;
+        }
+        let mut names = Map::default();
+        for mut i in code[..at].iter().cloned() {
+            registers(&mut i, &mut |r, written| {
+                if written {
+                    names.insert(*r, self.reg(self.regs[*r as usize]));
+                }
+                *r = names.get(r).copied().unwrap_or(*r);
+            });
+            self.inst(i, out);
+        }
+        Some(names.get(c).copied().unwrap_or(*c))
+    }
+
     fn repeat(&mut self, out: &mut Vec<Inst>, code: Vec<Inst>) {
         let watch = written(&code);
         let mut defs: Map<R, Vec<Def>> = Map::default();
@@ -1065,19 +1131,26 @@ impl<'p, 'a> Opt<'p, 'a> {
         // Those that hold other lists come first, since copying one shares what is in it.
         let order = |r: &R| !first_unique(&code, *r).is_some_and(|d| self.desc_of(d, &defs).is_none_or(|l| self.holds_refs(l)));
         stable.sort_by_key(order);
+        let mut entry = None;
+        let mut guarded = vec![];
         stable.retain(|&r| {
             if self.is_unique(self.get(r)) {
                 return true;
             }
             let Some(d) = first_unique(&code, r).filter(|_| always_unique(&code, r)) else { return false };
             let Some(l) = self.desc_of(d, &defs) else { return false };
+            let Some(c) = *entry.get_or_insert_with(|| self.entry(out, &code)) else { return false };
+            if self.known(self.get(c)) == Some(0) {
+                return false;
+            }
             let (d, u) = (self.reg(false), self.reg(false));
             self.inst(Inst::Desc(d, l), out);
-            self.inst(Inst::Runtime(Some(u), "unique", vec![r, d]), out);
-            self.inst(Inst::Copy(r, u), out);
+            let make = vec![Inst::Runtime(Some(u), "unique", vec![r, d]), Inst::Copy(r, u)];
+            self.branch(out, c, make, vec![]);
+            guarded.push(r);
             true
         });
-        let kept: Vec<R> = stable.into_iter().filter(|&r| self.is_unique(self.get(r))).collect();
+        let kept: Vec<R> = stable.into_iter().filter(|&r| guarded.contains(&r) || self.is_unique(self.get(r))).collect();
         if shares {
             self.shares += 1;
         }
@@ -1096,7 +1169,13 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             if !again {
                 let code = code.clone();
-                let (code, ..) = self.aside(&[], |o| o.block(code));
+                let (code, ..) = self.aside(&[], |o| {
+                    // Only the loop body knows the entry test succeeded.
+                    for &r in &guarded {
+                        o.make_unique(o.get(r));
+                    }
+                    o.block(code)
+                });
                 out.push(Inst::Loop(code));
             }
         }
@@ -1118,7 +1197,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 shares = true;
                 held.push(v[0]);
             }
-            Inst::Runtime(_, "sort_by", _) => shares = true,
+            Inst::Runtime(_, "sort_by" | "sort", _) => shares = true,
             Inst::Runtime(_, name, v) if COPIES.contains(name) => {
                 shares |= !stable.contains(&v[0]) && self.desc_of(v[1], defs).is_none_or(|l| self.holds_refs(l));
             }
@@ -1260,11 +1339,7 @@ fn first_unique(code: &[Inst], r: R) -> Option<R> {
     });
     found
 }
-/// Whether each round, or each round of a loop inside, makes the list in `r` unique.
+/// An inner loop might never start, even if the outer loop does.
 fn always_unique(code: &[Inst], r: R) -> bool {
-    code.iter().any(|i| match i {
-        Inst::Runtime(_, "unique", v) => v[0] == r,
-        Inst::Loop(x) => always_unique(x, r),
-        _ => false,
-    })
+    code.iter().any(|i| matches!(i, Inst::Runtime(_, "unique", v) if v[0] == r))
 }

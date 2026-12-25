@@ -19,6 +19,8 @@ pub enum Bin {
     Add, Sub, Mul, Div, Rem,
     // These are for numbers that are known to be fine.
     AddFast, SubFast, MulFast, DivFast, RemFast,
+    /// A loop's unsigned trip count (end minus start, or zero) and its wrapping index offsets.
+    Distance, AddWrap, SubWrap,
     /// On all 64 bits. A shift is by 0 to 63, and to the right it keeps the sign.
     And, Or, Xor, Left, Right,
     Eq, Ne, Lt, Le, Gt, Ge,
@@ -96,14 +98,16 @@ impl Body {
 pub struct Locs(pub Vec<(usize, u32)>);
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 41] = [
+const INTERNAL: [(&str, &str, &str); 43] = [
     ("slice", "iii", "i"),
+    ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
     ("append", "iii", "i"),
     ("reverse", "ii", "i"),
     ("find", "iii", "i"),
     ("char_at", "iii", "i"),
     ("fmod", "ff", "f"),
+    ("parse_float", "i", "f"),
     ("sort_by", "iii", "i"),
     ("empty_list", "", "i"),
     ("find_int", "ii", "i"),
@@ -198,7 +202,7 @@ fn shape_of(p: &Program, t: Ty) -> String {
 }
 
 /// Builtins that take one more argument, the source location, because they can fail.
-const CAN_FAIL: [&str; 4] = ["read_file", "list_files", "write_file", "parse_int"];
+const CAN_FAIL: [&str; 6] = ["read_file", "list_files", "write_file", "file_exists", "parse_int", "checked_float"];
 
 /// Each runtime function's parameters and result. `true` stands for a Float.
 pub fn runtime_functions() -> Vec<(&'static str, Vec<bool>, Option<bool>)> {
@@ -297,6 +301,46 @@ pub struct Lower<'p, 'a> {
     refs: &'p [usize],
     /// What the innermost loop does after each round.
     step: Option<&'p Stmt>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static BLOCK_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn prefix_and_suffix_need_no_temporary_text() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("text", "function sample(): boolean { return \"abc\".endsWith(\"c\") }");
+    project.checked(|p| {
+        for name in ["startsWith", "endsWith"] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            let b = Lower::func(p, &mut Locs::default(), i);
+            let mut direct = false;
+            crate::opt::each(&b.code, &mut |i| {
+                assert!(!matches!(i, Inst::Runtime(_, "slice", _)));
+                direct |= matches!(i, Inst::Runtime(_, "slice_eq", _));
+            });
+            assert!(direct);
+        }
+    }).unwrap();
+}
+
+#[test]
+fn literal_operands_are_checked_once() {
+    let mut project = crate::project::Project::open("", false);
+    let list = vec!["1"; 512].join(",");
+    let map = (0..512).map(|i| format!("{i}: 1")).collect::<Vec<_>>().join(",");
+    project.add("literals", &format!("function numbers(): int[] {{ return [{list}] }}
+        function entries(): Record<int, int> {{ return {{{map}}} }}"));
+    project.checked(|p| {
+        for (name, operands) in [("numbers", 512), ("entries", 1024)] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            BLOCK_CHECKS.set(0);
+            Lower::func(p, &mut Locs::default(), i);
+            assert_eq!(BLOCK_CHECKS.get(), operands - 1);
+        }
+    }).unwrap();
 }
 
 impl<'p, 'a> Lower<'p, 'a> {
@@ -721,7 +765,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let v = self.owned(a, if *m == Method::Push { item } else { Ty::Int });
                     Val { regs: self.copy(&v), ..v }
                 });
-                let indices = self.place_indices(place);
+                let indices = self.place_indices(place, arg.as_ref());
                 let home = self.home(place, &mut indices.iter()).0;
                 self.done_all(&indices);
                 let old = self.read(&home, Ty::List(l)).regs[0];
@@ -881,7 +925,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let Ty::Struct(s) = self.place_type(x) else { unreachable!() };
                 self.p.types.field(s, *f).unwrap().0
             }
-            Kind::Index(x, _) => match self.place_type(x) {
+            Kind::Index(x, _, _) => match self.place_type(x) {
                 Ty::List(l) => self.p.types.item(l),
                 Ty::Map(m) => self.p.types.map(m).1,
                 _ => unreachable!(),
@@ -889,8 +933,12 @@ impl<'p, 'a> Lower<'p, 'a> {
             _ => unreachable!(),
         }
     }
-    fn place_indices(&mut self, e: &'p Expr) -> Vec<Val> {
+    /// An index can leave the function or loop before the pending value is stored.
+    fn place_indices(&mut self, e: &'p Expr, pending: Option<&Val>) -> Vec<Val> {
         let depth = self.live.len();
+        if let Some(v) = pending {
+            self.live.push(Live { name: None, ty: v.ty, regs: v.regs.clone(), owned: v.owned });
+        }
         let v = self.indices(e);
         self.live.truncate(depth);
         v
@@ -909,6 +957,16 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn negative(&mut self, r: R) -> R {
         let zero = self.int(0);
         self.bin(Bin::Lt, r, zero, 0)
+    }
+    /// Only a negative index passed to `.at` is relative to the length.
+    fn index(&mut self, list: R, i: R, relative: bool) -> R {
+        if !relative {
+            return i;
+        }
+        let (negative, out, len) = (self.negative(i), self.reg(false), self.reg(false));
+        self.emit(Inst::Copy(out, i));
+        self.emit(Inst::If(negative, vec![Inst::Len(len, list), Inst::Bin(Bin::AddFast, out, len, i, 0)], vec![]));
+        out
     }
     /// The parts of a map at `h`: its keys and its values.
     fn map_part(h: &Home, k: usize) -> Home {
@@ -939,7 +997,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         let depth = self.live.len();
         self.live.push(Live { name: None, ty, regs: regs.clone(), owned: true });
         // The key is an index like the others on the way there.
-        let mut indices = self.place_indices(x);
+        let mut indices = self.indices(x);
         let key = self.owned(i, self.p.types.map(m).0);
         let key = Val { regs: self.copy(&key), ..key };
         self.live.truncate(depth);
@@ -982,10 +1040,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn remove_key(&mut self, place: &'p Expr, m: u32, key: &'p Expr, line: u32) {
         let key = self.owned(key, self.p.types.map(m).0);
         let key = Val { regs: self.copy(&key), ..key };
-        self.live.push(Live { name: None, ty: key.ty, regs: key.regs.clone(), owned: true });
-        let depth = self.live.len();
-        let mut indices = self.place_indices(place);
-        self.live.truncate(depth - 1);
+        let mut indices = self.place_indices(place, Some(&key));
         let home = self.home(place, &mut indices.iter()).0;
         let keys = self.read(&Self::map_part(&home, 0), Ty::Int).regs[0];
         let at = self.find_key(keys, &key);
@@ -1008,7 +1063,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn indices(&mut self, e: &'p Expr) -> Vec<Val> {
         match &e.kind {
             Kind::Field(x, _) => self.indices(x),
-            Kind::Index(x, i) => {
+            Kind::Index(x, i, _) => {
                 let mut v = self.indices(x);
                 let key = self.key_type(self.place_type(x));
                 // A later one could change the variable that a text comes from.
@@ -1038,7 +1093,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Home::Memory(r, l, o) => Home::Memory(r, l, o + at as u32),
                 }, ty)
             }
-            Kind::Index(x, _) => {
+            Kind::Index(x, _, relative) => {
                 let (h, t) = self.home(x, indices);
                 if let Ty::Map(m) = t {
                     let keys = self.read(&Self::map_part(&h, 0), Ty::Int).regs[0];
@@ -1058,7 +1113,8 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let item = self.p.types.item(l);
                 let at = self.reg(false);
                 let loc = self.loc(e.line);
-                self.emit(Inst::Item(at, list, indices.next().unwrap().regs[0], self.p.layout(l).size, loc));
+                let i = self.index(list, indices.next().unwrap().regs[0], *relative);
+                self.emit(Inst::Item(at, list, i, self.p.layout(l).size, loc));
                 (Home::Memory(at, l, 0), item)
             }
             _ => unreachable!(),
@@ -1091,11 +1147,14 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn assign(&mut self, place: &'p Expr, op: Option<Op>, e: &'p Expr, line: u32) {
         let ty = self.place_type(place);
         if let Some(op) = op {
+            if self.changes_place(place, e) {
+                return self.assign_changed(place, op, e, ty, line);
+            }
             let v = self.expr(e, ty);
             let v = Val { regs: self.copy(&v), ..v };
             // The indices could run code that changes what `v` borrows.
             let v = if ty == Ty::Text { self.own(v) } else { v };
-            let indices = self.place_indices(place);
+            let indices = self.place_indices(place, Some(&v));
             let home = self.home(place, &mut indices.iter()).0;
             self.done_all(&indices);
             let old = self.read(&home, ty);
@@ -1108,7 +1167,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             self.done(&v);
             return;
         }
-        if let Kind::Index(x, i) = &place.kind {
+        if let Kind::Index(x, i, _) = &place.kind {
             if let Ty::Map(m) = self.place_type(x) {
                 return self.assign_key(x, i, m, e);
             }
@@ -1128,8 +1187,8 @@ impl<'p, 'a> Lower<'p, 'a> {
         if v.ty == Ty::Never {
             return;
         }
-        let regs = self.copy(&v);
-        let indices = self.place_indices(place);
+        let v = Val { regs: self.copy(&v), ..v };
+        let indices = self.place_indices(place, Some(&v));
         let home = self.home(place, &mut indices.iter()).0;
         self.done_all(&indices);
         let old = self.read(&home, ty);
@@ -1139,7 +1198,46 @@ impl<'p, 'a> Lower<'p, 'a> {
                 self.run("release", vec![old.regs[k]]);
             }
         }
-        self.write(&home, &regs);
+        self.write(&home, &v.regs);
+    }
+    /// Whether `e` can change the variable that this place is in.
+    fn changes_place(&self, place: &Expr, e: &Expr) -> bool {
+        let Some(n) = root(place) else { return false };
+        let mut found = e.changes(n);
+        walk(e, &mut |k| if let Kind::Call(f, _) | Kind::Method(f, _) = k {
+            // A function that gets another one can change what that one uses.
+            found |= self.p.calls_given.contains(f) || self.p.changes_args(k).is_some_and(|v| v.iter().any(|a| root(a) == Some(n)));
+        });
+        found
+    }
+    /// `place += e`, where `e` changes the place. What was there before counts, and is read first.
+    fn assign_changed(&mut self, place: &'p Expr, op: Op, e: &'p Expr, ty: Ty, line: u32) {
+        let indices = self.place_indices(place, None);
+        let home = self.home(place, &mut indices.iter()).0;
+        self.done_all(&indices);
+        let old = self.read(&home, ty);
+        let old = Val { regs: self.copy(&old), ..old };
+        let old = self.own(old);
+        self.live.push(Live { name: None, ty, regs: old.regs.clone(), owned: true });
+        let v = self.owned(e, ty);
+        self.live.pop();
+        if v.ty == Ty::Never {
+            return;
+        }
+        let new = if ty == Ty::Text {
+            let new = self.runtime("concat", vec![old.regs[0], v.regs[0]], false);
+            self.done(&v);
+            new
+        } else {
+            self.arithmetic(op, &old, &v, line)
+        };
+        let v = Val { ty, regs: vec![new], owned: true };
+        let indices = self.place_indices(place, Some(&v));
+        let home = self.home(place, &mut indices.iter()).0;
+        self.done_all(&indices);
+        let last = self.read(&home, ty);
+        self.done(&Val { owned: true, ..last });
+        self.write(&home, &v.regs);
     }
     /// A variable, or a field of one: its name, its position in `live`, and its slots.
     fn fixed_place(&self, e: &'p Expr) -> Option<(Sym, (usize, usize, usize))> {
@@ -1163,6 +1261,8 @@ impl<'p, 'a> Lower<'p, 'a> {
 
     /// Whether an expression contains statements, or calls that change a variable.
     fn has_block(&self, e: &Expr) -> bool {
+        #[cfg(test)]
+        BLOCK_CHECKS.set(BLOCK_CHECKS.get() + 1);
         let mut found = false;
         walk(e, &mut |k| {
             found |= match k {
@@ -1176,6 +1276,11 @@ impl<'p, 'a> Lower<'p, 'a> {
         });
         found
     }
+    /// Exactly the operands before the last block need protection. The first operand
+    /// can never affect an earlier one.
+    fn last_block(&self, es: &[&Expr]) -> usize {
+        es.iter().skip(1).rposition(|e| self.has_block(e)).map_or(0, |i| i + 1)
+    }
     /// Evaluates several operands from left to right. If a later one contains statements,
     /// which could change a variable or leave early, the earlier ones are kept safe.
     fn all(&mut self, es: &[&'p Expr], want: &[Ty]) -> Vec<Val> {
@@ -1183,10 +1288,11 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn all_with(&mut self, es: &[&'p Expr], want: &[Ty], own: impl Fn(usize) -> bool) -> Vec<Val> {
         let depth = self.live.len();
+        let last = self.last_block(es);
         let mut out = vec![];
         for (i, (e, &w)) in es.iter().zip(want).enumerate() {
             let mut v = if own(i) { self.owned(e, w) } else { self.expr(e, w) };
-            if es[i + 1..].iter().any(|e| self.has_block(e)) {
+            if i < last {
                 v = self.own(v);
                 v.regs = self.copy(&v);
                 self.live.push(Live { name: None, ty: v.ty, regs: v.regs.clone(), owned: true });
@@ -1238,7 +1344,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let r = self.un(Un::ToFloat, v.regs[0]);
                 v = self.val(Ty::Float, r);
             }
-            Cast::Text => v = self.into_text(v),
+            Cast::Text(_) => v = self.into_text(v),
         }
         if v.ty == Ty::Never && want != Ty::Unit {
             // Code after this never runs, but it still needs registers to name.
@@ -1247,15 +1353,20 @@ impl<'p, 'a> Lower<'p, 'a> {
         v
     }
     fn evaluate(&mut self, e: &'p Expr, want: Ty) -> Val {
+        let source = match e.cast.get() {
+            Cast::Text(t) => t,
+            Cast::Float => Ty::Int,
+            Cast::None => e.ty.get(),
+        };
         match &e.kind {
             Kind::Int(n) => {
                 let r = self.int(*n);
                 self.val(Ty::Int, r)
             }
             Kind::Component(n, args) => self.component(*n, args, e),
-            Kind::Part(place, x) => self.page_part(*place, x, e.ty.get()),
+            Kind::Part(place, x) => self.page_part(*place, x, source),
             Kind::Handler(h) => {
-                let Ty::Enum(i) = e.ty.get() else { unreachable!() };
+                let Ty::Enum(i) = source else { unreachable!() };
                 let used = &self.p.captures.borrow()[&h.name];
                 let es = h.captures.iter().filter(|c| used.iter().any(|u| u.0 == c.0)).map(|c| &c.1).collect();
                 self.case_of(i, h.name, es)
@@ -1270,9 +1381,9 @@ impl<'p, 'a> Lower<'p, 'a> {
                 self.val(Ty::Bool, r)
             }
             Kind::Text(s) => {
-                if let Ty::Enum(i) = e.ty.get() {
-                    let r = self.int(self.text_case(i, s));
-                    return self.val(e.ty.get(), r);
+                if let Ty::Enum(i) = source {
+                    // Other cases of it can hold values.
+                    return self.case_of(i, self.p.names.find(s).unwrap(), vec![]);
                 }
                 let r = self.reg(false);
                 self.emit(Inst::Text(r, s.clone()));
@@ -1291,28 +1402,11 @@ impl<'p, 'a> Lower<'p, 'a> {
             Kind::Field(..) if self.p.written(e).is_some() => self.expr(self.p.written(e).unwrap(), want),
             Kind::Field(..) | Kind::Index(..) => self.part(e),
             Kind::List(items) if items.iter().any(|x| matches!(x.kind, Kind::Spread(_))) => {
-                // If the list becomes a text, then its own type isn't in `e` any more.
-                let ty = items.iter().map(|x| x.ty.get()).find(|t| *t != Ty::Empty);
-                let ty = match (e.ty.get(), items.iter().position(|x| x.ty.get() != Ty::Empty), ty) {
-                    (t @ Ty::List(_), ..) => t,
-                    (_, Some(i), Some(t)) if matches!(items[i].kind, Kind::Spread(_)) => t,
-                    (_, _, Some(_)) => self.p.types.list_of(items.iter().rev().find(|x| !matches!(x.kind, Kind::Spread(_))).unwrap().ty.get()),
-                    _ => Ty::Empty,
-                };
-                self.spread(items, ty)
+                self.spread(items, source)
             }
             Kind::List(items) => {
-                let want = if let Ty::List(_) = e.ty.get() { e.ty.get() } else { want };
-                let mut l = match want {
-                    Ty::List(l) => Some(l),
-                    _ => None,
-                };
-                if l.is_none() && !items.is_empty() {
-                    let item = items[0].ty.get();
-                    let Ty::List(i) = self.p.types.list_of(item) else { unreachable!() };
-                    l = Some(i);
-                }
-                let Some(l) = l else {
+                let ty = if matches!(source, Ty::List(_)) { source } else { want };
+                let Ty::List(l) = ty else {
                     let r = self.runtime("empty_list", vec![], false);
                     return self.val(Ty::Empty, r);
                 };
@@ -1329,7 +1423,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 Val { ty: Ty::List(l), regs: vec![list], owned: true }
             }
             Kind::Spread(_) => unreachable!(),
-            Kind::Object(_, entries) => match (e.ty.get(), want) {
+            Kind::Object(_, entries) => match (source, want) {
                 (Ty::Struct(s), _) => self.object(s, e),
                 (Ty::Map(m), _) | (_, Ty::Map(m)) => self.map(m, entries),
                 // An empty map that nothing gave a type.
@@ -1382,6 +1476,20 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             Kind::Bin(op, a, b) => {
                 let v = self.pair(a, b);
+                // In startsWith and endsWith the last instruction made a temporary slice
+                // just for this comparison. Nothing has changed its inputs since then.
+                if *op == Op::Eq && v[0].ty == Ty::Text && v[0].owned {
+                    if let Some(Inst::Runtime(Some(r), "slice", args)) = self.code.last() {
+                        if *r == v[0].regs[0] && *r != v[1].regs[0] {
+                            let mut args = args.clone();
+                            self.code.pop();
+                            args.push(v[1].regs[0]);
+                            let same = self.runtime("slice_eq", args, false);
+                            self.done(&v[1]);
+                            return self.val(Ty::Bool, same);
+                        }
+                    }
+                }
                 if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem) || op.bits() {
                     let r = self.arithmetic(*op, &v[0], &v[1], e.line);
                     return self.val(v[0].ty, r);
@@ -1410,7 +1518,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             // The function takes along what it uses.
             Kind::Each(..) => self.expr(self.p.written(e).unwrap(), want),
             Kind::Match(x, arms) => {
-                let ty = e.ty.get();
+                let ty = source;
                 let (out, depth) = (self.fresh(ty), self.live.len());
                 self.choose(x, arms, |l, b| {
                     let v = l.block(b, ty);
@@ -1561,7 +1669,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Home::Memory(r, l, o) => Home::Memory(r, l, o + at as u32),
                 }, ty, holder)
             }
-            Kind::Index(x, i) => {
+            Kind::Index(x, i, relative) => {
                 let (h, t, mut holder) = self.locate(x);
                 let mut list = self.read(&h, t);
                 let key = self.key_type(t);
@@ -1589,7 +1697,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let to = self.known_item(self.p.types.map_lists(m)[1], list.regs[1], at);
                     return (to, self.p.types.map(m).1, holder);
                 }
-                let i = i.regs[0];
+                let i = self.index(list.regs[0], i.regs[0], *relative);
                 match t {
                     Ty::Text => {
                         // The result is new, or lasts forever, so it doesn't need the holder.
@@ -1640,7 +1748,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     /// A number for the string `e` that compares with the one of a single character, see
     /// `one_byte`, as the strings do. If `same` is set, that only holds for `==` and `!=`.
     fn char_key(&mut self, e: &'p Expr, same: bool) -> R {
-        if let (Kind::Index(x, i), Cast::None) = (&e.kind, e.cast.get()) {
+        if let (Kind::Index(x, i, false), Cast::None) = (&e.kind, e.cast.get()) {
             if x.ty.get() == Ty::Text {
                 let byte = self.sequence(Special::CharCode, &[x, i], e.line).regs[0];
                 let two = self.int(2);
@@ -2113,6 +2221,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         let changed = taken.iter().flatten().flat_map(|(_, g)| &g.taken).filter(|t| t.2).map(|t| t.0);
         let roots: Vec<Sym> = sig.refs.iter().filter_map(|&k| root(es[k])).chain(changed).collect();
         let (mut vals, mut indices, mut kept) = (vec![], vec![], vec![]);
+        let last = self.last_block(es);
         for (k, (&e, &w)) in es.iter().zip(want).enumerate() {
             if let Some((entries, g)) = &taken[k] {
                 let copies = entries.iter().zip(&g.taken).filter(|(_, t)| !t.2).map(|(x, t)| {
@@ -2131,7 +2240,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 vals.push((from, None));
                 continue;
             }
-            let later = es[k + 1..].iter().any(|e| self.has_block(e));
+            let later = k < last;
             let own = later || sig.params[k].2 || roots.iter().any(|&n| mentions(e, n) > 0);
             let mut v = if own { self.owned(e, w) } else { self.expr(e, w) };
             if own {
@@ -2240,33 +2349,45 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn special(&mut self, s: Special, es: &[&'p Expr], line: u32) -> Val {
         if s == Special::Sort {
             let v = self.owned(es[0], Ty::Unit);
-            let Ty::List(l) = v.ty else { unreachable!() };
-            let d = self.desc(l);
-            let u = self.runtime("unique", vec![v.regs[0], d], false);
-            let r = self.runtime("sort", vec![u], false);
+            let r = self.runtime("sort", vec![v.regs[0]], false);
             return Val { ty: v.ty, regs: vec![r], owned: true };
         }
         let want = es[0].ty.get();
         if let (Ty::Map(m), Special::Has | Special::Get) = (want, s) {
             let (key, value) = self.p.types.map(m);
-            let vals = self.all_with(es, &[want, key, value][..es.len()], |i| i == 2);
+            let depth = self.live.len();
+            let mut vals = self.all(&es[..2], &[want, key]);
+            // What comes after `??` can change what the map or the key is in, or leave the function.
+            if es[2..].iter().any(|e| self.has_block(e)) {
+                for v in &mut vals {
+                    let own = self.own(std::mem::replace(v, Val { ty: Ty::Unit, regs: vec![], owned: false }));
+                    *v = Val { regs: self.copy(&own), ..own };
+                    self.live.push(Live { name: None, ty: v.ty, regs: v.regs.clone(), owned: true });
+                }
+            }
             let at = self.find_key(vals[0].regs[0], &vals[1]);
             let missing = self.negative(at);
             let out = if s == Special::Has {
                 let r = self.un(Un::Not, missing);
                 self.val(Ty::Bool, r)
             } else {
-                let out = self.copy(&vals[2]);
+                let out = self.fresh(value);
+                let old = std::mem::take(&mut self.movable);
+                let (other, _) = self.inside(|l| {
+                    let v = l.owned(es[2], value);
+                    l.write(&Home::Regs(out.clone()), &v.regs);
+                });
+                self.movable = old;
                 let (code, _) = self.inside(|l| {
-                    l.done(&vals[2]);
                     let to = l.known_item(l.p.types.map_lists(m)[1], vals[0].regs[1], at);
                     let v = l.read(&to, value);
                     l.retain(&v);
                     l.write(&Home::Regs(out.clone()), &v.regs);
                 });
-                self.emit(Inst::If(missing, vec![], code));
+                self.emit(Inst::If(missing, other, code));
                 Val { ty: value, regs: out, owned: true }
             };
+            self.live.truncate(depth);
             self.done(&vals[0]);
             self.done(&vals[1]);
             return out;
@@ -2402,7 +2523,7 @@ pub fn walk(e: &Expr, f: &mut impl FnMut(&Kind)) {
             }
         }
         Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => walk(e, f),
-        Kind::Index(a, b) | Kind::Bin(_, a, b) => {
+        Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
             walk(a, f);
             walk(b, f);
         }

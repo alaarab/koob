@@ -457,3 +457,21 @@ function f() { const any = 1 }
 ---
 function f(x: any) {}
 => 1: there is no `any` here: say which type it is
+---
+type P = { x: int }
+function f(p: P): boolean { return [] == p }
+=> 2: `==` needs two values of one type, not an empty list and P
+---
+function f(): int { return [] + 1 }
+=> 1: `+` needs two values of one type, not an empty list and int
+---
+type Bad<T extends Bad<int>> = { value: T }
+function f(b: Bad<int>) {}
+=> 1: what `Bad` allows depends on itself
+---
+function f(): int { while (true) { const x = match (true) { true => { break }, false => 0 } } }
+=> 1: this has to return int at its end too
+---
+enum Outcome { win, lose }
+function f(o: Outcome): int { return match (o) { win => 10 } }
+=> 2: `win` names any value here, but it is also a case of `Outcome`. Write `Outcome.win` for the case, or use another name

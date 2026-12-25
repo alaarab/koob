@@ -42,6 +42,13 @@ test("numbers", () => {
   expect(String(1e21) == "1e+21" && String(1.0) == "1" && String(-0.0) == "0" && String(0 / 0) == "NaN" && String(-1 / 0) == "-Infinity" && String(0.000001) == "0.000001" && String(1e-7) == "1e-7")
   expect(String(-12.5) == "-12.5" && String(123456789.0) == "123456789" && 5 / 5 + "!" == "1!")
 })
+test("remainder is nonnegative for either sign of the divisor", () => {
+  expect(remainder(-1, -3) == 2 && remainder(-1, 3) == 2)
+  expect(remainder(4, -3) == 1 && remainder(-6, -3) == 0)
+  const min = -9223372036854775807 - 1
+  expect(remainder(-1, min) == 9223372036854775807)
+  expect(remainder(min, -1) == 0 && remainder(min, min) == 0 && remainder(min, -3) == 1)
+})
 test("text", () => {
   const s = "a\tb\"\\"
   expect(s.length == 5 && s[1] == "\t" && s.charCodeAt(1) == 9 && s[4] == "\\")
@@ -57,6 +64,26 @@ test("text", () => {
   expect(t == "limeslimes" && NAME == "lime")
   expect(isInt("-12") && !isInt("1x") && !isInt("") && !isInt("9223372036854775808") && parseInt("-9223372036854775808") < 0)
   expect(isNumber("1.5e3") && isNumber("1.") && !isNumber(".") && parseFloat("-0.25") == -0.25 && Number("7") == 7 && Number.isNaN(Number("x")))
+})
+test("a slice takes whole characters at their starting bytes", () => {
+  const s = "aé😀z"
+  expect("é".slice(0, 1) == "é" && "é".slice(1) == "")
+  expect(s.slice(2, -3) == "😀" && s.slice(4, 6) == "")
+  for (let i = 0; i < s.length; i++) {
+    expect(s.slice(i, i + 1) == s[i])
+    expect(s.slice(0, i) + s.slice(i) == s)
+  }
+  expect(!"é".startsWith("a") && !"é".endsWith("a"))
+  expect(String.fromCodePoint(0xd800) == "�" && String.fromCodePoint(0xdfff) == "�")
+  expect(String.fromCodePoint(0xd7ff) != "�" && String.fromCodePoint(0xe000) != "�")
+})
+test("NaN compares the same in shared and copied lists", () => {
+  const a = [0 / 0]
+  const b = a
+  expect(a != b && a != a.slice(0))
+  const rows = [a]
+  expect(rows != rows && rows != rows.slice(0))
+  expect([0.0] == [-0.0])
 })
 test("a copy is separate", () => {
   const a = world()
@@ -117,6 +144,14 @@ test("push, pop and remove", () => {
   expect([...ns, 9, ...ns] == [4, 3, 1, 9, 4, 3, 1] && [...ns] == ns && [0.5, ...[1, 2].map(x => x / 2)] == [0.5, 0.5, 1])
   expect(ns.includes(3) && !ns.includes(7) && ns.indexOf(1) == 2 && [old, xs].indexOf([]) == 1 && old.slice(1, 3) == ["b", "c"])
 })
+test("prefixes and suffixes compare the original bytes", () => {
+  const s = "éab中"
+  expect(s.startsWith("éa") && s.endsWith("b中"))
+  expect(s.startsWith("") && s.endsWith("") && s.startsWith(s) && s.endsWith(s))
+  expect(!s.startsWith("éab中!") && !s.endsWith("!éab中"))
+  const empty = ""
+  expect(s.slice(-2, 1) == empty && s.slice(99) == empty)
+})
 test("loops and early exits", () => {
   expect(early(["a", "", "b", "stop", "c"], "stop") == ["a!", "b!"])
   expect(early(["a", "b", "c", "d"], "") == ["a!", "b!", "c!"])
@@ -141,6 +176,7 @@ test("a very deep value is freed without running out of stack", () => {
   let t: Tree = { value: 1, kids: [] }
   for (let i = 0; i < 200_000; i++) { t = { value: 1, kids: [t] } }
   expect(t.value == 1)
+  expect(t == t)
 })
 test("a function that leaves early", () => {
   expect(pick(9) == "big" && pick(1) == "small" && even(10) && !even(7))
@@ -163,6 +199,9 @@ test("fake files", { Files: fake, Console: fake }, () => {
   writeFile("a", readFile("a") + "two")
   console.log("hidden")
   expect(readFile("a").lines() == ["one", "two"] && readInput() == "" && args() == [])
+  const data = "one" + String.fromCodePoint(0) + "two"
+  writeFile("a", data)
+  expect(readFile("a") == data)
 })
 test("fake time", { Clock: 1000 }, () => { sleep(3_600_000); expect(Date.now() == 3_601_000) })
 test("fake luck", { Random: 7 }, () => {
@@ -170,10 +209,21 @@ test("fake luck", { Random: 7 }, () => {
   for (let i = 0; i < 300; i++) { seen[randomInt(3)]++ }
   expect(seen[0] > 60 && seen[1] > 60 && seen[2] > 60)
 })
+test("fake luck can start with a zero state", { Random: 0x5bd1e995 }, () => {
+  expect(randomInt(1_000_000_000) == 194355700)
+  expect(randomInt(1_000_000_000) == 471545679)
+})
+test("64-bit random keeps all 53 bits", { Random: 41913961 }, () => {
+  expect(Math.random() == 0.9999999743786807)
+})
 test("math", () => {
   expect(Math.abs(Math.sin(1) - 0.8414709848078965) < 1e-15 && Math.abs(Math.cos(1) - 0.5403023058681398) < 1e-15)
   expect(Math.abs(Math.atan2(-1, -1) + 2.356194490192345) < 1e-15 && Math.abs(Math.exp(1) - 2.718281828459045) < 1e-15)
   expect(Math.abs(Math.log(10) - 2.302585092994046) < 1e-15 && Math.pow(2, 10) == 1024 && Math.abs(Math.pow(2, 0.5) - Math.sqrt(2)) < 1e-15)
+  expect(Math.pow(-1, 1025) == -1 && Math.pow(-1, 1026) == 1)
+  expect(Math.pow(-1, -1025) == -1 && Math.pow(-1, -1026) == 1)
+  expect(Math.pow(-1, 1e100) == 1 && Number.isNaN(Math.pow(-1, 1025.5)))
+  expect(remainder(-1, -8) == 7 && remainder(-1, 8) == 7 && remainder(1, -8) == 1)
 })
 test("library", () => {
   expect("a,b,,c".split(",") == ["a", "b", "", "c"] && ["a", "b"].join("-") == "a-b" && "".split(",") == [""])

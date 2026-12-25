@@ -104,6 +104,15 @@ fn head(i: usize, b: &Body, part: bool) -> String {
     format!("static {} f{i}({params})", ret_type(&b.returns))
 }
 
+/// A callback that changes its copy of the state takes a count of its own.
+fn keep_state(p: &Program, f: usize) -> String {
+    let (_, ty, owned) = p.signatures[f].params[0];
+    if !owned {
+        return String::new();
+    }
+    p.types.slots(ty).iter().enumerate().filter(|(_, slot)| slot.is_ref()).map(|(i, _)| format!("    rt_retain(s{i});\n")).collect()
+}
+
 /// Returns the C code, and the table that turns a location's number into a file and line.
 pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) -> (String, Locs) {
     let mut locs = Locs::default();
@@ -176,7 +185,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
             .collect();
         let refs = slots.iter().filter(|s| s.is_ref()).count();
         writeln!(s, "static const SlotKind k{l}[] = {{{}}};", kinds.join(", ")).unwrap();
-        writeln!(s, "static const Desc d{l} = {{{}, {refs}, {}, k{l}}};", slots.len(), layout.size).unwrap();
+        writeln!(s, "static const Desc d{l} = {{{}, {refs}, {}, k{l}, {}}};", slots.len(), layout.size, p.floats(l) as u8).unwrap();
     }
     for (i, t) in o.texts.iter().enumerate() {
         let n = t.len();
@@ -228,18 +237,15 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
             let find = |f: usize| &bodies[funcs.iter().position(|&i| i == f).unwrap()];
             let state = &find(start).returns;
             let n = state.len();
-            let slots = p.types.slots(p.signatures[start].ret);
             for (i, &f) in state.iter().enumerate() {
                 writeln!(s, "static {} s{i};", c_type(f)).unwrap();
             }
             let all = (0..n).map(|i| format!("s{i}")).collect::<Vec<_>>().join(", ");
-            let refs = || (0..n).filter(|&i| slots[i].is_ref());
             let set = |call: String| match n {
                 1 => format!("    s0 = {call};\n"),
                 _ => format!("    {} r = {call};\n{}", ret_type(state), (0..n).map(|i| format!("    s{i} = r.v{i};\n")).collect::<String>()),
             };
-            // `view` can change its parameter, and then takes a count of its own.
-            let keep: String = if p.signatures[view].params[0].2 { refs().map(|i| format!("    rt_retain(s{i});\n")).collect() } else { String::new() };
+            let keep = keep_state(p, view);
             writeln!(s, "static void drop_old(void);\nstatic void show(void) {{\n{keep}    {} h = f{view}({all});\n    show_page((Html){{h.v0, h.v1, h.v2}});\n    drop_old();\n}}", ret_type(&find(view).returns)).unwrap();
             s.push_str("static void drop_old(void) {\n");
             for i in funcs.iter().filter(|i| memo.contains(i)) {
@@ -285,9 +291,11 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
                 refs.iter().for_each(|i| writeln!(s, "    rt_release(old{i});").unwrap());
             }
             if let Some(f) = sound {
+                s.push_str(&keep_state(p, f));
                 writeln!(s, "    f{f}({});", all.join(", ")).unwrap();
             }
-            writeln!(s, "}}\n__attribute__((export_name(\"draw\"))) void web_draw(void) {{\n    if (shapes) shapes->len = 0;\n    f{draw}({});\n    host_frame(shapes ? BYTES(shapes) : 0, shapes ? shapes->len : 0, background);\n}}", all.join(", ")).unwrap();
+            let keep = keep_state(p, draw);
+            writeln!(s, "}}\n__attribute__((export_name(\"draw\"))) void web_draw(void) {{\n    if (shapes) shapes->len = 0;\n{keep}    f{draw}({});\n    host_frame(shapes ? BYTES(shapes) : 0, shapes ? shapes->len : 0, background);\n}}", all.join(", ")).unwrap();
             // The state's hash lets a test in the browser compare itself with a native run.
             writeln!(s, "__attribute__((export_name(\"state_hash\"))) int64_t web_hash(void) {{\n    int64_t h = 0;").unwrap();
             for (i, k) in p.types.slots(ty).iter().enumerate() {
@@ -425,6 +433,9 @@ impl Out {
                     Bin::Rem => format!("{check} {}", plain("%")),
                     Bin::AddFast => plain("+"),
                     Bin::SubFast => plain("-"),
+                    Bin::Distance => format!("r{r} = r{x} > r{y} ? (int64_t)((uint64_t)r{x} - (uint64_t)r{y}) : 0;"),
+                    Bin::AddWrap => format!("r{r} = (int64_t)((uint64_t)r{x} + (uint64_t)r{y});"),
+                    Bin::SubWrap => format!("r{r} = (int64_t)((uint64_t)r{x} - (uint64_t)r{y});"),
                     Bin::MulFast => plain("*"),
                     Bin::DivFast => plain("/"),
                     Bin::RemFast => plain("%"),

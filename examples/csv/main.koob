@@ -1,0 +1,102 @@
+// Convert comma-separated input to escaped TSV. Quoted fields may
+// contain newlines, doubled quotes and commas. Reject ragged records.
+type Table = { rows: string[][], error: string }
+
+function failure(at: int, why: string): Table {
+  return { rows: [], error: `character ${at + 1}: ${why}` }
+}
+
+function parse(text: string): Table {
+  const chars = text.split("")
+  let rows: string[][] = []
+  let row: string[] = []
+  let value = ""
+  let quoted = false
+  let closed = false
+  let i = 0
+  while (i < chars.length) {
+    const c = chars[i]
+    if (quoted) {
+      if (c != "\"") value += c
+      else if (i + 1 < chars.length && chars[i + 1] == "\"") {
+        value += "\""
+        i++
+      } else {
+        quoted = false
+        closed = true
+      }
+    } else if (c == "," || c == "\n" || c == "\r") {
+      row.push(value)
+      value = ""
+      closed = false
+      if (c != ",") {
+        if (rows.length > 0 && row.length != rows[0].length) {
+          return failure(i, "wrong field count")
+        }
+        rows.push(row)
+        row = []
+        if (c == "\r" && i + 1 < chars.length && chars[i + 1] == "\n") i++
+      }
+    } else if (closed) {
+      return failure(i, "expected delimiter")
+    } else if (c == "\"") {
+      if (value != "") return failure(i, "quote inside bare field")
+      quoted = true
+    } else {
+      value += c
+    }
+    i++
+  }
+  if (quoted) return failure(i, "missing closing quote")
+  if (row.length > 0 || value != "" || closed) {
+    row.push(value)
+    if (rows.length > 0 && row.length != rows[0].length) {
+      return failure(i, "wrong field count")
+    }
+    rows.push(row)
+  }
+  return { rows, error: "" }
+}
+
+function escapeField(s: string): string {
+  return s.replaceAll("\\", "\\\\")
+    .replaceAll("\t", "\\t")
+    .replaceAll("\r", "\\r")
+    .replaceAll("\n", "\\n")
+}
+
+function main() uses Console {
+  const table = parse(readInput())
+  if (table.error != "") {
+    console.error(table.error)
+    return
+  }
+  for (const row of table.rows) {
+    console.log(row.map(s => escapeField(s)).join("\t"))
+  }
+}
+
+test("empty cells and CRLF", () => {
+  expect(parse("a,\r\n,b\r\n").rows).toBe([["a", ""], ["", "b"]])
+  expect(parse("").rows.length).toBe(0)
+  expect(parse("\"\"").rows).toBe([[""]])
+})
+
+test("embedded comma, quote, newline", () => {
+  const t = parse("\"α,β\",\"a\"\"b\nc\"")
+  expect(t.rows).toBe([["α,β", "a\"b\nc"]])
+  expect(escapeField(t.rows[0][1])).toBe("a\"b\\nc")
+})
+
+test("reject malformed input without partial output", () => {
+  for (const s of ["a,b\nc", "\"a", "ab\"", "\"a\"b", "a\nb,c\n"]) {
+    const t = parse(s)
+    expect(t.rows.length).toBe(0)
+    expect(t.error != "")
+  }
+})
+
+test("literal escape stays distinct", () => {
+  expect(escapeField("\\t") != escapeField("\t"))
+  expect(parse("a,").rows[0].length).toBe(2)
+})

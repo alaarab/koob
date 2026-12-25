@@ -101,6 +101,9 @@ impl Game {
         };
         let h = hash::hash(p);
         let mut all = blake3::Hasher::new();
+        let size = web::size(p);
+        // Generated finger movements use these even when no game function does.
+        all.update(&size.0.to_le_bytes()).update(&size.1.to_le_bytes());
         all.update(env!("BUILD_ID").as_bytes()).update(&[p.single as u8]);
         for f in [Some(start), Some(func), entry(p, "bot"), entry(p, "draw")].into_iter().flatten() {
             all.update(&h.funcs[f]);
@@ -125,7 +128,7 @@ impl Game {
             changes,
             seconds,
             at: (p.funcs[func].0, p.funcs[func].1.line),
-            size: web::size(p),
+            size,
             draws: entry(p, "draw").is_some_and(|f| types(f) == [world] && p.signatures[f].gives() == Some(Ty::Unit)),
             bot,
             parts,
@@ -477,8 +480,8 @@ pub struct Found {
     pub at: Option<(usize, u32)>,
     pub title: String,
     pub text: String,
-    /// The script that shows it.
-    pub script: String,
+    /// A failing bot may stop before it can supply the input for a script.
+    pub script: Option<String>,
 }
 pub struct Searched {
     pub games: i64,
@@ -509,8 +512,27 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
         let late = matches!(&fault, Fault::Crash(_, why) if why == "took too long");
         let all = player.script.taken();
         player.left = SIMPLER;
+        let after = |count| format!("{} step{}", count, if count == 1 { "" } else { "s" });
+        let crash = |at: &str, why: &str, count, script| {
+            let names = p.file_names();
+            let place = at.rsplit_once(':').and_then(|(f, line)| Some((names.iter().position(|n| n == f)?, line.parse().ok()?)));
+            Found {
+                at: place.or(late.then_some(game.at)),
+                title: "the bots stopped the game".into(),
+                text: format!("{why}, after {}", after(count)),
+                script,
+            }
+        };
         // A failure while drawing comes after the last step.
-        let inputs = player.get("Play.inputs", [out.games.into(), count.min(steps).into()]);
+        let inputs = match player.call("Play.inputs", [out.games.into(), count.min(steps).into()]) {
+            Ok(inputs) => inputs,
+            Err(e) => {
+                // Reconstructing the moves calls start and the bot again. Report the original failure.
+                let Fault::Crash(at, why) = &fault else { return Err(e) };
+                out.found = Some(crash(at, why, count, None));
+                break;
+            }
+        };
         // The work ran out in the middle of this game, unless its last step never ends.
         let before = player.script.taken();
         if late {
@@ -530,13 +552,11 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
             }
         };
         let inputs = simple;
-        let script = player.script(&fault, &inputs);
-        let after = format!("{} step{}", count, if count == 1 { "" } else { "s" });
-        let names = p.file_names();
+        let script = Some(player.script(&fault, &inputs));
         out.found = Some(match &fault {
             Fault::Rule(r) => {
                 let r = &game.rules[*r];
-                let mut text = format!("this was true after {after}");
+                let mut text = format!("this was true after {}", after(count));
                 if let Ok(states) = player.call("Play.states", [inputs]) {
                     let states: Vec<String> = states.object().items().into_iter().map(Value::text).collect();
                     if states.iter().all(|s| s.len() < 400) {
@@ -545,11 +565,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
                 }
                 Found { at: Some((r.file, r.line)), title: format!("never \"{}\"", r.title), text, script }
             }
-            Fault::Crash(at, why) => {
-                let place = at.rsplit_once(':').and_then(|(f, line)| Some((names.iter().position(|n| n == f)?, line.parse().ok()?)));
-                let place = place.or(late.then_some(game.at));
-                Found { at: place, title: "the bots stopped the game".into(), text: format!("{why}, after {after}"), script }
-            }
+            Fault::Crash(at, why) => crash(at, why, count, script),
         });
         break;
     }
@@ -571,6 +587,21 @@ impl Project {
     fn replays(&self) -> PathBuf {
         let dir = if self.dir.is_dir() { &self.dir } else { self.dir.parent().unwrap() };
         dir.join(FOLDER)
+    }
+
+    fn replay_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = std::fs::read_dir(self.replays()).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        paths.retain(|p| p.extension().is_some_and(|x| x == END));
+        paths.sort();
+        paths
+    }
+
+    /// Watch the contents too, since a quick edit can keep both the size and timestamp.
+    pub fn replay_hashes(&self) -> Vec<(PathBuf, Result<blake3::Hash, std::io::ErrorKind>)> {
+        self.replay_paths().into_iter().map(|path| {
+            let hash = std::fs::read(&path).map(|bytes| blake3::hash(&bytes)).map_err(|e| e.kind());
+            (path, hash)
+        }).collect()
     }
 
     /// Plays the saved replays, and then lets the bots look for something new. A new replay
@@ -595,10 +626,7 @@ impl Project {
             }
         };
         let mut new = vec![];
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(self.replays()).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        paths.retain(|p| p.extension().is_some_and(|x| x == END));
-        paths.sort();
-        for path in paths {
+        for path in self.replay_paths() {
             let name = path.display().to_string();
             let text = match std::fs::read_to_string(&path) {
                 Ok(t) => t,
@@ -641,16 +669,18 @@ impl Project {
                         }
                         Some(f) => {
                             let mut text = f.text;
-                            if save {
+                            if let Some(script) = f.script.as_ref().filter(|_| save) {
                                 let path = self.free_name(&f.title);
-                                let script = format!("# {}\n# `{NAME} test` found this, and plays it again each time.\n{}", f.title, f.script);
+                                let script = format!("# {}\n# `{NAME} test` found this, and plays it again each time.\n{}", f.title, script);
                                 let made = std::fs::create_dir_all(self.replays()).and_then(|_| std::fs::write(&path, script));
                                 text += &match made {
                                     Ok(()) => format!("\n  To see it again: {NAME} drive {} {}", self.dir.display(), path.display()),
                                     Err(e) => format!("\n  {}: {e}", path.display()),
                                 };
                             }
-                            text += &format!("\n{}", short(&f.script));
+                            if let Some(script) = &f.script {
+                                text += &format!("\n{}", short(script));
+                            }
                             out.failed.push((f.at, f.title, text));
                         }
                     }

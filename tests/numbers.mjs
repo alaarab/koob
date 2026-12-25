@@ -9,6 +9,9 @@ import { join } from "node:path";
 
 const page = readFileSync(new URL("../src/host.js", import.meta.url), "utf8");
 const shorten = new Function(page.match(/function shorten[^]*?\n}\n/)[0] + "return shorten")();
+for (const x of [NaN, Infinity, -Infinity]) {
+  if (String(shorten(x)) !== String(x)) throw new Error(`32 bits: expected ${x}`);
+}
 const view = new DataView(new ArrayBuffer(8));
 const bits = n => { for (let i = 0; i < n; i++) view.setUint8(i, Math.random() * 256); };
 const doubles = [], singles = [];

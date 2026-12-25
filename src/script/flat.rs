@@ -41,8 +41,12 @@ impl Sink<'_> {
 }
 
 /// A Rust type that fits a struct, or a part of one, by its order alone: `[f32; 3]` fits
-/// `{ x: number, y: number, z: number }`, and so does `(f64, f64, f64)`.
-pub trait Flat: Sized {
+/// `{ x: number, y: number, z: number }`, and so does `(f64, f64, f64)`. `fields!` and `cases!` make more of them.
+///
+/// # Safety
+/// What `parts`, `take`, `give` and `memory` say has to fit together, and `memory` has to name every byte of the type that isn't padding:
+/// values are made and read by it alone. So only the macros should write this.
+pub unsafe trait Flat: Sized {
     #[doc(hidden)]
     fn parts(out: &mut Vec<Part>);
     /// What each part is called, or nothing where Rust has no name for it.
@@ -60,7 +64,10 @@ pub trait Flat: Sized {
 }
 
 /// What a quick function takes: anything that is `Flat`, and lists of it, as in `(&[Item], i64)`.
-pub trait Args {
+///
+/// # Safety
+/// `fill` has to give as many parts as `takes` says, of these kinds. The macros do.
+pub unsafe trait Args {
     /// The same with any lifetime.
     type With<'a>;
     #[doc(hidden)]
@@ -77,7 +84,10 @@ pub trait Args {
 }
 /// What a quick function gives back: anything that is `Flat`, a `Vec` of it for a list, and a `Value` for a whole struct,
 /// enum, list or map. A function with `ref` parameters gives their new values after what it returns, as in `(Vec<Hit>, Value)`.
-pub trait Gives: Sized {
+///
+/// # Safety
+/// `get` has to read as many parts as `gives` says, of these kinds. The macros do.
+pub unsafe trait Gives: Sized {
     #[doc(hidden)]
     fn gives(out: &mut Takes);
     /// The heap is locked. What isn't part of a `Value` still belongs to the caller after this.
@@ -117,7 +127,7 @@ impl Takes {
 #[macro_export]
 macro_rules! args {
     ($t:ty $(, $($more:tt)+)?) => {
-        impl$(<$($more)+>)? $crate::Args for $t {
+        unsafe impl$(<$($more)+>)? $crate::Args for $t {
             type With<'a> = $t;
             fn takes(out: &mut $crate::Takes) {
                 out.flat::<$t>();
@@ -126,7 +136,7 @@ macro_rules! args {
                 $crate::Flat::give(&with, to);
             }
         }
-        impl$(<$($more)+>)? $crate::Gives for $t {
+        unsafe impl$(<$($more)+>)? $crate::Gives for $t {
             fn gives(out: &mut $crate::Takes) {
                 out.flat::<$t>();
             }
@@ -138,17 +148,20 @@ macro_rules! args {
 }
 args!(());
 args!([T; N], T: Flat, const N: usize);
-impl<T: Flat + 'static> Args for &[T] {
+unsafe impl<T: Flat + 'static> Args for &[T] {
     type With<'a> = &'a [T];
     fn takes(out: &mut Takes) {
         out.big(Some(Rows::new::<T>));
+    }
+    fn wrong(_: &&[T], bigs: &mut std::slice::Iter<Big>) -> bool {
+        !matches!(bigs.next(), Some(Big(Kind::List(_))))
     }
     fn fill(items: &[T], bigs: &mut std::slice::Iter<Big>, to: &mut Sink) {
         let Some(Big(Kind::List(rows))) = bigs.next() else { unreachable!() };
         to.next(unsafe { rows.list(items) });
     }
 }
-impl<T: Flat + 'static> Gives for Vec<T> {
+unsafe impl<T: Flat + 'static> Gives for Vec<T> {
     fn gives(out: &mut Takes) {
         out.big(Some(Rows::new::<T>));
     }
@@ -159,7 +172,7 @@ impl<T: Flat + 'static> Gives for Vec<T> {
 }
 /// The state of a game goes in here and comes out again without a copy. If something else holds a part of it, such as a clone,
 /// that part is copied before it changes. A call that fails takes the state with it, so keep a clone if that can happen.
-impl Args for Value {
+unsafe impl Args for Value {
     type With<'a> = Value;
     fn takes(out: &mut Takes) {
         out.big(None);
@@ -173,7 +186,7 @@ impl Args for Value {
         unsafe { o.into_these(kinds) }.into_iter().for_each(|x| to.next(x));
     }
 }
-impl Gives for Value {
+unsafe impl Gives for Value {
     fn gives(out: &mut Takes) {
         out.big(None);
     }
@@ -186,7 +199,7 @@ impl Gives for Value {
 }
 macro_rules! number {
     ($t:ty, $part:ident, $cell:expr, $take:expr, $give:expr $(, $names:expr)?) => {
-        impl Flat for $t {
+        unsafe impl Flat for $t {
             fn parts(out: &mut Vec<Part>) {
                 out.push(Part::$part);
             }
@@ -220,13 +233,13 @@ number!(String, Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit
 pub struct UncheckedCase(pub u8);
 number!(UncheckedCase, Byte, Some(Cell::Byte), |x| UncheckedCase(x as u8), |x: &UncheckedCase| x.0 as i64, |out: &mut Vec<Name>| out.push(Name { number: true, ..Name::default() }));
 
-impl Flat for () {
+unsafe impl Flat for () {
     fn parts(_: &mut Vec<Part>) {}
     fn take(_: &mut Source) {}
     fn give(&self, _: &mut Sink) {}
     fn memory(_: usize, _: &mut Vec<(usize, Option<Cell>)>) {}
 }
-impl<T: Flat, const N: usize> Flat for [T; N] {
+unsafe impl<T: Flat, const N: usize> Flat for [T; N] {
     fn parts(out: &mut Vec<Part>) {
         (0..N).for_each(|_| T::parts(out));
     }
@@ -245,7 +258,7 @@ impl<T: Flat, const N: usize> Flat for [T; N] {
 }
 macro_rules! tuple {
     ($($t:ident $i:tt),*) => {
-        impl<$($t: Flat),*> Flat for ($($t,)*) {
+        unsafe impl<$($t: Flat),*> Flat for ($($t,)*) {
             fn parts(out: &mut Vec<Part>) {
                 $($t::parts(out);)*
             }
@@ -262,7 +275,7 @@ macro_rules! tuple {
                 $($t::memory(at + std::mem::offset_of!(Self, $i), out);)*
             }
         }
-        impl<$($t: Args),*> Args for ($($t,)*) {
+        unsafe impl<$($t: Args),*> Args for ($($t,)*) {
             type With<'a> = ($($t::With<'a>,)*);
             fn takes(out: &mut Takes) {
                 $($t::takes(out);)*
@@ -274,7 +287,7 @@ macro_rules! tuple {
                 $($t::fill(with.$i, bigs, to);)*
             }
         }
-        impl<$($t: Gives),*> Gives for ($($t,)*) {
+        unsafe impl<$($t: Gives),*> Gives for ($($t,)*) {
             fn gives(out: &mut Takes) {
                 $($t::gives(out);)*
             }
@@ -307,7 +320,7 @@ tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 macro_rules! fields {
     ($($(#[$about:meta])* $see:vis struct $name:ident { $($(#[$on:meta])* $open:vis $field:ident: $t:ty),+ $(,)? })+) => {$(
         $(#[$about])* $see struct $name { $($(#[$on])* $open $field: $t),+ }
-        impl $crate::Flat for $name {
+        unsafe impl $crate::Flat for $name {
             fn parts(out: &mut Vec<$crate::Part>) {
                 $(<$t as $crate::Flat>::parts(out);)+
             }
@@ -337,11 +350,12 @@ macro_rules! fields {
 ///
 /// They can be a field in `fields!`, a part of a tuple, or stand alone. If a case holds something, this is the first part of
 /// the enum's value, and what all of its cases hold comes after it. An `UncheckedCase` instead only has the number.
+/// Write 0 or "" where a case holds nothing: values that differ there aren't equal, even if the code never sees it.
 #[macro_export]
 macro_rules! cases {
     ($($(#[$about:meta])* $see:vis enum $name:ident { $($(#[$on:meta])* $case:ident),+ $(,)? })+) => {$(
         $(#[$about])* #[repr(u8)] $see enum $name { $($(#[$on])* $case),+ }
-        impl $crate::Flat for $name {
+        unsafe impl $crate::Flat for $name {
             fn parts(out: &mut Vec<$crate::Part>) {
                 <$crate::UncheckedCase as $crate::Flat>::parts(out);
             }
@@ -639,17 +653,17 @@ impl Version {
 fn place(path: &str) -> String {
     if path.is_empty() { "this".into() } else { format!("`{path}`") }
 }
-impl Object {
+impl Lookup<'_> {
     /// Finds a list, and its number among the types of lists.
-    unsafe fn list(&mut self, path: &str, unique: bool) -> Result<(u32, Place), String> {
-        let (ty, at) = self.find(path, unique)?;
+    unsafe fn list(&self, path: &str) -> Result<(u32, Place), String> {
+        let (ty, at) = self.find(path)?;
         if let Ty::List(l) = ty { Ok((l, at)) } else { Err(format!("{} is {}, not a list", place(path), self.version.show(ty))) }
     }
     /// Reaches a field of a list's items. `field` can be "" for whole items.
-    unsafe fn column<T: Flat, R>(&mut self, list: &str, field: &str, change: bool, f: impl FnOnce(Column) -> Result<R, String>) -> Result<R, String> {
-        let (l, at) = self.list(list, change)?;
-        let v = &self.version;
-        if change {
+    unsafe fn column<T: Flat, R>(&self, list: &str, field: &str, f: impl FnOnce(Column) -> Result<R, String>) -> Result<R, String> {
+        let (l, at) = self.list(list)?;
+        let v = self.version;
+        if self.access == Access::Write {
             at.set(0, rt_unique(at.get(0), v.code().desc(l)));
         }
         let x = at.get(0);
@@ -677,7 +691,7 @@ impl Value {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
         unsafe {
-            let (ty, at) = (*(o as *const Object as *mut Object)).find(path, false)?;
+            let (ty, at) = o.lookup().find(path)?;
             if let Ty::List(_) | Ty::Map(_) = ty { Ok(len_of(at.get(0))) } else { Err(format!("{} isn't a list", place(path))) }
         }
     }
@@ -686,12 +700,7 @@ impl Value {
     pub fn read<T: Flat>(&self, list: &str, field: &str) -> Result<Vec<T>, String> {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
-        unsafe {
-            // Nothing changes without `change`.
-            (*(o as *const Object as *mut Object)).column::<T, _>(list, field, false, |c| {
-                Ok(c.read())
-            })
-        }
+        unsafe { o.lookup().column::<T, _>(list, field, |c| Ok(c.read())) }
     }
     /// Changes one field of all items of a list. If the field's name is empty, the items take
     /// the place of what the list had. Otherwise there has to be one for each item.
@@ -703,13 +712,13 @@ impl Value {
         let _heap = version.heap.lock();
         unsafe { o.change(|o| {
             if field.is_empty() {
-                let (l, at) = o.list(list, true)?;
+                let (l, at) = o.list(list)?;
                 let new = Rows::new::<T>(&version, l)?.list(&items);
                 rt_release(at.get(0));
                 at.set(0, new);
                 return Ok(());
             }
-            o.column::<T, _>(list, field, true, |c| {
+            o.column::<T, _>(list, field, |c| {
                 if c.len != items.len() {
                     return Err(format!("{} has {} items, not {}", place(list), c.len, items.len()));
                 }
@@ -725,12 +734,13 @@ impl Value {
         let version = o.version.clone();
         let _heap = version.heap.lock();
         unsafe { o.change(|o| {
-            let (l, at) = o.list(list, true)?;
-            let v = &o.version;
+            let (l, at) = o.list(list)?;
+            let v = o.version;
             let (old, item) = (at.get(0), v.lists[l as usize]);
             if let Some(i) = rows.iter().flatten().find(|&&i| i >= len_of(old)) {
                 return Err(format!("there is no item `{i}` in a list of {}", len_of(old)));
             }
+            let empty = if rows.contains(&None) { v.default_slots(item)? } else { vec![] };
             let new = rt_list(v.code().desc(l), rows.len() as i64);
             let (from, to, kinds) = (v.items(old, item), v.items(new, item), v.slots(item));
             for (k, row) in rows.iter().enumerate() {
@@ -740,7 +750,7 @@ impl Value {
                         retain(&kinds, &slots);
                         slots
                     }
-                    None => v.empty(item),
+                    None => empty.clone(),
                 };
                 to(k).set_all(&slots);
             }
@@ -785,6 +795,8 @@ pub struct Quick<A, R> {
     call: Call,
     /// Which slots of the arguments the function doesn't take over, and that hold a text or a list.
     held: Vec<usize>,
+    /// Which argument slots need rounding before the call, even without optimization.
+    singles: Vec<usize>,
     params: usize,
     /// The arguments that are lists or whole values, in order, and the same for the results.
     bigs: [Vec<Big>; 2],
@@ -819,7 +831,15 @@ impl Script {
         let v = &self.version;
         let f = v.functions.get(name).ok_or_else(|| format!("there is no function `{name}`"))?;
         let slots = f.params.iter().flat_map(|&(ty, own)| v.slots(ty).into_iter().map(move |s| (s, own)));
-        let held = slots.enumerate().filter(|(_, (s, own))| s.is_ref() && !own).map(|(k, _)| k).collect();
+        let (mut held, mut singles) = (vec![], vec![]);
+        for (k, (slot, own)) in slots.enumerate() {
+            if slot.is_ref() && !own {
+                held.push(k);
+            }
+            if v.single && slot == Slot::Float {
+                singles.push(k);
+            }
+        }
         let (mut a, mut r) = (Takes::default(), Takes::default());
         A::takes(&mut a);
         R::gives(&mut r);
@@ -827,7 +847,7 @@ impl Script {
         let (takes, _) = v.matching(&params, a).map_err(|why| format!("`{name}` takes {why}"))?;
         let (gives, ret) = v.matching(&f.gives, r).map_err(|why| format!("`{name}` returns {why}"))?;
         let params = params.iter().map(|&t| v.count(t)).sum();
-        Ok(Quick { version: v.clone(), call: f.call, held, params, bigs: [takes, gives], ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
+        Ok(Quick { version: v.clone(), call: f.call, held, singles, params, bigs: [takes, gives], ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
     }
 }
 impl Version {
@@ -889,6 +909,9 @@ impl<A: Args, R: Gives> Quick<A, R> {
         }
         let _heap = self.version.heap.lock();
         A::fill(args, &mut self.bigs[0].iter(), &mut Sink(from[..self.params].iter_mut()));
+        for &k in &self.singles {
+            from[k] = (f64::from_bits(from[k] as u64) as f32 as f64).to_bits() as i64;
+        }
         let mut report = Report::empty();
         let failed = unsafe { jit_call(self.call, self.limit, self.version.given.as_ptr(), from.as_ptr(), to.as_mut_ptr(), &mut report) } != 0;
         if failed {

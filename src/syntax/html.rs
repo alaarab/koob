@@ -8,10 +8,16 @@
 //! So a page that changes only has to compare the parts.
 use super::*;
 
+/// Whether the last of these, which is `of`, is the one in `for (const x of`.
+fn after_loop_name(out: &[(Tok, u32)]) -> bool {
+    matches!(out, [.., (Tok::Ident("for"), _), (Tok::P("("), _), (Tok::Ident("const" | "let"), _), (Tok::Ident(_), _), _])
+}
+
 /// Whether a value can start here, so that `<` isn't a comparison.
 pub(super) fn can_start(out: &[(Tok, u32)], line: u32) -> bool {
     match out.last() {
         None => false,
+        Some((Tok::Ident("of"), _)) if after_loop_name(out) => true,
         Some(&(Tok::Ident(s), l)) => l != line || KEYWORDS.contains(&s) && !matches!(s, "true" | "false"),
         Some(&(Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Tock | Tok::P(")" | "]" | "}") | Tok::Close, l)) => l != line,
         _ => true,

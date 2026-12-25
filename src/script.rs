@@ -16,7 +16,7 @@
 //! Phones and browsers can't compile code while they run. There, and wherever a program should
 //! be complete in itself, `build` makes the code a part of it, and `Script::built` takes the
 //! place of `Script::load`. Everything else is the same, down to the last bit of each result.
-use crate::built::{About, Built, Wanted};
+use crate::built::{within, About, Built, Wanted};
 use crate::layout::{layout, Cell, Slot, Ty};
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
@@ -34,7 +34,7 @@ use {
 };
 
 mod flat;
-pub use flat::{Case, Engine, Flat, Quick};
+pub use flat::{names_within, Case, Engine, Flat, Part, Quick, Sink, Source};
 #[cfg(any(target_family = "wasm", windows))]
 mod host;
 
@@ -362,6 +362,11 @@ impl Version {
             Ty::Struct(s) => self.structs[s as usize].slots.clone(),
             Ty::Unit | Ty::Never | Ty::Empty => vec![],
         }
+    }
+    /// For each slot of a type the field that it is, such as `at.x`, or nothing outside of a struct.
+    fn paths(&self, t: Ty) -> Vec<String> {
+        let Ty::Struct(s) = t else { return vec![String::new(); self.count(t)] };
+        self.structs[s as usize].fields.iter().flat_map(|f| within(&f.0, self.paths(f.1))).collect()
     }
     /// The items of a list at `x` that holds values of type `item`.
     unsafe fn items(&self, x: i64, item: Ty) -> impl Fn(usize) -> Place {

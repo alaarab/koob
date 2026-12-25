@@ -45,6 +45,11 @@ impl Sink<'_> {
 pub trait Flat: Sized {
     #[doc(hidden)]
     fn parts(out: &mut Vec<Part>);
+    /// The field that each part is, or nothing where Rust has no name for it.
+    #[doc(hidden)]
+    fn names(out: &mut Vec<String>) {
+        out.resize(out.len() + parts::<Self>().len(), String::new());
+    }
     #[doc(hidden)]
     fn take(from: &mut Source) -> Self;
     #[doc(hidden)]
@@ -94,6 +99,9 @@ impl<T: Flat, const N: usize> Flat for [T; N] {
     fn parts(out: &mut Vec<Part>) {
         (0..N).for_each(|_| T::parts(out));
     }
+    fn names(out: &mut Vec<String>) {
+        (0..N).for_each(|_| T::names(out));
+    }
     fn take(from: &mut Source) -> Self {
         std::array::from_fn(|_| T::take(from))
     }
@@ -109,6 +117,9 @@ macro_rules! tuple {
         impl<$($t: Flat),*> Flat for ($($t,)*) {
             fn parts(out: &mut Vec<Part>) {
                 $($t::parts(out);)*
+            }
+            fn names(out: &mut Vec<String>) {
+                $($t::names(out);)*
             }
             fn take(from: &mut Source) -> Self {
                 ($($t::take(from),)*)
@@ -128,6 +139,53 @@ tuple!(A 0, B 1, C 2, D 3, E 4, F 5);
 tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);
 tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 
+/// Makes structs whose fields go to and from the code by order, as with a tuple, but where the
+/// names have to be the same as well. So nothing can take the place of a field with the same type:
+///
+///     koob::fields! {
+///         #[derive(Clone, Copy)]
+///         pub struct Taken { pub taken: i64, pub left: i64 }
+///     }
+///     let take = rules.quick::<i64, Taken>("take")?;
+///
+/// A field can be another such struct. One in Rust can also be a part of one in the code.
+#[macro_export]
+macro_rules! fields {
+    ($($(#[$about:meta])* $see:vis struct $name:ident { $($(#[$on:meta])* $open:vis $field:ident: $t:ty),+ $(,)? })+) => {$(
+        $(#[$about])* $see struct $name { $($(#[$on])* $open $field: $t),+ }
+        impl $crate::Flat for $name {
+            fn parts(out: &mut Vec<$crate::Part>) {
+                $(<$t as $crate::Flat>::parts(out);)+
+            }
+            fn names(out: &mut Vec<String>) {
+                $($crate::names_within::<$t>(stringify!($field), out);)+
+            }
+            fn take(from: &mut $crate::Source) -> Self {
+                $(let $field = <$t as $crate::Flat>::take(from);)+
+                $name { $($field),+ }
+            }
+            fn give(self, to: &mut $crate::Sink) {
+                $(<$t as $crate::Flat>::give(self.$field, to);)+
+            }
+        }
+    )+};
+}
+#[doc(hidden)]
+pub fn names_within<T: Flat>(field: &str, out: &mut Vec<String>) {
+    out.extend(within(field.trim_start_matches("r#"), names::<T>()));
+}
+fn names<T: Flat>() -> Vec<String> {
+    let mut v = vec![];
+    T::names(&mut v);
+    v
+}
+/// Says which field has another name in Rust than in the code. The types are the same.
+fn other_name(code: &[String], rust: &[String]) -> Option<String> {
+    let same = |c: &str, r: &str| r.is_empty() || c.strip_suffix(r).is_some_and(|c| c.is_empty() || c.ends_with('.'));
+    let (c, r) = code.iter().zip(rust).find(|(c, r)| !same(c, r))?;
+    Some(if c.is_empty() { format!("a value without a name where Rust has `{r}`") } else { format!("`{c}` where Rust has `{r}`") })
+}
+
 fn parts<T: Flat>() -> Vec<Part> {
     let mut v = vec![];
     T::parts(&mut v);
@@ -141,6 +199,7 @@ struct Given {
     name: String,
     params: Vec<Part>,
     ret: Vec<Part>,
+    names: [Vec<String>; 2],
     run: Run,
 }
 
@@ -160,7 +219,7 @@ impl Engine {
     pub fn give<A: Flat, R: Flat>(&mut self, name: &str, f: impl Fn(A) -> R + Send + Sync + 'static) {
         let run: Run = Box::new(move |args, out| f(A::take(&mut Source(args.iter()))).give(&mut Sink(out.iter_mut())));
         self.0.retain(|g| g.name != name);
-        self.0.push(Arc::new(Given { name: name.into(), params: parts::<A>(), ret: parts::<R>(), run }));
+        self.0.push(Arc::new(Given { name: name.into(), params: parts::<A>(), ret: parts::<R>(), names: [names::<A>(), names::<R>()], run }));
     }
 
     /// The address of the function that takes this one's place, if there is one.
@@ -170,6 +229,11 @@ impl Engine {
         for (what, code, rust) in [("takes", all(&w.params), &g.params), ("returns", all(&w.ret), &g.ret)] {
             if code != *rust {
                 return Err(format!("line {}: `{}` {what} {code:?} here, and {rust:?} in the program around it", w.line, g.name));
+            }
+        }
+        for (what, code, rust) in [("takes", &w.names[0], &g.names[0]), ("returns", &w.names[1], &g.names[1])] {
+            if let Some(other) = other_name(code, rust) {
+                return Err(format!("line {}: `{}` {what} {other}", w.line, g.name));
             }
         }
         Ok(Some(&**g as *const Given as usize as i64))
@@ -252,6 +316,9 @@ impl Object {
         let (code, rust) = (kinds.iter().map(|&s| part(s)).collect::<Vec<_>>(), parts::<T>());
         if code != rust {
             return Err(format!("{} is {code:?}, not {rust:?}", v.show(ty)));
+        }
+        if let Some(other) = other_name(&v.paths(ty), &names::<T>()) {
+            return Err(format!("{} has {other}", v.show(ty)));
         }
         Ok(Column { at, kinds, len: len_of(x), step })
     }
@@ -402,6 +469,9 @@ impl Script {
     ///
     ///     let step = rules.quick::<([f32; 3], f64), [f32; 3]>("step")?;
     ///     at = step.call((at, 1.0 / 60.0))?;
+    ///
+    /// Two fields of the same type that change places in the code go unnoticed here, unless Rust
+    /// has names for them too, see `fields!`.
     pub fn quick<A: Flat, R: Flat>(&self, name: &str) -> Result<Quick<A, R>, String> {
         let v = &self.version;
         let f = v.functions.get(name).ok_or_else(|| format!("there is no function `{name}`"))?;
@@ -419,6 +489,12 @@ impl Script {
         for (what, code, rust) in [("takes", &params, parts::<A>()), ("returns", &ret.iter().map(|&s| part(s)).collect(), parts::<R>())] {
             if *code != rust || rust.len() > MOST {
                 return Err(format!("`{name}` {what} {code:?}, and not {rust:?}"));
+            }
+        }
+        let takes = f.params.iter().flat_map(|p| v.paths(p.0)).collect();
+        for (what, code, rust) in [("takes", takes, names::<A>()), ("returns", v.paths(f.ret), names::<R>())] {
+            if let Some(other) = other_name(&code, &rust) {
+                return Err(format!("`{name}` {what} {other}"));
             }
         }
         Ok(Quick { version: v.clone(), call: f.call, held, params: params.len(), ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })

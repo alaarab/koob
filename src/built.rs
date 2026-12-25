@@ -5,7 +5,7 @@ use crate::script::{Call, Enum, Function, Struct};
 use std::collections::HashMap;
 
 /// Goes up when what `build` writes changes.
-pub(crate) const FORMAT: i64 = 2;
+pub(crate) const FORMAT: i64 = 3;
 
 /// The end of the C that `build` writes.
 #[repr(C)]
@@ -54,12 +54,19 @@ macro_rules! built {
     };
 }
 
+/// The paths of what is in the field `name`.
+pub(crate) fn within(name: &str, inner: Vec<String>) -> Vec<String> {
+    inner.into_iter().map(|p| if p.is_empty() { name.into() } else { format!("{name}.{p}") }).collect()
+}
+
 /// A function that the program around the code has to give it.
 pub(crate) struct Wanted {
     pub name: String,
     pub line: u32,
     pub params: Vec<Slot>,
     pub ret: Vec<Slot>,
+    /// The field that each of these slots is, see `paths`.
+    pub names: [Vec<String>; 2],
 }
 
 /// What the program around the code needs to know about it.
@@ -191,7 +198,7 @@ impl About {
                 let call = built.call(r.int());
                 (r.text(), Function { call, params: r.list(|r| (r.ty(), r.int() != 0)), ret: r.ty() })
             }).into_iter().collect(),
-            wanted: r.list(|r| Wanted { name: r.text(), line: r.int() as u32, params: r.list(|r| r.slot()), ret: r.list(|r| r.slot()) }),
+            wanted: r.list(|r| Wanted { name: r.text(), line: r.int() as u32, params: r.list(|r| r.slot()), ret: r.list(|r| r.slot()), names: [r.list(|r| r.text()), r.list(|r| r.text())] }),
         }
     }
 }

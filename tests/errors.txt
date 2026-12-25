@@ -430,3 +430,30 @@ function start(): App { return { n: 0 } }
 function button(t: string, go: Handler): Html { return <button onClick={go}>{t}</button> }
 function view(app: App): Html { return <main>{button("y", () => app.n++)}</main> }
 => 4: this changes `app` while the page is shown. To do that later, name it first, as in `const go = () => app.count++`, or give it to something that starts with `on`
+---
+function f(of: int[]) { for (of of of) {} }
+=> 1: a loop over a list is `for (const x of list)`. Expected that, found `of`
+---
+function f(xs: int[]) { for (const x in xs) {} }
+=> 1: expected `of`. For the keys of a map, use `for (const key of Object.keys(map))`, found `in`
+---
+function f(xs: int[]) { for (const of xs) {} }
+=> 1: expected `=`, found `xs`
+---
+function f() { type A = { x: int } }
+=> 1: a type goes next to functions, and not inside of one
+---
+function f() { test("a", () => {}) }
+=> 1: there is no function `test`. A test goes next to functions, and not inside of one. There are no regular expressions
+---
+function match(x: int): int { return x }
+=> 1: `match` is a reserved word, so this needs another name, such as `match_`
+---
+function f(uses: int): int { return uses }
+=> 1: `uses` is a reserved word, so this needs another name, such as `uses_`
+---
+function f() { const any = 1 }
+=> 1: `any` is a reserved word, so this needs another name, such as `any_`
+---
+function f(x: any) {}
+=> 1: there is no `any` here: say which type it is

@@ -19,6 +19,8 @@ pub mod cli;
 
 pub use built::Built;
 pub use script::{Case, Engine, Flat, Object, Quick, Script, Value};
+#[doc(hidden)]
+pub use script::{names_within, Part, Sink, Source};
 
 /// The language's name, which is also the extension of its files. It comes from Cargo.toml.
 pub const NAME: &str = env!("CARGO_PKG_NAME");

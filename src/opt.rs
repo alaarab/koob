@@ -576,48 +576,50 @@ impl<'p, 'a> Opt<'p, 'a> {
     }
     /// Learns from a condition that turned out to be true or false.
     fn assume(&mut self, v: V, yes: bool) {
-        self.narrow(v, yes as i64, yes as i64);
-        match self.says[v as usize] {
-            Says::Nothing => {}
-            Says::Not(a) => self.assume(a, !yes),
-            Says::Both(a, b) if yes => {
-                self.assume(a, true);
-                self.assume(b, true);
+        // A named condition may be used by both sides of many later conditions.
+        // Follow each implication once per assumption, in left-to-right order.
+        let mut todo = vec![(v, yes)];
+        let mut seen = HashSet::<_, BuildHasherDefault<Mix>>::default();
+        while let Some((v, yes)) = todo.pop() {
+            if !seen.insert((v, yes)) {
+                continue;
             }
-            Says::Either(a, b) if !yes => {
-                self.assume(a, false);
-                self.assume(b, false);
+            self.narrow(v, yes as i64, yes as i64);
+            match (self.says[v as usize], yes) {
+                (Says::Compare(op, a, b), _) => self.assume_comparison(op, a, b, yes),
+                (Says::Not(a), _) => todo.push((a, !yes)),
+                (Says::Both(a, b), true) | (Says::Either(a, b), false) => todo.extend([(b, yes), (a, yes)]),
+                _ => {}
             }
-            Says::Both(..) | Says::Either(..) => {}
-            Says::Compare(op, a, b) => {
-                let ((al, ah), (bl, bh)) = (self.range[a as usize], self.range[b as usize]);
-                match (op, yes) {
-                    (Bin::Lt, true) | (Bin::Ge, false) => self.add_less(a, b),
-                    (Bin::Gt, true) | (Bin::Le, false) => self.add_less(b, a),
-                    (Bin::Le, true) | (Bin::Gt, false) => {
-                        self.narrow(a, i64::MIN, bh);
-                        self.narrow(b, al, i64::MAX);
+        }
+    }
+    fn assume_comparison(&mut self, op: Bin, a: V, b: V, yes: bool) {
+        let ((al, ah), (bl, bh)) = (self.range[a as usize], self.range[b as usize]);
+        match (op, yes) {
+            (Bin::Lt, true) | (Bin::Ge, false) => self.add_less(a, b),
+            (Bin::Gt, true) | (Bin::Le, false) => self.add_less(b, a),
+            (Bin::Le, true) | (Bin::Gt, false) => {
+                self.narrow(a, i64::MIN, bh);
+                self.narrow(b, al, i64::MAX);
+            }
+            (Bin::Ge, true) | (Bin::Lt, false) => {
+                self.narrow(a, bl, i64::MAX);
+                self.narrow(b, i64::MIN, ah);
+            }
+            (Bin::Eq, true) | (Bin::Ne, false) => {
+                self.narrow(a, bl, bh);
+                self.narrow(b, al, ah);
+            }
+            (Bin::Ne, true) | (Bin::Eq, false) => {
+                // Only an end of a range can go.
+                for (x, y) in [(a, b), (b, a)] {
+                    if let Some(n) = self.known(y) {
+                        let (l, h) = self.range[x as usize];
+                        self.narrow(x, l.saturating_add((l == n) as i64), h.saturating_sub((h == n) as i64));
                     }
-                    (Bin::Ge, true) | (Bin::Lt, false) => {
-                        self.narrow(a, bl, i64::MAX);
-                        self.narrow(b, i64::MIN, ah);
-                    }
-                    (Bin::Eq, true) | (Bin::Ne, false) => {
-                        self.narrow(a, bl, bh);
-                        self.narrow(b, al, ah);
-                    }
-                    (Bin::Ne, true) | (Bin::Eq, false) => {
-                        // Only an end of a range can go.
-                        for (x, y) in [(a, b), (b, a)] {
-                            if let Some(n) = self.known(y) {
-                                let (l, h) = self.range[x as usize];
-                                self.narrow(x, l.saturating_add((l == n) as i64), h.saturating_sub((h == n) as i64));
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
+            _ => {}
         }
     }
     fn forget_from(&mut self, n: usize) {

@@ -366,6 +366,18 @@ def optimized(file):
     return f"{count} tests"
 
 
+def conditions():
+    """A short program with exponentially many paths through its conditions."""
+    with tempfile.TemporaryDirectory() as d:
+        code = "function f(x: int, y: int): boolean {\n  const b0 = x > 0\n  const b1 = y > 0\n"
+        code += "".join(f"  const b{i} = b{i - 2} && b{i - 1}\n" for i in range(2, 61))
+        code += '  return b60 }\ntest("shared conditions", () => { expect(f(1, 1) && !f(1, 0)) })\n'
+        (pathlib.Path(d) / f"main.{name}").write_text(code)
+        r = subprocess.run([compiler, "test", d, "--no-cache"], capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0 and "1 passed" in r.stdout, r.stdout + r.stderr
+        return "60 shared conditions"
+
+
 def errors():
     """What the compiler says about programs with a mistake."""
     all_of_it = (root / "tests/errors.txt").read_text().split("\n---\n")[1:]
@@ -500,6 +512,7 @@ for f in ("trees", "change", "generics", "functions"):
     jobs[f"optimized {f}"] = lambda f=f: optimized(f)
 jobs["the guide"] = guide
 jobs["what errors say"] = errors
+jobs["shared conditions"] = conditions
 def new():
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "new", f"{d}/app")

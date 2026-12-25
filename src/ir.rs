@@ -1291,7 +1291,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let r = self.un(Un::ToFloat, v.regs[0]);
                 v = self.val(Ty::Float, r);
             }
-            Cast::Text => v = self.into_text(v),
+            Cast::Text(_) => v = self.into_text(v),
         }
         if v.ty == Ty::Never && want != Ty::Unit {
             // Code after this never runs, but it still needs registers to name.
@@ -1300,15 +1300,20 @@ impl<'p, 'a> Lower<'p, 'a> {
         v
     }
     fn evaluate(&mut self, e: &'p Expr, want: Ty) -> Val {
+        let source = match e.cast.get() {
+            Cast::Text(t) => t,
+            Cast::Float => Ty::Int,
+            Cast::None => e.ty.get(),
+        };
         match &e.kind {
             Kind::Int(n) => {
                 let r = self.int(*n);
                 self.val(Ty::Int, r)
             }
             Kind::Component(n, args) => self.component(*n, args, e),
-            Kind::Part(place, x) => self.page_part(*place, x, e.ty.get()),
+            Kind::Part(place, x) => self.page_part(*place, x, source),
             Kind::Handler(h) => {
-                let Ty::Enum(i) = e.ty.get() else { unreachable!() };
+                let Ty::Enum(i) = source else { unreachable!() };
                 let used = &self.p.captures.borrow()[&h.name];
                 let es = h.captures.iter().filter(|c| used.iter().any(|u| u.0 == c.0)).map(|c| &c.1).collect();
                 self.case_of(i, h.name, es)
@@ -1323,7 +1328,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 self.val(Ty::Bool, r)
             }
             Kind::Text(s) => {
-                if let Ty::Enum(i) = e.ty.get() {
+                if let Ty::Enum(i) = source {
                     // Other cases of it can hold values.
                     return self.case_of(i, self.p.names.find(s).unwrap(), vec![]);
                 }
@@ -1344,28 +1349,11 @@ impl<'p, 'a> Lower<'p, 'a> {
             Kind::Field(..) if self.p.written(e).is_some() => self.expr(self.p.written(e).unwrap(), want),
             Kind::Field(..) | Kind::Index(..) => self.part(e),
             Kind::List(items) if items.iter().any(|x| matches!(x.kind, Kind::Spread(_))) => {
-                // If the list becomes a text, then its own type isn't in `e` any more.
-                let ty = items.iter().map(|x| x.ty.get()).find(|t| *t != Ty::Empty);
-                let ty = match (e.ty.get(), items.iter().position(|x| x.ty.get() != Ty::Empty), ty) {
-                    (t @ Ty::List(_), ..) => t,
-                    (_, Some(i), Some(t)) if matches!(items[i].kind, Kind::Spread(_)) => t,
-                    (_, _, Some(_)) => self.p.types.list_of(items.iter().rev().find(|x| !matches!(x.kind, Kind::Spread(_))).unwrap().ty.get()),
-                    _ => Ty::Empty,
-                };
-                self.spread(items, ty)
+                self.spread(items, source)
             }
             Kind::List(items) => {
-                let want = if let Ty::List(_) = e.ty.get() { e.ty.get() } else { want };
-                let mut l = match want {
-                    Ty::List(l) => Some(l),
-                    _ => None,
-                };
-                if l.is_none() && !items.is_empty() {
-                    let item = items[0].ty.get();
-                    let Ty::List(i) = self.p.types.list_of(item) else { unreachable!() };
-                    l = Some(i);
-                }
-                let Some(l) = l else {
+                let ty = if matches!(source, Ty::List(_)) { source } else { want };
+                let Ty::List(l) = ty else {
                     let r = self.runtime("empty_list", vec![], false);
                     return self.val(Ty::Empty, r);
                 };
@@ -1382,7 +1370,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 Val { ty: Ty::List(l), regs: vec![list], owned: true }
             }
             Kind::Spread(_) => unreachable!(),
-            Kind::Object(_, entries) => match (e.ty.get(), want) {
+            Kind::Object(_, entries) => match (source, want) {
                 (Ty::Struct(s), _) => self.object(s, e),
                 (Ty::Map(m), _) | (_, Ty::Map(m)) => self.map(m, entries),
                 // An empty map that nothing gave a type.
@@ -1477,7 +1465,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             // The function takes along what it uses.
             Kind::Each(..) => self.expr(self.p.written(e).unwrap(), want),
             Kind::Match(x, arms) => {
-                let ty = e.ty.get();
+                let ty = source;
                 let (out, depth) = (self.fresh(ty), self.live.len());
                 self.choose(x, arms, |l, b| {
                     let v = l.block(b, ty);

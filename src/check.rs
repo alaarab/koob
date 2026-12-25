@@ -1796,7 +1796,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             return err(e.line, format!("{} can't be shown as a string", self.p.show(t)));
         }
         self.shows(t);
-        cast(e, Cast::Text, Ty::Text);
+        cast(e, Ty::Text);
         Ok(())
     }
     /// The names of a struct's fields are part of its text, so a cached result depends on them.
@@ -3005,21 +3005,21 @@ fn apart(a: &str, b: &str) -> usize {
 /// Turns an int into a number where it is used.
 fn to_float(e: &Expr) {
     if e.ty.get() == Ty::Int {
-        cast(e, Cast::Float, Ty::Float);
+        cast(e, Ty::Float);
     }
 }
 /// Makes `e` give a value of type `to`. If it is a choice, then each branch does that.
-fn cast(e: &Expr, how: Cast, to: Ty) {
+fn cast(e: &Expr, to: Ty) {
     if matches!(e.ty.get(), Ty::Never | Ty::Unit) {
         return;
     }
-    e.ty.set(to);
-    let block = |b: &Block| b.tail.iter().for_each(|e| cast(e, how, to));
+    let from = e.ty.replace(to);
+    let block = |b: &Block| b.tail.iter().for_each(|e| cast(e, to));
     match &e.kind {
         Kind::If(_, a, Some(b)) => [a, b].into_iter().for_each(block),
         Kind::Block(b) => block(b),
         Kind::Match(_, arms) => arms.iter().for_each(|a| block(&a.body)),
-        _ => e.cast.set(how),
+        _ => e.cast.set(if to == Ty::Text { Cast::Text(from) } else { Cast::Float }),
     }
 }
 fn block_to_float(b: &Block) {

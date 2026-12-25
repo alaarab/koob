@@ -176,7 +176,7 @@ Everything there is. A name from JavaScript that isn't here doesn't exist. Your 
   `trim()`, `replace` (the first), `replaceAll`, `repeat(n)`, `padStart(n, " ")`, `padEnd`, `toLowerCase`, `toUpperCase`, `charCodeAt(i)`,
   `String.fromCodePoint(n)`, and for one character `isDigit(c)`, `isLetter(c)` (a to z), `isSpace(c)`.
 - **Numbers**: `isInt(s)` and `isNumber(s)` say if a string is one, then `parseInt(s)` and `parseFloat(s)` read it.
-  Invalid input stops `parseInt`. For decimals, `parseFloat("bad")` gives `NaN`. Check with `Number.isNaN(x)`.
+  Both stop the program at a string that is none. `Number(s)` gives `NaN` for it instead.
   `String(x)`, `x.toFixed(2)`, `int(x)`, `Math.floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `atan2`, `exp`, `log`, `hypot`, `sign`, `imul`, `PI`,
   `clamp(x, low, high)`, `remainder(a, b)` (never negative).
 - **Console**: `console.log(a, b)`, `console.error(s)`, `readInput()` (all of standard input as a string), `args()`.

@@ -152,8 +152,8 @@ pub enum Cast {
     None,
     /// An int where a number is needed.
     Float,
-    /// Something next to a string.
-    Text,
+    /// Something next to a string, with its type before conversion.
+    Text(Ty),
 }
 
 impl Expr {

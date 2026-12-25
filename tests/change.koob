@@ -371,3 +371,64 @@ test("leaving an index releases the value waiting to be stored", () => {
   }
   expect(words == ["ab1"])
 })
+
+test("shift and pop evaluate each receiver index once", () => {
+  let rows = [[10], [20]]
+  let ids = [0, 1]
+  const x = rows[ids.shift()].shift()
+  expect(x == 10 && rows == [[], [20]] && ids == [1])
+  let grid = [[[1, 2], [3]], [[4], [5]]]
+  let path = [0, 1, 0]
+  expect(grid[path.shift()][path.shift()].pop() == 3)
+  expect(grid[0] == [[1, 2], []] && path == [0])
+})
+
+function visits(ref seen: int[]) {
+  let xs = [1, 2, 3, 4]
+  xs.forEach(x => {
+    if (x == 2) return
+    for (const y of [3]) {
+      if (x == y) return
+    }
+    seen.push(x)
+    x++
+  })
+  seen.push(9)
+  expect(xs == [2, 2, 3, 5])
+}
+test("return in forEach ends only this call", () => {
+  let seen: int[] = []
+  visits(seen)
+  expect(seen == [1, 4, 9])
+})
+
+test("a changed loop item stays out of nested bindings", () => {
+  let xs = [1]
+  for (const x of xs) {
+    x++
+    expect([7, 8].map(x => x) == [7, 8])
+    expect([7].map(y => x + y) == [9])
+    for (const x of [3]) expect(x == 3)
+    expect(match (4) { x => x } == 4)
+    { const x = x + 3; expect(x == 5) }
+  }
+  expect(xs == [2])
+})
+
+test("a map default runs only when the key is missing", () => {
+  let m = { "a": [7] }
+  let spare = [[9]]
+  let x = m["a"] ?? spare.pop()
+  x.push(8)
+  expect(m["a"] == [7] && spare == [[9]])
+  const y = m["b"] ?? spare.pop()
+  expect(y == [9] && spare.length == 0)
+  expect((m["a"] ?? spare.pop()) == [7])
+})
+
+test("showing a map literal evaluates its entries", () => {
+  let q = [4]
+  expect("m=" + { "k": q.pop() } == "m={ \"k\": 4 }")
+  expect(q.length == 0)
+  expect("m=" + { "x": [1, 2] } == "m={ \"x\": [1, 2] }")
+})

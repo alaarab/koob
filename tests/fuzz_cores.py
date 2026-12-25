@@ -116,8 +116,8 @@ with tempfile.TemporaryDirectory() as d:
 function main() uses Console { console.log(firstFailure([1])) }
 """)
     for cores in ["1", "2"]:
-        got = run(compiler, "run", path, MAX_CORES=cores)[0]
-        assert ":3: integer overflow" in got, got
+        got = run(compiler, "run", path, MAX_CORES=cores)
+        assert ":3: integer overflow" in got.stdout + got.stderr, got
 
     # The last worker claim goes past the end, which can be the largest int.
     path.write_text("""function odds(lo: int, hi: int): int {

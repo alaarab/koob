@@ -202,7 +202,8 @@ function toFixed(x: number, digits: int = 0): string {
   let fraction = 0
   // Keep the usual rounding for small values. Once half a unit no longer
   // fits, scale just the fraction so the whole part keeps all its digits.
-  if (magnitude * scale < 4503599627370496.0) {
+  const single = 16777216.0 + 1 == 16777216
+  if (magnitude * scale < (single ? 4194304.0 : 4503599627370496.0)) {
     const n = Math.floor(magnitude * scale + 0.5)
     whole = Math.trunc(n / scale)
     fraction = n % scale

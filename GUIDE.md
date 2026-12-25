@@ -51,6 +51,7 @@ and in folders inside it, is one program without imports (or [with them](#generi
 ## Evaluation order
 
 A call to a function you define evaluates its arguments once each, from left to right. In `a.f(b)`, `a` comes first.
+In `rows[f()] = g()`, and with `+=`, `push` and `splice`, the place comes first and then the value. The place is checked when the value is stored in it.
 `&&` and `||` skip the right side when the left side decides the result. A conditional `c ? a : b` evaluates only the chosen branch.
 
 ```js

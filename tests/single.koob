@@ -8,6 +8,7 @@ test("32-bit floats", () => {
   expect(nan != nan && nan != nan.slice(0))
   expect(String(Math.sqrt(2)) == "1.4142135" && String(3.4e38 * 10) == "Infinity" && String(1e-7) == "1e-7")
   expect(String(Math.sqrt(-1)) == "NaN")
+  expect(16777215.0.toFixed(0) == "16777215" && 8388609.0.toFixed(1) == "8388609.0" && 1234567.0.toFixed(2) == "1234567.00")
   expect(parseFloat("0.1") == 0.1 && 2.345.toFixed(1) == "2.3" && String(16777216) == "16777216")
   let top = 0.0
   for (let i = 0; i < 100000; i++) { top = Math.max(top, noise(i)) }

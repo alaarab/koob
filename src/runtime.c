@@ -76,7 +76,8 @@ typedef struct { int64_t kind, at; union { const Desc *inner; int64_t pad; }; } 
 // What a list holds: how many slots an item has, how many of them refer to an Obj, how many
 // bytes it takes, and for each slot its kind, and how far into the item it is.
 // Kinds: 0 Int, 1 Float, 2 Text, 3 list, 4 an Int in a byte, 5 a Float in 32 bits.
-struct Desc { int64_t slots, refs, size; const SlotKind *kinds; };
+// `floats` says whether a decimal, and so a NaN, can be anywhere in it, also in lists inside.
+struct Desc { int64_t slots, refs, size; const SlotKind *kinds; int64_t floats; };
 #define IS_REF(kind) ((kind) >> 1 == 1)
 #define IS_FLOAT(kind) ((kind) == 1 || (kind) == 5)
 typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t pad; }; } Obj;
@@ -1177,17 +1178,8 @@ static inline int64_t cell_get(const char *at, int64_t kind) {
     return kind == 4 ? *(const uint8_t *)at : kind == 5 ? from_float(*(const float *)at) : *(const int64_t *)at;
 }
 
-// Whether a NaN can be somewhere in such a list. `up` are the lists around it, because a type can hold itself.
-typedef struct Up { const Desc *d; const struct Up *up; } Up;
-static int has_floats(const Desc *d, const Up *up) {
-    for (const Up *u = up; u; u = u->up) if (u->d == d) return 0;
-    const Up here = {d, up};
-    for (int64_t k = 0; k < d->slots; k++)
-        if (IS_FLOAT(d->kinds[k].kind) || (d->kinds[k].kind == 3 && has_floats(d->kinds[k].inner, &here))) return 1;
-    return 0;
-}
 // A list is equal to itself, except for a NaN in it. That one is equal to nothing.
-static int same_list(const Obj *a, const Obj *b) { return a == b && (a->len == 0 || !has_floats(a->desc, NULL)); }
+static int same_list(const Obj *a, const Obj *b) { return a == b && (a->len == 0 || !a->desc->floats); }
 RT int64_t rt_hash_int(int64_t h, int64_t x) {
     uint64_t z = ((uint64_t)h ^ (uint64_t)x) + 0x9e3779b97f4a7c15;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;

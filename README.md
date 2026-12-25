@@ -285,7 +285,8 @@ separate process with its own file permissions and resource limits.
 
 `Script` in `src/script.rs` loads a file or folder, calls its functions, and reads and changes
 their values by path. A `Vec` becomes a list. `reload` compiles again after a save, and `adopt` carries the running
-state over to the new code. `limit` stops a script that never returns, after the same number of
+state over to the new code. After a mistake each `reload` compiles again, so ask a few times each second, not for every picture.
+In a path, `keys` and `values` are the lists of a map, which can only be read, so Rust can't reach entries with these two names. `limit` stops a script that never returns, after the same number of
 steps on every machine. Each `Script` has memory of its own, so a server can run one for each match, all
 at once on several threads.
 

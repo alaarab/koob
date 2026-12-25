@@ -14,6 +14,8 @@ ext = pathlib.Path(compiler).name
 NAMES = ["x", "y", "xs", "rows", "n"]
 HEAD = """
 function say(ref log: int[], k: int): int { log.push(k); return k }
+function bump(ref n: int): int { n = (n + 1) % 1000; return n }
+function more(ref xs: int[], k: int): int { if (xs.length < 12) xs.push(k); return k }
 function down(x: int, y: int): int { return y - x }
 function odd(x: int, y: int): int { return x % 2 == y % 2 ? x * 1 - y * 1 : y % 2 - x % 2 }
 """
@@ -109,14 +111,16 @@ class Writer:
                 scope.append(Var(name, py, ty, True))
             elif r < 0.35:
                 self.change(scope, a, b)
-            elif r < 0.45 and (inside or back):
+            elif r < 0.42:
+                self.store(scope, a, b)
+            elif r < 0.5 and (inside or back):
                 x, y = self.int(scope)
                 k = rnd.randrange(2, 4)
                 end = rnd.choice(["break", "continue"] * inside + ["return"] * 2 * back)
                 self.used["return in a loop" if end == "return" and inside else end] += 1
                 a.append(f"if ({x} % {k} == 0) {end}")
                 b.append(f"if {y} % {k} == 0: {end}")
-            elif r < 0.55 and depth < 3:
+            elif r < 0.6 and depth < 3:
                 x, y = self.body(scope, depth + 1, inside, back)
                 a += ["{", *x, "}"]
                 b += ["if True:", *indent(y)]
@@ -177,6 +181,68 @@ class Writer:
             p, q = rnd.choice([(str(i), str(i)), (f"say(log, {i})", f"say(log, {i})")])
             a.append(f"if ({plain}.length > 2) log.push({x}.at({p}))")
             b += [f"if len({self.again(first, y)}) > 2:", *indent([*first, f"log.append({y}[{q}])"])]
+
+    def act(self, scope, b):
+        """A value that can change something. What happens goes into `b`, in TypeScript's order, and then a new name holds the value."""
+        at, k = self.new(), rnd.randrange(3)
+        ints, lists = self.seen(scope, "int", True), self.seen(scope, "int[]", True)
+        kind = rnd.choice(["say", "read", "bump", "bump", "more", "more"])
+        if kind == "bump" and ints:
+            v = rnd.choice(ints)
+            b += [f"{v.py} = ({v.py} + 1) % 1000", f"{at} = {v.py}"]
+            return f"bump({v.name})", at
+        if kind == "more" and lists:
+            v = rnd.choice(lists)
+            b += [f"if len({v.py}) < 12: {v.py}.append({k})", f"{at} = {k}"]
+            return f"more({v.name}, {k})", at
+        if kind == "read" and ints:
+            v = rnd.choice(ints)
+            b.append(f"{at} = {v.py}")
+            return v.name, at
+        b.append(f"{at} = say(log, {k})")
+        return f"say(log, {k})", at
+
+    def store(self, scope, a, b):
+        """The list, the index, what was there, the value, and then it is stored."""
+        lists, rows = self.seen(scope, "int[]", True), self.seen(scope, "int[][]", True)
+        if not lists or not rows:
+            return
+        self.used["store"] += 1
+        third = lambda x: f"(({x}) % 3 + 3) % 3"
+        do = []
+        if rnd.random() < 0.4:
+            v = rnd.choice(rows)
+            i, at = self.act(scope, do)
+            do.append(f"{at} = {third(at)}")
+            x, y, length = f"{v.name}[{third(i)}]", f"{v.py}[{at}]", None
+        else:
+            v = rnd.choice(lists)
+            x, y, length = v.name, v.py, f"{v.name}.length > 2"
+        kind = rnd.choice(["=", "+=", "-=", "push", "splice"]) if length else rnd.choice(["push", "splice"])
+        if kind == "push":
+            value, got = self.act(scope, do)
+            line = f"{x}.push({value})"
+            do.append(f"{y}.append({got})")
+            length, test = f"{v.name}.length < 12", f"len({v.py}) < 12"
+        elif kind == "splice":
+            i, at = self.act(scope, do)
+            one, first = self.act(scope, do)
+            two, second = self.act(scope, do)
+            line = f"{x}.splice({third(i)}, 2, {one}, {two})"
+            do += [f"{at} = {third(at)}", f"{y}[{at}:{at} + 2] = [{first}, {second}]"]
+            length, test = f"{v.name}.length < 12", f"len({v.py}) < 12"
+        else:
+            i, at = self.act(scope, do)
+            do.append(f"{at} = {third(at)}")
+            old = self.new()
+            if kind != "=":
+                do.append(f"{old} = {y}[{at}]")
+            value, got = self.act(scope, do)
+            line = f"{x}[{third(i)}] {kind} {value}"
+            do.append(f"{y}[{at}] = {got}" if kind == "=" else f"{y}[{at}] = {old} {kind[0]} {got}")
+            test = f"len({v.py}) > 2"
+        a.append(f"if ({length}) {line}")
+        b += [f"if {test}:", *indent(do)]
 
     def again(self, first, y):
         """The same place, before its index has been looked up."""
@@ -268,6 +334,6 @@ with tempfile.TemporaryDirectory() as d:
             clang += 1
         used += w.used
         count += 1
-rare = [k for k in ("hidden", "index", "changed items", "grows", "forEach", "return in a loop", "return", "fallback", "take", "splice", "sort", "at") if used[k] * 20 < count]
+rare = [k for k in ("hidden", "store", "index", "changed items", "grows", "forEach", "return in a loop", "return", "fallback", "take", "splice", "sort", "at") if used[k] * 20 < count]
 assert not rare, f"rare: {rare} in {used}"
 print(f"seed {seed}: {count} programs did what Python did, {clang} also after clang, with {used['hidden']} hidden names, {used['index']} indices that do something and {used['return'] + used['return in a loop']} returns in `forEach` {enough}")

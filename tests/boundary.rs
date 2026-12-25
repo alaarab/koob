@@ -6,13 +6,13 @@ type Point = { x: int }
 enum Link { End, Next(Link) }
 type State = { point: Point, link: Link, data: Record<string, int[]> }
 function start(): State {
-  return { point: { x: 0 }, link: Link.Next(Link.End), data: { "keys": [1], "values": [2] } }
+  return { point: { x: 0 }, link: Link.Next(Link.End), data: { "few": [1], "many": [2] } }
 }
 "#;
 const CHANGE: &str = r#"{
   const last = xs.at(i)
-  const old = state.data["values"] ?? state.data["absent"]
-  state.data["values"] = [...old, last]
+  const old = state.data["many"] ?? state.data["absent"]
+  state.data["many"] = [...old, last]
   return "" + { ...state.point, x: last }
 }
 "#;
@@ -35,8 +35,8 @@ fn mixed_arguments() -> Result<(), String> {
     std::fs::write(&file, &code).unwrap();
     let mut s = Script::load(&dir)?;
     let mut before = s.call("start", [])?;
-    before.set("data.values", vec![7_i64])?;
-    before.set("data.keys", vec![3_i64])?;
+    before.set("data.many", vec![7_i64])?;
+    before.set("data.few", vec![3_i64])?;
     std::fs::write(&file, code + "\n// another version\n").unwrap();
     assert!(s.reload()?);
     let current = s.adopt(&before)?;

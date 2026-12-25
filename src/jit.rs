@@ -66,6 +66,7 @@ struct DescData {
     refs: i64,
     size: i64,
     kinds: *const Kind,
+    floats: i64,
 }
 /// The runtime's `SlotKind`: what it is, how far into the item, and a list's description.
 type Kind = [i64; 3];
@@ -113,7 +114,7 @@ impl Data {
         let slots = p.types.slots(p.types.item(list));
         let layout = p.layout(list);
         let refs = slots.iter().filter(|s| s.is_ref()).count() as i64;
-        let d = Box::new(DescData { slots: slots.len() as i64, refs, size: layout.size as i64, kinds: std::ptr::null() });
+        let d = Box::new(DescData { slots: slots.len() as i64, refs, size: layout.size as i64, kinds: std::ptr::null(), floats: p.floats(list) as i64 });
         let at = &*d as *const DescData as i64;
         // This comes first, since a list can hold structs that hold the same kind of list.
         self.descs.insert(list, d);

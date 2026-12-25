@@ -888,6 +888,48 @@ fn from_end(i: Expr, back: Expr) -> Expr {
     let below = Expr::new(line, Kind::Bin(Op::Lt, Box::new(i.clone()), Box::new(Expr::new(line, Kind::Int(0)))));
     Expr::new(line, Kind::If(Box::new(below), value_block(back), Some(value_block(i))))
 }
+/// Whether code can do more than give a value, as far as the syntax says.
+fn acts(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |k| found |= match k {
+        Kind::Call(..) | Kind::Method(..) | Kind::Component(..) => true,
+        Kind::Block(b) => !b.stmts.is_empty(),
+        Kind::If(_, a, b) => !a.stmts.is_empty() || b.as_ref().is_some_and(|b| !b.stmts.is_empty()),
+        Kind::Match(_, arms) => arms.iter().any(|a| !a.body.stmts.is_empty()),
+        _ => false,
+    });
+    found
+}
+/// Whether an index in this place does.
+fn acting_place(place: &Expr) -> bool {
+    match &place.kind {
+        Kind::Field(x, _) => acting_place(x),
+        Kind::Index(x, i, _) => acting_place(x) || acts(i),
+        _ => false,
+    }
+}
+/// `place = value` and the like. The indices come first, from left to right, and then the value. Where neither can do anything, nobody can
+/// tell, and the code stays simple.
+fn in_order(line: u32, mut kind: StmtKind, names: &mut Names) -> StmtKind {
+    let (StmtKind::Assign(place, _, _) | StmtKind::Mutate(place, _, _)) = &mut kind else { return kind };
+    let mut place = std::mem::replace(place, Expr::new(line, Kind::Int(0)));
+    let value = match &kind {
+        StmtKind::Assign(_, _, v) | StmtKind::Mutate(_, _, Some(v)) => acts(v),
+        _ => false,
+    };
+    let mut stmts = vec![];
+    if root(&place).is_some() && (value || acting_place(&place)) {
+        pin(&mut place, true, &mut stmts, names);
+    }
+    if let StmtKind::Assign(p, ..) | StmtKind::Mutate(p, ..) = &mut kind {
+        *p = place;
+    }
+    if stmts.is_empty() {
+        return kind;
+    }
+    stmts.push(Stmt { line, kind });
+    StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None })))
+}
 /// Gives each index in a place that calls something a name, in `out`, so that the place can be named several times. With `all`, also each
 /// that isn't a constant, and what counts from the end counts from the start then, because the list can grow.
 fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, names: &mut Names) {
@@ -895,7 +937,7 @@ fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, names: &mut Names) {
         Kind::Field(x, _) => pin(x, all, out, names),
         Kind::Index(x, i, relative) => {
             pin(x, all, out, names);
-            let mut calls = all && !matches!(i.kind, Kind::Int(_) | Kind::Text(_));
+            let mut calls = all && !matches!(i.kind, Kind::Int(0..) | Kind::Text(_));
             i.each_mut(&mut |e| calls |= !matches!(e.kind, Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) | Kind::Field(..) | Kind::Index(..) | Kind::Bin(..) | Kind::Neg(_) | Kind::Not(_)));
             if calls {
                 let line = i.line;
@@ -1314,7 +1356,7 @@ impl<'a> Parser<'a, '_> {
     fn remove(&mut self, place: Expr, i: Expr) -> Expr {
         let line = place.line;
         let new = |k| Expr::new(line, k);
-        let (mut stmts, place) = self.pinned(place);
+        let (mut stmts, place) = self.pinned_for(place, acts(&i));
         let length = new(Kind::Field(Box::new(place.clone()), self.names.intern("length")));
         let (from, at) = (self.made_up(), self.made_up());
         let max = self.names.intern("Math.max");
@@ -1333,9 +1375,25 @@ impl<'a> Parser<'a, '_> {
     fn splice(&mut self, place: Expr, i: Expr, count: Option<Expr>, items: Vec<Expr>) -> Expr {
         let line = place.line;
         let new = |k| Expr::new(line, k);
-        let (mut stmts, place) = self.pinned(place);
+        let act = items.iter().any(acts) || count.as_ref().is_some_and(acts);
+        let (mut stmts, place) = self.pinned_for(place, act || acts(&i));
         let (from, slice, max) = (self.made_up(), self.names.intern("slice"), self.names.intern("Math.max"));
         let at = || new(Kind::Var(from));
+        stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
+        let (mut count, mut items) = (count, items);
+        if act {
+            // These come before the list is read. One without a type of its own, such as `{ x: 1 }`, stays where it is.
+            let mut first = |e: &mut Expr| {
+                let e = if let Kind::Spread(x) = &mut e.kind { x } else { e };
+                if !matches!(e.kind, Kind::Object(..) | Kind::List(_) | Kind::Text(_) | Kind::Int(_) | Kind::Float(_) | Kind::Bool(_)) {
+                    let name = self.made_up();
+                    let value = std::mem::replace(e, Expr::new(line, Kind::Var(name)));
+                    stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                }
+            };
+            count.iter_mut().for_each(&mut first);
+            items.iter_mut().for_each(&mut first);
+        }
         let mut all = vec![new(Kind::Spread(Box::new(new(Kind::Method(slice, vec![place.clone(), new(Kind::Int(0)), at()])))))];
         all.extend(items);
         if let Some(count) = count {
@@ -1343,7 +1401,6 @@ impl<'a> Parser<'a, '_> {
             let count = new(Kind::Call(max, vec![count, new(Kind::Int(0))]));
             all.push(new(Kind::Spread(Box::new(new(Kind::Method(slice, vec![after, count]))))));
         }
-        stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
         stmts.push(Stmt { line, kind: StmtKind::Assign(place, None, new(Kind::List(all))) });
         new(Kind::Block(Block { stmts, tail: None }))
     }
@@ -1762,7 +1819,7 @@ impl<'a> Parser<'a, '_> {
             let e = self.unary()?;
             self.end()?;
             let Kind::Index(m, k, _) = e.kind else { return Err(Error { line, msg: "`delete` needs something like `map[key]`".into() }) };
-            StmtKind::Mutate(*m, Method::Delete, Some(*k))
+            in_order(line, StmtKind::Mutate(*m, Method::Delete, Some(*k)), self.names)
         } else if self.at("{") {
             StmtKind::Expr(Expr::new(line, Kind::Block(self.action()?)))
         } else {
@@ -1826,12 +1883,12 @@ impl<'a> Parser<'a, '_> {
         if let Some(&(_, op)) = assign.iter().find(|a| self.at(a.0)) {
             self.pos += 1;
             let v = self.expr()?;
-            return Ok((StmtKind::Assign(e, op, v), false));
+            return Ok((in_order(line, StmtKind::Assign(e, op, v), self.names), false));
         }
         if self.at(">") && self.after() == Tok::P(">=") {
             self.pos += 2;
             let v = self.expr()?;
-            return Ok((StmtKind::Assign(e, Some(Op::Right), v), false));
+            return Ok((in_order(line, StmtKind::Assign(e, Some(Op::Right), v), self.names), false));
         }
         for (p, op) in [("++", Op::Add), ("--", Op::Sub)] {
             if self.at(p) && !self.new_line() {
@@ -1851,7 +1908,7 @@ impl<'a> Parser<'a, '_> {
         let rest: Vec<Expr> = args.collect();
         let more = !rest.is_empty();
         Ok((match (&*f, one, two) {
-            ("push", Some(x), None) => StmtKind::Mutate(place, Method::Push, Some(x)),
+            ("push", Some(x), None) => in_order(line, StmtKind::Mutate(place, Method::Push, Some(x)), self.names),
             ("splice", Some(i), Some(Expr { kind: Kind::Int(1), .. })) if !more => StmtKind::Expr(self.remove(place, i)),
             ("splice", Some(i), count) => StmtKind::Expr(self.splice(place, i, count, rest)),
             ("forEach", Some(f @ Expr { kind: Kind::Var(_) | Kind::Field(..), .. }), None) => {
@@ -1958,9 +2015,13 @@ impl<'a> Parser<'a, '_> {
         block(self, body, None);
     }
     /// The same as the function `pin`, for a place that the program names once.
-    fn pinned(&mut self, mut place: Expr) -> (Vec<Stmt>, Expr) {
+    fn pinned(&mut self, place: Expr) -> (Vec<Stmt>, Expr) {
+        self.pinned_for(place, false)
+    }
+    /// With `all`, what comes next could change any index.
+    fn pinned_for(&mut self, mut place: Expr, all: bool) -> (Vec<Stmt>, Expr) {
         let mut before = vec![];
-        pin(&mut place, false, &mut before, self.names);
+        pin(&mut place, all, &mut before, self.names);
         (before, place)
     }
     /// `const x = list.pop()` reads the item first, and then takes it out. What comes first here goes in front of both.

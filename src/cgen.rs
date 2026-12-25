@@ -185,7 +185,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
             .collect();
         let refs = slots.iter().filter(|s| s.is_ref()).count();
         writeln!(s, "static const SlotKind k{l}[] = {{{}}};", kinds.join(", ")).unwrap();
-        writeln!(s, "static const Desc d{l} = {{{}, {refs}, {}, k{l}}};", slots.len(), layout.size).unwrap();
+        writeln!(s, "static const Desc d{l} = {{{}, {refs}, {}, k{l}, {}}};", slots.len(), layout.size, p.floats(l) as u8).unwrap();
     }
     for (i, t) in o.texts.iter().enumerate() {
         let n = t.len();

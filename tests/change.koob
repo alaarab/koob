@@ -503,3 +503,57 @@ test("at in all places", () => {
   xs.at(match (0) { 0 => { n++; -5 }, _ => 0 }).pop()
   expect(n == 1 && xs[0] == [1])
 })
+
+type Bag = { n: int, list: int[] }
+function step(ref i: int): int { const at = i; i++; return at }
+function enlarge(ref xs: int[], by: int): int { xs.push(by); return by }
+function cut(ref xs: int[]): int { xs.pop(); return 7 }
+function wipe(ref s: string): string { s = "gone"; return "!" }
+test("the place comes first, and then the value", () => {
+  let i = 0
+  let xs = [0, 0, 0]
+  xs[step(i)] = step(i) * 10 + 5
+  expect(xs == [15, 0, 0] && i == 2)
+  i = 0
+  let ys = [1, 2, 3]
+  ys[step(i)] += step(i) * 10
+  expect(ys == [11, 2, 3])
+  i = 0
+  let rows: int[][] = [[], []]
+  rows[step(i)].push(step(i))
+  expect(rows == [[1], []])
+  i = 0
+  ys[i] = step(i) + 50
+  expect(ys == [50, 2, 3])
+  i = 0
+  let bags: Bag[] = [{ n: 1, list: [5] }, { n: 2, list: [6] }]
+  bags[i].n = step(i) + 8
+  bags[i].list[step(i) - 1] += step(i)
+  expect(bags == [{ n: 8, list: [5] }, { n: 2, list: [8] }])
+  i = 0
+  let m: Record<string, int> = { a: 1 }
+  m["k" + step(i)] = step(i)
+  expect(m["k0"] == 1)
+  i = 0
+  rows = [[1, 2, 3], [4, 5, 6]]
+  rows[i].splice(step(i), step(i), step(i), i)
+  expect(rows == [[2, 3, 2, 3], [4, 5, 6]])
+})
+test("a value that changes the place", () => {
+  let xs = [1, 2]
+  xs[1] += enlarge(xs, 5)
+  expect(xs == [1, 7, 5])
+  xs.at(-1) = enlarge(xs, 9)
+  expect(xs == [1, 7, 9, 9])
+  xs.push(enlarge(xs, 3))
+  expect(xs == [1, 7, 9, 9, 3, 3])
+  let s = "a"
+  s += wipe(s)
+  expect(s == "a!")
+  let n = 1
+  n += step(n) * 10
+  expect(n == 11)
+  let words = ["x", "y"]
+  words[0] += wipe(words[0])
+  expect(words == ["x!", "y"])
+})

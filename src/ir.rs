@@ -1147,6 +1147,9 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn assign(&mut self, place: &'p Expr, op: Option<Op>, e: &'p Expr, line: u32) {
         let ty = self.place_type(place);
         if let Some(op) = op {
+            if self.changes_place(place, e) {
+                return self.assign_changed(place, op, e, ty, line);
+            }
             let v = self.expr(e, ty);
             let v = Val { regs: self.copy(&v), ..v };
             // The indices could run code that changes what `v` borrows.
@@ -1195,6 +1198,45 @@ impl<'p, 'a> Lower<'p, 'a> {
                 self.run("release", vec![old.regs[k]]);
             }
         }
+        self.write(&home, &v.regs);
+    }
+    /// Whether `e` can change the variable that this place is in.
+    fn changes_place(&self, place: &Expr, e: &Expr) -> bool {
+        let Some(n) = root(place) else { return false };
+        let mut found = e.changes(n);
+        walk(e, &mut |k| if let Kind::Call(f, _) | Kind::Method(f, _) = k {
+            // A function that gets another one can change what that one uses.
+            found |= self.p.calls_given.contains(f) || self.p.changes_args(k).is_some_and(|v| v.iter().any(|a| root(a) == Some(n)));
+        });
+        found
+    }
+    /// `place += e`, where `e` changes the place. What was there before counts, and is read first.
+    fn assign_changed(&mut self, place: &'p Expr, op: Op, e: &'p Expr, ty: Ty, line: u32) {
+        let indices = self.place_indices(place, None);
+        let home = self.home(place, &mut indices.iter()).0;
+        self.done_all(&indices);
+        let old = self.read(&home, ty);
+        let old = Val { regs: self.copy(&old), ..old };
+        let old = self.own(old);
+        self.live.push(Live { name: None, ty, regs: old.regs.clone(), owned: true });
+        let v = self.owned(e, ty);
+        self.live.pop();
+        if v.ty == Ty::Never {
+            return;
+        }
+        let new = if ty == Ty::Text {
+            let new = self.runtime("concat", vec![old.regs[0], v.regs[0]], false);
+            self.done(&v);
+            new
+        } else {
+            self.arithmetic(op, &old, &v, line)
+        };
+        let v = Val { ty, regs: vec![new], owned: true };
+        let indices = self.place_indices(place, Some(&v));
+        let home = self.home(place, &mut indices.iter()).0;
+        self.done_all(&indices);
+        let last = self.read(&home, ty);
+        self.done(&Val { owned: true, ..last });
         self.write(&home, &v.regs);
     }
     /// A variable, or a field of one: its name, its position in `live`, and its slots.

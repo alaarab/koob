@@ -374,6 +374,20 @@ impl<'a> Program<'a> {
     pub fn layout(&self, list: u32) -> Layout {
         layout(&self.types.slots(self.types.item(list)), self.single)
     }
+    /// Whether a list of this type can hold a decimal somewhere.
+    pub fn floats(&self, list: u32) -> bool {
+        let (mut seen, mut next) = (HashSet::from([list]), vec![list]);
+        while let Some(l) = next.pop() {
+            for s in self.types.slots(self.types.item(l)) {
+                match s {
+                    Slot::Float => return true,
+                    Slot::List(l) if seen.insert(l) => next.push(l),
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
     /// The name of the function that `space.name(...)` calls, if `space` isn't a value.
     pub fn spaced(&self, space: Sym, name: Sym) -> Option<Sym> {
         let full = self.names.find(&format!("{}.{}", self.names.get(space), self.names.get(name)))?;

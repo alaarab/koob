@@ -1202,7 +1202,8 @@ impl Script {
     /// The same, but `check` can still refuse the new code, and the old code stays in use then.
     /// Build the next state and function bindings together here, for example by returning
     /// `Ok((next.adopt(&state)?, next.quick::<Value, Value>("step")?))`.
-    /// A failed compile or check leaves the file stamps and dependencies alone too.
+    /// A failed compile or check leaves the file stamps and dependencies alone too, so each call tries again, which takes as
+    /// long as compiling. A game with a mistake in its rules should ask now and then, and not for every picture.
     pub fn reload_with<T>(&mut self, check: impl FnOnce(&Script) -> Result<T, String>) -> Result<Option<T>, String> {
         #[cfg(live)]
         if let Some(path) = &self.path {

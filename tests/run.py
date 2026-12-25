@@ -121,6 +121,18 @@ def bots():
             again = run(compiler, "test", d, code=1, timeout=15)
             assert f"FAIL {replay}" in again and why.split(", after")[0] in again, again
             shutil.rmtree(d / "replays")
+        # A fault in the initial state needs no input, even with a custom move type.
+        write("", 'never("initial", (s: State) => s.at == 0)')
+        assert "this was true after 0 steps" in run(compiler, "test", d, code=1, timeout=15)
+        replay = d / "replays/initial.play"
+        assert "input" not in replay.read_text()
+        out = run(compiler, "test", d, code=1, timeout=15)
+        assert f"FAIL {replay}" in out and 'never "initial", but this was true' in out, out
+        write("", 'never("initial", (s: State) => false)')
+        assert "0 failed, 2 passed" in run(compiler, "test", d, timeout=15)
+        replay.write_text("+0.1 show world\n")
+        assert "begin with what the player does" in run(compiler, "drive", d, replay, code=1, timeout=15)
+        shutil.rmtree(d / "replays")
         # A bot that fails cannot supply a move for a replay.
         write("", far)
         code.write_text(code.read_text().replace("return { by:", "expect(false); return { by:"))

@@ -245,8 +245,10 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
         if let Some(t) = seconds(time) {
             let step = (t * STEPS).round() as i64;
             if later {
-                writeln!(w.main, "const to{line} = step + {step}").unwrap();
-                w.play_to(&format!("to{line}"));
+                if step > 0 {
+                    writeln!(w.main, "const to{line} = step + {step}").unwrap();
+                    w.play_to(&format!("to{line}"));
+                }
                 w.now = w.now.map(|n| n + step);
             } else {
                 match w.now {
@@ -254,7 +256,9 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
                     None => return Err(Error(line, "nobody knows what time it is after `until`. Write how much later this is, as in `+0.5`".into())),
                     _ => {}
                 }
-                w.play_to(&step.to_string());
+                if w.now != Some(step) {
+                    w.play_to(&step.to_string());
+                }
                 w.now = Some(step);
             }
             text = rest.trim();
@@ -266,8 +270,10 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
     }
     // Without the library's input, nobody knows what one looks like before the script says so.
     let first = match (game.keys, w.first) {
-        (true, _) => "noInput()".into(),
-        (_, Some(line)) => format!("Play.input{line}(world)"),
+        (true, _) => "let input = noInput()".into(),
+        (_, Some(line)) => format!("let input = Play.input{line}(world)"),
+        // A rule can fail in start(), before the player has made a move.
+        (_, None) if w.now == Some(0) => String::new(),
         _ => return Err(Error(1, format!("begin with what the player does, as in `0 input ...`, which takes the game's {}", game.input))),
     };
     let main = format!(
@@ -278,7 +284,7 @@ let world = start()
 let before = world
 let broken = Play.rules(before, world)
 if (broken > 0) return broken
-let input = {first}
+{first}
 let step = 0
 {}return 0\n}}\n",
         if game.keys { game.helpers() } else { String::new() },

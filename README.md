@@ -290,6 +290,10 @@ These go by the order of fields. With a struct from `koob::fields!` in Rust the 
 change places are an error and not a wrong number. A rule that is called often should get a small `limit` of its own: a call
 that never ends takes about 0.2 seconds with the usual one, and microseconds with 10,000.
 
+To find out whether the compiler or a rule is wrong, set `SKIP_OPTIMIZER=1` for the build of the program, or when it runs if it loads
+its rules live. The code then does the same without the optimizer, only slower. Play a recorded match both ways and
+compare the `hash` of the state after each tick. Raise `limit` for that, since such code takes more steps.
+
 ### In browsers and on phones
 
 There a program can't load code, so its build script makes the code a part of it:

@@ -182,6 +182,18 @@ def play(game):
         return run("node", "tests/play.cjs", compiler, d).strip().replace("\n", "\n      ")
 
 
+def built_in():
+    """Also without the optimizer, in a folder of its own, so that nothing has to be built twice."""
+    check = ("cargo", "run", "-q", "--release", "--manifest-path", "tests/built/Cargo.toml", "--bin", "check")
+    plain = subprocess.Popen(check, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "SKIP_OPTIMIZER": "1", "CARGO_TARGET_DIR": str(root / "tests/built/target/plain")})
+    try:
+        out = run(*check, "--features", "live").strip()
+    finally:
+        text = "".join(plain.communicate())
+    assert plain.returncode == 0, "without the optimizer: " + text[-1500:]
+    return out + ", and without the optimizer"
+
+
 jobs = {f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]}
 jobs["failure messages"] = fails
 for e in sorted((root / "examples").iterdir()):
@@ -240,7 +252,7 @@ jobs["speed of an executable"] = speed
 if shutil.which("node"):
     jobs["numbers as text"] = lambda: run("node", "tests/numbers.mjs", compiler, name).strip()
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
-jobs["code that is built into a program"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "check").strip()
+jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
 jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--test", "script", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists").strip().splitlines()[-1]
 

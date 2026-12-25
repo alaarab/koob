@@ -25,10 +25,12 @@ fn part(s: Slot) -> Part {
 
 /// The next parts to read.
 #[doc(hidden)]
-pub struct Source<'a>(std::slice::Iter<'a, i64>);
+pub struct Source<'a>(std::slice::Iter<'a, i64>, Spent);
 /// Where the next part goes.
 #[doc(hidden)]
-pub struct Sink<'a>(std::slice::IterMut<'a, i64>);
+pub struct Sink<'a>(std::slice::IterMut<'a, i64>, Spent);
+/// What is left of a `Value` that went into a call. The next one that comes out uses its memory again.
+type Spent = Option<Object>;
 impl Source<'_> {
     #[inline]
     fn next(&mut self) -> i64 {
@@ -173,8 +175,12 @@ impl Args for Value {
         !matches!(with, Value::Object(o) if o.ty == *ty && Arc::ptr_eq(&o.version, version))
     }
     fn fill(with: Value, bigs: &mut std::slice::Iter<Big>, to: &mut Sink) {
-        let (Some(Big(Kind::Value(_, _, kinds))), Value::Object(o)) = (bigs.next(), with) else { unreachable!() };
-        unsafe { o.into_these(kinds) }.into_iter().for_each(|x| to.next(x));
+        let (Some(Big(Kind::Value(_, _, kinds))), Value::Object(mut o)) = (bigs.next(), with) else { unreachable!() };
+        unsafe { let_go(kinds, &o.slots) };
+        o.slots.iter().for_each(|&x| to.next(x));
+        // Without slots, there is nothing to drop.
+        o.slots.clear();
+        to.1 = Some(o);
     }
 }
 impl Gives for Value {
@@ -183,9 +189,12 @@ impl Gives for Value {
     }
     fn get(from: &mut Source, bigs: &mut std::slice::Iter<Big>) -> Value {
         let Some(Big(Kind::Value(version, ty, kinds))) = bigs.next() else { unreachable!() };
-        let slots: Vec<i64> = kinds.iter().map(|_| from.next()).collect();
-        unsafe { hold(kinds, &slots) };
-        Value::Object(Object { version: version.clone(), ty: *ty, slots })
+        // What went in was of the same version.
+        let mut o = from.1.take().unwrap_or_else(|| Object { version: version.clone(), ty: *ty, slots: vec![] });
+        o.ty = *ty;
+        o.slots.extend(kinds.iter().map(|_| from.next()));
+        unsafe { hold(kinds, &o.slots) };
+        Value::Object(o)
     }
 }
 macro_rules! number {
@@ -466,7 +475,7 @@ impl Engine {
     /// `Flat` says. The function must not use the `Script` that calls it, or a `Value` from
     /// there, because that isn't done with them. Scripts on several threads can call it at the same time.
     pub fn give<A: Flat, R: Flat>(&mut self, name: &str, f: impl Fn(A) -> R + Send + Sync + 'static) {
-        let run: Run = Box::new(move |args, out| f(A::take(&mut Source(args.iter()))).give(&mut Sink(out.iter_mut())));
+        let run: Run = Box::new(move |args, out| f(A::take(&mut Source(args.iter(), None))).give(&mut Sink(out.iter_mut(), None)));
         self.0.retain(|g| g.name != name);
         self.0.push(Arc::new(Given { name: name.into(), params: parts::<A>(), ret: parts::<R>(), names: [names::<A>(), names::<R>()], run }));
     }
@@ -605,7 +614,7 @@ impl Column<'_> {
         let (mut at, slots) = (self.at, &mut [0; MOST][..self.kinds.len()]);
         for _ in 0..self.len {
             slots.iter_mut().enumerate().for_each(|(k, x)| *x = at.get(k));
-            out.push(T::take(&mut Source(slots.iter())));
+            out.push(T::take(&mut Source(slots.iter(), None)));
             at.at = at.at.wrapping_add(self.step);
         }
         out
@@ -618,7 +627,7 @@ impl Column<'_> {
         let (count, old) = (self.kinds.len(), old && self.kinds.iter().any(|k| k.is_ref()));
         let slots = &mut [0; MOST][..count];
         for x in items {
-            x.give(&mut Sink(slots.iter_mut()));
+            x.give(&mut Sink(slots.iter_mut(), None));
             if old {
                 release(self.kinds, &self.at.all(count));
             }
@@ -912,14 +921,16 @@ impl<A: Args, R: Gives> Quick<A, R> {
             return Err("a `Value` here isn't what the function takes, or comes from another version of the code. `adopt` carries it over".into());
         }
         let _heap = self.version.heap.lock();
-        A::fill(args, &mut self.bigs[0].iter(), &mut Sink(from.iter_mut()));
+        let mut sink = Sink(from.iter_mut(), None);
+        A::fill(args, &mut self.bigs[0].iter(), &mut sink);
+        let spent = sink.1;
         let mut report = Report::empty();
         let failed = unsafe { jit_call(self.call, self.limit, self.version.given.as_ptr(), from.as_ptr(), to.as_mut_ptr(), &mut report) } != 0;
         if failed {
             return Err(failure(&self.version, &self.stamps, report));
         }
         self.held.iter().for_each(|&k| unsafe { rt_release(from[k]) });
-        let result = R::get(&mut Source(to.iter()), &mut self.bigs[1].iter());
+        let result = R::get(&mut Source(to.iter(), spent), &mut self.bigs[1].iter());
         self.ret.iter().for_each(|&k| unsafe { rt_release(to[k]) });
         Ok(result)
     }

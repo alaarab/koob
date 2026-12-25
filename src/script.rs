@@ -576,14 +576,9 @@ impl Object {
         Object { version: version.clone(), ty, slots }
     }
     /// Gives the slots away, and leaves nothing to drop.
-    unsafe fn into_slots(self) -> Vec<i64> {
-        let kinds = self.version.slots(self.ty);
-        self.into_these(&kinds)
-    }
-    /// The same if it is known what the slots are.
-    unsafe fn into_these(mut self, kinds: &[Slot]) -> Vec<i64> {
+    unsafe fn into_slots(mut self) -> Vec<i64> {
         let slots = std::mem::take(&mut self.slots);
-        let_go(kinds, &slots);
+        let_go(&self.version.slots(self.ty), &slots);
         slots
     }
     /// Lets `f` change the slots, which only count once in the meantime. What nothing else refers

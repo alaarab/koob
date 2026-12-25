@@ -83,7 +83,7 @@ It was found while asking why no test noticed some faults that had been planted 
   the programs runs in checked memory. `tests/built/src/copies.rs` does the same with values that Rust holds.
 - Each of them counts what it makes, and fails if one kind gets rare.
 - The tests were tested: 81 faults were planted in the compiler, the runtime and the code for Rust, one at a time. The tests find 68 of
-  them, most within 20 programs. The other 13 are all in the optimizer, and change no result as far as we can tell:
+  them, most within 100 programs. The other 13 are all in the optimizer, and change no result as far as we can tell:
   - Two take an exact product for one of 32 bits. It is only read where it gets rounded, and writing it into 32 bits rounds it the same way.
   - Three leave out that `unique`, `push` and `insert` can share what is inside of a list. They only copy a list that is shared already, and that was noticed before.
   - Two leave out the same for `sortBy`, which holds on to its list first, and that is noticed.

@@ -53,11 +53,63 @@ pub trait Flat: Sized {
     #[doc(hidden)]
     fn take(from: &mut Source) -> Self;
     #[doc(hidden)]
-    fn give(self, to: &mut Sink);
-    /// What it is in memory, if that is nothing but one kind of number.
+    fn give(&self, to: &mut Sink);
+    /// Where each part is in memory if this starts at `at`, and what is there. A text is something else than in the code.
     #[doc(hidden)]
-    fn cell() -> Option<Cell> {
-        None
+    fn memory(at: usize, out: &mut Vec<(usize, Option<Cell>)>);
+}
+
+/// What a quick function takes: anything that is `Flat`, and lists of it, as in `(&[Item], i64)`.
+pub trait Args {
+    /// The same with any lifetime.
+    type With<'a>;
+    #[doc(hidden)]
+    fn takes(out: &mut Takes);
+    /// The heap is locked.
+    #[doc(hidden)]
+    fn fill(with: Self::With<'_>, lists: &mut std::slice::Iter<Rows>, to: &mut Sink);
+}
+/// What `Args` consist of.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Takes {
+    parts: Vec<Part>,
+    names: Vec<String>,
+    /// Which parts are lists, and what checks the type of their items.
+    lists: Vec<(usize, fn(&Version, &str, u32) -> Result<Rows, String>)>,
+}
+impl Takes {
+    pub fn flat<T: Flat>(&mut self) {
+        T::parts(&mut self.parts);
+        T::names(&mut self.names);
+    }
+}
+#[doc(hidden)]
+#[macro_export]
+macro_rules! args {
+    ($t:ty $(, $($more:tt)+)?) => {
+        impl$(<$($more)+>)? $crate::Args for $t {
+            type With<'a> = $t;
+            fn takes(out: &mut $crate::Takes) {
+                out.flat::<$t>();
+            }
+            fn fill(with: $t, _: &mut std::slice::Iter<$crate::Rows>, to: &mut $crate::Sink) {
+                $crate::Flat::give(&with, to);
+            }
+        }
+    };
+}
+args!(());
+args!([T; N], T: Flat, const N: usize);
+impl<T: Flat + 'static> Args for &[T] {
+    type With<'a> = &'a [T];
+    fn takes(out: &mut Takes) {
+        out.lists.push((out.parts.len(), Rows::fitting::<T>));
+        out.parts.push(Part::List);
+        out.names.push(String::new());
+    }
+    fn fill(items: &[T], lists: &mut std::slice::Iter<Rows>, to: &mut Sink) {
+        to.next(unsafe { lists.next().unwrap().list(items) });
     }
 }
 macro_rules! number {
@@ -69,31 +121,34 @@ macro_rules! number {
             fn take(from: &mut Source) -> $t {
                 $take(from.next())
             }
-            fn give(self, to: &mut Sink) {
+            fn give(&self, to: &mut Sink) {
                 to.next($give(self))
             }
-            fn cell() -> Option<Cell> {
-                $cell
+            fn memory(at: usize, out: &mut Vec<(usize, Option<Cell>)>) {
+                out.push((at, $cell));
             }
         }
+        args!($t);
     };
 }
-number!(i64, Int, Some(Cell::Int), |x| x, |x| x);
-number!(f64, Float, Some(Cell::Float), |x| f64::from_bits(x as u64), |x: f64| x.to_bits() as i64);
-number!(f32, Float, Some(Cell::Single), |x| f64::from_bits(x as u64) as f32, |x| (x as f64).to_bits() as i64);
-number!(bool, Byte, None, |x| x != 0, |x| x as i64);
+number!(i64, Int, Some(Cell::Int), |x| x, |x: &i64| *x);
+number!(f64, Float, Some(Cell::Float), |x| f64::from_bits(x as u64), |x: &f64| x.to_bits() as i64);
+number!(f32, Float, Some(Cell::Single), |x| f64::from_bits(x as u64) as f32, |x: &f32| (*x as f64).to_bits() as i64);
+number!(bool, Byte, Some(Cell::Byte), |x| x != 0, |x: &bool| *x as i64);
 // These run while the heap is locked.
-number!(String, Text, None, |x| unsafe { text_of(x) }, |x: String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
+number!(String, Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
 
 /// The number of an enum's case that holds nothing, counted from 0.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
 pub struct Case(pub u8);
-number!(Case, Byte, None, |x| Case(x as u8), |x: Case| x.0 as i64);
+number!(Case, Byte, Some(Cell::Byte), |x| Case(x as u8), |x: &Case| x.0 as i64);
 
 impl Flat for () {
     fn parts(_: &mut Vec<Part>) {}
     fn take(_: &mut Source) {}
-    fn give(self, _: &mut Sink) {}
+    fn give(&self, _: &mut Sink) {}
+    fn memory(_: usize, _: &mut Vec<(usize, Option<Cell>)>) {}
 }
 impl<T: Flat, const N: usize> Flat for [T; N] {
     fn parts(out: &mut Vec<Part>) {
@@ -105,11 +160,11 @@ impl<T: Flat, const N: usize> Flat for [T; N] {
     fn take(from: &mut Source) -> Self {
         std::array::from_fn(|_| T::take(from))
     }
-    fn give(self, to: &mut Sink) {
-        self.into_iter().for_each(|x| x.give(to));
+    fn give(&self, to: &mut Sink) {
+        self.iter().for_each(|x| x.give(to));
     }
-    fn cell() -> Option<Cell> {
-        T::cell()
+    fn memory(at: usize, out: &mut Vec<(usize, Option<Cell>)>) {
+        (0..N).for_each(|i| T::memory(at + i * size_of::<T>(), out));
     }
 }
 macro_rules! tuple {
@@ -124,8 +179,20 @@ macro_rules! tuple {
             fn take(from: &mut Source) -> Self {
                 ($($t::take(from),)*)
             }
-            fn give(self, to: &mut Sink) {
+            fn give(&self, to: &mut Sink) {
                 $(self.$i.give(to);)*
+            }
+            fn memory(at: usize, out: &mut Vec<(usize, Option<Cell>)>) {
+                $($t::memory(at + std::mem::offset_of!(Self, $i), out);)*
+            }
+        }
+        impl<$($t: Args),*> Args for ($($t,)*) {
+            type With<'a> = ($($t::With<'a>,)*);
+            fn takes(out: &mut Takes) {
+                $($t::takes(out);)*
+            }
+            fn fill(with: Self::With<'_>, lists: &mut std::slice::Iter<Rows>, to: &mut Sink) {
+                $($t::fill(with.$i, lists, to);)*
             }
         }
     };
@@ -164,10 +231,14 @@ macro_rules! fields {
                 $(let $field = <$t as $crate::Flat>::take(from);)+
                 $name { $($field),+ }
             }
-            fn give(self, to: &mut $crate::Sink) {
-                $(<$t as $crate::Flat>::give(self.$field, to);)+
+            fn give(&self, to: &mut $crate::Sink) {
+                $(<$t as $crate::Flat>::give(&self.$field, to);)+
+            }
+            fn memory(at: usize, out: &mut Vec<(usize, Option<$crate::Cell>)>) {
+                $(<$t as $crate::Flat>::memory(at + std::mem::offset_of!($name, $field), out);)+
             }
         }
+        $crate::args!($name);
     )+};
 }
 #[doc(hidden)]
@@ -262,44 +333,132 @@ unsafe extern "C" fn given_call(f: i64, args: *const i64, result: *mut i64) -> i
 
 // ---- Whole lists ----
 
-/// One field in all items of a list.
-struct Column {
-    /// The first item's slots.
-    at: Place,
-    kinds: Vec<Slot>,
-    len: usize,
-    /// How far it is from one item to the next.
-    step: usize,
+/// A part of an item that has the same bytes in Rust: where it is there, where it is here, and its size.
+type Same = (usize, usize, usize);
+/// The parts to copy, if a `T` has the same numbers in memory as the cells.
+fn runs<T: Flat>(cells: &[(u32, Cell)]) -> Option<Vec<Same>> {
+    let mut rust = vec![];
+    T::memory(0, &mut rust);
+    let mut runs: Vec<Same> = vec![];
+    for (&(r, cell), &(c, here)) in rust.iter().zip(cells) {
+        let (c, size) = (c as usize, here.size() as usize);
+        if cell != Some(here) {
+            return None;
+        }
+        match runs.last_mut() {
+            Some(l) if (l.0 + l.2, l.1 + l.2) == (r, c) => l.2 += size,
+            _ => runs.push((r, c, size)),
+        }
+    }
+    Some(runs)
 }
 
-impl Column {
-    /// How many bytes a `T` has, if the column's slots have the same bytes.
-    fn same<T: Flat>(&self) -> Option<usize> {
-        let (cell, cells) = (T::cell()?, &self.at.cells[self.at.first..][..self.kinds.len()]);
-        let size = cell.size() as usize;
-        let same = cells.iter().enumerate().all(|(k, c)| c.1 == cell && c.0 as usize == cells[0].0 as usize + k * size);
-        (same && !cells.is_empty()).then_some(size * cells.len())
+/// The items of a list type, to make lists out of many `T`.
+#[doc(hidden)]
+pub struct Rows {
+    desc: i64,
+    kinds: Vec<Slot>,
+    cells: Arc<[(u32, Cell)]>,
+    /// How far it is from one item to the next.
+    step: usize,
+    runs: Option<Vec<Same>>,
+}
+impl Rows {
+    fn new<T: Flat>(v: &Version, list: u32) -> Result<Rows, String> {
+        let item = v.lists[list as usize];
+        v.fits::<T>(item)?;
+        let kinds = v.slots(item);
+        let l = layout(&kinds, v.single);
+        Ok(Rows { desc: v.code().desc(list), runs: runs::<T>(&l.cells), kinds, cells: l.cells.into(), step: l.size as usize })
     }
-    unsafe fn copy(&self, rust: *mut u8, bytes: usize, out: bool) {
-        let at = self.at.at.add(self.at.cells[self.at.first].0 as usize);
-        let one = |i: usize, bytes: usize| {
-            let (code, rust) = (at.add(i * self.step), rust.add(i * bytes));
+    fn fitting<T: Flat>(v: &Version, function: &str, list: u32) -> Result<Rows, String> {
+        Rows::new::<T>(v, list).map_err(|why| format!("`{function}` takes a list: {why}"))
+    }
+    /// A new list. This is for the `T` that `new` had.
+    unsafe fn list<T: Flat>(&self, items: &[T]) -> i64 {
+        let x = rt_list(self.desc, items.len() as i64);
+        if !items.is_empty() {
+            let at = Place { at: (x as usize + HEADER) as *mut u8, cells: self.cells.clone(), first: 0 };
+            Column { at, kinds: &self.kinds, len: items.len(), step: self.step, runs: self.runs.as_deref() }.fill(items, false);
+        }
+        x
+    }
+}
+
+/// One field in all items of a list.
+struct Column<'a> {
+    /// The first item's slots.
+    at: Place,
+    kinds: &'a [Slot],
+    len: usize,
+    step: usize,
+    runs: Option<&'a [Same]>,
+}
+
+impl Column<'_> {
+    /// Copies the runs of all items, which are `size` bytes apart in Rust.
+    unsafe fn copy(&self, runs: &[Same], rust: *mut u8, size: usize, out: bool) {
+        let one = |r: usize, c: usize, bytes: usize| {
+            let (code, rust) = (self.at.at.add(c), rust.add(r));
             if out { std::ptr::copy_nonoverlapping(code, rust, bytes) } else { std::ptr::copy_nonoverlapping(rust, code, bytes) }
         };
-        if bytes == self.step {
-            one(0, bytes * self.len);
-        } else {
-            (0..self.len).for_each(|i| one(i, bytes));
+        match *runs {
+            // Between whole items there is nothing that matters.
+            [(0, 0, bytes)] if size == self.step && self.kinds.len() == self.at.cells.len() && self.len > 0 => one(0, 0, size * (self.len - 1) + bytes),
+            _ => (0..self.len).for_each(|i| runs.iter().for_each(|&(r, c, bytes)| one(i * size + r, i * self.step + c, bytes))),
+        }
+    }
+    /// Writes an item to each place, and lets go of what was there if there was something.
+    unsafe fn fill<T: Flat>(mut self, items: &[T], old: bool) {
+        if let Some(runs) = self.runs {
+            return self.copy(runs, items.as_ptr() as *mut u8, size_of::<T>(), false);
+        }
+        let (count, old) = (self.kinds.len(), old && self.kinds.iter().any(|k| k.is_ref()));
+        let slots = &mut [0; MOST][..count];
+        for x in items {
+            x.give(&mut Sink(slots.iter_mut()));
+            if old {
+                release(self.kinds, &self.at.all(count));
+            }
+            self.at.set_all(slots);
+            self.at.at = self.at.at.wrapping_add(self.step);
         }
     }
 }
 
+impl Version {
+    /// Checks that a `T` can stand for a value of a type.
+    fn fits<T: Flat>(&self, ty: Ty) -> Result<(), String> {
+        let (code, rust) = (self.slots(ty).iter().map(|&s| part(s)).collect::<Vec<_>>(), parts::<T>());
+        if code != rust {
+            return Err(format!("{} is {code:?}, not {rust:?}", self.show(ty)));
+        }
+        other_name(&self.paths(ty), &names::<T>()).map_or(Ok(()), |other| Err(format!("{} has {other}", self.show(ty))))
+    }
+    /// For each slot of a type the type of the items, if the slot is a list and not a part of a map.
+    fn lists_in(&self, t: Ty) -> Vec<Option<u32>> {
+        match t {
+            Ty::List(l) => vec![Some(l)],
+            Ty::Struct(s) => self.structs[s as usize].fields.iter().flat_map(|f| self.lists_in(f.1)).collect(),
+            _ => vec![None; self.count(t)],
+        }
+    }
+}
+
+/// How messages call the place at a path.
+fn place(path: &str) -> String {
+    if path.is_empty() { "this".into() } else { format!("`{path}`") }
+}
 impl Object {
-    /// Finds a list, and a field of its items. `field` can be "" for whole items.
-    unsafe fn column<T: Flat>(&mut self, list: &str, field: &str, change: bool) -> Result<Column, String> {
-        let (ty, at) = self.find(list, change)?;
+    /// Finds a list, and its number among the types of lists.
+    unsafe fn list(&mut self, path: &str, unique: bool) -> Result<(u32, Place), String> {
+        let (ty, at) = self.find(path, unique)?;
+        if let Ty::List(l) = ty { Ok((l, at)) } else { Err(format!("{} is {}, not a list", place(path), self.version.show(ty))) }
+    }
+    /// Reaches a field of a list's items. `field` can be "" for whole items.
+    unsafe fn column<T: Flat, R>(&mut self, list: &str, field: &str, change: bool, f: impl FnOnce(Column) -> Result<R, String>) -> Result<R, String> {
+        let (l, at) = self.list(list, change)?;
         let v = &self.version;
-        let Ty::List(l) = ty else { return Err(format!("`{list}` is {}, not a list", v.show(ty))) };
         if change {
             at.set(0, rt_unique(at.get(0), v.code().desc(l)));
         }
@@ -312,15 +471,10 @@ impl Object {
             let f = s.iter().find(|f| f.0 == name).ok_or_else(|| format!("{} has no `{name}`", v.show(ty)))?;
             (ty, at) = (f.1, at.part(f.2));
         }
+        v.fits::<T>(ty)?;
         let kinds = v.slots(ty);
-        let (code, rust) = (kinds.iter().map(|&s| part(s)).collect::<Vec<_>>(), parts::<T>());
-        if code != rust {
-            return Err(format!("{} is {code:?}, not {rust:?}", v.show(ty)));
-        }
-        if let Some(other) = other_name(&v.paths(ty), &names::<T>()) {
-            return Err(format!("{} has {other}", v.show(ty)));
-        }
-        Ok(Column { at, kinds, len: len_of(x), step })
+        let runs = runs::<T>(&at.cells[at.first..][..kinds.len()]);
+        f(Column { at, kinds: &kinds, len: len_of(x), step, runs: runs.as_deref() })
     }
 }
 
@@ -334,59 +488,57 @@ impl Value {
         let _heap = o.version.heap.lock();
         unsafe {
             let (ty, at) = (*(o as *const Object as *mut Object)).find(path, false)?;
-            if let Ty::List(_) | Ty::Map(_) = ty { Ok(len_of(at.get(0))) } else { Err(format!("`{path}` isn't a list")) }
+            if let Ty::List(_) | Ty::Map(_) = ty { Ok(len_of(at.get(0))) } else { Err(format!("{} isn't a list", place(path))) }
         }
     }
-    /// Reads one field of all items of a list. An empty field name stands for whole items.
+    /// Reads one field of all items of a list. An empty path stands for this value itself, and an empty field name
+    /// for whole items.
     pub fn read<T: Flat>(&self, list: &str, field: &str) -> Result<Vec<T>, String> {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
         unsafe {
             // Nothing changes without `change`.
-            let c = (*(o as *const Object as *mut Object)).column::<T>(list, field, false)?;
-            let mut out: Vec<T> = Vec::with_capacity(c.len);
-            if let Some(bytes) = c.same::<T>().filter(|&b| b == size_of::<T>()) {
-                c.copy(out.as_mut_ptr() as *mut u8, bytes, true);
-                out.set_len(c.len);
-                return Ok(out);
-            }
-            let (mut at, mut slots) = (c.at.clone(), vec![0; c.kinds.len()]);
-            for _ in 0..c.len {
-                slots.iter_mut().enumerate().for_each(|(k, x)| *x = at.get(k));
-                out.push(T::take(&mut Source(slots.iter())));
-                at.at = at.at.add(c.step);
-            }
-            Ok(out)
+            (*(o as *const Object as *mut Object)).column::<T, _>(list, field, false, |c| {
+                let mut out: Vec<T> = Vec::with_capacity(c.len);
+                // A `bool` in Rust can only be 0 or 1, and an enum's case has a byte too.
+                if let Some(runs) = c.runs.filter(|_| !c.kinds.contains(&Slot::Byte)) {
+                    c.copy(runs, out.as_mut_ptr() as *mut u8, size_of::<T>(), true);
+                    out.set_len(c.len);
+                    return Ok(out);
+                }
+                let (mut at, mut slots) = (c.at.clone(), vec![0; c.kinds.len()]);
+                for _ in 0..c.len {
+                    slots.iter_mut().enumerate().for_each(|(k, x)| *x = at.get(k));
+                    out.push(T::take(&mut Source(slots.iter())));
+                    at.at = at.at.wrapping_add(c.step);
+                }
+                Ok(out)
+            })
         }
     }
     /// Changes one field of all items of a list. If the field's name is empty, the items take
     /// the place of what the list had. Otherwise there has to be one for each item.
+    ///
+    /// This looks up the names each time. To give small lists to a function often, use `Script::quick`.
     pub fn write<T: Flat>(&mut self, list: &str, field: &str, items: Vec<T>) -> Result<(), String> {
-        if field.is_empty() && self.len_at(list)? != items.len() {
-            self.arrange(list, &vec![None; items.len()])?;
-        }
         let Value::Object(o) = self else { return self.list().map(|_| ()) };
         let version = o.version.clone();
         let _heap = version.heap.lock();
         unsafe { o.change(|o| {
-            let c = o.column::<T>(list, field, true)?;
-            if c.len != items.len() {
-                return Err(format!("`{list}` has {} items, not {}", c.len, items.len()));
-            }
-            if let Some(bytes) = c.same::<T>().filter(|&b| b == size_of::<T>()) {
-                c.copy(items.as_ptr() as *mut u8, bytes, false);
+            if field.is_empty() {
+                let (l, at) = o.list(list, true)?;
+                let new = Rows::new::<T>(&version, l)?.list(&items);
+                rt_release(at.get(0));
+                at.set(0, new);
                 return Ok(());
             }
-            let (mut at, mut slots) = (c.at.clone(), vec![0; c.kinds.len()]);
-            for x in items {
-                x.give(&mut Sink(slots.iter_mut()));
-                if c.kinds.iter().any(|k| k.is_ref()) {
-                    release(&c.kinds, &at.all(slots.len()));
+            o.column::<T, _>(list, field, true, |c| {
+                if c.len != items.len() {
+                    return Err(format!("{} has {} items, not {}", place(list), c.len, items.len()));
                 }
-                at.set_all(&slots);
-                at.at = at.at.add(c.step);
-            }
-            Ok(())
+                c.fill(&items, true);
+                Ok(())
+            })
         }) }
     }
     /// Makes a new list out of an old one's items: which item goes in each place, or `None`
@@ -396,9 +548,8 @@ impl Value {
         let version = o.version.clone();
         let _heap = version.heap.lock();
         unsafe { o.change(|o| {
-            let (ty, at) = o.find(list, true)?;
+            let (l, at) = o.list(list, true)?;
             let v = &o.version;
-            let Ty::List(l) = ty else { return Err(format!("`{list}` is {}, not a list", v.show(ty))) };
             let (old, item) = (at.get(0), v.lists[l as usize]);
             if let Some(i) = rows.iter().flatten().find(|&&i| i >= len_of(old)) {
                 return Err(format!("there is no item `{i}` in a list of {}", len_of(old)));
@@ -445,9 +596,9 @@ impl Script {
     }
 }
 
-// ---- Calls that make nothing in Rust's memory ----
+// ---- Calls that make nothing but the lists that they give ----
 
-/// The most numbers and texts that a `Quick` function can take or return.
+/// The most numbers and texts that a `Quick` function can take or return, and that an item can have.
 const MOST: usize = 64;
 
 /// A function whose types were compared with Rust's once, so that a call only copies numbers.
@@ -455,9 +606,11 @@ const MOST: usize = 64;
 pub struct Quick<A, R> {
     version: Arc<Version>,
     call: Call,
-    /// Which slots of the arguments the function doesn't take over, and that hold a text.
+    /// Which slots of the arguments the function doesn't take over, and that hold a text or a list.
     held: Vec<usize>,
     params: usize,
+    /// The arguments that are lists, in order.
+    lists: Vec<Rows>,
     ret: Vec<Slot>,
     limit: i64,
     stamps: Vec<Stamp>,
@@ -470,9 +623,14 @@ impl Script {
     ///     let step = rules.quick::<([f32; 3], f64), [f32; 3]>("step")?;
     ///     at = step.call((at, 1.0 / 60.0))?;
     ///
+    /// A slice stands for a list. The types of its items are only compared here as well:
+    ///
+    ///     let pick = rules.quick::<(&[Item], i64), i64>("pick")?;
+    ///     let best = pick.call((&near, had))?;
+    ///
     /// Two fields of the same type that change places in the code go unnoticed here, unless Rust
     /// has names for them too, see `fields!`.
-    pub fn quick<A: Flat, R: Flat>(&self, name: &str) -> Result<Quick<A, R>, String> {
+    pub fn quick<A: Args, R: Flat>(&self, name: &str) -> Result<Quick<A, R>, String> {
         let v = &self.version;
         let f = v.functions.get(name).ok_or_else(|| format!("there is no function `{name}`"))?;
         let mut params = vec![];
@@ -486,25 +644,32 @@ impl Script {
             }
         }
         let ret = v.slots(f.ret);
-        for (what, code, rust) in [("takes", &params, parts::<A>()), ("returns", &ret.iter().map(|&s| part(s)).collect(), parts::<R>())] {
+        let mut a = Takes::default();
+        A::takes(&mut a);
+        for (what, code, rust) in [("takes", &params, a.parts), ("returns", &ret.iter().map(|&s| part(s)).collect(), parts::<R>())] {
             if *code != rust || rust.len() > MOST {
                 return Err(format!("`{name}` {what} {code:?}, and not {rust:?}"));
             }
         }
         let takes = f.params.iter().flat_map(|p| v.paths(p.0)).collect();
-        for (what, code, rust) in [("takes", takes, names::<A>()), ("returns", v.paths(f.ret), names::<R>())] {
+        for (what, code, rust) in [("takes", takes, a.names), ("returns", v.paths(f.ret), names::<R>())] {
             if let Some(other) = other_name(&code, &rust) {
                 return Err(format!("`{name}` {what} {other}"));
             }
         }
-        Ok(Quick { version: v.clone(), call: f.call, held, params: params.len(), ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
+        let items: Vec<_> = f.params.iter().flat_map(|p| v.lists_in(p.0)).collect();
+        let lists = a.lists.iter().map(|&(k, rows)| {
+            let l = items[k].ok_or_else(|| format!("`{name}` takes a map, not a list"))?;
+            rows(v, name, l)
+        }).collect::<Result<_, String>>()?;
+        Ok(Quick { version: v.clone(), call: f.call, held, params: params.len(), lists, ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
     }
 }
-impl<A: Flat, R: Flat> Quick<A, R> {
-    pub fn call(&self, args: A) -> Result<R, String> {
+impl<A: Args, R: Flat> Quick<A, R> {
+    pub fn call(&self, args: A::With<'_>) -> Result<R, String> {
         let (mut from, mut to) = ([0i64; MOST], [0i64; MOST]);
         let _heap = self.version.heap.lock();
-        args.give(&mut Sink(from[..self.params].iter_mut()));
+        A::fill(args, &mut self.lists.iter(), &mut Sink(from[..self.params].iter_mut()));
         let mut report = Report::empty();
         let failed = unsafe { jit_call(self.call, self.limit, self.version.given.as_ptr(), from.as_ptr(), to.as_mut_ptr(), &mut report) } != 0;
         if failed {

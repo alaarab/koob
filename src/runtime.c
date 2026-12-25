@@ -142,6 +142,10 @@ RT int mul_overflow(int64_t a, int64_t b, int64_t *out) {
 typedef struct Heap {
     // This comes first, since compiled code only knows this part.
     Run run;
+#ifdef HOSTED
+    // Hashing a shared list visits its items once for every path that leads to it.
+    int64_t hash_left;
+#endif
     struct Free *free_lists[64];
     char *region, *region_next, *region_end;
     int64_t live;
@@ -1136,17 +1140,46 @@ RT int64_t rt_hash_text(int64_t h, int64_t x) {
     }
     return h;
 }
-RT int64_t rt_hash_list(int64_t h, int64_t x) {
+// Each slot and each eight bytes of text take one unit. Rust can also ask for the
+// original unbounded hash, outside a script call, by passing no counter.
+static int hash_list(int64_t *h, int64_t x, int64_t *left, unsigned depth) {
     Obj *o = OBJ(x);
-    h = rt_hash_int(h, o->len);
-    if (o->len == 0) return h;
+    *h = rt_hash_int(*h, o->len);
+    if (o->len == 0) return 1;
     const Desc *d = o->desc;
+    if (left) {
+        int64_t width = d->slots ? d->slots : 1;
+        if (depth >= 256 || o->len > *left / width) return 0;
+        *left -= o->len * width;
+    }
     for (int64_t i = 0; i < o->len; i++)
         for (int64_t k = 0; k < d->slots; k++) {
             int64_t kind = d->kinds[k].kind, p = cell_get(ITEM(o, d, i) + d->kinds[k].at, kind);
-            h = kind == 0 || kind == 4 ? rt_hash_int(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p))
-                : kind == 2 ? rt_hash_text(h, p) : rt_hash_list(h, p);
+            if (kind == 2) {
+                if (left && (*left -= (OBJ(p)->len + 7) / 8) < 0) return 0;
+                *h = rt_hash_text(*h, p);
+            } else if (kind == 3) {
+                if (!hash_list(h, p, left, depth + 1)) return 0;
+            } else {
+                *h = IS_FLOAT(kind) ? rt_hash_float(*h, as_float(p)) : rt_hash_int(*h, p);
+            }
         }
+    return 1;
+}
+#ifdef HOSTED
+int jit_hash_list(int64_t *h, int64_t x, int64_t *left) {
+    return hash_list(h, x, left, 0);
+}
+#endif
+RT int64_t rt_hash_list(int64_t h, int64_t x) {
+    int64_t *left = NULL;
+#ifdef HOSTED
+#ifdef JIT
+    if (HEAP != &first)
+#endif
+        left = &HEAP->hash_left;
+#endif
+    if (!hash_list(&h, x, left, 0)) rt_fail(TIMEOUT, -1);
     return h;
 }
 
@@ -2589,6 +2622,7 @@ int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, i
     Run *run = &HEAP->run;
     run->given = given;
     run->steps = steps;
+    HEAP->hash_left = steps;
 #ifdef __wasm__
     void *stack;
     __asm__("global.get __stack_pointer\nlocal.set %0" : "=r"(stack));

@@ -286,6 +286,11 @@ state over to the new code. `limit` stops a script that never returns, after the
 steps on every machine. Each `Script` has memory of its own, so a server can run one for each match, all
 at once on several threads.
 
+A shared tree can have many more paths than nodes. Adoption copies each shared list once.
+Hashing visits every path. A script call can hash up to `limit` list item slots, including one
+unit per eight bytes of nested text, with lists nested up to 256 deep. In Rust,
+`value.try_hash(limit)` returns `None` if the budget runs out. `value.hash()` has no limit.
+
 `declare function raycast(from: Vec3, length: number): number { return -1 }` is a function that the
 program around the code can put its own in place of, with `Engine::give` and `Script::load_with`. Calling it
 `uses Engine`. Tests use what is written there. `Value::read` and `Value::write` copy whole lists, or one field

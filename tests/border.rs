@@ -140,3 +140,26 @@ fn read_shared_slots_while_a_copy_changes() {
     });
     assert_eq!(rows.read::<i64>("0", "").unwrap(), [3]);
 }
+
+#[test]
+fn hashing_a_shared_tree_respects_work_limits() {
+    let rules = Rules::new("hash", r#"
+        type Tree = { kids: Tree[] }
+        function tree(depth: int): Tree {
+            let t: Tree = { kids: [] }
+            for (let i = 0; i < depth; i++) t = { kids: [t, t] }
+            return t
+        }
+        function digest(t: Tree): int { return hash(t) }
+    "#);
+    let mut s = rules.load();
+    s.limit = 1000;
+    let small = s.call("tree", [4.into()]).unwrap();
+    let large = s.call("tree", [14.into()]).unwrap();
+    assert_eq!(small.try_hash(1000), Some(small.hash()));
+    assert_eq!(large.try_hash(1000), None);
+    assert!(s.call("digest", [large]).unwrap_err().contains("took too long"));
+    assert_eq!(s.call("digest", [small.clone()]).unwrap().int(), small.hash());
+    let tree = rules.load().adopt(&s.call("tree", [40.into()]).unwrap()).unwrap();
+    assert_eq!(tree.try_hash(1000), None);
+}

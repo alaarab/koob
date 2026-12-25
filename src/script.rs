@@ -101,7 +101,7 @@ extern "C" {
     fn rt_hash_int(h: i64, x: i64) -> i64;
     fn rt_hash_float(h: i64, x: f64) -> i64;
     fn rt_hash_text(h: i64, x: i64) -> i64;
-    fn rt_hash_list(h: i64, x: i64) -> i64;
+    fn jit_hash_list(h: *mut i64, x: i64, left: *mut i64) -> i32;
 }
 
 /// Where all values of a script are. It isn't safe to use from two threads at once, so everything
@@ -522,15 +522,37 @@ impl Value {
             _ => Err(format!("{self:?} has no `{path}`")),
         }
     }
-    /// The same number that `hash` gives in the code.
+    /// The same number that `hash` gives in the code. This visits every occurrence of
+    /// shared data. Use `try_hash` to bound that work.
     pub fn hash(&self) -> i64 {
-        match self {
+        self.hash_in(None).expect("this has no hash until the code has it")
+    }
+    /// The same hash with a work limit. Each slot and each eight bytes of text cost one.
+    /// Returns None for inputs without a hash or if work or list nesting (256) exceeds the limit.
+    pub fn try_hash(&self, limit: i64) -> Option<i64> {
+        self.hash_in(Some(limit))
+    }
+    fn hash_in(&self, mut left: Option<i64>) -> Option<i64> {
+        let charge = |left: &mut Option<i64>, n: usize| {
+            if let Some(budget) = left {
+                if *budget < n as i64 {
+                    return None;
+                }
+                *budget -= n as i64;
+            }
+            Some(())
+        };
+        if !matches!(self, Value::Unit | Value::Object(_)) {
+            charge(&mut left, 1)?;
+        }
+        Some(match self {
             Value::Unit => 0,
             Value::Int(x) => unsafe { rt_hash_int(0, *x) },
             Value::Bool(x) => unsafe { rt_hash_int(0, *x as i64) },
             Value::Float(x) => unsafe { rt_hash_float(0, *x) },
             // This looks like a text of the code, without being in a heap.
             Value::Text(s) => {
+                charge(&mut left, s.len().div_ceil(8))?;
                 let mut t = vec![0i64; HEADER / 8 + s.len().div_ceil(8)];
                 (t[0], t[1]) = (-1, s.len() as i64);
                 unsafe {
@@ -538,17 +560,31 @@ impl Value {
                     rt_hash_text(0, t.as_ptr() as i64)
                 }
             }
-            Value::List(_) | Value::Case(..) => panic!("this has no hash until the code has it"),
+            Value::List(_) | Value::Case(..) => return None,
             // What a value holds never changes while it does, so this needs no lock.
-            Value::Object(o) => o.version.slots(o.ty).iter().zip(&o.slots).fold(0, |h, (k, &x)| unsafe {
-                match k {
-                    Slot::Int | Slot::Byte => rt_hash_int(h, x),
-                    Slot::Float => rt_hash_float(h, f64::from_bits(x as u64)),
-                    Slot::Text => rt_hash_text(h, x),
-                    Slot::List(_) => rt_hash_list(h, x),
+            Value::Object(o) => {
+                charge(&mut left, o.slots.len())?;
+                let mut h = 0;
+                for (k, &x) in o.version.slots(o.ty).iter().zip(&o.slots) {
+                    unsafe {
+                        match k {
+                            Slot::Int | Slot::Byte => h = rt_hash_int(h, x),
+                            Slot::Float => h = rt_hash_float(h, f64::from_bits(x as u64)),
+                            Slot::Text => {
+                                charge(&mut left, len_of(x).div_ceil(8))?;
+                                h = rt_hash_text(h, x);
+                            }
+                            Slot::List(_) => {
+                                if jit_hash_list(&mut h, x, left.as_mut().map_or(std::ptr::null_mut(), |n| n)) == 0 {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
                 }
-            }),
-        }
+                h
+            }
+        })
     }
 }
 
@@ -969,6 +1005,8 @@ pub struct Script {
     version: Arc<Version>,
     /// How many calls and rounds of loops one `call` may take before it fails, so that a
     /// script can't hang the program. The count is the same on every machine.
+    /// List hashing has a separate allowance of this many item slots per call.
+    /// Each eight bytes of nested text also count once. Lists can nest 256 deep when hashed.
     pub limit: i64,
     stamps: Vec<Stamp>,
     #[cfg_attr(not(live), allow(dead_code))]

@@ -7,10 +7,12 @@ type Empty = {}
 enum Mood { Calm, Angry, Sad }
 enum Item { Nothing, Coin(int), Named(string, Point), Pack(Item[]) }
 type Tree = { n: int, kids: Tree[] }
+enum Sum { Num(int), Neg(Sum), Add(Sum, Sum) }
 type World = {
   step: int, on: boolean, at: Point, name: string, mood: Mood, item: Item, tree: Tree, none: Empty, nones: Empty[],
   ints: int[], floats: number[], flags: boolean[], names: string[], items: Item[], deep: int[][][],
-  seen: Record<string, Point>, moods: Record<Mood, string>, counts: Record<int, int[]>
+  seen: Record<string, Point>, moods: Record<Mood, string>, counts: Record<int, int[]>,
+  sum: Sum, sums: Sum[], named: Record<string, Sum>
 }
 function big(): int { return 9223372036854775807 }
 function start(n: int): World {
@@ -21,14 +23,20 @@ function start(n: int): World {
     tree: { n: -5, kids }, none: {}, nones: [{}, {}, {}],
     ints: [0, -1, 63, 64, -64, -65, big(), -big() - 1, n], floats: [1 / 3, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, 5e-324, n], flags: [true, false, true],
     names: ["", "x", "two\nlines", "one\0zero"], items: [Item.Nothing, Item.Coin(n), Item.Pack([Item.Pack([]), Item.Coin(3), Item.Named("in", { x: n, y: 0 })])],
-    deep: [[], [[]], [[1], [2, 3]]], seen: {}, moods: {}, counts: {}
+    deep: [[], [[]], [[1], [2, 3]]], seen: {}, moods: {}, counts: {},
+    sum: Sum.Add(Sum.Neg(Sum.Num(n)), Sum.Num(2)), sums: [Sum.Num(1), Sum.Neg(Sum.Neg(Sum.Num(n)))], named: {}
   }
   w.seen["b"] = { x: 1, y: n }; w.seen[""] = { x: 2, y: 2 }; w.seen["ab"] = { x: 3, y: 3 }
   w.moods[Mood.Sad] = "sad"; w.moods[Mood.Calm] = "calm"
+  w.named["s"] = Sum.Add(Sum.Num(n), Sum.Num(1))
   w.counts[-7] = [1, 2]; w.counts[300] = []; w.counts[5] = [n]
   return w
 }
+function value(s: Sum): int { return match (s) { Num(n) => n % 1000, Neg(x) => -value(x), Add(x, y) => value(x) + value(y) } }
+function values(w: World): int { let n = value(w.sum) + value(w.named["s"] ?? Sum.Num(0)); for (const s of w.sums) n += value(s); return n }
+function sum(n: int): Sum { return Sum.Neg(Sum.Num(n)) }
 function next(ref w: World) {
+  if (w.step < 20) w.sum = Sum.Add(w.sum, Sum.Neg(Sum.Num(w.step)))
   w.step++
   w.ints.push(w.step * 1000003)
   w.names[1] += "y"
@@ -68,6 +76,12 @@ fn signed(bytes: &[u8]) -> Vec<u8> {
     let sum = bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
     [bytes, &sum.to_le_bytes()].concat()
 }
+/// The bytes without their sum.
+fn made_of(v: &Value) -> Vec<u8> {
+    let mut b = v.save().unwrap();
+    b.truncate(b.len() - 8);
+    b
+}
 struct Random(u64);
 impl Random {
     fn below(&mut self, n: usize) -> usize {
@@ -97,6 +111,7 @@ fn same() {
             assert_eq!((text(&here), text(&there)), (text(&w), text(&w)), "{n} {step}");
             assert!(here.save().unwrap() == bytes && there.save().unwrap() == bytes);
             assert_eq!(b.call("finds", [there.clone()]).unwrap().text(), a.call("finds", [w.clone()]).unwrap().text());
+            assert_eq!(b.call("values", [there.clone()]).unwrap().int(), a.call("values", [w.clone()]).unwrap().int());
             // The same in the place of another value, whose texts, lists and maps all go.
             let place = a.call("next", [start(a, n + 1)]).unwrap();
             assert_eq!(text(&a.restore_into(&bytes, Some(place)).unwrap()), text(&w));
@@ -135,7 +150,7 @@ fn changed() {
         .replace("step: int, on: boolean,", "more: int, others: string[], step: int, on: int,");
     let new = new[..new.find("function start").unwrap()].to_string() + r#"
 function base(): World { return { more: 7, others: ["new"], step: 1, on: 2, at: { x: 0, y: 0, z: 9 }, name: "", mood: Mood.Happy, item: Item.Nothing, tree: { n: 0, kids: [] },
-  none: {}, nones: [], ints: [5], floats: [], flags: [], names: [], items: [], deep: [], seen: {}, moods: {}, counts: {} } }
+  none: {}, nones: [], ints: [5], floats: [], flags: [], names: [], items: [], deep: [], seen: {}, moods: {}, counts: {}, sum: Sum.Num(0), sums: [], named: {} } }
 function finds(w: World): string { return (w.moods[Mood.Sad] ?? "none") + (w.moods[Mood.Calm] ?? "none") + (w.moods[Mood.Happy] ?? "none") + (w.seen["ab"] ?? { x: -1, y: 0, z: 0 }).x }
 "#;
     let b = rules("new", &new);
@@ -143,7 +158,7 @@ function finds(w: World): string { return (w.moods[Mood.Sad] ?? "none") + (w.moo
     let bytes = w.save().unwrap();
     let got = b.restore(&bytes).unwrap();
     let show = |v: &Value, path: &str| format!("{:?}", v.get(path).unwrap());
-    for path in ["step", "name", "mood", "item.0", "item.1.x", "item.1.y", "tree", "ints", "floats", "flags", "names", "deep", "counts", "nones", "at.x", "at.y", "seen.b.y", "items.2.0.0"] {
+    for path in ["step", "name", "mood", "item.0", "item.1.x", "item.1.y", "tree", "ints", "floats", "flags", "names", "deep", "counts", "nones", "at.x", "at.y", "seen.b.y", "items.2.0.0", "sum", "sums", "named"] {
         // The order of the cases and fields is another one, and a `Coin` is gone.
         let old = if path == "items.2.0.0" { "Pack([])".into() } else { show(&w, path) };
         assert_eq!(show(&got, path), old, "{path}");
@@ -170,6 +185,12 @@ function finds(w: World): string { return (w.moods[Mood.Sad] ?? "none") + (w.moo
     // Without the type there is nothing to restore.
     let other = rules("other", "function f(): int { return 1 }\n");
     assert_eq!(other.restore(&bytes).unwrap_err(), "the code has no `World`");
+    // A case that needs one more of its own enum can't come from nothing, and a list in its place is another type.
+    let more = rules("more", "enum Sum { Num(int), Neg(Sum, Sum) }\nfunction f(s: Sum) {}\n");
+    let lists = rules("lists", "enum Sum { Num(int), Neg(Sum[]) }\nfunction f(s: Sum) {}\n");
+    let sum = a.call("sum", [7.into()]).unwrap().save().unwrap();
+    assert!(more.restore(&sum).unwrap_err().contains("holds its own enum"));
+    assert_eq!(format!("{:?}", lists.restore(&sum).unwrap()), "Neg([])");
     // Floats of 32 bits.
     let single = rules("single", &format!("const FLOAT_BITS = 32\n{}", CODE.replace("5e-324", "1e-40")));
     let w = start(single, 3);
@@ -232,7 +253,8 @@ fn damaged() {
                 if v.clone().object().type_name() == "World" && v.len_at("names").unwrap() > 1 && v.len_at("items").unwrap() > 1 && v.len_at("tree.kids").unwrap() > 0 {
                     let v = a.restore(&signed(&b)).unwrap();
                     a.call("next", [v.clone()]).unwrap();
-                    a.call("finds", [v]).unwrap();
+                    a.call("finds", [v.clone()]).unwrap();
+                    a.call("values", [v]).unwrap();
                 }
             }
             Err(e) => {
@@ -256,6 +278,13 @@ fn damaged() {
         let bad = [&inside[..at], to, &inside[at + from.len()..]].concat();
         assert!(a.restore(&bytes).is_ok());
         assert_eq!(a.restore(&signed(&bad)).unwrap_err(), "this saved value is damaged", "{to:?}");
+    }
+    // Where an enum holds itself, there is always one value: not none, and not two.
+    let bytes = made_of(&a.call("sum", [7.into()]).unwrap());
+    let head = bytes.len() - 4;
+    assert_eq!(bytes[head..], [1, 1, 0, 14]);
+    for bad in [&[1, 0][..], &[1, 2, 0, 14, 0, 14]] {
+        assert!(a.restore(&signed(&[&bytes[..head], bad].concat())).unwrap_err().contains("holds its own enum"), "{bad:?}");
     }
     // Lengths that nothing could hold, types that contain themselves, and ones that double each time.
     let head = |types: &[u8]| [&b"state\x01\0"[..], types].concat();

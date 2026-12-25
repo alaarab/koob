@@ -16,6 +16,8 @@ const ENUM: u64 = 1;
 const LIST: u64 = 2;
 const MAP: u64 = 3;
 const DAMAGED: &str = "this saved value is damaged";
+/// The code relies on one item where an enum holds itself, so nothing else may get to it.
+const INCOMPLETE: &str = "this saved value is damaged, or a case that holds its own enum has no value in the code as it is now";
 
 /// Finds bytes that changed by accident. It doesn't keep anybody from changing them on purpose.
 fn sum(bytes: &[u8]) -> [u8; 8] {
@@ -82,7 +84,10 @@ impl Writer<'_> {
                     for c in &e.cases {
                         self.bytes(c.0.as_bytes());
                         self.number(c.1.len() as u64);
-                        c.1.iter().for_each(|f| self.ty(f.0));
+                        for f in &c.1 {
+                            self.ty(f.0);
+                            self.out.push(f.2 as u8);
+                        }
                     }
                 }
                 Ty::List(l) => {
@@ -206,7 +211,8 @@ impl<'a> Bytes<'a> {
 /// A type in the saved bytes. The numbers are those of other types there.
 enum Saved<'a> {
     Struct(&'a [u8], Vec<(&'a [u8], usize)>),
-    Enum(&'a [u8], Vec<(&'a [u8], Vec<usize>)>),
+    /// The values of each case, and whether one is the enum again. That is then a list of one item.
+    Enum(&'a [u8], Vec<(&'a [u8], Vec<(usize, bool)>)>),
     List(usize),
     Map([usize; 2]),
 }
@@ -224,7 +230,7 @@ fn table<'a>(from: &mut Bytes<'a>) -> Result<Vec<Saved<'a>>, String> {
             }
             Saved::Struct(name, fields)
         }
-        ENUM => Saved::Enum(from.text()?, from.many(|b| Ok((b.text()?, b.many(ty)?)))?),
+        ENUM => Saved::Enum(from.text()?, from.many(|b| Ok((b.text()?, b.many(|b| Ok((ty(b)?, b.take(1)?[0] == 1)))?)))?),
         LIST => Saved::List(ty(from)?),
         MAP => Saved::Map([ty(from)?, ty(from)?]),
         _ => return Err(DAMAGED.into()),
@@ -292,7 +298,7 @@ impl Plans<'_> {
                 let now = to.map(|t| if let Ty::Enum(e) = t { &v.enums[e as usize].cases[..] } else { unreachable!() }).unwrap_or(&[]);
                 let cases = cases.iter().map(|(name, fields)| {
                     let i = now.iter().position(|c| c.0.as_bytes() == *name);
-                    Ok((i, fields.iter().enumerate().map(|(k, &f)| part(f, i.and_then(|i| now[i].1.get(k).copied()))).collect::<Result<_, String>>()?))
+                    Ok((i, fields.iter().enumerate().map(|(k, &f)| part(f.0, i.and_then(|i| now[i].1.get(k)).filter(|x| x.2 == f.1).map(|x| (x.0, x.1)))).collect::<Result<_, String>>()?))
                 });
                 Plan::Enum(cases.collect::<Result<_, String>>()?, to.map(|t| (v.slots(t), v.empty(t))))
             }
@@ -389,13 +395,16 @@ impl Reader<'_> {
         }
         Ok(())
     }
+    unsafe fn whole(&self, t: Ty, slots: &[i64]) -> Result<(), String> {
+        if self.v.complete(t, Place::new(slots.as_ptr(), slots.len())) { Ok(()) } else { Err(INCOMPLETE.into()) }
+    }
     /// Fills a new list. After a mistake the rest of it is empty.
     unsafe fn items(&mut self, list: i64, plan: usize, ty: Ty, empty: &[i64], deep: usize) -> Result<(), String> {
         let (mut at, mut slots, mut result) = (Items::new(self.v, list, ty), empty.to_vec(), Ok(()));
         for _ in 0..len_of(list) {
             slots.copy_from_slice(empty);
             if result.is_ok() {
-                result = self.value(plan, Some(&mut slots), deep + 1);
+                result = self.value(plan, Some(&mut slots), deep + 1).and_then(|_| self.whole(ty, &slots));
             }
             at.place.set_all(&slots);
             at.next();
@@ -419,6 +428,9 @@ impl Reader<'_> {
                 let mut slots = if k == 0 && matches!(types[0], Ty::Enum(_)) { vec![-1] } else { empty[k].clone() };
                 if result.is_ok() {
                     result = self.value(plan, Some(&mut slots), deep + 1);
+                    if k == 1 && result.is_ok() {
+                        result = self.whole(types[1], &slots);
+                    }
                 }
                 one.push(slots);
             }
@@ -460,7 +472,8 @@ unsafe fn bytes_of<'a>(x: i64) -> &'a [u8] {
 
 impl Value {
     /// The value as bytes, for a file or another computer. The same value of the same code always gives the same bytes. They hold the types'
-    /// names and fields too, so `Script::restore` can read them after the code has changed.
+    /// names and fields too, so `Script::restore` can read them after the code has changed. A list that is in several places is written
+    /// in each of them, so a tree that shares its branches can get much longer than it is in memory.
     pub fn save(&self) -> Result<Vec<u8>, String> {
         let Value::Object(o) = self else { return Err("only a list, a map, a struct or an enum that the code made can be saved".into()) };
         let v = &*o.version;
@@ -517,7 +530,7 @@ impl Script {
             Some(x) => unsafe { lower(v, ty, x, &mut later)? },
         };
         let mut r = Reader { v, from, single: rest[start + 1] == 1, plans: plans.all };
-        let result = unsafe { r.value(first, Some(&mut slots), 0) };
+        let result = unsafe { r.value(first, Some(&mut slots), 0).and_then(|_| r.whole(ty, &slots)) };
         let result = if r.from.0.is_empty() { result } else { result.and(Err(DAMAGED.into())) };
         unsafe {
             if let Err(e) = result {

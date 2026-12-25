@@ -1,0 +1,267 @@
+//! Values as bytes: they come back as they were, also in code that has changed, and bytes that make no sense are an error.
+use koob::{Script, Value, NAME};
+use std::path::PathBuf;
+
+const CODE: &str = r#"
+type Point = { x: number, y: number }
+type Empty = {}
+enum Mood { Calm, Angry, Sad }
+enum Item { Nothing, Coin(int), Named(string, Point), Pack(Item[]) }
+type Tree = { n: int, kids: Tree[] }
+type World = {
+  step: int, on: boolean, at: Point, name: string, mood: Mood, item: Item, tree: Tree, none: Empty, nones: Empty[],
+  ints: int[], floats: number[], flags: boolean[], names: string[], items: Item[], deep: int[][][],
+  seen: Record<string, Point>, moods: Record<Mood, string>, counts: Record<int, int[]>
+}
+function big(): int { return 9223372036854775807 }
+function start(n: int): World {
+  let kids: Tree[] = []
+  for (let i = 0; i < n; i++) kids.push({ n: i, kids: [{ n: -i, kids: [] }] })
+  let w: World = {
+    step: n, on: n % 2 == 1, at: { x: 0.1 * n, y: -0.0 }, name: `world ${n} é`, mood: Mood.Angry, item: Item.Named("a", { x: 1, y: 2 }),
+    tree: { n: -5, kids }, none: {}, nones: [{}, {}, {}],
+    ints: [0, -1, 63, 64, -64, -65, big(), -big() - 1, n], floats: [1 / 3, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, 5e-324, n], flags: [true, false, true],
+    names: ["", "x", "two\nlines", "one\0zero"], items: [Item.Nothing, Item.Coin(n), Item.Pack([Item.Pack([]), Item.Coin(3), Item.Named("in", { x: n, y: 0 })])],
+    deep: [[], [[]], [[1], [2, 3]]], seen: {}, moods: {}, counts: {}
+  }
+  w.seen["b"] = { x: 1, y: n }; w.seen[""] = { x: 2, y: 2 }; w.seen["ab"] = { x: 3, y: 3 }
+  w.moods[Mood.Sad] = "sad"; w.moods[Mood.Calm] = "calm"
+  w.counts[-7] = [1, 2]; w.counts[300] = []; w.counts[5] = [n]
+  return w
+}
+function next(ref w: World) {
+  w.step++
+  w.ints.push(w.step * 1000003)
+  w.names[1] += "y"
+  w.seen["k" + w.step % 5] = { x: w.step, y: w.at.x }
+  w.at.x = w.at.x * 1.01 + 0.3
+  w.items[1] = match (w.items[1]) { Coin(c) => if (c > 3) { Item.Nothing } else { Item.Coin(c + 1) }, Named(s, p) => Item.Nothing, Pack(l) => Item.Nothing, Nothing => Item.Named("n", w.at) }
+  w.moods[Mood.Angry] = "now"
+  w.tree.kids[0].kids.push(w.tree.kids[0])
+  if (w.tree.kids[0].kids.length > 3) w.tree.kids[0].kids = []
+}
+function finds(w: World): string { return (w.moods[Mood.Sad] ?? "none") + (w.moods[Mood.Calm] ?? "none") + (w.seen["ab"] ?? { x: -1, y: 0 }).x + (w.counts[300] ?? [1]).length }
+function chain(n: int): Tree { let t: Tree = { n: 0, kids: [] }; for (let i = 1; i < n; i++) t = { n: i, kids: [t] }; return t }
+function list(n: int): int[] { return [n, n + 1] }
+function map(n: int): Record<string, int> { let m: Record<string, int> = {}; m["a"] = n; return m }
+"#;
+
+struct Rules(PathBuf, Script);
+impl Rules {
+    fn new(name: &str, code: &str) -> Rules {
+        let dir = std::env::temp_dir().join(format!("save-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("rules.{NAME}")), code).unwrap();
+        let s = Script::load(&dir).unwrap_or_else(|e| panic!("{e}"));
+        Rules(dir, s)
+    }
+    fn start(&self, n: i64) -> Value {
+        self.1.call("start", [n.into()]).unwrap()
+    }
+}
+impl Drop for Rules {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn text(v: &Value) -> String {
+    format!("{v:?} {}", v.hash())
+}
+/// Bytes with a right sum at the end, so that what is wrong inside gets looked at.
+fn signed(bytes: &[u8]) -> Vec<u8> {
+    let sum = bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    [bytes, &sum.to_le_bytes()].concat()
+}
+struct Random(u64);
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) % n as u64) as usize
+    }
+}
+
+// All in one test, because what is in memory gets counted.
+#[test]
+fn save() {
+    let before = Script::live();
+    same();
+    changed();
+    limits();
+    damaged();
+    assert_eq!(Script::live(), before, "something is left in memory");
+}
+
+fn same() {
+    let (a, b) = (Rules::new("a", CODE), Rules::new("b", CODE));
+    for n in 1..8 {
+        let mut w = a.start(n);
+        for step in 0..12 {
+            let bytes = w.save().unwrap();
+            // The same script, and another one with the same code, as on another computer.
+            let (here, there) = (a.1.restore(&bytes).unwrap(), b.1.restore(&bytes).unwrap());
+            assert_eq!((text(&here), text(&there)), (text(&w), text(&w)), "{n} {step}");
+            assert!(here.save().unwrap() == bytes && there.save().unwrap() == bytes);
+            assert_eq!(b.1.call("finds", [there.clone()]).unwrap().text(), a.1.call("finds", [w.clone()]).unwrap().text());
+            // The game goes on in the same way in all three, and what was restored is a copy of its own.
+            let had = text(&here);
+            let next = a.1.call("next", [here.clone()]).unwrap();
+            assert_eq!(text(&here), had);
+            assert_eq!(text(&b.1.call("next", [there]).unwrap()), text(&next));
+            w = a.1.call("next", [w]).unwrap();
+            assert_eq!(text(&w), text(&next));
+        }
+    }
+    // Every bit of a number stays.
+    let w = a.start(3);
+    let bits = |v: &Value| v.read::<f64>("floats", "").unwrap().iter().chain(&v.read::<f64>("at", "y").unwrap_or_default()).map(|x| x.to_bits()).collect::<Vec<_>>();
+    let back = b.1.restore(&w.save().unwrap()).unwrap();
+    assert_eq!(bits(&back), bits(&w));
+    assert_eq!(back.get("at.y").unwrap().float().to_bits(), (-0.0f64).to_bits());
+    // Lists, maps and enums can also be saved alone, and plain values not.
+    for name in ["list", "map", "chain"] {
+        let x = a.1.call(name, [4.into()]).unwrap();
+        assert_eq!(text(&b.1.restore(&x.save().unwrap()).unwrap()), text(&x));
+    }
+    let item = w.get("item").unwrap();
+    assert_eq!(text(&b.1.restore(&item.save().unwrap()).unwrap()), text(&item));
+    assert!(Value::Int(3).save().unwrap_err().contains("only a list, a map, a struct or an enum"));
+}
+
+/// Later code has other fields, cases in another order, and types that changed.
+fn changed() {
+    let a = Rules::new("old", CODE);
+    let new = CODE
+        .replace("enum Mood { Calm, Angry, Sad }", "enum Mood { Happy, Sad, Angry, Calm }")
+        .replace("enum Item { Nothing, Coin(int), Named(string, Point), Pack(Item[]) }", "enum Item { Pack(Item[]), Nothing, Named(string, Point) }")
+        .replace("type Point = { x: number, y: number }", "type Point = { z: number, y: number, x: number }")
+        .replace("step: int, on: boolean,", "more: int, others: string[], step: int, on: int,");
+    let new = new[..new.find("function start").unwrap()].to_string() + r#"
+function base(): World { return { more: 7, others: ["new"], step: 1, on: 2, at: { x: 0, y: 0, z: 9 }, name: "", mood: Mood.Happy, item: Item.Nothing, tree: { n: 0, kids: [] },
+  none: {}, nones: [], ints: [5], floats: [], flags: [], names: [], items: [], deep: [], seen: {}, moods: {}, counts: {} } }
+function finds(w: World): string { return (w.moods[Mood.Sad] ?? "none") + (w.moods[Mood.Calm] ?? "none") + (w.moods[Mood.Happy] ?? "none") + (w.seen["ab"] ?? { x: -1, y: 0, z: 0 }).x }
+"#;
+    let b = Rules::new("new", &new);
+    let w = a.start(3);
+    let bytes = w.save().unwrap();
+    let got = b.1.restore(&bytes).unwrap();
+    let show = |v: &Value, path: &str| format!("{:?}", v.get(path).unwrap());
+    for path in ["step", "name", "mood", "item.0", "item.1.x", "item.1.y", "tree", "ints", "floats", "flags", "names", "deep", "counts", "nones", "at.x", "at.y", "seen.b.y", "items.2.0.0"] {
+        // The order of the cases and fields is another one, and a `Coin` is gone.
+        let old = if path == "items.2.0.0" { "Pack([])".into() } else { show(&w, path) };
+        assert_eq!(show(&got, path), old, "{path}");
+    }
+    assert_eq!((show(&got, "more"), show(&got, "others"), show(&got, "on"), show(&got, "at.z")), ("0".into(), "[]".into(), "0".into(), "0.0".into()));
+    // What a case that is gone becomes is the first one.
+    assert_eq!((show(&got, "items.1"), show(&got, "items.2.0.1")), ("Pack([])".into(), "Pack([])".into()));
+    // The code finds keys by their order, which is another one now.
+    assert_eq!(b.1.call("finds", [got.clone()]).unwrap().text(), "sadcalmnone3");
+    assert_eq!(text(&b.1.restore(&got.save().unwrap()).unwrap()), text(&got));
+    // It is what `adopt` does, but for the map whose cases moved, which `adopt` leaves empty.
+    let adopted = b.1.adopt(&w).unwrap();
+    for path in ["at", "item", "items", "tree", "seen", "counts", "on", "more"] {
+        assert_eq!(show(&got, path), show(&adopted, path), "{path}");
+    }
+    // New fields start as in another value.
+    let based = b.1.restore_into(&bytes, Some(b.1.call("base", []).unwrap())).unwrap();
+    assert_eq!((show(&based, "more"), show(&based, "others"), show(&based, "on"), show(&based, "at.z"), show(&based, "ints")), ("7".into(), "[\"new\"]".into(), "2".into(), "9.0".into(), show(&w, "ints")));
+    assert!(b.1.restore_into(&bytes, Some(3.into())).is_err());
+    // A key whose case is gone leaves the map, with its value.
+    let fewer = Rules::new("fewer", &new.replace("enum Mood { Happy, Sad, Angry, Calm }", "enum Mood { Happy, Calm }").replace("w.moods[Mood.Sad]", "w.moods[Mood.Happy]"));
+    let got = fewer.1.restore(&bytes).unwrap();
+    assert_eq!((got.len_at("moods.keys").unwrap(), got.get("moods.Calm").unwrap().text(), show(&got, "mood")), (1, "calm".into(), "Happy".into()));
+    // Without the type there is nothing to restore.
+    let other = Rules::new("other", "function f(): int { return 1 }\n");
+    assert_eq!(other.1.restore(&bytes).unwrap_err(), "the code has no `World`");
+    // Floats of 32 bits.
+    let single = Rules::new("single", &format!("const FLOAT_BITS = 32\n{}", CODE.replace("5e-324", "1e-40")));
+    let w = single.start(3);
+    let bytes = w.save().unwrap();
+    assert_eq!(text(&single.1.restore(&bytes).unwrap()), text(&w));
+    assert_eq!(a.1.restore(&bytes).unwrap().get("at.x").unwrap().float(), w.get("at.x").unwrap().float());
+    assert_eq!(single.1.restore(&a.start(3).save().unwrap()).unwrap().get("at.x").unwrap().float(), (0.1f64 * 3.0) as f32 as f64);
+}
+
+fn limits() {
+    let a = Rules::new("limits", CODE);
+    let chain = |n: i64| a.1.call("chain", [n.into()]).unwrap();
+    // Each of them is in a list in a struct.
+    let most = (1..600).rev().find(|&n| chain(n).save().is_ok()).unwrap();
+    assert!(most > 150, "{most}");
+    assert_eq!(text(&a.1.restore(&chain(most).save().unwrap()).unwrap()), text(&chain(most)));
+    assert!(chain(most + 1).save().unwrap_err().contains("inside of each other"));
+}
+
+fn damaged() {
+    let a = Rules::new("damaged", CODE);
+    let w = a.start(2);
+    let bytes = w.save().unwrap();
+    let inside = &bytes[..bytes.len() - 8];
+    assert_eq!(signed(inside), bytes);
+    // What an accident does is always seen.
+    for n in 0..bytes.len() {
+        assert!(a.1.restore(&bytes[..n]).is_err());
+        let mut b = bytes.clone();
+        b[n] ^= 1 << (n % 8);
+        assert!(a.1.restore(&b).is_err(), "{n}");
+    }
+    assert_eq!(a.1.restore(b"").unwrap_err(), "these bytes are no saved value");
+    let mut b = inside.to_vec();
+    b[5] = 2;
+    assert!(a.1.restore(&signed(&b)).unwrap_err().contains("another format"));
+    // And on purpose, with the right sum: an error, or a value that works.
+    let mut r = Random(std::env::var("SAVE_SEED").map_or(1, |s| s.parse().unwrap()));
+    let (mut fine, mut wrong) = (0, 0);
+    for _ in 0..20000 {
+        let mut b = inside.to_vec();
+        for _ in 0..1 + r.below(3) {
+            let (i, j) = (6 + r.below(b.len() - 6), 6 + r.below(b.len() - 6));
+            match r.below(6) {
+                0 => b[i] = r.below(256) as u8,
+                1 => b[i] ^= 1 << r.below(8),
+                2 => drop(b.drain(i.min(j)..i.max(j).min(i.min(j) + 9))),
+                3 => (0..1 + r.below(9)).for_each(|_| b.insert(i, [0, 255, 127, 128, 1][r.below(5)])),
+                4 => b[i] = b[j],
+                _ => {
+                    let part = b[i.min(j)..i.max(j).min(i.min(j) + 40)].to_vec();
+                    b.splice(i..i, part);
+                }
+            }
+        }
+        match a.1.restore(&signed(&b)) {
+            Ok(v) => {
+                fine += 1;
+                assert_eq!(text(&a.1.restore(&v.save().unwrap()).unwrap()), text(&v));
+                if v.clone().object().type_name() == "World" && v.len_at("names").unwrap() > 1 && v.len_at("items").unwrap() > 1 && v.len_at("tree.kids").unwrap() > 0 {
+                    let v = a.1.restore(&signed(&b)).unwrap();
+                    a.1.call("next", [v.clone()]).unwrap();
+                    a.1.call("finds", [v]).unwrap();
+                }
+            }
+            Err(e) => {
+                wrong += 1;
+                assert!(e.starts_with("this saved value is damaged") || e.starts_with("the code has no"), "{e}");
+            }
+        }
+    }
+    assert!(fine > 1000 && wrong > 1000, "{fine} {wrong}");
+    // Lengths that nothing could hold, types that contain themselves, and ones that double each time.
+    let head = |types: &[u8]| [&b"state\x01\0"[..], types].concat();
+    let long = [255, 255, 255, 255, 255, 255, 255, 255, 127];
+    for bad in [
+        head(&[&[1, 2, 0][..], &long].concat()),
+        head(&long),
+        head(&[1, 2, 4]),
+        // Tree { kids: Tree }
+        head(&[1, 0, 4, b'T', b'r', b'e', b'e', 1, 4, b'k', b'i', b'd', b's', 4, 0, 0, 0]),
+        head(&[1, 2, 4, 1, 1, 1, 1, 1]),
+    ] {
+        assert!(a.1.restore(&signed(&bad)).is_err());
+    }
+    let mut double = vec![60, 0, 4];
+    double.extend(b"Tree");
+    double.extend([2, 1, b'a', 5, 1, b'b', 5]);
+    (1..60).for_each(|k| double.extend([0, 1, b'S', 2, 1, b'a', 5 + k, 1, b'b', 5 + k]));
+    *double.last_mut().unwrap() = 0;
+    double.extend(vec![0; 500]);
+    assert!(a.1.restore(&signed(&head(&double))).is_err());
+}

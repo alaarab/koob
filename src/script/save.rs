@@ -1,0 +1,530 @@
+//! Values as bytes, for a file or another computer. The types are written first, so that code that has changed since
+//! can still match everything by name, as `adopt` does.
+//!
+//! What gets read can come from anywhere, so nothing in it is trusted. Each value takes at least one byte, which keeps the
+//! work and the memory in proportion to the length, and `DEEPEST` limits how far lists can be inside of each other.
+use super::*;
+
+/// What saved values start with. The last byte is the version of the format.
+const START: &[u8] = b"state\x01";
+/// How many lists, structs and enums can be inside of each other.
+const DEEPEST: usize = 500;
+/// The types that are not in the table. What comes after them is the first one in it.
+const PLAIN: [Ty; 4] = [Ty::Int, Ty::Float, Ty::Bool, Ty::Text];
+const STRUCT: u64 = 0;
+const ENUM: u64 = 1;
+const LIST: u64 = 2;
+const MAP: u64 = 3;
+const DAMAGED: &str = "this saved value is damaged";
+
+/// Finds bytes that changed by accident. It doesn't keep anybody from changing them on purpose.
+fn sum(bytes: &[u8]) -> [u8; 8] {
+    bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)).to_le_bytes()
+}
+
+struct Writer<'a> {
+    v: &'a Version,
+    out: Vec<u8>,
+    types: Vec<Ty>,
+}
+impl Writer<'_> {
+    /// Seven bits in each byte, and the highest says whether more follow.
+    fn number(&mut self, mut x: u64) {
+        while x > 127 {
+            self.out.push(x as u8 | 128);
+            x >>= 7;
+        }
+        self.out.push(x as u8);
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.number(b.len() as u64);
+        self.out.extend_from_slice(b);
+    }
+    /// Gives a type its number, and all types in it.
+    fn find(&mut self, t: Ty) {
+        if PLAIN.contains(&t) || self.types.contains(&t) {
+            return;
+        }
+        self.types.push(t);
+        let v = self.v;
+        match t {
+            Ty::Struct(s) => v.structs[s as usize].fields.iter().for_each(|f| self.find(f.1)),
+            Ty::Enum(e) => v.enums[e as usize].cases.iter().flat_map(|c| &c.1).for_each(|f| self.find(f.0)),
+            Ty::List(l) => self.find(v.lists[l as usize]),
+            Ty::Map(m) => v.maps[m as usize].0.iter().for_each(|&t| self.find(t)),
+            _ => {}
+        }
+    }
+    fn ty(&mut self, t: Ty) {
+        let k = PLAIN.iter().chain(&self.types).position(|&x| x == t).unwrap();
+        self.number(k as u64);
+    }
+    fn table(&mut self) {
+        let v = self.v;
+        self.number(self.types.len() as u64);
+        for t in self.types.clone() {
+            match t {
+                Ty::Struct(s) => {
+                    let s = &v.structs[s as usize];
+                    self.number(STRUCT);
+                    self.bytes(s.name.as_bytes());
+                    self.number(s.fields.len() as u64);
+                    for f in &s.fields {
+                        self.bytes(f.0.as_bytes());
+                        self.ty(f.1);
+                    }
+                }
+                Ty::Enum(e) => {
+                    let e = &v.enums[e as usize];
+                    self.number(ENUM);
+                    self.bytes(e.name.as_bytes());
+                    self.number(e.cases.len() as u64);
+                    for c in &e.cases {
+                        self.bytes(c.0.as_bytes());
+                        self.number(c.1.len() as u64);
+                        c.1.iter().for_each(|f| self.ty(f.0));
+                    }
+                }
+                Ty::List(l) => {
+                    self.number(LIST);
+                    self.ty(v.lists[l as usize]);
+                }
+                Ty::Map(m) => {
+                    self.number(MAP);
+                    v.maps[m as usize].0.iter().for_each(|&t| self.ty(t));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    unsafe fn value(&mut self, t: Ty, slots: &[i64], deep: usize) -> Result<(), String> {
+        if deep > DEEPEST {
+            return Err(format!("this can't be saved, because more than {DEEPEST} values are inside of each other"));
+        }
+        let v = self.v;
+        match t {
+            Ty::Int => self.number((slots[0] << 1 ^ slots[0] >> 63) as u64),
+            Ty::Float if v.single => self.out.extend((f64::from_bits(slots[0] as u64) as f32).to_le_bytes()),
+            Ty::Float => self.out.extend(slots[0].to_le_bytes()),
+            Ty::Bool => self.out.push(slots[0] as u8),
+            Ty::Text => self.bytes(std::slice::from_raw_parts((slots[0] as usize + HEADER) as *const u8, len_of(slots[0]))),
+            Ty::Struct(s) => {
+                let fields = &v.structs[s as usize].fields;
+                if fields.is_empty() {
+                    self.out.push(0);
+                }
+                for f in fields {
+                    self.value(f.1, &slots[f.2..], deep + 1)?;
+                }
+            }
+            Ty::Enum(e) => {
+                self.number(slots[0] as u64);
+                for f in &v.enums[e as usize].cases[slots[0] as usize].1 {
+                    self.value(f.0, &slots[f.1..], deep + 1)?;
+                }
+            }
+            Ty::List(l) => {
+                self.number(len_of(slots[0]) as u64);
+                self.items(slots[0], v.lists[l as usize], deep)?;
+            }
+            Ty::Map(m) => {
+                self.number(len_of(slots[0]) as u64);
+                for k in 0..2 {
+                    self.items(slots[k], v.maps[m as usize].0[k], deep)?;
+                }
+            }
+            Ty::Unit | Ty::Never | Ty::Empty => {}
+        }
+        Ok(())
+    }
+    unsafe fn items(&mut self, list: i64, item: Ty, deep: usize) -> Result<(), String> {
+        let mut slots = vec![0; self.v.count(item)];
+        let mut at = Items::new(self.v, list, item);
+        for _ in 0..len_of(list) {
+            slots.iter_mut().enumerate().for_each(|(k, x)| *x = at.place.get(k));
+            self.value(item, &slots, deep + 1)?;
+            at.next();
+        }
+        Ok(())
+    }
+}
+
+/// The items of a list, one after the other.
+struct Items {
+    place: Place,
+    step: usize,
+}
+impl Items {
+    fn new(v: &Version, list: i64, item: Ty) -> Items {
+        let l = layout(&v.slots(item), v.single);
+        Items { place: Place { at: (list as usize + HEADER) as *mut u8, cells: l.cells.into(), first: 0 }, step: l.size as usize }
+    }
+    fn next(&mut self) {
+        self.place.at = self.place.at.wrapping_add(self.step);
+    }
+}
+
+/// The bytes that are left to read.
+struct Bytes<'a>(&'a [u8]);
+impl<'a> Bytes<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if n > self.0.len() {
+            return Err(DAMAGED.into());
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn number(&mut self) -> Result<u64, String> {
+        let mut x = 0;
+        for k in 0..10 {
+            let b = self.take(1)?[0];
+            if k == 9 && b > 1 {
+                break;
+            }
+            x |= (b as u64 & 127) << (7 * k);
+            if b < 128 {
+                return Ok(x);
+            }
+        }
+        Err(DAMAGED.into())
+    }
+    /// How many follow. Each takes at least a byte, so there can't be more than bytes.
+    fn len(&mut self) -> Result<usize, String> {
+        let n = self.number()?;
+        if n > self.0.len() as u64 { Err(DAMAGED.into()) } else { Ok(n as usize) }
+    }
+    fn text(&mut self) -> Result<&'a [u8], String> {
+        let n = self.len()?;
+        self.take(n)
+    }
+    fn many<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T, String>) -> Result<Vec<T>, String> {
+        (0..self.len()?).map(|_| f(self)).collect()
+    }
+}
+
+/// A type in the saved bytes. The numbers are those of other types there.
+enum Saved<'a> {
+    Struct(&'a [u8], Vec<(&'a [u8], usize)>),
+    Enum(&'a [u8], Vec<(&'a [u8], Vec<usize>)>),
+    List(usize),
+    Map([usize; 2]),
+}
+fn table<'a>(from: &mut Bytes<'a>) -> Result<Vec<Saved<'a>>, String> {
+    let count = from.len()?;
+    let ty = |from: &mut Bytes| from.number().and_then(|k| if k < (PLAIN.len() + count) as u64 { Ok(k as usize) } else { Err(DAMAGED.into()) });
+    (0..count).map(|_| Ok(match from.number()? {
+        STRUCT => {
+            let (name, fields) = (from.text()?, from.many(|b| Ok((b.text()?, ty(b)?)))?);
+            let mut names: Vec<_> = fields.iter().map(|f| f.0).collect();
+            names.sort_unstable();
+            // Two of them would go to the same place.
+            if names.windows(2).any(|w| w[0] == w[1]) {
+                return Err(DAMAGED.into());
+            }
+            Saved::Struct(name, fields)
+        }
+        ENUM => Saved::Enum(from.text()?, from.many(|b| Ok((b.text()?, b.many(ty)?)))?),
+        LIST => Saved::List(ty(from)?),
+        MAP => Saved::Map([ty(from)?, ty(from)?]),
+        _ => return Err(DAMAGED.into()),
+    })).collect()
+}
+
+/// How a value of a saved type gets to where it goes. Those that go nowhere are only read.
+enum Plan {
+    Int,
+    Float,
+    Bool,
+    Text,
+    /// The plan for the items, and the list's number and what its items are when they are empty.
+    List(usize, Option<(u32, Ty, Vec<i64>)>),
+    Map([usize; 2], Option<u32>),
+    /// The plan for each field, and its first slot if it goes anywhere.
+    Struct(Vec<(usize, Option<usize>)>),
+    /// The same for the values of each case, after the number that the case has now. Then what the enum's slots are when they are empty.
+    Enum(Vec<(Option<usize>, Vec<(usize, Option<usize>)>)>, Option<(Vec<Slot>, Vec<i64>)>),
+}
+struct Plans<'a> {
+    v: &'a Version,
+    types: &'a [Saved<'a>],
+    all: Vec<Plan>,
+    made: HashMap<(usize, Option<Ty>), usize>,
+}
+impl Plans<'_> {
+    /// Whether a type of the code is called the same as a saved one.
+    fn same(&self, k: usize, t: Ty) -> bool {
+        let v = self.v;
+        match (k.checked_sub(PLAIN.len()).map(|i| &self.types[i]), t) {
+            (None, _) => PLAIN[k] == t,
+            (Some(Saved::Struct(name, _)), Ty::Struct(s)) => v.structs[s as usize].name.as_bytes() == *name,
+            (Some(Saved::Enum(name, _)), Ty::Enum(e)) => v.enums[e as usize].name.as_bytes() == *name,
+            (Some(Saved::List(item)), Ty::List(l)) => self.same(*item, v.lists[l as usize]),
+            (Some(Saved::Map(parts)), Ty::Map(m)) => (0..2).all(|i| self.same(parts[i], v.maps[m as usize].0[i])),
+            _ => false,
+        }
+    }
+    /// The number of the plan for a saved type that becomes `to`, if that is the same type.
+    fn find(&mut self, k: usize, to: Option<Ty>, deep: usize) -> Result<usize, String> {
+        let (v, types) = (self.v, self.types);
+        let to = to.filter(|&t| self.same(k, t));
+        if let Some(&p) = self.made.get(&(k, to)) {
+            return Ok(p);
+        }
+        if deep > DEEPEST {
+            return Err(DAMAGED.into());
+        }
+        // Types can contain themselves, so this has its number before it is done.
+        let at = self.all.len();
+        self.all.push(Plan::Int);
+        self.made.insert((k, to), at);
+        let mut part = |k: usize, to: Option<(Ty, usize)>| {
+            let to = to.filter(|t| self.same(k, t.0));
+            Ok::<_, String>((self.find(k, to.map(|t| t.0), deep + 1)?, to.map(|t| t.1)))
+        };
+        let plan = match k.checked_sub(PLAIN.len()).map(|i| &types[i]) {
+            None => [Plan::Int, Plan::Float, Plan::Bool, Plan::Text].into_iter().nth(k).unwrap(),
+            Some(Saved::Struct(_, fields)) => {
+                let now = to.map(|t| if let Ty::Struct(s) = t { &v.structs[s as usize].fields[..] } else { unreachable!() }).unwrap_or(&[]);
+                Plan::Struct(fields.iter().map(|f| part(f.1, now.iter().find(|x| x.0.as_bytes() == f.0).map(|x| (x.1, x.2)))).collect::<Result<_, _>>()?)
+            }
+            Some(Saved::Enum(_, cases)) => {
+                let now = to.map(|t| if let Ty::Enum(e) = t { &v.enums[e as usize].cases[..] } else { unreachable!() }).unwrap_or(&[]);
+                let cases = cases.iter().map(|(name, fields)| {
+                    let i = now.iter().position(|c| c.0.as_bytes() == *name);
+                    Ok((i, fields.iter().enumerate().map(|(k, &f)| part(f, i.and_then(|i| now[i].1.get(k).copied()))).collect::<Result<_, String>>()?))
+                });
+                Plan::Enum(cases.collect::<Result<_, String>>()?, to.map(|t| (v.slots(t), v.empty(t))))
+            }
+            Some(Saved::List(item)) => {
+                let to = to.map(|t| if let Ty::List(l) = t { (l, v.lists[l as usize]) } else { unreachable!() });
+                Plan::List(part(*item, to.map(|t| (t.1, 0)))?.0, to.map(|(l, t)| (l, t, v.empty(t))))
+            }
+            Some(Saved::Map(parts)) => {
+                let to = to.map(|t| if let Ty::Map(m) = t { m } else { unreachable!() });
+                let mut half = |i: usize| part(parts[i], to.map(|m| (v.maps[m as usize].0[i], 0)));
+                Plan::Map([half(0)?.0, half(1)?.0], to)
+            }
+        };
+        self.all[at] = plan;
+        Ok(at)
+    }
+}
+
+struct Reader<'a> {
+    v: &'a Version,
+    from: Bytes<'a>,
+    /// Whether the Floats have 32 bits.
+    single: bool,
+    plans: Vec<Plan>,
+}
+impl Reader<'_> {
+    /// Reads a value, and puts it where `to` holds another one, whose texts and lists it gives back. `to` can be dropped at any
+    /// time, also after a mistake.
+    unsafe fn value(&mut self, plan: usize, mut to: Option<&mut [i64]>, deep: usize) -> Result<(), String> {
+        if deep > DEEPEST {
+            return Err(DAMAGED.into());
+        }
+        // The plans don't change any more.
+        let plan = &*(&self.plans[plan] as *const Plan);
+        let x = match plan {
+            Plan::Int => {
+                let x = self.from.number()?;
+                (x >> 1) as i64 ^ -((x & 1) as i64)
+            }
+            Plan::Float => {
+                let x = if self.single {
+                    f32::from_le_bytes(self.from.take(4)?.try_into().unwrap()) as f64
+                } else {
+                    f64::from_le_bytes(self.from.take(8)?.try_into().unwrap())
+                };
+                (if self.v.single { x as f32 as f64 } else { x }).to_bits() as i64
+            }
+            Plan::Bool => match self.from.take(1)?[0] {
+                x @ (0 | 1) => x as i64,
+                _ => return Err(DAMAGED.into()),
+            },
+            Plan::Text => {
+                let s = self.from.text()?;
+                let Some(to) = to else { return Ok(()) };
+                rt_release(to[0]);
+                to[0] = jit_text(s.as_ptr(), s.len() as i64);
+                return Ok(());
+            }
+            Plan::Struct(fields) => {
+                if fields.is_empty() {
+                    self.from.take(1)?;
+                }
+                return fields.iter().try_for_each(|&(p, at)| self.value(p, to.as_deref_mut().zip(at).map(|(t, at)| &mut t[at..]), deep + 1));
+            }
+            Plan::Enum(cases, now) => {
+                let case = self.from.number()?;
+                let (i, fields) = cases.get(case as usize).ok_or(DAMAGED)?;
+                // A case that is gone leaves what was there.
+                let mut to = to.filter(|_| i.is_some());
+                if let (Some(to), Some((kinds, empty)), Some(i)) = (to.as_deref_mut(), now, i) {
+                    release(kinds, to);
+                    to[..empty.len()].copy_from_slice(empty);
+                    to[0] = *i as i64;
+                }
+                return fields.iter().try_for_each(|&(p, at)| self.value(p, to.as_deref_mut().zip(at).map(|(t, at)| &mut t[at..]), deep + 1));
+            }
+            Plan::List(item, now) => {
+                let len = self.from.len()?;
+                let (Some(to), Some((list, ty, empty))) = (to, now) else {
+                    return (0..len).try_for_each(|_| self.value(*item, None, deep + 1));
+                };
+                let new = rt_list(self.v.code().desc(*list), len as i64);
+                rt_release(to[0]);
+                to[0] = new;
+                return self.items(new, *item, *ty, empty, deep);
+            }
+            Plan::Map(parts, now) => {
+                let len = self.from.len()?;
+                return self.map(len, *parts, to.zip(*now), deep);
+            }
+        };
+        if let Some(to) = to {
+            to[0] = x;
+        }
+        Ok(())
+    }
+    /// Fills a new list. After a mistake the rest of it is empty.
+    unsafe fn items(&mut self, list: i64, plan: usize, ty: Ty, empty: &[i64], deep: usize) -> Result<(), String> {
+        let (mut at, mut slots, mut result) = (Items::new(self.v, list, ty), empty.to_vec(), Ok(()));
+        for _ in 0..len_of(list) {
+            slots.copy_from_slice(empty);
+            if result.is_ok() {
+                result = self.value(plan, Some(&mut slots), deep + 1);
+            }
+            at.place.set_all(&slots);
+            at.next();
+        }
+        result
+    }
+    /// The code finds keys by their order. The cases of an enum can have another one now, or be gone.
+    unsafe fn map(&mut self, len: usize, parts: [usize; 2], now: Option<(&mut [i64], u32)>, deep: usize) -> Result<(), String> {
+        let Some((to, m)) = now else {
+            return parts.iter().try_for_each(|&p| (0..len).try_for_each(|_| self.value(p, None, deep + 1)));
+        };
+        let v = self.v;
+        let (types, lists) = v.maps[m as usize];
+        let empty = types.map(|t| v.empty(t));
+        let mut all = vec![];
+        let mut result = Ok(());
+        for (k, &plan) in parts.iter().enumerate() {
+            let mut one = Vec::with_capacity(len);
+            for _ in 0..len {
+                // No case has this number, so it stays for one that is gone.
+                let mut slots = if k == 0 && matches!(types[0], Ty::Enum(_)) { vec![-1] } else { empty[k].clone() };
+                if result.is_ok() {
+                    result = self.value(plan, Some(&mut slots), deep + 1);
+                }
+                one.push(slots);
+            }
+            all.push(one);
+        }
+        let (values, keys) = (all.pop().unwrap(), all.pop().unwrap());
+        let kinds = types.map(|t| v.slots(t));
+        let mut pairs: Vec<_> = keys.into_iter().zip(values).collect();
+        let order = |a: &[i64], b: &[i64]| if types[0] == Ty::Text { bytes_of(a[0]).cmp(bytes_of(b[0])) } else { a[0].cmp(&b[0]) };
+        pairs.sort_by(|a, b| order(&a.0, &b.0));
+        if matches!(types[0], Ty::Enum(_)) {
+            pairs.retain(|(k, x)| {
+                if k[0] < 0 {
+                    release(&kinds[1], x);
+                }
+                k[0] >= 0
+            });
+        }
+        if pairs.windows(2).any(|w| order(&w[0].0, &w[1].0).is_eq()) {
+            result = result.and(Err(DAMAGED.into()));
+        }
+        let new = lists.map(|l| rt_list(v.code().desc(l), pairs.len() as i64));
+        let mut at = [0, 1].map(|k| Items::new(v, new[k], types[k]));
+        for (key, value) in pairs {
+            at[0].place.set_all(&key);
+            at[1].place.set_all(&value);
+            at.iter_mut().for_each(Items::next);
+        }
+        for k in 0..2 {
+            rt_release(to[k]);
+            to[k] = new[k];
+        }
+        result
+    }
+}
+unsafe fn bytes_of<'a>(x: i64) -> &'a [u8] {
+    std::slice::from_raw_parts((x as usize + HEADER) as *const u8, len_of(x))
+}
+
+impl Value {
+    /// The value as bytes, for a file or another computer. The same value of the same code always gives the same bytes. They hold the types'
+    /// names and fields too, so `Script::restore` can read them after the code has changed.
+    pub fn save(&self) -> Result<Vec<u8>, String> {
+        let Value::Object(o) = self else { return Err("only a list, a map, a struct or an enum that the code made can be saved".into()) };
+        let v = &*o.version;
+        let mut w = Writer { v, out: START.to_vec(), types: vec![] };
+        w.out.push(v.single as u8);
+        w.find(o.ty);
+        w.table();
+        let _heap = v.heap.lock();
+        unsafe { w.value(o.ty, &o.slots, 0)? };
+        let end = sum(&w.out);
+        w.out.extend(end);
+        Ok(w.out)
+    }
+}
+impl Script {
+    /// The value that `save` made these bytes from. If the code has changed since, fields are matched by name as in `adopt`: a new one, or one
+    /// whose type changed, starts as 0, "" or an empty list, and so does an enum whose case is gone.
+    ///
+    /// The bytes can come from anywhere: those that make no sense are an error. They can still hold any value of their type, so what comes
+    /// from another player has to be checked like all input. A value takes up to some hundred times as much memory as its bytes, so limit
+    /// their number first.
+    pub fn restore(&self, bytes: &[u8]) -> Result<Value, String> {
+        self.restore_into(bytes, None)
+    }
+    /// The same, but a new field starts as what `base` has there, such as a fresh state.
+    pub fn restore_into(&self, bytes: &[u8], base: Option<Value>) -> Result<Value, String> {
+        let v = &self.version;
+        let start = START.len() - 1;
+        if bytes.len() < START.len() + 1 + 8 || bytes[..start] != START[..start] {
+            return Err("these bytes are no saved value".into());
+        }
+        if bytes[start] != START[start] {
+            return Err("this value was saved in another format, by another version of the compiler".into());
+        }
+        let (rest, end) = bytes.split_at(bytes.len() - 8);
+        if sum(rest) != end || rest[start + 1] > 1 {
+            return Err(DAMAGED.into());
+        }
+        let mut from = Bytes(&rest[start + 2..]);
+        let types = table(&mut from)?;
+        let mut plans = Plans { v, types: &types, all: vec![], made: HashMap::new() };
+        let name = match types.first().ok_or(DAMAGED)? {
+            Saved::Struct(name, _) | Saved::Enum(name, _) => format!("`{}`", String::from_utf8_lossy(name)),
+            _ => "such list or map".into(),
+        };
+        let all = (0..v.structs.len() as u32).map(Ty::Struct).chain((0..v.enums.len() as u32).map(Ty::Enum));
+        let mut all = all.chain((0..v.lists.len() as u32).map(Ty::List)).chain((0..v.maps.len() as u32).map(Ty::Map));
+        let ty = all.find(|&t| plans.same(PLAIN.len(), t)).ok_or_else(|| format!("the code has no {name}"))?;
+        let mut later = vec![];
+        let _heap = v.heap.lock();
+        let first = plans.find(PLAIN.len(), Some(ty), 0)?;
+        let mut slots = match base {
+            None => v.empty(ty),
+            Some(x) => unsafe { lower(v, ty, x, &mut later)? },
+        };
+        let mut r = Reader { v, from, single: rest[start + 1] == 1, plans: plans.all };
+        let result = unsafe { r.value(first, Some(&mut slots), 0) };
+        let result = if r.from.0.is_empty() { result } else { result.and(Err(DAMAGED.into())) };
+        unsafe {
+            if let Err(e) = result {
+                release(&v.slots(ty), &slots);
+                return Err(e);
+            }
+            Ok(Value::Object(Object::with(v, ty, slots)))
+        }
+    }
+}

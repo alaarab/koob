@@ -21,8 +21,8 @@ koob::fields! {
 }
 
 const CODE: &str = include_str!("../copies/copies.koob");
-const WAYS: [&str; 16] = ["cloned", "joined in the code", "changed in the code", "a call that fails", "a call that runs out of steps", "set to a number", "set to a text",
-    "set to a part of another value", "a column written", "a list written", "arranged", "adopted", "taken out as items", "a list for quick", "a state for quick", "a state for quick that fails"];
+const WAYS: [&str; 17] = ["cloned", "joined in the code", "changed in the code", "a call that fails", "a call that runs out of steps", "set to a number", "set to a text",
+    "set to a part of another value", "a column written", "a list written", "arranged", "adopted", "taken out as items", "a list for quick", "a state for quick", "a state for quick that fails", "saved and restored"];
 
 /// All that a value holds, and what `get` finds inside.
 fn text(w: &Value) -> String {
@@ -170,6 +170,16 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
                 assert_eq!((format!("{leaves:?}"), format!("{:?}", new.get("mids.0.leaves").unwrap())), (had.clone(), had), "{after}");
                 p.add(other);
                 w = new;
+            }
+            "saved and restored" => {
+                let bytes = w.save().unwrap();
+                // Sometimes into the parts of another value, which has to stay as it was.
+                let made = if r.below(2) == 0 { s.restore(&bytes) } else { s.restore_into(&bytes, Some(from)) }.unwrap();
+                assert_eq!(text(&made), text(&w), "{after}");
+                let mut cut = bytes.clone();
+                cut[r.below(bytes.len())] ^= 1;
+                assert!(s.restore(&cut).is_err());
+                w = s.call("change", [made, then.into(), n.into()]).unwrap();
             }
             "a state for quick that fails" => {
                 let quick = s.quick::<(Value, Value, i64, i64), i64>("fails").unwrap();

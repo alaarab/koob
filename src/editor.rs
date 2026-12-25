@@ -9,6 +9,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use url::Url;
 
 /// A test that takes longer than this fails here, so that typing never waits for long.
 const TIMEOUT_MS: i64 = 500;
@@ -85,33 +86,30 @@ fn send(mut m: Value) {
 }
 
 fn path_of(uri: &Value) -> Option<PathBuf> {
-    let s = uri.as_str()?.strip_prefix("file://")?.as_bytes();
-    let mut out = vec![];
-    let mut i = 0;
-    while i < s.len() {
-        let hex = s.get(i + 1..i + 3).filter(|_| s[i] == b'%').and_then(|h| std::str::from_utf8(h).ok());
-        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            Some(b) => {
-                out.push(b);
-                i += 3;
-            }
-            None => {
-                out.push(s[i]);
-                i += 1;
-            }
-        }
+    let url = Url::parse(uri.as_str()?).ok()?;
+    if url.scheme() != "file" {
+        return None;
     }
-    Some(PathBuf::from(String::from_utf8(out).ok()?))
+    url.to_file_path().ok()
 }
-fn uri_of(p: &Path) -> String {
-    let mut out = String::from("file://");
-    for &b in p.to_string_lossy().as_bytes() {
-        match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out += &format!("%{b:02X}"),
-        }
+fn uri_of(p: &Path) -> Option<String> {
+    Url::from_file_path(p).ok().map(String::from)
+}
+
+#[test]
+fn editor_file_uris() {
+    assert!(path_of(&json!("https://example.com/game")).is_none());
+    #[cfg(windows)]
+    let cases = [
+        (r"C:\games\a b\é#.koob", "file:///C:/games/a%20b/%C3%A9%23.koob"),
+        (r"\\server\share\main.koob", "file://server/share/main.koob"),
+    ];
+    #[cfg(not(windows))]
+    let cases = [("/games/a b/é#.koob", "file:///games/a%20b/%C3%A9%23.koob")];
+    for (path, uri) in cases {
+        assert_eq!(path_of(&json!(uri)).as_deref(), Some(Path::new(path)));
+        assert_eq!(uri_of(Path::new(path)).as_deref(), Some(uri));
     }
-    out
 }
 
 fn holds_code(dir: &Path) -> bool {
@@ -213,7 +211,7 @@ impl Server {
     }
     fn definition(&mut self, file: &Path, at: &Value) -> Value {
         let Some((p, places)) = self.found(file, at) else { return Value::Null };
-        places.iter().map(|(f, line)| json!({ "uri": uri_of(f), "range": p.range(f, *line) })).collect()
+        places.iter().filter_map(|(f, line)| Some(json!({ "uri": uri_of(f)?, "range": p.range(f, *line) }))).collect()
     }
     /// Shows the first line of the definition, or all of a short struct or enum.
     fn hover(&mut self, file: &Path, at: &Value) -> Value {
@@ -304,9 +302,10 @@ impl Program {
             }));
         }
         for (file, marks) in marks {
+            let Some(uri) = uri_of(&file) else { continue };
             send(json!({
                 "method": "textDocument/publishDiagnostics",
-                "params": { "uri": uri_of(&file), "diagnostics": marks },
+                "params": { "uri": uri, "diagnostics": marks },
             }));
             if !marks.is_empty() {
                 self.marked.insert(file);

@@ -2,7 +2,7 @@
 import json, pathlib, re, subprocess, sys, tempfile, time
 
 compiler = pathlib.Path(sys.argv[1]).resolve()
-ext = compiler.name
+ext = compiler.stem
 CODE = '''type Ball = { y: number }
 function fall(b: Ball): Ball { return { y: b.y + 1 } }
 test("falls", () => { expect(fall({ y: 1 }).y == 2) })

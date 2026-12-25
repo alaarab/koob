@@ -186,3 +186,21 @@ fn only_the_linkers_entry_point_is_callable() {
     assert!(s.signature("privateHelper").is_none());
     assert!(s.call("privateHelper", []).is_err());
 }
+
+#[test]
+fn quick_checks_each_state_after_a_slice() {
+    let rules = Rules::new("slices", r#"
+        type World = { n: int }
+        function start(): World { return { n: 7 } }
+        function add(xs: int[], w: World, ys: int[], v: World): World {
+            return { n: xs[0] + w.n + ys[0] + v.n }
+        }
+    "#);
+    let s = rules.load();
+    let add = s.quick::<(&[i64], Value, &[i64], Value), Value>("add").unwrap();
+    let world = s.call("start", []).unwrap();
+    let other = rules.load().call("start", []).unwrap();
+    assert!(add.call((&[1], world.clone(), &[2], other)).is_err());
+    let total = add.call((&[1], world.clone(), &[2], world)).unwrap();
+    assert_eq!(total.get("n").unwrap().int(), 17);
+}

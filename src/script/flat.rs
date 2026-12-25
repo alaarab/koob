@@ -143,6 +143,9 @@ impl<T: Flat + 'static> Args for &[T] {
     fn takes(out: &mut Takes) {
         out.big(Some(Rows::new::<T>));
     }
+    fn wrong(_: &&[T], bigs: &mut std::slice::Iter<Big>) -> bool {
+        !matches!(bigs.next(), Some(Big(Kind::List(_))))
+    }
     fn fill(items: &[T], bigs: &mut std::slice::Iter<Big>, to: &mut Sink) {
         let Some(Big(Kind::List(rows))) = bigs.next() else { unreachable!() };
         to.next(unsafe { rows.list(items) });

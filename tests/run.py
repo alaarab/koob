@@ -204,6 +204,7 @@ def built_in():
 
 jobs = {f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]}
 jobs["failure messages"] = fails
+jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
 for e in sorted((root / "examples").iterdir()):
     if any("function draw(" in f.read_text() for f in e.glob(f"*.{name}")):
         jobs[f"{e.name} in the browser"] = lambda e=e: browser(f"examples/{e.name}", 12000)

@@ -332,6 +332,51 @@ def watch_replays():
     return "noticed an edited and a deleted replay"
 
 
+PROGRAMS = """
+calendar | 2024 1 | 1 tea | 1: tea
+csv | | "a,b",c | a,b\\tc
+diff | OLD NEW | | +1 -1
+four | 1212121 | | X wins
+index | | cat cat\\nCat | cat\\t3\\t1-2
+life | | ...\\n###\\n... | period 2
+queue | 1 | A 0 5 0\\nB 1 2 0 | B left at 1
+routes | a c | a b 3\\nb c 2 | a -> b -> c
+runoff | | a\\na\\nb\\nb\\nc b | winner b
+schedule | 2 | a 3\\nb 2 a | finish 5
+split | | a 10 a b | b pays a 5 cents
+stack | | 3 4 +\\ndup * | 49
+twentyone | 12 s | | dealer 8426
+warehouse | rrrlllddrrr | | Delivered!
+wrap | 6 | - red blue |   blue
+"""
+PLAYED = {
+    "four": "0 touch 280 300\n0.1 lift\n0.7 expect world.past.length == 2\n0.8 touch 70 690\n0.9 lift\n1 expect world.past.length == 0\n",
+    "warehouse": "0 touch 210 294\n0.1 lift\n0.2 expect world.board.pushes == 1\n0.3 touch 160 660\n0.4 lift\n0.5 expect world.board.pushes == 0\n"
+        "0.6 touch 490 660\n0.7 lift\n0.8 expect world.room == 1\n",
+    "twentyone": "0.1 touch 100 660\n0.2 lift\n0.3 touch 410 662\n0.4 lift\n0.5 expect world.hands.length == 2\n0.6 touch 170 663\n0.7 lift\n"
+        "0.8 expect world.stage == \"result\"\n0.9 touch 170 663\n1.0 lift\n1.1 expect world.stage == \"bet\"\n",
+}
+
+
+def programs():
+    """Each example with arguments and input says the same with `run` and as an executable, and has the right text in it."""
+    lines = [[p.strip(" ") if k < 3 else p[1:] for k, p in enumerate(l.split("|"))] for l in PROGRAMS.strip().split("\n")]
+    with tempfile.TemporaryDirectory() as d:
+        old, new, out = (pathlib.Path(d) / n for n in ("old", "new", "out"))
+        old.write_text("a\nb\n")
+        new.write_text("a\nc\n")
+        for program, args, given, want in lines:
+            args = [{"OLD": str(old), "NEW": str(new)}.get(a, a) for a in args.split()]
+            given, want = (x.replace("\\n", "\n").replace("\\t", "\t") for x in (given, want))
+            run(compiler, "build", f"examples/{program}", "-o", out)
+            said = [subprocess.run([*cmd, *args], input=given, capture_output=True, text=True, timeout=30, cwd=root).stdout for cmd in ([compiler, "run", f"examples/{program}"], [out])]
+            assert said[0] == said[1] and want in said[0], (program, said)
+        for game, script in PLAYED.items():
+            new.write_text(script)
+            run(compiler, "drive", f"examples/{game}", new)
+    return f"{len(lines)} programs, and {len(PLAYED)} games from a script"
+
+
 def browser(game, steps):
     """A game's state has to be the same, bit for bit, inside the compiler, in a native
     program and in WebAssembly."""
@@ -502,6 +547,7 @@ jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
 jobs["overlapping key presses"] = keys
 jobs["rules that bots try to break"] = bots
+jobs["programs with input"] = programs
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()
 jobs["watching replays"] = watch_replays
 

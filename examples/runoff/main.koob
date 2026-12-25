@@ -1,0 +1,102 @@
+// Instant runoff for a club poll. Each row is a partial ranking.
+// Drop the alphabetically last tied low candidate unless all tie.
+// Count only continuing ballots towards a majority.
+type Poll = { rounds: string[], result: string }
+
+function preference(ballot: string[], active: string[]): string {
+  for (const name of ballot) {
+    if (active.includes(name)) return name
+  }
+  return ""
+}
+
+function election(text: string): Poll {
+  let ballots: string[][] = []
+  let candidates: string[] = []
+  let n = 0
+  for (const row of text.lines()) {
+    n++
+    const ballot = row.words()
+    if (ballot.length == 0) continue
+    let seen: string[] = []
+    for (const name of ballot) {
+      if (seen.includes(name)) {
+        return { rounds: [], result: `duplicate on line ${n}` }
+      }
+      seen.push(name)
+      if (!candidates.includes(name)) candidates.push(name)
+    }
+    ballots.push(ballot)
+  }
+  let active = candidates.sort()
+  let rounds: string[] = []
+  while (active.length > 0) {
+    let votes: Record<string, int> = {}
+    for (const name of active) votes[name] = 0
+    let total = 0
+    for (const b of ballots) {
+      const choice = preference(b, active)
+      if (choice != "") {
+        votes[choice]++
+        total++
+      }
+    }
+    const ranked = active.sortBy(name => -votes[name])
+    const high = ranked[0]
+    const low = ranked.at(-1)
+    const counts = ranked.map(name => `${name}=${votes[name]}`)
+    const exhausted = ballots.length - total
+    rounds.push(counts.join(" ") + ` exhausted=${exhausted}`)
+    if (votes[high] * 2 > total) {
+      return { rounds, result: "winner " + high }
+    }
+    if (votes[high] == votes[low]) {
+      return { rounds, result: "tie " + active.join(" ") }
+    }
+    active = active.filter(name => name != low)
+  }
+  return { rounds, result: "no ballots" }
+}
+
+function main() uses Console {
+  const poll = election(readInput())
+  for (let i = 0; i < poll.rounds.length; i++) {
+    console.log(`Round ${i + 1}: ${poll.rounds[i]}`)
+  }
+  console.log(poll.result)
+}
+
+test("second choice changes winner", () => {
+  const p = election("a\na\nb\nb\nc b")
+  expect(p.result).toBe("winner b")
+  expect(p.rounds.length).toBe(2)
+  expect(p.rounds[1]).toBe("b=3 a=2 exhausted=0")
+})
+
+test("exhausted ballots leave denominator", () => {
+  const p = election("a\na\na\nb\nb\nc")
+  expect(p.result).toBe("winner a")
+  expect(p.rounds[1]).toBe("a=3 b=2 exhausted=1")
+})
+
+test("tie and empty input", () => {
+  expect(election("b\na").result).toBe("tie a b")
+  expect(election("").result).toBe("no ballots")
+})
+
+test("tied low uses documented rule", () => {
+  const p = election("a\na\nb c\nc a")
+  expect(p.result).toBe("winner a")
+  expect(p.rounds[1]).toBe("a=3 b=1 exhausted=0")
+})
+
+test("bad ranking identifies original line", () => {
+  const p = election("a\n\nb a b")
+  expect(p.result).toBe("duplicate on line 3")
+  expect(p.rounds.length).toBe(0)
+})
+
+test("immediate majority includes single candidate", () => {
+  expect(election("x").result).toBe("winner x")
+  expect(election("x y\nx\ny").rounds.length).toBe(1)
+})

@@ -1,0 +1,100 @@
+// ASCII word concordance with line ranges and occurrence counts.
+// Optional argument filters by prefix. Apostrophes inside words survive.
+type Entry = { count: int, lines: int[] }
+
+function tokens(s: string): string[] {
+  let result: string[] = []
+  let word = ""
+  let pending = false
+  for (const c of s.toLowerCase()) {
+    if (isLetter(c) || isDigit(c)) {
+      if (pending) word += "'"
+      word += c
+      pending = false
+    } else if (c == "'" && word != "" && !pending) {
+      pending = true
+    } else {
+      if (word != "") result.push(word)
+      word = ""
+      pending = false
+    }
+  }
+  if (word != "") result.push(word)
+  return result
+}
+
+function buildIndex(text: string): Record<string, Entry> {
+  let entries: Record<string, Entry> = {}
+  let n = 0
+  for (const row of text.lines()) {
+    n++
+    for (const word of tokens(row)) {
+      if (!(word in entries)) entries[word] = { count: 0, lines: [] }
+      entries[word].count++
+      if (entries[word].lines.length == 0 || entries[word].lines.at(-1) != n) {
+        entries[word].lines.push(n)
+      }
+    }
+  }
+  return entries
+}
+
+function ranges(lines: int[]): string {
+  let parts: string[] = []
+  let i = 0
+  while (i < lines.length) {
+    const start = lines[i]
+    while (i + 1 < lines.length && lines[i + 1] == lines[i] + 1) {
+      i++
+    }
+    const end = lines[i]
+    if (start == end) parts.push(String(start))
+    else parts.push(`${start}-${end}`)
+    i++
+  }
+  return parts.join(",")
+}
+
+function render(text: string, prefix: string): string[] {
+  const entries = buildIndex(text)
+  let rows: string[] = []
+  for (const word of Object.keys(entries)) {
+    if (word.startsWith(prefix.toLowerCase())) {
+      const e = entries[word]
+      rows.push(`${word}\t${e.count}\t${ranges(e.lines)}`)
+    }
+  }
+  return rows
+}
+
+function main() uses Console {
+  const a = args()
+  const prefix = a.length == 0 ? "" : a[0]
+  for (const row of render(readInput(), prefix)) console.log(row)
+}
+
+test("quotes and contractions", () => {
+  expect(tokens("'Can't' stop!")).toBe(["can't", "stop"])
+  expect(tokens("x-12  a''b")).toBe(["x", "12", "a", "b"])
+})
+
+test("one reference per line", () => {
+  const entries = buildIndex("Cat cat\n\nCAT")
+  expect(entries["cat"].count).toBe(3)
+  expect(entries["cat"].lines).toBe([1, 3])
+})
+
+test("range boundaries", () => {
+  expect(ranges([1, 2, 3, 5, 8, 9])).toBe("1-3,5,8-9")
+  expect(ranges([7])).toBe("7")
+})
+
+test("case insensitive prefix", () => {
+  const rows = render("do dog cat\ndog", "D")
+  expect(rows).toBe(["do\t1\t1", "dog\t2\t1-2"])
+})
+
+test("punctuation produces no rows", () => {
+  expect(render("! ? ...", "").length).toBe(0)
+  expect(render("a", "b").length).toBe(0)
+})

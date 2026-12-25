@@ -1,0 +1,102 @@
+// Monday-first Gregorian calendar. Input rows: day followed by a note.
+// A star marks each annotated date, with an agenda below the grid.
+type Note = { day: int, text: string }
+
+function leap(y: int): boolean {
+  return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+function days(y: int, m: int): int {
+  const sizes = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  if (m == 2 && leap(y)) return 29
+  return sizes[m - 1]
+}
+
+function firstDay(y: int, m: int): int {
+  // January 1 of year 1 was Monday in the proleptic calendar.
+  const past = y - 1
+  let count = 365 * past + Math.floor(past / 4)
+  count -= Math.floor(past / 100)
+  count += Math.floor(past / 400)
+  for (let i = 1; i < m; i++) count += days(y, i)
+  return count % 7
+}
+
+function weeks(y: int, m: int, notes: Note[]): string[] {
+  let rows: string[] = []
+  let col = firstDay(y, m)
+  let row = "    ".repeat(col)
+  for (let d = 1; d <= days(y, m); d++) {
+    const mark = notes.some(n => n.day == d) ? "*" : " "
+    row += String(d).padStart(2, " ") + mark + " "
+    col++
+    if (col == 7 || d == days(y, m)) {
+      rows.push(row.slice(0, row.length - 1))
+      row = ""
+      col = 0
+    }
+  }
+  return rows
+}
+
+function page(y: int, m: int, text: string): string {
+  if (y < 1 || y > 9999 || m < 1 || m > 12) return "invalid month or year"
+  let notes: Note[] = []
+  for (const row of text.lines()) {
+    const a = row.words()
+    if (a.length == 0) continue
+    if (a.length < 2 || !isInt(a[0])) return "expected day and note"
+    const day = parseInt(a[0])
+    if (day < 1 || day > days(y, m)) return "day out of range"
+    notes.push({ day, text: a.slice(1).join(" ") })
+  }
+  let out = [String(y) + "-" + String(m).padStart(2, "0")]
+  out.push("Mo  Tu  We  Th  Fr  Sa  Su")
+  for (const row of weeks(y, m, notes)) out.push(row)
+  for (const n of notes.sortBy(n => n.day)) {
+    out.push(`${n.day}: ${n.text}`)
+  }
+  return out.join("\n")
+}
+
+function main() uses Console {
+  const a = args()
+  if (a.length != 2 || !isInt(a[0]) || !isInt(a[1])) {
+    console.error("usage: calendar YEAR MONTH < notes")
+    return
+  }
+  console.log(page(parseInt(a[0]), parseInt(a[1]), readInput()))
+}
+
+test("century leap rule", () => {
+  expect(days(1900, 2)).toBe(28)
+  expect(days(2000, 2)).toBe(29)
+  expect(days(2024, 2)).toBe(29)
+})
+
+test("known weekdays", () => {
+  expect(firstDay(1970, 1)).toBe(3)
+  expect(firstDay(2024, 1)).toBe(0)
+  expect(firstDay(2024, 3)).toBe(4)
+})
+
+test("four and six week months", () => {
+  expect(weeks(2021, 2, []).length).toBe(4)
+  expect(weeks(2021, 8, []).length).toBe(6)
+})
+
+test("agenda order and markers", () => {
+  const s = page(2024, 1, "7 lunch\n1 walk\n1 tea")
+  expect(s.includes(" 1*"))
+  expect(s.endsWith("1: walk\n1: tea\n7: lunch"))
+})
+
+test("reject impossible dates", () => {
+  expect(page(2023, 2, "29 leap").startsWith("day out"))
+  expect(page(0, 1, "")).toBe("invalid month or year")
+})
+
+test("month begins on Sunday", () => {
+  const rows = weeks(2021, 8, [])
+  expect(rows[0].trim()).toBe("1")
+})

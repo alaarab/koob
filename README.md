@@ -45,6 +45,9 @@ cargo run --release --example engine
 - `examples/todo` is a web page with a list of things to do.
 - `examples/count` counts the lines of code in a folder.
 - `examples/json` reads a JSON file and shows a part of it, neatly laid out.
+- `examples/four`, `examples/warehouse` and `examples/twentyone` are games to play in a browser or with arguments.
+- `calendar`, `csv`, `diff`, `index`, `life`, `queue`, `routes`, `runoff`, `schedule`, `split`, `stack` and `wrap`, also in `examples`, are small programs for
+  the command line, each with tests.
 - `examples/engine` is a program in Rust that runs Koob rules, takes snapshots, goes back in
   time, and takes over new rules while it runs.
 

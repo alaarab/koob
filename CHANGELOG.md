@@ -24,6 +24,10 @@ says how. 0.1.0 was only the number in the source, and never a package.
 - **Changed for Rust:** implementing the traits for the arguments of built-in code, and `Built::at`, are `unsafe`, because a wrong one breaks memory.
 - Fixed at the border with Rust: enums that hold themselves could be cut apart, a changed type could mix up new fields, `quick` rounded single-precision numbers differently
   from `call`, a failed reload wasn't tried again, and loading a script took over the program's own alarm.
+- Fixed: powers of negative numbers above 1024, and `Math.random()` with 32 bits could be exactly 1.
+- Fixed in scripts for games: keys that overlap end each on their own, and `input` is worked out where the script says it, not at the start. Going on from an earlier
+  moment in the browser forgets what came after it.
+- **New: 15 more examples**, three of them games.
 - Fixed in the tools: a saved replay can't hang every later test, a failing bot says where, paths work in the editor on Windows, and `rename.sh` stops before it overwrites a file.
 - Faster: searching long texts that repeat, sorting lists that are shared, `startsWith` and `endsWith`, and compiling long conditions and chains of small functions.
 - Fixed: `sort` with the name of a function, a string next to an enum whose cases hold values, `[] ==` a type with fields, `Math.max` with many values and a

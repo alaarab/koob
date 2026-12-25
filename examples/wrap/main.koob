@@ -1,0 +1,106 @@
+// Reflow plain prose, blank lines and simple bullet lists.
+// Measure in Unicode code points. Keep long words intact.
+type Block = { prefix: string, words: string[] }
+
+function size(s: string): int {
+  return s.split("").length
+}
+
+function formatBlock(b: Block, width: int): string[] {
+  let lines: string[] = []
+  let current = b.prefix
+  let used = size(current)
+  const indent = " ".repeat(used)
+  let first = true
+  for (const word of b.words) {
+    const n = size(word)
+    if (!first && used + 1 + n > width) {
+      lines.push(current)
+      current = indent
+      used = size(indent)
+      first = true
+    }
+    if (!first) {
+      current += " "
+      used++
+    }
+    current += word
+    used += n
+    first = false
+  }
+  if (!first) lines.push(current)
+  return lines
+}
+
+function bullet(s: string): boolean {
+  return s.startsWith("- ") || s.startsWith("* ") || s.startsWith("+ ")
+}
+
+function reflow(text: string, width: int): string {
+  let output: string[] = []
+  let b: Block = { prefix: "", words: [] }
+  let gap = false
+  for (const raw of text.lines()) {
+    const s = raw.trim()
+    if (s == "" || bullet(s)) {
+      if (b.words.length > 0) {
+        for (const row of formatBlock(b, width)) output.push(row)
+        b = { prefix: "", words: [] }
+      }
+    }
+    if (s == "") {
+      gap = output.length > 0
+      continue
+    }
+    if (gap) {
+      output.push("")
+      gap = false
+    }
+    if (bullet(s)) {
+      b.prefix = s.slice(0, 2)
+      b.words = s.slice(2).words()
+    } else {
+      for (const word of s.words()) b.words.push(word)
+    }
+  }
+  for (const row of formatBlock(b, width)) output.push(row)
+  return output.join("\n")
+}
+
+function main() uses Console {
+  const a = args()
+  let width = 72
+  if (a.length > 0) {
+    if (!isInt(a[0])) {
+      console.error("expected a column count")
+      return
+    }
+    width = parseInt(a[0])
+  }
+  if (width < 3 || width > 10000) {
+    console.error("width outside 3..10000")
+    return
+  }
+  const out = reflow(readInput(), width)
+  if (out != "") console.log(out)
+}
+
+test("collapse spaces but separate paragraphs", () => {
+  expect(reflow("\n a   b\nc\n\n\n d \n", 5)).toBe("a b c\n\nd")
+  expect(reflow(" \n", 5)).toBe("")
+})
+
+test("hanging indentation", () => {
+  const s = "- red blue\ngreen\n* x"
+  expect(reflow(s, 7)).toBe("- red\n  blue\n  green\n* x")
+})
+
+test("measure characters and allow overflow", () => {
+  expect(reflow("é 😀 ok", 3)).toBe("é 😀\nok")
+  expect(reflow("longword a", 3)).toBe("longword\na")
+})
+
+test("stable when rewrapped", () => {
+  const s = reflow("a b c d\n\n+ e f g", 4)
+  expect(reflow(s, 4)).toBe(s)
+})

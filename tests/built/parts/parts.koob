@@ -79,3 +79,4 @@ function around(s: Side): Side uses Engine { return facing(s) }
 
 enum Expr { Num(int), Neg(Expr), Many(Expr[]) }
 function negative(): Expr { return Expr.Neg(Expr.Num(7)) }
+function identity(n: number): number { return n }

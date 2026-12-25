@@ -784,6 +784,8 @@ pub struct Quick<A, R> {
     call: Call,
     /// Which slots of the arguments the function doesn't take over, and that hold a text or a list.
     held: Vec<usize>,
+    /// Which argument slots need rounding before the call, even without optimization.
+    singles: Vec<usize>,
     params: usize,
     /// The arguments that are lists or whole values, in order, and the same for the results.
     bigs: [Vec<Big>; 2],
@@ -818,7 +820,15 @@ impl Script {
         let v = &self.version;
         let f = v.functions.get(name).ok_or_else(|| format!("there is no function `{name}`"))?;
         let slots = f.params.iter().flat_map(|&(ty, own)| v.slots(ty).into_iter().map(move |s| (s, own)));
-        let held = slots.enumerate().filter(|(_, (s, own))| s.is_ref() && !own).map(|(k, _)| k).collect();
+        let (mut held, mut singles) = (vec![], vec![]);
+        for (k, (slot, own)) in slots.enumerate() {
+            if slot.is_ref() && !own {
+                held.push(k);
+            }
+            if v.single && slot == Slot::Float {
+                singles.push(k);
+            }
+        }
         let (mut a, mut r) = (Takes::default(), Takes::default());
         A::takes(&mut a);
         R::gives(&mut r);
@@ -826,7 +836,7 @@ impl Script {
         let (takes, _) = v.matching(&params, a).map_err(|why| format!("`{name}` takes {why}"))?;
         let (gives, ret) = v.matching(&f.gives, r).map_err(|why| format!("`{name}` returns {why}"))?;
         let params = params.iter().map(|&t| v.count(t)).sum();
-        Ok(Quick { version: v.clone(), call: f.call, held, params, bigs: [takes, gives], ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
+        Ok(Quick { version: v.clone(), call: f.call, held, singles, params, bigs: [takes, gives], ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
     }
 }
 impl Version {
@@ -888,6 +898,9 @@ impl<A: Args, R: Gives> Quick<A, R> {
         }
         let _heap = self.version.heap.lock();
         A::fill(args, &mut self.bigs[0].iter(), &mut Sink(from[..self.params].iter_mut()));
+        for &k in &self.singles {
+            from[k] = (f64::from_bits(from[k] as u64) as f32 as f64).to_bits() as i64;
+        }
         let mut report = Report::empty();
         let failed = unsafe { jit_call(self.call, self.limit, self.version.given.as_ptr(), from.as_ptr(), to.as_mut_ptr(), &mut report) } != 0;
         if failed {

@@ -64,6 +64,7 @@ fn play(out: &mut String, name: &str, s: &mut Script) -> Result<(), String> {
 }
 
 fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
+    assert_eq!(s.quick::<f64, f64>("identity")?.call(16_777_217.0)?, 16_777_216.0);
     let mut expr = s.call("negative", [])?;
     assert!(expr.arrange("0", &[]).is_err());
     assert_eq!(expr.get("0.0")?.int(), 7);

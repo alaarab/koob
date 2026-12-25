@@ -228,3 +228,18 @@ fn retry_after_missing_import_or_rejected_candidate() {
     assert_eq!(s.call("f", []).unwrap().int(), 3);
     assert!(!s.reload().unwrap());
 }
+
+#[test]
+fn quick_and_ordinary_calls_round_the_same_arguments() {
+    let rules = Rules::new("precision", r#"
+        const FLOAT_BITS = 32
+        function identity(n: number): number { return n }
+        function last(i: int, n: number): number { return n }
+    "#);
+    let s = rules.load();
+    let n = 16_777_217.0;
+    let expected = s.call("identity", [n.into()]).unwrap().float();
+    assert_eq!(expected, 16_777_216.0);
+    assert_eq!(s.quick::<f64, f64>("identity").unwrap().call(n).unwrap(), expected);
+    assert_eq!(s.quick::<(i64, f64), f64>("last").unwrap().call((1, n)).unwrap(), expected);
+}

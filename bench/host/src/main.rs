@@ -20,16 +20,20 @@ fn start(r: &Script) -> Value {
     r.call("start", [UNITS.into()]).unwrap()
 }
 /// Memory in MB, on Linux only.
-fn memory() -> f64 {
-    let all = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let line = all.lines().find(|l| l.starts_with("VmRSS"));
-    line.map_or(0.0, |l| l.split_whitespace().nth(1).unwrap().parse::<f64>().unwrap() / 1024.0)
+fn memory() -> Option<f64> {
+    let all = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = all.lines().find(|l| l.starts_with("VmRSS"))?;
+    Some(line.split_whitespace().nth(1)?.parse::<f64>().ok()? / 1024.0)
+}
+/// The same as text, after what it was before.
+fn megabytes(before: f64) -> String {
+    memory().map_or("an unknown number of".into(), |mb| format!("{:.1}", mb - before))
 }
 
 /// Each match has its own rules, state and thread.
 fn matches() {
     for n in [1, 2, 4] {
-        let ticks = 6000 / n;
+        let ticks = 40_000;
         let t = Instant::now();
         std::thread::scope(|s| {
             for _ in 0..n {
@@ -51,11 +55,11 @@ fn fail() {
     let r = rules();
     let w = start(&r);
     println!("{}", r.call("broken", [w.clone()]).unwrap_err());
-    let (live, mb) = (Script::live(), memory());
+    let (live, mb) = (Script::live(), memory().unwrap_or(0.0));
     for _ in 0..600 {
         r.call("broken", [w.clone()]).unwrap_err();
     }
-    println!("600 failed ticks leave {} lists and texts and {:.0} MB behind", Script::live() - live, memory() - mb);
+    println!("600 failed ticks leave {} lists and texts and {} MB behind", Script::live() - live, megabytes(mb));
 }
 
 /// An hour of play at 60 ticks a second, with the last 8 states kept, as for rollback.
@@ -73,7 +77,7 @@ fn long() {
         w = r.call("update", [w]).unwrap();
         times.push(t.elapsed().as_secs_f64() * 1e6);
         if [600, 3600, hour / 2, hour].contains(&i) {
-            println!("after {:>4} s of play: {:.1} MB, {} lists and texts", i / 60, memory(), Script::live());
+            println!("after {:>4} s of play: {} MB, {} lists and texts", i / 60, megabytes(0.0), Script::live());
         }
     }
     times.sort_by(f64::total_cmp);

@@ -29,6 +29,29 @@ def fails():
     return "every failure is reported where it should be"
 
 
+def rename():
+    """A name already used by another source file must leave the whole tree alone."""
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        shutil.copy(root / "rename.sh", d)
+        (d / "Cargo.toml").write_text('name = "sample"\n')
+        (d / "a.sample").write_text("Sample\n")
+        (d / "lists.sample").write_text("sample\n")
+        (d / "lists.rs").write_text("original\n")
+        run("git", "init", "-q", d, timeout=10)
+        run("git", "-C", d, "add", ".", timeout=10)
+        (d / "lists.rs").write_text("uncommitted\n")
+        snapshot = lambda: {p.name: p.read_bytes() for p in d.iterdir() if p.is_file()}
+        before = snapshot()
+        run(d / "rename.sh", "rs", code=1, timeout=10)
+        assert snapshot() == before
+        run(d / "rename.sh", "other", timeout=10)
+        assert (d / "a.other").read_text() == "Other\n"
+        assert (d / "lists.other").read_text() == "other\n"
+        assert (d / "lists.rs").read_text() == "uncommitted\n"
+    return "kept existing sources"
+
+
 def drive():
     """A script plays a game, and a check that fails tells how to see it again."""
     with tempfile.TemporaryDirectory() as d:
@@ -235,6 +258,7 @@ jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()
     jobs[f"the same as in Python {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_reference.py", compiler, s, seconds).splitlines()[0]
+jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
 jobs["rules that bots try to break"] = bots
 

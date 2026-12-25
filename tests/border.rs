@@ -204,3 +204,27 @@ fn quick_checks_each_state_after_a_slice() {
     let total = add.call((&[1], world.clone(), &[2], world)).unwrap();
     assert_eq!(total.get("n").unwrap().int(), 17);
 }
+
+#[test]
+fn retry_after_missing_import_or_rejected_candidate() {
+    let rules = Rules::new("retry", "function f(): int { return 1 }");
+    let mut s = Script::load(rules.0.join(format!("main.{NAME}"))).unwrap();
+    s.limit = 1000;
+    rules.write("import { n } from \"./missing\"\nfunction f(): int { return n() }");
+    assert!(s.reload().is_err());
+    std::fs::write(rules.0.join(format!("missing.{NAME}")), "export function n(): int { return 2 }").unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(s.call("f", []).unwrap().int(), 2);
+
+    rules.write("function f(): int { return 3 }");
+    let rejected = s.reload_with(|next| {
+        assert_eq!(next.limit, 1000);
+        assert_eq!(next.call("f", []).unwrap().int(), 3);
+        Err::<(), _>("rejected".into())
+    });
+    assert_eq!(rejected.unwrap_err(), "rejected");
+    assert_eq!(s.call("f", []).unwrap().int(), 2);
+    assert!(s.reload().unwrap());
+    assert_eq!(s.call("f", []).unwrap().int(), 3);
+    assert!(!s.reload().unwrap());
+}

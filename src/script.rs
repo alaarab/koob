@@ -1201,7 +1201,9 @@ impl Script {
         Ok(self.reload_with(|_| Ok(()))?.is_some())
     }
     /// The same, but `check` can still refuse the new code, and the old code stays in use then.
-    /// This is the place to carry the state over with `adopt`.
+    /// Build the next state and function bindings together here, for example by returning
+    /// `Ok((next.adopt(&state)?, next.quick::<Value, Value>("step")?))`.
+    /// A failed compile or check leaves the file stamps and dependencies alone too.
     pub fn reload_with<T>(&mut self, check: impl FnOnce(&Script) -> Result<T, String>) -> Result<Option<T>, String> {
         #[cfg(live)]
         if let Some(path) = &self.path {
@@ -1210,13 +1212,17 @@ impl Script {
                 self.stamps = new;
                 return Ok(None);
             }
-            self.stamps = new.clone();
             let (version, more) = compile(path, &self.engine, self.restricted)?;
             new.retain(|s| !self.more.contains(&s.path));
             new.extend(outside(path, &more)?);
-            (self.stamps, self.more) = (new, more.into_iter().map(|m| m.0).collect());
-            let old = std::mem::replace(&mut self.version, version);
-            return check(self).map(Some).inspect_err(|_| self.version = old);
+            let candidate = Script {
+                path: self.path.clone(), version, limit: self.limit, stamps: new,
+                engine: self.engine.clone(), restricted: self.restricted,
+                more: more.into_iter().map(|m| m.0).collect(),
+            };
+            let accepted = check(&candidate)?;
+            *self = candidate;
+            return Ok(Some(accepted));
         }
         drop(check);
         Ok(None)

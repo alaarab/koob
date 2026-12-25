@@ -30,11 +30,13 @@ pub struct Source<'a>(std::slice::Iter<'a, i64>);
 #[doc(hidden)]
 pub struct Sink<'a>(std::slice::IterMut<'a, i64>);
 impl Source<'_> {
+    #[inline]
     fn next(&mut self) -> i64 {
         *self.0.next().unwrap()
     }
 }
 impl Sink<'_> {
+    #[inline]
     fn next(&mut self, x: i64) {
         *self.0.next().unwrap() = x;
     }
@@ -122,6 +124,7 @@ macro_rules! args {
             fn takes(out: &mut $crate::Takes) {
                 out.flat::<$t>();
             }
+            #[inline]
             fn fill(with: $t, _: &mut std::slice::Iter<$crate::Big>, to: &mut $crate::Sink) {
                 $crate::Flat::give(&with, to);
             }
@@ -130,6 +133,7 @@ macro_rules! args {
             fn gives(out: &mut $crate::Takes) {
                 out.flat::<$t>();
             }
+            #[inline]
             fn get(from: &mut $crate::Source, _: &mut std::slice::Iter<$crate::Big>) -> $t {
                 <$t as $crate::Flat>::take(from)
             }
@@ -193,9 +197,11 @@ macro_rules! number {
             $(fn names(out: &mut Vec<Name>) {
                 $names(out)
             })?
+            #[inline]
             fn take(from: &mut Source) -> $t {
                 $take(from.next())
             }
+            #[inline]
             fn give(&self, to: &mut Sink) {
                 to.next($give(self))
             }
@@ -233,9 +239,11 @@ impl<T: Flat, const N: usize> Flat for [T; N] {
     fn names(out: &mut Vec<Name>) {
         (0..N).for_each(|_| T::names(out));
     }
+    #[inline]
     fn take(from: &mut Source) -> Self {
         std::array::from_fn(|_| T::take(from))
     }
+    #[inline]
     fn give(&self, to: &mut Sink) {
         self.iter().for_each(|x| x.give(to));
     }
@@ -252,9 +260,11 @@ macro_rules! tuple {
             fn names(out: &mut Vec<Name>) {
                 $($t::names(out);)*
             }
+            #[inline]
             fn take(from: &mut Source) -> Self {
                 ($($t::take(from),)*)
             }
+            #[inline]
             fn give(&self, to: &mut Sink) {
                 $(self.$i.give(to);)*
             }
@@ -314,10 +324,12 @@ macro_rules! fields {
             fn names(out: &mut Vec<$crate::Name>) {
                 $($crate::names_within::<$t>(stringify!($field), out);)+
             }
+            #[inline]
             fn take(from: &mut $crate::Source) -> Self {
                 $(let $field = <$t as $crate::Flat>::take(from);)+
                 $name { $($field),+ }
             }
+            #[inline]
             fn give(&self, to: &mut $crate::Sink) {
                 $(<$t as $crate::Flat>::give(&self.$field, to);)+
             }
@@ -348,11 +360,13 @@ macro_rules! cases {
             fn names(out: &mut Vec<$crate::Name>) {
                 $crate::names_of_cases(&[$(stringify!($case)),+], out);
             }
+            #[inline]
             fn take(from: &mut $crate::Source) -> Self {
                 let $crate::UncheckedCase(at) = <$crate::UncheckedCase as $crate::Flat>::take(from);
                 $(if at == $name::$case as u8 { return $name::$case; })+
                 unreachable!("the code has the same cases")
             }
+            #[inline]
             fn give(&self, to: &mut $crate::Sink) {
                 let at = match self { $($name::$case => $name::$case as u8),+ };
                 $crate::Flat::give(&$crate::UncheckedCase(at), to);
@@ -788,6 +802,7 @@ pub struct Quick<A, R> {
     params: usize,
     /// The arguments that are lists or whole values, in order, and the same for the results.
     bigs: [Vec<Big>; 2],
+    results: usize,
     /// Which results are texts and lists that only get copied.
     ret: Vec<usize>,
     limit: i64,
@@ -827,7 +842,7 @@ impl Script {
         let (takes, _) = v.matching(&params, a).map_err(|why| format!("`{name}` takes {why}"))?;
         let (gives, ret) = v.matching(&f.gives, r).map_err(|why| format!("`{name}` returns {why}"))?;
         let params = params.iter().map(|&t| v.count(t)).sum();
-        Ok(Quick { version: v.clone(), call: f.call, held, params, bigs: [takes, gives], ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
+        Ok(Quick { version: v.clone(), call: f.call, held, params, bigs: [takes, gives], results: f.gives.iter().map(|&t| v.count(t)).sum(), ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
     }
 }
 impl Version {
@@ -880,15 +895,24 @@ impl Version {
         Ok((bigs, (0..kinds.len()).filter(|k| kinds[*k].is_ref() && !whole.contains(k)).collect()))
     }
 }
+fn cleared(all: &mut [std::mem::MaybeUninit<i64>; MOST], count: usize) -> &mut [i64] {
+    let some = &mut all[..count];
+    some.iter_mut().for_each(|x| {
+        x.write(0);
+    });
+    unsafe { &mut *(some as *mut [_] as *mut [i64]) }
+}
 impl<A: Args, R: Gives> Quick<A, R> {
     pub fn call(&self, args: A::With<'_>) -> Result<R, String> {
-        let (mut from, mut to) = ([0i64; MOST], [0i64; MOST]);
+        let (mut from, mut to) = ([std::mem::MaybeUninit::uninit(); MOST], [std::mem::MaybeUninit::uninit(); MOST]);
+        // Only as much as the function needs. Clearing all of it takes longer than a small rule.
+        let (from, to) = (cleared(&mut from, self.params), cleared(&mut to, self.results));
         // Dropping a value locks the heap, so this comes first.
         if A::wrong(&args, &mut self.bigs[0].iter()) {
             return Err("a `Value` here isn't what the function takes, or comes from another version of the code. `adopt` carries it over".into());
         }
         let _heap = self.version.heap.lock();
-        A::fill(args, &mut self.bigs[0].iter(), &mut Sink(from[..self.params].iter_mut()));
+        A::fill(args, &mut self.bigs[0].iter(), &mut Sink(from.iter_mut()));
         let mut report = Report::empty();
         let failed = unsafe { jit_call(self.call, self.limit, self.version.given.as_ptr(), from.as_ptr(), to.as_mut_ptr(), &mut report) } != 0;
         if failed {

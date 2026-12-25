@@ -29,6 +29,22 @@ def fails():
     return "every failure is reported where it should be"
 
 
+def file_paths():
+    """No file operation may use just the part of a path before a zero byte."""
+    calls = ['writeFile("save" + tail, "new")', 'expect(readFile("save" + tail) == "old")',
+             'expect(fileExists("save" + tail))', 'expect(listFiles("." + tail).length > 0)']
+    with tempfile.TemporaryDirectory() as d:
+        save = pathlib.Path(d) / "save"
+        save.write_text("old")
+        code = "".join(f'test("{mode} {i}", {{ Files: {mode} }}, () => {{ const tail = String.fromCodePoint(0) + ".backup"; {call} }})\n'
+                       for mode in ("real", "fake") for i, call in enumerate(calls))
+        (pathlib.Path(d) / f"main.{name}").write_text(code)
+        result = subprocess.run([compiler, "test", ".", "--no-cache"], cwd=d, capture_output=True, text=True, timeout=30)
+        assert save.read_text() == "old"
+        assert result.returncode == 1 and result.stdout.count("a file can't be read or written") == 2 * len(calls), result.stdout + result.stderr
+    return "real and fake files reject paths with a zero byte"
+
+
 def drive():
     """A script plays a game, and a check that fails tells how to see it again."""
     with tempfile.TemporaryDirectory() as d:
@@ -204,6 +220,7 @@ def built_in():
 
 jobs = {f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]}
 jobs["failure messages"] = fails
+jobs["zero bytes in file paths"] = file_paths
 jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
 for e in sorted((root / "examples").iterdir()):
     if any("function draw(" in f.read_text() for f in e.glob(f"*.{name}")):

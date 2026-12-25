@@ -163,6 +163,9 @@ test("fake files", { Files: fake, Console: fake }, () => {
   writeFile("a", readFile("a") + "two")
   console.log("hidden")
   expect(readFile("a").lines() == ["one", "two"] && readInput() == "" && args() == [])
+  const data = "one" + String.fromCodePoint(0) + "two"
+  writeFile("a", data)
+  expect(readFile("a") == data)
 })
 test("fake time", { Clock: 1000 }, () => { sleep(3_600_000); expect(Date.now() == 3_601_000) })
 test("fake luck", { Random: 7 }, () => {

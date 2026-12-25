@@ -2078,7 +2078,7 @@ RT void rt_tone(double from, double to, double seconds, double volume) { host_to
 #endif
 RT int64_t rt_read_file(int64_t p, int64_t loc) { (void)p; rt_fail(IO, loc); }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) { (void)p, (void)s; rt_fail(IO, loc); }
-RT int64_t rt_file_exists(int64_t p) { (void)p; return 0; }
+RT int64_t rt_file_exists(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
 RT int64_t rt_read_input(void) { return VAL(&rt_empty); }
 RT int64_t rt_args(int64_t d) { (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
@@ -2196,6 +2196,10 @@ RT int64_t rt_args(int64_t d) {
     for (int i = 0; i < arg_count; i++) SLOTS(OBJ(l))[i] = text_from(arg_list[i], strlen(arg_list[i]));
     return l;
 }
+// A zero byte would end the path early in the system call. Refuse it in fake files too.
+static void check_path(int64_t p, int64_t loc) {
+    if (memchr(BYTES(OBJ(p)), 0, OBJ(p)->len)) rt_fail(IO, loc);
+}
 static const char *path_of(int64_t p, int64_t loc) {
     static LOCAL char b[4096];
     if (OBJ(p)->len >= (int64_t)sizeof b) rt_fail(IO, loc);
@@ -2211,6 +2215,7 @@ static int64_t *fake_file(int64_t p) {
 }
 #endif
 RT int64_t rt_read_file(int64_t p, int64_t loc) {
+    check_path(p, loc);
 #ifdef JIT
     if (FAKED(2)) {
         int64_t *f = fake_file(p);
@@ -2230,6 +2235,7 @@ RT int64_t rt_read_file(int64_t p, int64_t loc) {
     return s;
 }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
+    check_path(p, loc);
 #ifdef JIT
     if (FAKED(2)) {
         int64_t *f = fake_file(p);
@@ -2253,11 +2259,12 @@ RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
     if (fclose(f) || (int64_t)n != OBJ(s)->len) rt_fail(IO, loc);
     come_back();
 }
-RT int64_t rt_file_exists(int64_t p) {
+RT int64_t rt_file_exists(int64_t p, int64_t loc) {
+    check_path(p, loc);
 #ifdef JIT
     if (FAKED(2)) return fake_file(p) != NULL;
 #endif
-    return OBJ(p)->len < 4096 && exists(path_of(p, -1));
+    return OBJ(p)->len < 4096 && exists(path_of(p, loc));
 }
 static int64_t add_text(int64_t list, int64_t d, int64_t s) {
     list = rt_push(list, d);
@@ -2266,6 +2273,7 @@ static int64_t add_text(int64_t list, int64_t d, int64_t s) {
 }
 // The names in a folder, in order. A folder's own name ends in a slash.
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
+    check_path(p, loc);
     int64_t out = rt_empty_list();
 #ifdef JIT
     if (FAKED(2)) {

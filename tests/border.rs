@@ -243,3 +243,81 @@ fn quick_and_ordinary_calls_round_the_same_arguments() {
     assert_eq!(s.quick::<f64, f64>("identity").unwrap().call(n).unwrap(), expected);
     assert_eq!(s.quick::<(i64, f64), f64>("last").unwrap().call((1, n)).unwrap(), expected);
 }
+
+/// Run the same edits on ordinary Rust values and on a script. Recheck older versions
+/// after every step, including after failures and loading another layout.
+#[test]
+fn snapshot_sequences() {
+    const CODE: &str = r#"
+        import { initial } from "./other"
+        enum Node { End(int), Next(Node) }
+        type World = { node: Node, xs: int[], map: Record<string, int> }
+        function start(): World {
+            return { node: Node.Next(Node.End(initial())), xs: [0], map: { "keys": 1, "values": 2 } }
+        }
+        function step(events: int[], w: World): World { w.xs.push(events[0]); return w }
+        function after(w: World, events: int[]): World { return step(events, w) }
+    "#;
+    let rules = Rules::new("sequence", CODE);
+    std::fs::write(rules.0.join(format!("other.{NAME}")), r#"
+        function step(): int { return 0 }
+        export function initial(): int { return step() }
+    "#).unwrap();
+    let mut script = Script::load_restricted(&rules.0).unwrap();
+    let mut world = script.call("start", []).unwrap();
+    let (mut number, mut xs) = (0i64, vec![0i64]);
+    let mut saved = (world.clone(), number, xs.clone());
+    let mut seed = 12345u64;
+    let mut counts = [0; 10];
+    for i in 0..300 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let op = (seed >> 32) as usize % counts.len();
+        let n = (seed as i32) as i64;
+        counts[op] += 1;
+        match op {
+            0 => saved = (world.clone(), number, xs.clone()),
+            1 => {
+                world = script.adopt(&saved.0).unwrap();
+                (number, xs) = (saved.1, saved.2.clone());
+            }
+            2 => {
+                world.set("node.0.0", n).unwrap();
+                number = n;
+            }
+            3 => {
+                xs = vec![n, number];
+                world.write("xs", "", xs.clone()).unwrap();
+            }
+            4 => {
+                world.arrange("xs", &[Some(xs.len() - 1), None, Some(0)]).unwrap();
+                xs = vec![*xs.last().unwrap(), 0, xs[0]];
+            }
+            5 => {
+                let step = script.quick::<(&[i64], Value), Value>("step").unwrap();
+                world = step.call((&[n], world)).unwrap();
+                xs.push(n);
+            }
+            6 => {
+                let after = script.quick::<(Value, &[i64]), Value>("after").unwrap();
+                world = after.call((world, &[n])).unwrap();
+                xs.push(n);
+            }
+            7 => assert!(script.call("step", [Value::List(vec![]), world.clone()]).is_err()),
+            8 => {
+                assert!(world.arrange("node.0", &[]).is_err());
+                assert!(world.set("map.values", vec![n]).is_err());
+            }
+            _ => assert!(world.set("node.0.0", "wrong type").is_err()),
+        }
+        if i % 75 == 74 {
+            rules.write(&CODE.replace("node: Node, xs: int[]", if i % 150 == 74 { "xs: int[], node: Node" } else { "node: Node, xs: int[]" }));
+            world = script.reload_with(|next| next.adopt(&world)).unwrap().unwrap();
+        }
+        for (state, expected, items) in [(&world, number, &xs), (&saved.0, saved.1, &saved.2)] {
+            assert_eq!(state.get("node.0.0").unwrap().int(), expected, "step {i}");
+            assert_eq!(&state.read::<i64>("xs", "").unwrap(), items, "step {i}");
+            assert_eq!(state.read::<i64>("map.values", "").unwrap(), [1, 2], "step {i}");
+        }
+    }
+    assert!(counts.iter().all(|&count| count > 0), "{counts:?}");
+}

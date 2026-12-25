@@ -7,7 +7,7 @@ First checked with Koob 0.1.0 and Amper at `21744b6`, on a Linux computer with 4
 been fixed since, and their numbers here are new: failing rules lost memory, all rules in a process shared one lock, and
 loops with 32-bit decimals were slow. The new numbers come from an Apple M4 and from a Linux computer with an i7-12700K.
 
-**Two small rules of one real game ran beside their Rust versions, and gave the same bits.** See "The first trial" below. No whole
+**Three small rules of one real game ran beside their Rust versions, and gave the same results.** See "The first trial" below. No whole
 game has been tried. The only Amper game with Koob in it is the practice game, and only its movement: 72 lines, tests included.
 
 ## 1. What is ready
@@ -51,8 +51,17 @@ and loaded live. With the compiler at `796293a`, every result had the same bits:
 | Made up | a million hits and 250,000 armies |
 | Ten minutes of new fights | 10.6 million hits and 255 million choices |
 
-In those ten minutes, the memory of the program was between 13.0 and 14.3 MB. **What this doesn't show:** neither rule uses lists inside of
-lists, which the second fault below needed. Nobody played with them, and they are two rules, not a game.
+In those ten minutes, the memory of the program was between 13.0 and 14.3 MB. Neither rule uses
+lists inside of lists, which the second fault below needed.
+
+A third rule does. Its state has lists inside of lists and stays in Koob from tick to tick. 2,500 recorded runs, 111,150 orders of up to
+four changes and 20,000 made-up runs came out as in Rust, built in and live, once with the lists changed in place and once with copies.
+Every older copy of the state stayed as it was, also after calls that failed and after reloads.
+
+**The trial also found a gap.** The cases of an enum were only compared with Rust by number, so two that changed places in the code went
+unnoticed, and one did what the other should. `koob::cases!` now compares their names. Use it for every enum that Rust and the rules share.
+
+**What this doesn't show:** nobody played with these rules, and they are three rules, not a game.
 
 ### Two wrong results without an error
 
@@ -139,7 +148,7 @@ design of its own. These sizes are guesses.
 
 | | Step | Size |
 |---|---|---|
-| 1 | Started, see "The first trial": two small rules gave the same bits as in Rust. Next is a rule with lists in lists that goes on over several ticks, compared after every tick. | Medium |
+| 1 | Done for three small rules, see "The first trial". Next, let one of them decide in real play, with the Rust version running beside it and compared after every tick. | Medium |
 | 2 | Run the check for exact results on a real Android phone, a real iPhone and a Windows computer. Then start the practice game with Koob on each, and make that a regular check in Amper. | Medium |
 | 3 | Decide what a game does when a tick fails. The state from before it is still there, and no memory is lost. | Small |
 | 4 | Give a Koob state a file format with a version, for saves, replays and joining a match. | Medium |
@@ -170,10 +179,10 @@ it again when two real games have shipped with Koob rules.
 ## 5. The five biggest risks
 
 1. **It is new, and it has computed wrong results.** No player has used it. What is known about it comes from tests written along
-   with it and from two small rules in a trial. Four compiler bugs were found in the first days, two of them silent. Expect more.
+   with it and from three small rules in a trial. Four compiler bugs were found in the first days, two of them silent. Expect more.
 2. **A difference between two devices would break online matches and replays.** Results were the same on every system
    that was tried, but no real phone has run it, and nothing has played between two different computers.
-3. **Koob and Amper only know each other from one small game and two rules.** A real game may need something that is missing, or that is
+3. **Koob and Amper only know each other from one small game and three rules.** A real game may need something that is missing, or that is
    too slow.
 4. **The newest parts are in the middle of everything.** Memory for each match, what happens after a failure, and 32-bit
    arithmetic all changed at once. Random tests cover each of them, but no server has run for days with them.
@@ -240,7 +249,7 @@ the branch `graphics-card`.
 
 ## What was not tested
 
-- A whole real game. Only two small rules of one were tried.
+- A whole real game. Only three small rules of one were tried.
 - A real phone, Safari itself, and graphics cards other than the two above.
 - Amper with Koob on Windows, on a Mac, on Android or on an iPhone.
 - An online match between two computers, or between two kinds of systems.

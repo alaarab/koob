@@ -266,10 +266,14 @@ jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
 jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--test", "script", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists").strip().splitlines()[-1]
 
-failed = 0
+failed = skips = 0
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
     todo = {pool.submit(j): n for n, j in jobs.items() if word in n}
     for f in concurrent.futures.as_completed(todo):
         failed += f.exception() is not None
-        print("FAIL" if f.exception() else "ok  ", f"{todo[f]}: {f.exception() or f.result()}", flush=True)
-sys.exit(failed > 0)
+        skipped = not f.exception() and str(f.result()).startswith("skipped")
+        skips += skipped
+        print("FAIL" if f.exception() else "skip" if skipped else "ok  ", f"{todo[f]}: {f.exception() or f.result()}", flush=True)
+print(f"{len(todo) - failed - skips} passed, {failed} failed, {skips} skipped")
+# Nothing that passed is no success.
+sys.exit(failed > 0 or skips == len(todo))

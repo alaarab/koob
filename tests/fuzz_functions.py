@@ -3,6 +3,7 @@ of them written out in the place of each call. Both have to say the same.
 
 usage: fuzz_functions.py COMPILER SEED SECONDS"""
 import os, pathlib, random, subprocess, sys, tempfile, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -187,10 +188,10 @@ def run(code, d, name):
     return r.stdout + r.stderr + str(r.returncode)
 
 
-end = time.time() + seconds
+enough = Enough(seconds, programs=100)
 count = lines = 0
 with tempfile.TemporaryDirectory() as d:
-    while time.time() < end:
+    while enough.more(programs=count):
         env = {**os.environ, **({"SKIP_OPTIMIZER": "1"} if rnd.random() < 0.3 else {})}
         w = Writer()
         scope = [("n0", "int", True), ("s0", "string", True), ("b0", "Bat", True), ("p0", "Bat[]", True), ("k0", "int[]", True)]
@@ -203,4 +204,4 @@ with tempfile.TemporaryDirectory() as d:
                 (pathlib.Path(tempfile.gettempdir()) / f"fuzz_functions_{seed}_{name}.{ext}").write_text((pathlib.Path(d) / f"{name}.{ext}").read_text())
             sys.exit(f"seed {seed}, program {count} differs. Both are in {tempfile.gettempdir()}\nwithout functions:\n{want[-600:]}\nwith:\n{got[-600:]}")
         count += 1
-print(f"seed {seed}: {count} programs with functions as arguments did the same as with their code written out")
+print(f"seed {seed}: {count} programs with functions as arguments did the same as with their code written out {enough}")

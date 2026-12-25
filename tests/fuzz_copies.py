@@ -7,6 +7,7 @@ Programs run with the optimizer, without it, with every loop on several cores, a
 memory that is used after it was given back, or never given back. It counts the ways, and fails if one gets rare.
 Usage: python3 tests/fuzz_copies.py COMPILER SEED SECONDS"""
 import collections, copy, os, pathlib, random, re, subprocess, sys, tempfile, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -612,9 +613,9 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         clang = checking(pathlib.Path(d))
         # Looking for one can take longer than all the rest.
-        end = time.time() + seconds
+        enough = Enough(seconds, programs=20, with_checked_memory=5)
         path = pathlib.Path(d) / f"p.{name}"
-        while time.time() < end:
+        while enough.more(programs=count, with_checked_memory=checked):
             code, want = program()
             if sum(map(len, want)) > 200_000:
                 continue
@@ -634,9 +635,8 @@ def main():
                     k = next((k for k, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
                     also = ", ".join(h for h, x in ways.items() if x != want)
                     sys.exit(f"{keep} is wrong {also}. Line {k + 1} is\n{chr(10).join(got[k:k + 1])}\nand should be\n{want[k:k + 1]}")
-    print(f"seed {seed}: in {count} programs, no copy changed with what it was made from. {checked} ran with checked memory")
+    print(f"seed {seed}: in {count} programs, no copy changed with what it was made from. {checked} ran with checked memory {enough}")
     print("  " + ", ".join(f"{v} {k}" for k, v in shapes.most_common()))
-    assert count, "there was no time for any program"
     rare = [k for k in ALL if shapes[k] < count / 10]
     assert count < 50 or not rare, f"these shapes got rare: {rare}"
 

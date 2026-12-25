@@ -5,6 +5,7 @@ with its optimizer, without it, and now and then after clang. So a fault that is
 It also counts the shapes that the optimizer treats specially, and fails if one of them gets rare.
 Usage: python3 tests/fuzz_reference.py COMPILER SEED SECONDS"""
 import collections, math, os, pathlib, random, re, struct, subprocess, sys, tempfile, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -670,11 +671,11 @@ def run(*cmd, **env):
 
 def main():
     global single
-    end, count, failed, built, slow = time.time() + seconds, 0, 0, 0, 0
+    enough, count, failed, built, slow = Enough(seconds, programs=100, built=2), 0, 0, 0, 0
     name = pathlib.Path(compiler).name
     with tempfile.TemporaryDirectory() as d:
         path = pathlib.Path(d) / f"p.{name}"
-        while time.time() < end:
+        while enough.more(programs=count, built=built):
             g = Gen()
             for _ in range(rnd.randrange(2, 6)):
                 g.function()
@@ -693,7 +694,7 @@ def main():
             count += 1
             failed += want[1] is not None
             ways = {"without the optimizer": run(compiler, "run", path, SKIP_OPTIMIZER="1"), "with the optimizer": run(compiler, "run", path)}
-            if rnd.random() < 0.04:
+            if count % 25 == 1:
                 built += 1
                 out = subprocess.run([compiler, "build", str(path), "-o", f"{d}/built"], capture_output=True, text=True)
                 ways["built with clang"] = run(f"{d}/built") if out.returncode == 0 else ([out.stderr], None)
@@ -708,9 +709,8 @@ def main():
                     k = next((k for k, (a, b) in enumerate(zip(got[0], want[0])) if a != b), min(len(got[0]), len(want[0])))
                     also = ", ".join(h for h, x in ways.items() if x != want)
                     sys.exit(f"{keep} is wrong {also}. Line {k + 1} is\n{got[0][k:k + 1]} {got[1]}\nand should be\n{want[0][k:k + 1]} {want[1]}")
-    print(f"seed {seed}: {count} programs did what they do in Python, with and without the optimizer. {failed} stopped with a failure, {built} were also built with clang, and {slow} took too long")
+    print(f"seed {seed}: {count} programs did what they do in Python, with and without the optimizer. {failed} stopped with a failure, {built} were also built with clang, and {slow} took too long {enough}")
     print("  " + ", ".join(f"{v} {k}" for k, v in shapes.most_common()))
-    assert count, "there was no time for any program"
     rare = [k for k in ALL if shapes[k] < count / 10]
     assert count < 50 or not rare, f"these shapes got rare: {rare}"
 

@@ -3,11 +3,12 @@ checks that the last result is right once the edits stop.
 
 usage: fuzz_watch.py COMPILER SEED SECONDS"""
 import os, pathlib, random, re, subprocess, sys, tempfile, threading, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rng = random.Random(seed)
 FILES = 5
-end = time.time() + seconds
+enough = Enough(seconds, rounds=30)
 rounds = edits = 0
 with tempfile.TemporaryDirectory() as d:
     values = [1] * FILES
@@ -46,7 +47,7 @@ with tempfile.TemporaryDirectory() as d:
                 failed = set()
 
     threading.Thread(target=listen, daemon=True).start()
-    while time.time() < end:
+    while enough.more(rounds=rounds):
         for _ in range(rng.randrange(1, 6)):
             i = rng.randrange(FILES)
             values[i] = rng.randrange(1, 4)
@@ -63,4 +64,4 @@ with tempfile.TemporaryDirectory() as d:
             sys.exit(f"seed {seed}, edit {edits}: watch says {results[-1:]}, not {want}")
         rounds += 1
     w.kill()
-print(f"seed {seed}: {edits} edits, and the last result was right in all {rounds} rounds")
+print(f"seed {seed}: {edits} edits, and the last result was right in all {rounds} rounds {enough}")

@@ -2,6 +2,7 @@
 do the same with and without the optimizer, and also when clang compiles it.
 Usage: python3 tests/fuzz_opt.py COMPILER SEED SECONDS"""
 import os, pathlib, random, re, subprocess, sys, tempfile, time
+from enough import Enough
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -326,10 +327,10 @@ def run(*cmd, **env):
 
 
 why = ""
-end, count, failed, built, invalid = time.time() + seconds, 0, 0, 0, 0
+enough, count, failed, built, invalid = Enough(seconds, programs=50, built=2), 0, 0, 0, 0
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / f"p.{pathlib.Path(compiler).name}"
-    while time.time() < end:
+    while enough.more(programs=count - invalid, built=built):
         g = Gen()
         for _ in range(rnd.randrange(1, 5)):
             g.func()
@@ -345,7 +346,7 @@ with tempfile.TemporaryDirectory() as d:
             continue
         failed += f"{path}:" in want
         got = {"optimized": run(compiler, "run", path)}
-        if rnd.random() < 0.05:
+        if count % 20 == 1:
             built += 1
             out = run(compiler, "build", path, "-o", f"{d}/built")
             got["built"] = out + run(f"{d}/built")
@@ -355,5 +356,5 @@ with tempfile.TemporaryDirectory() as d:
                 keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_opt_{seed}_{count}.{pathlib.Path(compiler).name}"
                 keep.write_text(path.read_text())
                 sys.exit(f"{how} differs for {keep}\nwithout the optimizer:\n{want[-600:]}\n{how}:\n{text[-600:]}")
-print(f"seed {seed}: {count} programs did the same with the optimizer. {failed} stopped with a failure, {invalid} weren't valid, and {built} were also built with clang")
+print(f"seed {seed}: {count} programs did the same with the optimizer. {failed} stopped with a failure, {invalid} weren't valid, and {built} were also built with clang {enough}")
 assert invalid < count / 5, why

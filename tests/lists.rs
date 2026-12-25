@@ -72,8 +72,14 @@ fn pick(items: &[Item], me: &Item, had: i64) -> i64 {
     fits.min_by_key(|(_, i)| far(i)).map_or(had, |(k, _)| k as i64)
 }
 
+/// One test, because `Script::live` counts what every script in the program has.
 #[test]
 fn lists() {
+    right_lists();
+    wrong_lists();
+}
+
+fn right_lists() {
     for code in [CODE.to_string(), format!("const FLOAT_BITS = 32\n{CODE}")] {
         let s = load("all", &code);
         let before = Script::live();
@@ -119,7 +125,6 @@ fn lists() {
     }
 }
 
-#[test]
 fn wrong_lists() {
     let s = load("wrong", CODE);
     let why = |e: Option<String>| e.unwrap();

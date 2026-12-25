@@ -1,5 +1,5 @@
 """Talks to the language server as an editor does: usage: python3 tests/editor.py COMPILER"""
-import json, pathlib, subprocess, sys, tempfile, time
+import json, pathlib, re, subprocess, sys, tempfile, time
 
 compiler = pathlib.Path(sys.argv[1]).resolve()
 ext = compiler.name
@@ -49,6 +49,25 @@ class Editor:
             pass
         return self.marks[file.as_uri()], (time.perf_counter() - t) * 1e3
 
+
+def colors(line):
+    """Each word that the grammar for editors shows as one of the language."""
+    rules = [r for r in json.loads((pathlib.Path(__file__).parent.parent / "editors/vscode/grammar.json").read_text())["patterns"] if "match" in r]
+    at, found = 0, []
+    while hits := [(m.start(), k) for k, r in enumerate(rules) if (m := re.compile(r["match"]).search(line, at)) and m.end() > at]:
+        k = min(hits)[1]
+        m = re.compile(rules[k]["match"]).search(line, at)
+        names = {int(g): c["name"] for g, c in rules[k].get("captures", {"0": rules[k]}).items()}
+        found += [m[g] for g, n in names.items() if n in ("storage.type", "keyword.control")]
+        at = m.end()
+    return found
+
+
+for line, words in [
+    ("for (const of of of) of += 1", ["for", "const", "of"]), ("type Of = { of: int, type: int }", ["type"]), ("function test(type: int, of: int): int { return type * of }", ["function", "return"]),
+    ('test("a", () => { let type = 1; type += test })', ["test", "let"]), ("const type = match (x) { _ => 1 }", ["const", "match"]), ("if (type in map) export type T = int", ["if", "in", "export", "type"]),
+]:
+    assert colors(line) == words, (line, colors(line))
 
 with tempfile.TemporaryDirectory(prefix="é ") as d:
     d = pathlib.Path(d).resolve()

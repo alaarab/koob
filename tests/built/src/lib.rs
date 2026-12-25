@@ -3,11 +3,16 @@
 use koob::{built, Built, Engine, Script, Value};
 use std::fmt::Write;
 
+koob::fields! {
+    struct Vec3 { x: f32, y: f32, z: f32 }
+    struct Swapped { x: f32, z: f32, y: f32 }
+}
+
 const EXPECTED: &str = include_str!("../expected.txt");
 
 fn engine() -> Engine {
     let mut e = Engine::default();
-    e.give("raycast", |(from, _, length): ([f32; 3], [f32; 3], f64)| length - from[0] as f64 / 3.0);
+    e.give("raycast", |(from, _, length): (Vec3, [f32; 3], f64)| length - from.x as f64 / 3.0);
     e.give("say", |(what, loud): (String, bool)| if loud { what.to_uppercase() } else { what });
     e
 }
@@ -84,11 +89,15 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     for (from, to) in [(0, i64::MAX), (i64::MIN, i64::MAX), (i64::MIN, 0), (-1, i64::MAX)] {
         writeln!(out, "{:?}", s.call("between", [from.into(), to.into()])).unwrap();
     }
+    let pull = s.quick::<([f32; 3], &[[f32; 3]]), [f32; 3]>("pull")?;
+    writeln!(out, "{:?}", pull.call(([0.3, 0.0, 0.0], &w.read("places", "")?))).unwrap();
     // Each of these fails, and nothing is lost by that.
+    let pick = s.quick::<(&[i64], i64), i64>("pick")?;
     s.limit = 1_000_000_000;
     let live = Script::live();
     for _ in 0..3 {
         writeln!(out, "{:?}", s.call("pick", [vec![1i64, 2].into(), 2.into()])).unwrap();
+        writeln!(out, "{:?} {:?}", pick.call((&[5, 6], 1)), pick.call((&[], 0))).unwrap();
         writeln!(out, "{:?}", s.call("grow", [i64::MAX.into()])).unwrap();
         writeln!(out, "{:?}", s.call("share", [1.into(), 0.into()])).unwrap();
         writeln!(out, "{:?}", s.call("wrong", [5.into()])).unwrap();
@@ -117,6 +126,10 @@ pub fn run() -> Result<String, String> {
     let missing = Script::built(built!("parts"), Engine::default()).err().unwrap();
     assert!(missing.contains("`raycast`"), "{missing}");
     let built = all(|_, code, _| Script::built(code, engine()))?;
+    let mut other = engine();
+    other.give("raycast", |(from, _, _): (Swapped, [f32; 3], f64)| (from.x + from.y + from.z) as f64);
+    let swapped = Script::built(built!("parts"), other).err().unwrap();
+    assert!(swapped.ends_with("`raycast` takes `y` where Rust has `z`"), "{swapped}");
     if Script::LIVE {
         let live = all(|name, _, path| {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);

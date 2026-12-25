@@ -389,3 +389,90 @@ test("any value has a text", {}, () => {
   const none: Pet[] = []
   expect("" + none + Shape2.None).toBe("[]Shape2.None")
 })
+
+type Share = { of: int, parts: int[] }
+function of(of: int, all: int): int { return Math.trunc(of * 100 / all) }
+test("`of` is a name like any other", () => {
+  let sum = 0
+  const of = [1, 2, 3]
+  for (const of of of) sum += of
+  for (const x of of) sum += x
+  for (const of of [10]) { for (const of of [100]) sum += of; sum += of }
+  for (let of = 0; of < 3; of++) sum += of
+  for (const of = 5; sum < 130;) sum += of
+  expect(sum == 130 && of.length == 3)
+  let share: Share = { of: 4, parts: of }
+  share.of += 1
+  const { of: whole, parts } = share
+  for (const x of share.parts) share.of += x
+  expect(whole == 5 && parts == of && share.of == 11)
+  expect([1, 2].map(of => of + 1) == [2, 3] && `${of}` == "[1, 2, 3]")
+})
+test("`of` next to `<` and line breaks", () => {
+  let of = 3
+  const b = 5
+  expect(of <b && !(of <of))
+  let n = 1
+  of = 4
+  n += of
+  of
+    += 1
+  expect(n == 5 && of == 5 )
+})
+
+type Label = { type: string, test: int }
+const type = "a"
+function test(type: Label, by: int): int { return type.test * by }
+function kind(type: string, test: (type: string) => int): int { return test(type) }
+test("`type` and `test` are names like any other", () => {
+  expect(type == "a" && test({ type, test: 2 }, 3) == 6)
+  let type = 3
+  type += 1
+  type
+    -= 2
+  const map: Record<int, string> = { [type]: "two" }
+  expect(type in map && type <4 && [1, 2].map(type => type + 1) == [2, 3] && `${type}` == "2")
+  for (const type of [5, 6]) { for (let test = 0; test < type; test++) {} }
+  const label: Label = { type: "b", test: 7 }
+  const { type: name, test } = label
+  expect(name + test == "b7" && kind("four", type => type.length) == 4)
+})
+
+// Each of these reads something from before the loop, in a round that hasn't written it yet.
+function kept(xs: int[], start: int): string {
+  let hp = 3
+  let last = start
+  for (const x of xs) {
+    const before = last
+    if (x > 5) hp = before
+    last = hp
+  }
+  return last == start ? "start" : `${last}`
+}
+function lowest(n: int): string {
+  let by = 0 - 5
+  let sum = 0
+  for (let i = 0; i < n; i++) {
+    sum = sum + by
+    by = 1
+  }
+  return sum < 0 ? "below" : "not below"
+}
+test("a loop's first round sees what was there before", () => {
+  let hp = 3
+  let last = 1
+  for (const x of [1, 2, 3]) {
+    const before = last
+    if (x > 5) hp = before
+    last = hp
+  }
+  expect((last == 1 ? "one" : "three") == "three")
+  let by = 0 - 5
+  let sum = 0
+  for (let i = 0; i < 3; i++) {
+    sum = sum + by
+    by = 1
+  }
+  expect((sum < 0 ? "below" : "not below") == "below")
+  expect(kept([1, 2], 1) == "3" && kept([1, 6], 1) == "3" && kept([6], 2) == "start" && lowest(3) == "below" && lowest(9) == "not below")
+})

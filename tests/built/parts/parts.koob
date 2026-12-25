@@ -45,6 +45,27 @@ function bits(n: int): string {
   return `${y} ${x & 255} ${n | 6} ${n ^ -1} ${~n} ${n << (n & 127)} ${n >> (n & 127)} ${Math.imul(n, n)}`
 }
 
+// Loops whose rounds can be counted before they start, and which C compilers do several of at once.
+function pull(at: Vec3, all: Vec3[]): Vec3 {
+  let sum = { x: 0.0, y: 0.0, z: 0.0 }
+  for (const p of all) {
+    const [x, y, z] = [p.x - at.x, p.y - at.y, p.z - at.z]
+    const far = x * x + y * y + z * z + 0.01
+    const by = 1 / (far * Math.sqrt(far))
+    sum.x += x * by
+    sum.y += y * by
+    sum.z += z * by
+  }
+  return sum
+}
+function skips(all: Vec3[], low: number): number {
+  let sum = 0.0
+  for (const p of all) { if (p.y < low) continue; sum += p.y / 3 }
+  for (let i = -5; i < all.length; i++) { if (i / 2 < low) continue; sum += Math.sqrt(i / 7) }
+  return sum
+}
+function between(from: int, to: int): number { let sum = 0.5; for (let i = from; i < to; i++) sum += i * 0.1; return sum }
+
 function pick(list: int[], i: int): int { return list[i] }
 function grow(n: int): int { return n * 3037000500 }
 function share(a: int, b: int): int { return Math.trunc(a / b) }

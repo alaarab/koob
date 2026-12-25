@@ -43,10 +43,13 @@ jobs:
       - run: cargo build --release
       - name: Code that is built in and code that is loaded live do the same
         if: success() || failure()
-        run: cargo run --release --features live --manifest-path tests/built/Cargo.toml
+        run: cargo run --release --features live --manifest-path tests/built/Cargo.toml --bin check
       - name: Without the compiler
         if: success() || failure()
-        run: cargo run --release --manifest-path tests/built/Cargo.toml
+        run: cargo run --release --manifest-path tests/built/Cargo.toml --bin check
+      - name: Scripts on several threads
+        if: success() || failure()
+        run: cargo run --release --features live --manifest-path tests/built/Cargo.toml --bin threads
       - name: Rust loads code
         if: success() || failure()
         run: cargo test --release --no-fail-fast --test script --test engine --test single
@@ -81,6 +84,15 @@ jobs:
           npm install --no-save playwright@1
           npx playwright install --with-deps chromium firefox webkit
           node tests/built/browsers.cjs page
+
+  threads:
+    # Finds two threads that use the same memory without a lock, also if nothing goes wrong by it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rust-src
+      - run: tests/built/tsan.sh 1 16
 
   android:
     runs-on: ubuntu-24.04

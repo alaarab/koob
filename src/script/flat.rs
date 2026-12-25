@@ -77,7 +77,7 @@ number!(i64, Int, Some(Cell::Int), |x| x, |x| x);
 number!(f64, Float, Some(Cell::Float), |x| f64::from_bits(x as u64), |x: f64| x.to_bits() as i64);
 number!(f32, Float, Some(Cell::Single), |x| f64::from_bits(x as u64) as f32, |x| (x as f64).to_bits() as i64);
 number!(bool, Byte, None, |x| x != 0, |x| x as i64);
-// These run while HEAP is locked.
+// These run while the heap is locked.
 number!(String, Text, None, |x| unsafe { text_of(x) }, |x: String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
 
 /// The number of an enum's case that holds nothing, counted from 0.
@@ -155,8 +155,8 @@ pub struct Engine(Vec<Arc<Given>>);
 
 impl Engine {
     /// Parameters come as one value, or as a tuple. What this returns goes by its order, as
-    /// `Flat` says. The function must not use a `Script` or `Value`, because the code that
-    /// calls it isn't done with them.
+    /// `Flat` says. The function must not use the `Script` that calls it, or a `Value` from
+    /// there, because that isn't done with them. Scripts on several threads can call it at the same time.
     pub fn give<A: Flat, R: Flat>(&mut self, name: &str, f: impl Fn(A) -> R + Send + Sync + 'static) {
         let run: Run = Box::new(move |args, out| f(A::take(&mut Source(args.iter()))).give(&mut Sink(out.iter_mut())));
         self.0.retain(|g| g.name != name);
@@ -176,14 +176,14 @@ impl Engine {
     }
     /// The addresses of all that take another's place, by its number.
     #[cfg(live)]
-    pub(super) fn embed(&self, p: &Program, names: &Names) -> Result<jit::Embed, String> {
+    pub(super) fn embed(&self, p: &Program, names: &Names, run: *mut super::Run) -> Result<jit::Embed, String> {
         let mut given = HashMap::new();
         for (i, w) in crate::ir::wanted(p, names) {
             if let Some(at) = self.find(&w)? {
                 given.insert(i, at);
             }
         }
-        Ok(jit::Embed { given })
+        Ok(jit::Embed { run, given })
     }
 }
 
@@ -264,7 +264,7 @@ impl Value {
     /// How many items the list or map at a path has.
     pub fn len_at(&self, path: &str) -> Result<usize, String> {
         let o = self.list()?;
-        let _heap = heap();
+        let _heap = o.version.heap.lock();
         unsafe {
             let (ty, at) = (*(o as *const Object as *mut Object)).find(path, false)?;
             if let Ty::List(_) | Ty::Map(_) = ty { Ok(len_of(at.get(0))) } else { Err(format!("`{path}` isn't a list")) }
@@ -273,7 +273,7 @@ impl Value {
     /// Reads one field of all items of a list. An empty field name stands for whole items.
     pub fn read<T: Flat>(&self, list: &str, field: &str) -> Result<Vec<T>, String> {
         let o = self.list()?;
-        let _heap = heap();
+        let _heap = o.version.heap.lock();
         unsafe {
             // Nothing changes without `change`.
             let c = (*(o as *const Object as *mut Object)).column::<T>(list, field, false)?;
@@ -299,8 +299,9 @@ impl Value {
             self.arrange(list, &vec![None; items.len()])?;
         }
         let Value::Object(o) = self else { return self.list().map(|_| ()) };
-        let _heap = heap();
-        unsafe {
+        let version = o.version.clone();
+        let _heap = version.heap.lock();
+        unsafe { o.change(|o| {
             let c = o.column::<T>(list, field, true)?;
             if c.len != items.len() {
                 return Err(format!("`{list}` has {} items, not {}", c.len, items.len()));
@@ -318,15 +319,16 @@ impl Value {
                 at.set_all(&slots);
                 at.at = at.at.add(c.step);
             }
-        }
-        Ok(())
+            Ok(())
+        }) }
     }
     /// Makes a new list out of an old one's items: which item goes in each place, or `None`
     /// for one in which every number is 0, and every text and list empty.
     pub fn arrange(&mut self, list: &str, rows: &[Option<usize>]) -> Result<(), String> {
         let Value::Object(o) = self else { return self.list().map(|_| ()) };
-        let _heap = heap();
-        unsafe {
+        let version = o.version.clone();
+        let _heap = version.heap.lock();
+        unsafe { o.change(|o| {
             let (ty, at) = o.find(list, true)?;
             let v = &o.version;
             let Ty::List(l) = ty else { return Err(format!("`{list}` is {}, not a list", v.show(ty))) };
@@ -349,8 +351,8 @@ impl Value {
             }
             rt_release(old);
             at.set(0, new);
-        }
-        Ok(())
+            Ok(())
+        }) }
     }
 }
 
@@ -425,14 +427,14 @@ impl Script {
 impl<A: Flat, R: Flat> Quick<A, R> {
     pub fn call(&self, args: A) -> Result<R, String> {
         let (mut from, mut to) = ([0i64; MOST], [0i64; MOST]);
-        let _heap = heap();
+        let _heap = self.version.heap.lock();
         args.give(&mut Sink(from[..self.params].iter_mut()));
         let mut report = Report::empty();
         let failed = unsafe { jit_call(self.call, self.limit, self.version.given.as_ptr(), from.as_ptr(), to.as_mut_ptr(), &mut report) } != 0;
-        self.held.iter().for_each(|&k| unsafe { rt_release(from[k]) });
         if failed {
-            return Err(why(&self.version, &self.stamps, report));
+            return Err(failure(&self.version, &self.stamps, report));
         }
+        self.held.iter().for_each(|&k| unsafe { rt_release(from[k]) });
         let result = R::take(&mut Source(to.iter()));
         unsafe { release(&self.ret, &to[..self.ret.len()]) };
         Ok(result)

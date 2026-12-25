@@ -65,8 +65,7 @@ typedef unsigned long uintptr_t;
 #define RT static inline __attribute__((unused))
 #endif
 #define COLD __attribute__((cold, noinline))
-// Without the compiler, code in a program in Rust only runs on one thread at a time.
-#if defined(HOSTED) && !defined(JIT)
+#ifdef __wasm__
 #define LOCAL
 #else
 #define LOCAL _Thread_local
@@ -89,10 +88,33 @@ typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t 
 #define ITEM(o, d, i) (BYTES(o) + (i) * (d)->size)
 // The item that a slot is in, as a pointer to its reference.
 #define REF(item, k) (*(int64_t *)((item) + (k).at))
-// A literal's count starts here, and never gets to 0.
-#define FOREVER ((int64_t)1 << 40)
+// A literal's count starts here, and always stays below 0.
+#define FOREVER (-((int64_t)1 << 62))
 
 enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN };
+
+// Threads share literals, and code inside a program in Rust can run on several. So it leaves
+// their counts alone.
+#if defined(HOSTED) || defined(PART)
+#define COUNTS(o) ((o)->count >= 0)
+#else
+#define COUNTS(o) 1
+#endif
+static inline void keep(Obj *o) { if (COUNTS(o)) o->count++; }
+// Whether that was the last reference.
+static inline int let_go(Obj *o) { return COUNTS(o) && --o->count == 0; }
+
+// What compiled code inside a program in Rust uses of its heap.
+typedef struct {
+    // How many more loop rounds and calls the code may do, if it was compiled to count them.
+    int64_t steps;
+    // A function that calls others stops when its stack is below this.
+    uintptr_t stack_end;
+    // The functions in Rust that the code calls, by number, if it was built into the program.
+    const int64_t *given;
+} Run;
+// A function that takes its arguments from an array, and leaves its result in another.
+typedef void (*Call)(const int64_t *args, int64_t *result, Run *run);
 
 static Obj rt_empty = {FOREVER, 0, 0, {NULL}};
 RT int64_t rt_empty_list(void) { return VAL(&rt_empty); }
@@ -117,6 +139,20 @@ RT int mul_overflow(int64_t a, int64_t b, int64_t *out) {
 
 // ---- Failing ----
 
+typedef struct Heap {
+    // This comes first, since compiled code only knows this part.
+    Run run;
+    struct Free *free_lists[64];
+    char *region, *region_next, *region_end;
+    int64_t live;
+    // How large the next region will be, and those that are full.
+    size_t next_region;
+    struct Full *full;
+} Heap;
+#if !defined(HOSTED) || defined(JIT)
+// The heap of a program. `jit_run` has it to itself, and starts over each time.
+static Heap first;
+#endif
 static LOCAL int64_t fail_a, fail_b;
 
 #if defined(__wasm__) && !defined(HOSTED)
@@ -137,7 +173,7 @@ static char *put_int(char *to, int64_t n) {
     return put_text(to, c);
 }
 static const char *rt_reason(int64_t code) {
-    static char b[128];
+    static LOCAL char b[128];
     switch (code) {
     case EXPECT: return "this expectation is false";
     case ARITHMETIC: return "integer overflow, or division by zero";
@@ -195,26 +231,45 @@ static LOCAL Jump rounds_env;
 #endif
 
 #ifdef HOSTED
+// What each thread has of its own. It is one struct, because finding it takes a call on some systems.
+static LOCAL struct {
+    // Each script in a program in Rust has a heap and a lock for it. Whoever holds the lock sets this.
+    Heap *heap;
+#ifndef __wasm__
+    // Where a failure goes. A call can lead to another one, through a function in Rust.
+    Jump *env;
+    uintptr_t trap_address;
+    // Whether code runs here, so that a crash elsewhere in the process isn't taken for ours.
+    volatile int active;
+    // Where its stack is.
+    uintptr_t low, high;
+#endif
+} thread
+#ifdef JIT
+    = {&first}
+#endif
+;
+#define HEAP (thread.heap)
+#else
+#define HEAP (&first)
+#endif
+#ifdef HOSTED
 #ifdef __wasm__
 // These two are in Rust. `host_guard` calls a function, and returns whether `host_throw` or a
 // mistake that the browser found ended it.
 _Noreturn void host_throw(void);
-int host_guard(void (*f)(const int64_t *, int64_t *), const int64_t *args, int64_t *result);
+int host_guard(Call f, const int64_t *args, int64_t *result, Run *run);
 static int64_t fail_code;
 COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
     fail_code = code, fail_loc = loc;
     host_throw();
 }
 #else
-static Jump env;
-// Each thread has its own, so that a crash elsewhere in the process isn't taken for ours.
-static LOCAL volatile int active = 0;
-static LOCAL uintptr_t trap_address;
 COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
     fail_loc = loc;
     if (in_rounds) JUMP(rounds_env, code);
-    if (!active) fprintf(stderr, "%s\n", rt_reason(code)), abort();
-    JUMP(env, code);
+    if (!thread.active) fprintf(stderr, "%s\n", rt_reason(code)), abort();
+    JUMP(*thread.env, code);
 }
 #endif
 #elif !defined(__wasm__)
@@ -247,56 +302,61 @@ RT COLD void rt_fail_index(int64_t i, int64_t len, int64_t loc) {
 // ones are cut from one big region. Resetting the region frees everything at once, which
 // is how a test that failed halfway is cleaned up.
 
-typedef struct Free { struct Free *next; } Free;
-static Free *free_lists[64];
-static char *region, *region_next, *region_end;
-static int64_t live;
+// `size` is where an Obj has its length. It is below 0, and says what the block's size is.
+typedef struct Free { struct Free *next; _Alignas(8) int64_t size; } Free;
 #ifdef HOSTED
-// How many more loop rounds and calls the code may do, if it was compiled to count them.
-int64_t jit_steps;
+_Static_assert(__builtin_offsetof(Free, size) == __builtin_offsetof(Obj, len), "a free block looks like one in use");
+#define MARK_FREE(f, k) ((f)->size = -(k))
+#else
+#define MARK_FREE(f, k) ((void)0)
+#endif
+#ifdef HOSTED
 COLD void rt_out_of_steps(int64_t loc) { rt_fail(TIMEOUT, loc); }
-// A function that calls others stops when its stack is below this.
-uintptr_t jit_stack_end;
 COLD void rt_out_of_stack(int64_t loc) { rt_fail(STACK, loc); }
 #endif
 
+#ifdef HOSTED
+// Memory from Rust, which starts at a multiple of 64, or NULL.
+void *host_memory(size_t size);
+void host_memory_back(void *at, size_t size);
+// The heap of a script consists of several regions, each with a note at its start.
+typedef struct Full Full;
+struct Full { Full *next; char *end; size_t size; };
+enum { NOTE = 64 };
+static COLD void add_region(Heap *h, size_t need) {
+    need += NOTE;
+    size_t size = h->next_region > need ? h->next_region : need;
+    char *at = host_memory(size);
+    if (!at && size > need) size = need, at = host_memory(size);
+    if (!at) rt_fail(MEMORY, -1);
+    if (h->next_region < (size_t)1 << 24) h->next_region *= 2;
+    // What is left of the old one becomes free blocks.
+    for (int k = 40; k >= 6; k--)
+        while (((uint64_t)(h->region_end - h->region_next) >> k)) {
+            ((Free *)h->region_next)->next = h->free_lists[k];
+            MARK_FREE((Free *)h->region_next, k);
+            h->free_lists[k] = (Free *)h->region_next;
+            h->region_next += (size_t)((uint64_t)1 << k);
+        }
+    if (h->region) {
+        Full *old = (Full *)h->region;
+        old->next = h->full, old->end = h->region_next;
+        h->full = old;
+    }
+    h->region = at;
+    ((Full *)at)->size = size;
+    h->region_next = at + NOTE;
+    h->region_end = at + size;
+}
+#endif
 #if defined(HOSTED) && !defined(JIT)
 #ifdef __wasm__
 void *memcpy(void *d, const void *s, size_t n);
 void *memmove(void *d, const void *s, size_t n);
 void *memset(void *d, int c, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
-// The memory grows for others too, so what is new may not follow what was there.
-static void *more_memory(size_t *size) {
-    size_t pages = (*size + 0xffff) >> 16, at = __builtin_wasm_memory_grow(0, pages);
-    if (at == (size_t)-1) return NULL;
-    *size = pages << 16;
-    return (void *)(at << 16);
-}
-#else
-static void *more_memory(size_t *size) {
-    // The compiled code only needs 8, and blocks look the same everywhere with this.
-    char *at = malloc(*size + 64);
-    return at ? (void *)(((uintptr_t)at + 63) & ~(uintptr_t)63) : NULL;
-}
 #endif
-static size_t next_region = (size_t)1 << 18;
-static COLD void region_grow(size_t need) {
-    size_t size = next_region > need ? next_region : need;
-    char *at = more_memory(&size);
-    if (!at && size > need) size = need, at = more_memory(&size);
-    if (!at) rt_fail(MEMORY, -1);
-    if (next_region < (size_t)1 << 24) next_region *= 2;
-    // What is left of the old one becomes free blocks.
-    for (int k = 40; k >= 6; k--)
-        while (((uint64_t)(region_end - region_next) >> k)) {
-            ((Free *)region_next)->next = free_lists[k];
-            free_lists[k] = (Free *)region_next;
-            region_next += (size_t)((uint64_t)1 << k);
-        }
-    region = region_next = at;
-    region_end = at + size;
-}
+static COLD void region_grow(size_t need) { add_region(HEAP, need); }
 #elif defined(__wasm__)
 extern char __heap_base;
 void *memcpy(void *d, const void *s, size_t n) { return __builtin_memcpy(d, s, n); }
@@ -308,45 +368,51 @@ static int memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 static COLD void region_grow(size_t need) {
-    if (!region) region = region_next = (char *)(((uintptr_t)&__heap_base + 63) & ~(uintptr_t)63);
-    size_t have = __builtin_wasm_memory_size(0) << 16, want = (size_t)region_next + need;
+    if (!first.region) first.region = first.region_next = (char *)(((uintptr_t)&__heap_base + 63) & ~(uintptr_t)63);
+    size_t have = __builtin_wasm_memory_size(0) << 16, want = (size_t)first.region_next + need;
     if (want > have) {
         size_t more = ((want - have) >> 16) + 1, extra = have >> 17;
         if (__builtin_wasm_memory_grow(0, more + extra) == (size_t)-1 && __builtin_wasm_memory_grow(0, more) == (size_t)-1)
             rt_fail(MEMORY, -1);
     }
-    region_end = (char *)(__builtin_wasm_memory_size(0) << 16);
+    first.region_end = (char *)(__builtin_wasm_memory_size(0) << 16);
 }
 #else
 static size_t region_limit = (size_t)1 << 36;
 #ifdef _WIN32
 static char *region_ready;
 static COLD void region_grow(size_t need) {
-    if (!region) {
-        region = VirtualAlloc(NULL, (size_t)1 << 36, MEM_RESERVE, PAGE_READWRITE);
-        if (!region) rt_fail(MEMORY, -1);
-        region_next = region_end = region_ready = region;
+#ifdef JIT
+    if (HEAP != &first) return add_region(HEAP, need);
+#endif
+    if (!first.region) {
+        first.region = VirtualAlloc(NULL, (size_t)1 << 36, MEM_RESERVE, PAGE_READWRITE);
+        if (!first.region) rt_fail(MEMORY, -1);
+        first.region_next = first.region_end = region_ready = first.region;
     }
-    if (need > (size_t)(region + region_limit - region_next)) rt_fail(MEMORY, -1);
-    size_t have = region_ready - region, want = region_next - region + need;
+    if (need > (size_t)(first.region + region_limit - first.region_next)) rt_fail(MEMORY, -1);
+    size_t have = region_ready - first.region, want = first.region_next - first.region + need;
     if (want > have) {
         // At least half as much again, so that this doesn't happen often.
         want += want / 2 + (1 << 20);
         want = want < region_limit ? want : region_limit;
         if (!VirtualAlloc(region_ready, want - have, MEM_COMMIT, PAGE_READWRITE)) rt_fail(MEMORY, -1);
-        region_ready = region + ((want + 0xfff) & ~(size_t)0xfff);
+        region_ready = first.region + ((want + 0xfff) & ~(size_t)0xfff);
     }
-    region_end = region_ready < region + region_limit ? region_ready : region + region_limit;
+    first.region_end = region_ready < first.region + region_limit ? region_ready : first.region + region_limit;
 }
 #else
 static COLD void region_grow(size_t need) {
-    if (!region) {
-        region = mmap(NULL, (size_t)1 << 36, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (region == MAP_FAILED) { region = NULL; rt_fail(MEMORY, -1); }
-        region_next = region;
+#ifdef JIT
+    if (HEAP != &first) return add_region(HEAP, need);
+#endif
+    if (!first.region) {
+        first.region = mmap(NULL, (size_t)1 << 36, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (first.region == MAP_FAILED) { first.region = NULL; rt_fail(MEMORY, -1); }
+        first.region_next = first.region;
     }
-    region_end = region + region_limit;
-    if (need > (size_t)(region_end - region_next)) rt_fail(MEMORY, -1);
+    first.region_end = first.region + region_limit;
+    if (need > (size_t)(first.region_end - first.region_next)) rt_fail(MEMORY, -1);
 }
 #endif
 #endif
@@ -355,35 +421,43 @@ static inline Obj *rt_alloc(size_t payload, const Desc *d, int64_t unit) {
     size_t size = payload + sizeof(Obj);
     if ((uint64_t)payload >> 40) rt_fail(MEMORY, -1);
     int k = size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
-    Free *f = free_lists[k];
-    if (f) free_lists[k] = f->next;
+    Heap *h = HEAP;
+    Free *f = h->free_lists[k];
+    if (f) h->free_lists[k] = f->next;
     else {
         size_t n = (size_t)1 << k;
-        if (__builtin_expect(n > (size_t)(region_end - region_next), 0)) region_grow(n);
-        f = (Free *)region_next;
-        region_next += n;
+        if (__builtin_expect(n > (size_t)(h->region_end - h->region_next), 0)) region_grow(n);
+        f = (Free *)h->region_next;
+        h->region_next += n;
     }
     Obj *o = (Obj *)f;
-    live++;
+    h->live++;
     o->count = 1;
     o->len = 0;
     o->cap = (((int64_t)1 << k) - (int64_t)sizeof(Obj)) / unit;
     o->desc = d;
     return o;
 }
-static inline void rt_put(Obj *o) {
+// Which power of two the size of a block is.
+static inline int size_of(const Obj *o) {
     size_t size = sizeof(Obj) + o->cap * (o->desc ? o->desc->size : 1);
     // `cap` was rounded down, so this rounds back up to the block's size.
-    int k = size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
-    ((Free *)o)->next = free_lists[k];
-    free_lists[k] = (Free *)o;
-    live--;
+    return size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
 }
+static inline void put(Heap *h, Obj *o) {
+    int k = size_of(o);
+    ((Free *)o)->next = h->free_lists[k];
+    MARK_FREE((Free *)o, k);
+    h->free_lists[k] = (Free *)o;
+    h->live--;
+}
+static inline void rt_put(Obj *o) { put(HEAP, o); }
 
-RT void rt_retain(int64_t x) { OBJ(x)->count++; }
+RT void rt_retain(int64_t x) { keep(OBJ(x)); }
 
 // Frees a chain of any length without recursion, by linking what is left through `count`.
 RT COLD void rt_free(int64_t x) {
+    Heap *h = HEAP;
     Obj *todo = OBJ(x);
     todo->count = 0;
     while (todo) {
@@ -395,17 +469,70 @@ RT COLD void rt_free(int64_t x) {
                 for (int64_t k = 0; k < d->slots; k++)
                     if (IS_REF(d->kinds[k].kind)) {
                         Obj *c = OBJ(REF(ITEM(o, d, i), d->kinds[k]));
-                        if (--c->count == 0) {
+                        if (let_go(c)) {
                             c->count = VAL(todo);
                             todo = c;
                         }
                     }
-        rt_put(o);
+        put(h, o);
     }
 }
 RT void rt_release(int64_t x) {
-    if (--OBJ(x)->count == 0) rt_free(x);
+    if (let_go(OBJ(x))) rt_free(x);
 }
+
+#ifdef HOSTED
+// ---- After a failure ----
+//
+// Code that fails leaves its values as they are, and counts that are too high. What the program
+// around it holds is counted a second time in the upper half of each count, so all that is still
+// needed can be found from there. This counts again how often each of those is referred to, and
+// frees the rest. It may only run between calls, when nothing else refers to a value.
+
+static void each_block_in(char *at, char *end, void (*f)(Obj *o, int k)) {
+    while (at < end) {
+        Obj *o = (Obj *)at;
+        int k = o->len < 0 ? (int)-o->len : size_of(o);
+        at += (size_t)1 << k;
+        if (o->len >= 0) f(o, k);
+    }
+}
+static void each_block(void (*f)(Obj *o, int k)) {
+    for (Full *r = HEAP->full; r; r = r->next) each_block_in((char *)r + NOTE, r->end, f);
+    if (HEAP->region) each_block_in(HEAP->region + NOTE, HEAP->region_next, f);
+}
+// Those whose items still have to be looked at, linked through `cap`. Blocks start at multiples
+// of 64, so the size fits next to the link, and gives `cap` back.
+static LOCAL Obj *found;
+static void find_later(Obj *o, int k) { o->cap = VAL(found) | k, found = o; }
+static void count_outside(Obj *o, int k) {
+    int64_t n = o->count >> 32;
+    o->count = n << 32 | n;
+    if (n) find_later(o, k);
+}
+static void free_unused(Obj *o, int k) {
+    (void)k;
+    if (o->count == 0) rt_put(o);
+}
+void jit_sweep(void) {
+    each_block(count_outside);
+    while (found) {
+        Obj *o = found;
+        const Desc *d = o->desc;
+        int k = o->cap & 63;
+        found = OBJ(o->cap - k);
+        o->cap = (((int64_t)1 << k) - (int64_t)sizeof(Obj)) / (d ? d->size : 1);
+        if (!d || !d->refs) continue;
+        for (int64_t i = 0; i < o->len; i++)
+            for (int64_t j = 0; j < d->slots; j++)
+                if (IS_REF(d->kinds[j].kind)) {
+                    Obj *c = OBJ(REF(ITEM(o, d, i), d->kinds[j]));
+                    if (COUNTS(c) && c->count++ == 0) find_later(c, size_of(c));
+                }
+    }
+    each_block(free_unused);
+}
+#endif
 
 // ---- Lists ----
 
@@ -428,8 +555,8 @@ static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
     if (d->refs)
         for (int64_t i = 0; i < o->len; i++)
             for (int64_t k = 0; k < d->slots; k++)
-                if (IS_REF(d->kinds[k].kind)) OBJ(REF(ITEM(n, d, i), d->kinds[k]))->count++;
-    o->count--;
+                if (IS_REF(d->kinds[k].kind)) keep(OBJ(REF(ITEM(n, d, i), d->kinds[k])));
+    let_go(o);
     return n;
 }
 // Makes sure that nothing else holds the list, so that it can be changed.
@@ -497,7 +624,7 @@ static void copy_items(Obj *to, const Obj *from, const Desc *d, int64_t at, int6
     if (d->refs)
         for (int64_t i = 0; i < n; i++)
             for (int64_t k = 0; k < d->slots; k++)
-                if (IS_REF(d->kinds[k].kind)) OBJ(REF(start + i * d->size, d->kinds[k]))->count++;
+                if (IS_REF(d->kinds[k].kind)) keep(OBJ(REF(start + i * d->size, d->kinds[k])));
 }
 // Adds the items of y to x, and uses up x.
 RT int64_t rt_append(int64_t x, int64_t desc, int64_t y) {
@@ -591,15 +718,20 @@ RT int64_t rt_find(int64_t x, int64_t y, int64_t from) {
         if (s[i] == t[0] && !memcmp(s + i, t, b->len)) return i;
     return -1;
 }
+static struct { Obj o; char c[8]; } chars[128];
+static inline void make_char(int c) {
+    if (!chars[c].o.count) chars[c].c[0] = c, chars[c].o.len = chars[c].o.cap = 1, chars[c].o.count = FOREVER;
+}
 // The character that starts at byte i, or "" in the middle of one, so that taking them one
 // after another gives the whole text. The ones of a single byte are always there.
 RT int64_t rt_char_at(int64_t x, int64_t i, int64_t loc) {
-    static struct { Obj o; char c[8]; } chars[128];
     Obj *o = OBJ(x);
     if ((uint64_t)i >= (uint64_t)o->len) rt_fail_index(i, o->len, loc);
     uint8_t c = BYTES(o)[i];
     if (c < 128) {
-        if (!chars[c].o.count) chars[c].c[0] = c, chars[c].o.len = chars[c].o.cap = 1, chars[c].o.count = FOREVER;
+#ifndef HOSTED
+        make_char(c);
+#endif
         return VAL(&chars[c].o);
     }
     int64_t n = c < 0xc0 ? 0 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
@@ -1002,7 +1134,7 @@ static void merge_sort(Pair *a, Pair *spare, int64_t n, const int64_t *texts) {
 // Sorts by one byte after another, from the last. Bytes that are the same everywhere cost
 // nothing. `unit` is 2 for pairs, and 1 for keys alone.
 static inline __attribute__((always_inline)) void radix_sort(uint64_t *a, uint64_t *spare, int64_t n, int unit) {
-    static int64_t count[8][256];
+    static LOCAL int64_t count[8][256];
     memset(count, 0, sizeof count);
     for (int64_t i = 0; i < n; i++)
         for (int b = 0; b < 8; b++) count[b][a[i * unit] >> 8 * b & 255]++;
@@ -1416,7 +1548,7 @@ static void share_job(void) {
                 job.failed_at = from;
                 job.code = code, job.loc = fail_loc, job.a = fail_a, job.b = fail_b;
 #ifdef JIT
-                job.trap = trap_address;
+                job.trap = thread.trap_address;
 #endif
             }
             unlock(&job_lock);
@@ -1535,7 +1667,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         if (job.code && (m == 0 || job.code == TIMEOUT)) {
             fail_a = job.a, fail_b = job.b;
 #ifdef JIT
-            trap_address = job.trap;
+            thread.trap_address = job.trap;
 #endif
             rt_fail(job.code, job.loc);
         }
@@ -1577,12 +1709,12 @@ __attribute__((export_name("forget"))) void web_forget(void) { memset(known, 0, 
 static inline Shape *shape(int kind, double x, double y, double w, double h, int64_t color) {
     if (__builtin_expect(!shapes || shapes->len == shapes->cap / (int64_t)sizeof(Shape), 0)) {
         Obj *new = rt_alloc((shapes ? shapes->len * 2 : 1024) * sizeof(Shape), NULL, 1);
-        live--;
+        first.live--;
         new->len = 0;
         if (shapes) {
             memcpy(BYTES(new), BYTES(shapes), (new->len = shapes->len) * sizeof(Shape));
             rt_put(shapes);
-            live++;
+            first.live++;
         }
         shapes = new;
     }
@@ -1624,7 +1756,7 @@ RT void rt_picture(int64_t name, double x, double y, double w, double h, double 
     int k = (name >> 4 ^ size) & 63;
     if (known[k].name != name || known[k].size != size) {
         host_find_picture(BYTES(o), o->len, size, s->spot);
-        if (o->count < FOREVER / 2) return;
+        if (o->count >= 0) return;
         known[k].name = name, known[k].size = size;
         memcpy(known[k].spot, s->spot, sizeof s->spot);
     }
@@ -1891,7 +2023,7 @@ RT void rt_print_error(int64_t s) { rt_print(s); }
 #else
 static int arg_count;
 static char **arg_list;
-static uint64_t seed;
+static LOCAL uint64_t seed;
 #ifdef JIT
 // One entry for each effect: whether it is faked, and the fake's state.
 static int fake[8];
@@ -1917,7 +2049,7 @@ static void wait_ms(int64_t ms) {
 static int64_t process_id(void) { return GetCurrentProcessId(); }
 // Paths are UTF-8 in the language.
 static const wchar_t *wide(const char *path) {
-    static wchar_t b[4100];
+    static LOCAL wchar_t b[4100];
     if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, b, 4096)) b[0] = 0;
     return b;
 }
@@ -1950,7 +2082,8 @@ RT void rt_sleep(int64_t ms) {
 }
 // A number from 0 up to but not including n, or 0 if n isn't positive.
 RT int64_t rt_random(int64_t n) {
-    if (!seed) seed = real_now() * 1000003 ^ process_id();
+    // Two threads can start at the same moment.
+    if (!seed) seed = real_now() * 1000003 ^ process_id() ^ (int64_t)(uintptr_t)&seed << 20;
     seed += 0x9e3779b97f4a7c15;
     return n > 0 ? (uint64_t)rt_hash_int(0, seed) % n : 0;
 }
@@ -1989,7 +2122,7 @@ RT int64_t rt_args(int64_t d) {
     return l;
 }
 static const char *path_of(int64_t p, int64_t loc) {
-    static char b[4096];
+    static LOCAL char b[4096];
     if (OBJ(p)->len >= (int64_t)sizeof b) rt_fail(IO, loc);
     memcpy(b, BYTES(OBJ(p)), OBJ(p)->len);
     b[OBJ(p)->len] = 0;
@@ -2168,7 +2301,11 @@ RT void rt_label(double x, double y, double size, int64_t c, int64_t s) { (void)
 // ---- Running compiled code inside a program in Rust ----
 
 #ifdef HOSTED
-static int64_t expect_left, expect_right;
+// This has to run once before any code does, because many threads can share these.
+void jit_chars(void) {
+    for (int c = 0; c < 128; c++) make_char(c);
+}
+static LOCAL int64_t expect_left, expect_right;
 
 COLD void rt_expect(int64_t loc) { expect_left = 0; rt_fail(EXPECT, loc); }
 COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
@@ -2183,14 +2320,14 @@ static LOCAL int trap_code;
 static void landed(void) {
     fail_loc = -1;
     if (in_rounds) JUMP(rounds_env, trap_code);
-    JUMP(env, trap_code);
+    JUMP(*thread.env, trap_code);
 }
 static LONG CALLBACK on_exception(EXCEPTION_POINTERS *e) {
-    if (!active && !in_rounds) return EXCEPTION_CONTINUE_SEARCH;
+    if (!thread.active && !in_rounds) return EXCEPTION_CONTINUE_SEARCH;
     switch (e->ExceptionRecord->ExceptionCode) {
     case EXCEPTION_ILLEGAL_INSTRUCTION: case EXCEPTION_INT_DIVIDE_BY_ZERO: case EXCEPTION_INT_OVERFLOW:
         trap_code = ARITHMETIC;
-        trap_address = (uintptr_t)e->ExceptionRecord->ExceptionAddress;
+        thread.trap_address = (uintptr_t)e->ExceptionRecord->ExceptionAddress;
         break;
     case EXCEPTION_STACK_OVERFLOW: case EXCEPTION_ACCESS_VIOLATION: trap_code = STACK; break;
     default: return EXCEPTION_CONTINUE_SEARCH;
@@ -2212,7 +2349,7 @@ void jit_init(int argc, char **argv) {
 }
 static HANDLE timer;
 // The code looks at this in each round of a loop.
-static void CALLBACK time_is_up(void *unused, BOOLEAN fired) { (void)unused, (void)fired; jit_steps = -1; }
+static void CALLBACK time_is_up(void *unused, BOOLEAN fired) { (void)unused, (void)fired; first.run.steps = -1; }
 static void set_timer(int64_t ms) {
     if (ms) CreateTimerQueueTimer(&timer, NULL, time_is_up, NULL, (DWORD)ms, 10, 0);
     else if (timer) DeleteTimerQueueTimer(NULL, timer, INVALID_HANDLE_VALUE), timer = NULL;
@@ -2227,22 +2364,22 @@ static void on_signal(int sig, siginfo_t *info, void *context) {
             JUMP(rounds_env, TIMEOUT);
         }
         if (sharing) stop_helpers();
-        else if (active) {
+        else if (thread.active) {
             fail_loc = -1;
-            JUMP(env, TIMEOUT);
+            JUMP(*thread.env, TIMEOUT);
         }
         return;
     }
-    if (active || in_rounds) {
+    if (thread.active || in_rounds) {
         fail_loc = -1;
         int code = STACK;
         if (sig != SIGSEGV && sig != SIGBUS) {
             // For these two, the address is that of the instruction.
-            trap_address = (uintptr_t)info->si_addr;
+            thread.trap_address = (uintptr_t)info->si_addr;
             code = ARITHMETIC;
         }
         if (in_rounds) JUMP(rounds_env, code);
-        JUMP(env, code);
+        JUMP(*thread.env, code);
     }
     // It isn't ours, so it goes to whoever was here before.
     sigaction(sig, &before[sig], NULL);
@@ -2276,7 +2413,7 @@ static void report(int code, Report *out) {
     if (code == 0) return;
     out->loc = fail_loc;
 #ifndef __wasm__
-    out->trap = trap_address;
+    out->trap = thread.trap_address;
 #endif
     out->reason = rt_reason(code);
     if (code == EXPECT && expect_left) {
@@ -2288,45 +2425,66 @@ static void report(int code, Report *out) {
 // How far down the stack of this thread the code may go. What it calls in Rust and here needs
 // some room below that.
 static uintptr_t stack_end(void) {
-    static uintptr_t low, high;
     uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    // Asking the system is slow, and the answer stays the same.
+    if (here < thread.low || here >= thread.high) {
 #ifdef _WIN32
-    ULONG_PTR from, to;
-    GetCurrentThreadStackLimits(&from, &to);
-    low = from, high = to;
+        ULONG_PTR from, to;
+        GetCurrentThreadStackLimits(&from, &to);
+        thread.low = from, thread.high = to;
 #elif defined(__APPLE__)
-    high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
-    low = high - pthread_get_stacksize_np(pthread_self());
+        thread.high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+        thread.low = thread.high - pthread_get_stacksize_np(pthread_self());
 #elif defined(__linux__)
-    static pthread_t known;
-    pthread_attr_t attr;
-    // This is slow on the first thread.
-    if ((here < low || here >= high || !pthread_equal(known, pthread_self())) && pthread_getattr_np(pthread_self(), &attr) == 0) {
-        void *at;
-        size_t size;
-        if (pthread_attr_getstack(&attr, &at, &size) == 0) low = (uintptr_t)at, high = low + size;
-        pthread_attr_destroy(&attr);
-        known = pthread_self();
-    }
+        pthread_attr_t attr;
+        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+            void *at;
+            size_t size;
+            if (pthread_attr_getstack(&attr, &at, &size) == 0) thread.low = (uintptr_t)at, thread.high = thread.low + size;
+            pthread_attr_destroy(&attr);
+        }
 #endif
-    // A program can also run on a stack that it made itself.
-    if (here < low || here >= high) return here - 128 * 1024;
-    uintptr_t left = here - low;
-    return low + (left / 2 < 128 * 1024 ? left / 2 : 128 * 1024);
+        // A program can also run on a stack that it made itself.
+        if (here < thread.low || here >= thread.high) return here - 128 * 1024;
+    }
+    uintptr_t left = here - thread.low;
+    return thread.low + (left / 2 < 128 * 1024 ? left / 2 : 128 * 1024);
 }
 #endif
-// The functions in Rust that the code calls, by number, if it was built into the program.
-const int64_t *jit_given;
-// Calls f for a program that has values of its own in memory.
-int jit_call(void (*f)(const int64_t *, int64_t *), int64_t steps, const int64_t *given, const int64_t *args, int64_t *result, Report *out) {
-    jit_given = given;
-    jit_steps = steps;
+// Makes a heap for a script, or returns NULL.
+Heap *jit_heap(void) {
+    Heap *h = host_memory(sizeof(Heap));
+    if (!h) return NULL;
+    memset(h, 0, sizeof *h);
+    h->next_region = (size_t)1 << 18;
+    return h;
+}
+void jit_heap_free(Heap *h) {
+    for (Full *r = h->full; r;) {
+        Full *next = r->next;
+        host_memory_back(r, r->size);
+        r = next;
+    }
+    if (h->region) host_memory_back(h->region, ((Full *)h->region)->size);
+    host_memory_back(h, sizeof *h);
+}
+// Makes this the heap that everything on this thread uses, and returns the one before.
+Heap *jit_enter(Heap *h) {
+    Heap *before = HEAP;
+    HEAP = h;
+    return before;
+}
+// Calls f for a program that has values of its own in the heap that this thread uses.
+int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, int64_t *result, Report *out) {
+    Run *run = &HEAP->run;
+    run->given = given;
+    run->steps = steps;
 #ifdef __wasm__
     void *stack;
     __asm__("global.get __stack_pointer\nlocal.set %0" : "=r"(stack));
     fail_code = 0, fail_loc = -1;
     int code = 0;
-    if (host_guard(f, args, result)) {
+    if (host_guard(f, args, result, run)) {
         // Nothing on the way put this back.
         __asm__("local.get %0\nglobal.set __stack_pointer" : : "r"(stack));
         code = fail_code ? fail_code : STACK;
@@ -2335,16 +2493,24 @@ int jit_call(void (*f)(const int64_t *, int64_t *), int64_t steps, const int64_t
 #ifdef JIT
     add_alt_stack();
 #endif
-    trap_address = 0;
-    jit_stack_end = stack_end();
-    int code = JUMP_HERE(env);
+    thread.trap_address = 0;
+    run->stack_end = stack_end();
+    Jump mine, *before = thread.env;
+    int was_active = thread.active;
+    thread.env = &mine;
+    int code = JUMP_HERE(mine);
     if (code == 0) {
-        active = 1;
-        f(args, result);
+        thread.active = 1;
+        f(args, result, run);
     }
-    active = 0;
+    thread.active = was_active;
+    thread.env = before;
 #endif
     if (code) report(code, out);
+#ifndef __wasm__
+    // The call around this one may fail for another reason.
+    thread.trap_address = 0;
+#endif
     return code;
 }
 // Calls a function in Rust. The caller made sure that what it takes and returns fits.
@@ -2353,40 +2519,50 @@ RT void rt_given(int64_t f, int64_t args, int64_t result, int64_t loc) {
     if (given_call(f, (const int64_t *)(uintptr_t)args, (int64_t *)(uintptr_t)result)) rt_fail(GIVEN, loc);
 }
 int64_t jit_text(const char *s, int64_t len) { return text_from(s, len); }
-int64_t jit_live(void) { return live; }
+int64_t jit_live(void) { return HEAP->live; }
 #endif
 
 #ifdef JIT
+static void empty_heap(void) {
+    memset(first.free_lists, 0, sizeof first.free_lists);
+    if (first.region) first.region_next = first.region, first.region_end = first.region + region_limit;
+#ifdef _WIN32
+    first.region_end = first.region_next;
+#endif
+    first.live = 0;
+}
+Run *jit_first(void) { return &first.run; }
 // Runs f from a clean start. `fakes` holds a flag and a starting value for each effect.
 int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out) {
     for (int i = 0; i < 8; i++) fake[i] = fakes[2 * i], fake_state[i] = fakes[2 * i + 1];
     fake_file_count = 0;
     seed = fake[1] ? (uint64_t)fake_state[1] ^ 0x5bd1e995 : 0;
-    memset(free_lists, 0, sizeof free_lists);
     region_limit = memory;
-    if (region) region_next = region, region_end = region + region_limit;
-#ifdef _WIN32
-    region_end = region_next;
-    jit_steps = INT64_MAX;
-#endif
-    live = 0;
-    trap_address = 0;
+    empty_heap();
+    first.run.steps = INT64_MAX;
+    HEAP = &first;
+    thread.trap_address = 0;
     static int64_t value;
-    int code = JUMP_HERE(env);
+    static Jump mine;
+    thread.env = &mine;
+    int code = JUMP_HERE(mine);
     if (code == 0) {
-        active = 1;
+        thread.active = 1;
         if (timeout_ms) set_timer(timeout_ms);
         value = f();
     }
-    active = 0;
+    thread.active = 0;
     if (timeout_ms) set_timer(0);
     if (code == STACK) after_overflow();
     report(code, out);
     if (code == 0) {
         for (int i = 0; i < 2 * fake_file_count; i++) rt_release(fake_files[i]);
-        out->leaked = live;
+        out->leaked = first.live;
         out->value = value;
     }
+    // What is left refers to code that is about to go. The texts in the report stay as they are
+    // until the next call.
+    empty_heap();
     fflush(stdout);
     return code;
 }

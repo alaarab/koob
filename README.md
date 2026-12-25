@@ -277,7 +277,8 @@ end in `.koob`.
 `Script` in `src/script.rs` loads a file or folder, calls its functions, and reads and changes
 their values by path. A `Vec` becomes a list. `reload` compiles again after a save, and `adopt` carries the running
 state over to the new code. `limit` stops a script that never returns, after the same number of
-steps on every machine.
+steps on every machine. Each `Script` has memory of its own, so a server can run one for each match, all
+at once on several threads.
 
 `declare function raycast(from: Vec3, length: number): number { return -1 }` is a function that the
 program around the code can put its own in place of, with `Engine::give` and `Script::load_with`. Calling it
@@ -405,7 +406,6 @@ browser each time, and varies by 20% from run to run:
   order takes a second.
 - A program can't mix 32-bit and 64-bit decimals.
 - No real phone has run it yet, only Android's emulator and the iPhone simulator.
-- A call from Rust that fails loses the memory it was using.
 - No debugger or packages. The editor support has no completion, renaming or formatting.
 
 `./rename.sh NAME` renames the language.

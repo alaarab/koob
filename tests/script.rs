@@ -139,8 +139,11 @@ fn script() {
     assert_eq!(s.call("total", [p.clone()]).unwrap_err(), "argument 1 of `total`: this has to be World, not Point");
     assert_eq!(s.call("update", [w.clone(), w.clone()]).unwrap_err(), "argument 2 of `update`: this has to be number, not World");
     assert_eq!(s.call("nope", []).unwrap_err(), "there is no function `nope`");
-    // Two results at once can't be told apart here.
-    assert_eq!(s.call("count", [w.clone()]).unwrap_err(), "there is no function `count`");
+    // Two results at once can't be told apart here, only with `quick`.
+    assert_eq!(s.call("count", [w.clone()]).unwrap_err(), "`count` gives back 2 values, and only `quick` can take more than one");
+    let (step, counted) = s.quick::<Value, (i64, Value)>("count").unwrap().call(w.clone()).unwrap();
+    assert_eq!((step, counted.get("step").unwrap().int()), (w.get("step").unwrap().int() + 1, step));
+    drop(counted);
     drop((again, before, p));
 
     // Maps.

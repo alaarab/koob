@@ -65,23 +65,52 @@ pub trait Args {
     type With<'a>;
     #[doc(hidden)]
     fn takes(out: &mut Takes);
+    /// Whether a `Value` in here isn't what the function takes. This runs before anything has changed.
+    #[doc(hidden)]
+    fn wrong(_: &Self::With<'_>, bigs: &mut std::slice::Iter<Big>) -> bool {
+        let _ = bigs;
+        false
+    }
     /// The heap is locked.
     #[doc(hidden)]
-    fn fill(with: Self::With<'_>, lists: &mut std::slice::Iter<Rows>, to: &mut Sink);
+    fn fill(with: Self::With<'_>, bigs: &mut std::slice::Iter<Big>, to: &mut Sink);
 }
-/// What `Args` consist of.
+/// What a quick function gives back: anything that is `Flat`, a `Vec` of it for a list, and a `Value` for a whole struct,
+/// enum, list or map. A function with `ref` parameters gives their new values after what it returns, as in `(Vec<Hit>, Value)`.
+pub trait Gives: Sized {
+    #[doc(hidden)]
+    fn gives(out: &mut Takes);
+    /// The heap is locked. What isn't part of a `Value` still belongs to the caller after this.
+    #[doc(hidden)]
+    fn get(from: &mut Source, bigs: &mut std::slice::Iter<Big>) -> Self;
+}
+/// A list or a whole value, among what a quick function takes or gives.
+#[doc(hidden)]
+pub struct Big(Kind);
+enum Kind {
+    List(Rows),
+    Value(Arc<Version>, Ty, Vec<Slot>),
+}
+type Fitting = fn(&Version, u32) -> Result<Rows, String>;
+/// What `Args` or `Gives` consist of.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct Takes {
     parts: Vec<Part>,
     names: Vec<Name>,
-    /// Which parts are lists, and what checks the type of their items.
-    lists: Vec<(usize, fn(&Version, &str, u32) -> Result<Rows, String>)>,
+    /// Which parts are lists, and what checks the type of their items. A `Value` has nothing there, and stands for as many
+    /// parts as its type has.
+    bigs: Vec<(usize, Option<Fitting>)>,
 }
 impl Takes {
     pub fn flat<T: Flat>(&mut self) {
         T::parts(&mut self.parts);
         T::names(&mut self.names);
+    }
+    fn big(&mut self, fitting: Option<Fitting>) {
+        self.bigs.push((self.parts.len(), fitting));
+        self.parts.push(Part::List);
+        self.names.push(Name::default());
     }
 }
 #[doc(hidden)]
@@ -93,8 +122,16 @@ macro_rules! args {
             fn takes(out: &mut $crate::Takes) {
                 out.flat::<$t>();
             }
-            fn fill(with: $t, _: &mut std::slice::Iter<$crate::Rows>, to: &mut $crate::Sink) {
+            fn fill(with: $t, _: &mut std::slice::Iter<$crate::Big>, to: &mut $crate::Sink) {
                 $crate::Flat::give(&with, to);
+            }
+        }
+        impl$(<$($more)+>)? $crate::Gives for $t {
+            fn gives(out: &mut $crate::Takes) {
+                out.flat::<$t>();
+            }
+            fn get(from: &mut $crate::Source, _: &mut std::slice::Iter<$crate::Big>) -> $t {
+                <$t as $crate::Flat>::take(from)
             }
         }
     };
@@ -104,12 +141,47 @@ args!([T; N], T: Flat, const N: usize);
 impl<T: Flat + 'static> Args for &[T] {
     type With<'a> = &'a [T];
     fn takes(out: &mut Takes) {
-        out.lists.push((out.parts.len(), Rows::fitting::<T>));
-        out.parts.push(Part::List);
-        out.names.push(Name::default());
+        out.big(Some(Rows::new::<T>));
     }
-    fn fill(items: &[T], lists: &mut std::slice::Iter<Rows>, to: &mut Sink) {
-        to.next(unsafe { lists.next().unwrap().list(items) });
+    fn fill(items: &[T], bigs: &mut std::slice::Iter<Big>, to: &mut Sink) {
+        let Some(Big(Kind::List(rows))) = bigs.next() else { unreachable!() };
+        to.next(unsafe { rows.list(items) });
+    }
+}
+impl<T: Flat + 'static> Gives for Vec<T> {
+    fn gives(out: &mut Takes) {
+        out.big(Some(Rows::new::<T>));
+    }
+    fn get(from: &mut Source, bigs: &mut std::slice::Iter<Big>) -> Vec<T> {
+        let Some(Big(Kind::List(rows))) = bigs.next() else { unreachable!() };
+        unsafe { rows.read(from.next()) }
+    }
+}
+/// The state of a game goes in here and comes out again without a copy. If something else holds a part of it, such as a clone,
+/// that part is copied before it changes. A call that fails takes the state with it, so keep a clone if that can happen.
+impl Args for Value {
+    type With<'a> = Value;
+    fn takes(out: &mut Takes) {
+        out.big(None);
+    }
+    fn wrong(with: &Value, bigs: &mut std::slice::Iter<Big>) -> bool {
+        let Some(Big(Kind::Value(version, ty, _))) = bigs.next() else { unreachable!() };
+        !matches!(with, Value::Object(o) if o.ty == *ty && Arc::ptr_eq(&o.version, version))
+    }
+    fn fill(with: Value, bigs: &mut std::slice::Iter<Big>, to: &mut Sink) {
+        let (Some(Big(Kind::Value(_, _, kinds))), Value::Object(o)) = (bigs.next(), with) else { unreachable!() };
+        unsafe { o.into_these(kinds) }.into_iter().for_each(|x| to.next(x));
+    }
+}
+impl Gives for Value {
+    fn gives(out: &mut Takes) {
+        out.big(None);
+    }
+    fn get(from: &mut Source, bigs: &mut std::slice::Iter<Big>) -> Value {
+        let Some(Big(Kind::Value(version, ty, kinds))) = bigs.next() else { unreachable!() };
+        let slots: Vec<i64> = kinds.iter().map(|_| from.next()).collect();
+        unsafe { hold(kinds, &slots) };
+        Value::Object(Object { version: version.clone(), ty: *ty, slots })
     }
 }
 macro_rules! number {
@@ -195,8 +267,19 @@ macro_rules! tuple {
             fn takes(out: &mut Takes) {
                 $($t::takes(out);)*
             }
-            fn fill(with: Self::With<'_>, lists: &mut std::slice::Iter<Rows>, to: &mut Sink) {
-                $($t::fill(with.$i, lists, to);)*
+            fn wrong(with: &Self::With<'_>, bigs: &mut std::slice::Iter<Big>) -> bool {
+                $($t::wrong(&with.$i, bigs))||*
+            }
+            fn fill(with: Self::With<'_>, bigs: &mut std::slice::Iter<Big>, to: &mut Sink) {
+                $($t::fill(with.$i, bigs, to);)*
+            }
+        }
+        impl<$($t: Gives),*> Gives for ($($t,)*) {
+            fn gives(out: &mut Takes) {
+                $($t::gives(out);)*
+            }
+            fn get(from: &mut Source, bigs: &mut std::slice::Iter<Big>) -> Self {
+                ($($t::get(from, bigs),)*)
             }
         }
     };
@@ -455,8 +538,13 @@ impl Rows {
         let l = layout(&kinds, v.single);
         Ok(Rows { desc: v.code().desc(list), runs: runs::<T>(&l.cells), kinds, cells: l.cells.into(), step: l.size as usize })
     }
-    fn fitting<T: Flat>(v: &Version, function: &str, list: u32) -> Result<Rows, String> {
-        Rows::new::<T>(v, list).map_err(|why| format!("`{function}` takes a list: {why}"))
+    /// The items of a list at `x`. This is for the `T` that `new` had.
+    unsafe fn read<T: Flat>(&self, x: i64) -> Vec<T> {
+        if len_of(x) == 0 {
+            return vec![];
+        }
+        let at = Place { at: (x as usize + HEADER) as *mut u8, cells: self.cells.clone(), first: 0 };
+        Column { at, kinds: &self.kinds, len: len_of(x), step: self.step, runs: self.runs.as_deref() }.read()
     }
     /// A new list. This is for the `T` that `new` had.
     unsafe fn list<T: Flat>(&self, items: &[T]) -> i64 {
@@ -491,6 +579,22 @@ impl Column<'_> {
             [(0, 0, bytes)] if size == self.step && self.kinds.len() == self.at.cells.len() && self.len > 0 => one(0, 0, size * (self.len - 1) + bytes),
             _ => (0..self.len).for_each(|i| runs.iter().for_each(|&(r, c, bytes)| one(i * size + r, i * self.step + c, bytes))),
         }
+    }
+    unsafe fn read<T: Flat>(self) -> Vec<T> {
+        let mut out: Vec<T> = Vec::with_capacity(self.len);
+        // A `bool` in Rust can only be 0 or 1, and an enum's case has a byte too.
+        if let Some(runs) = self.runs.filter(|_| !self.kinds.contains(&Slot::Byte)) {
+            self.copy(runs, out.as_mut_ptr() as *mut u8, size_of::<T>(), true);
+            out.set_len(self.len);
+            return out;
+        }
+        let (mut at, slots) = (self.at, &mut [0; MOST][..self.kinds.len()]);
+        for _ in 0..self.len {
+            slots.iter_mut().enumerate().for_each(|(k, x)| *x = at.get(k));
+            out.push(T::take(&mut Source(slots.iter())));
+            at.at = at.at.wrapping_add(self.step);
+        }
+        out
     }
     /// Writes an item to each place, and lets go of what was there if there was something.
     unsafe fn fill<T: Flat>(mut self, items: &[T], old: bool) {
@@ -585,20 +689,7 @@ impl Value {
         unsafe {
             // Nothing changes without `change`.
             (*(o as *const Object as *mut Object)).column::<T, _>(list, field, false, |c| {
-                let mut out: Vec<T> = Vec::with_capacity(c.len);
-                // A `bool` in Rust can only be 0 or 1, and an enum's case has a byte too.
-                if let Some(runs) = c.runs.filter(|_| !c.kinds.contains(&Slot::Byte)) {
-                    c.copy(runs, out.as_mut_ptr() as *mut u8, size_of::<T>(), true);
-                    out.set_len(c.len);
-                    return Ok(out);
-                }
-                let (mut at, mut slots) = (c.at.clone(), vec![0; c.kinds.len()]);
-                for _ in 0..c.len {
-                    slots.iter_mut().enumerate().for_each(|(k, x)| *x = at.get(k));
-                    out.push(T::take(&mut Source(slots.iter())));
-                    at.at = at.at.wrapping_add(c.step);
-                }
-                Ok(out)
+                Ok(c.read())
             })
         }
     }
@@ -675,10 +766,10 @@ impl Script {
         let e = self.version.enums.iter().find(|e| e.name == name)?;
         Some(e.cases.iter().map(|c| c.0.clone()).collect())
     }
-    /// The types of a function's parameters, and what it returns.
+    /// The types of a function's parameters, and what it returns. The new values of `ref` parameters come after that.
     pub fn signature(&self, name: &str) -> Option<(Vec<String>, String)> {
         let f = self.version.functions.get(name)?;
-        Some((f.params.iter().map(|p| self.version.show(p.0)).collect(), self.version.show(f.ret)))
+        Some((f.params.iter().map(|p| self.version.show(p.0)).collect(), f.gives.iter().map(|&t| self.version.show(t)).reduce(|a, b| a + ", " + &b).unwrap_or("nothing".into())))
     }
 }
 
@@ -695,9 +786,10 @@ pub struct Quick<A, R> {
     /// Which slots of the arguments the function doesn't take over, and that hold a text or a list.
     held: Vec<usize>,
     params: usize,
-    /// The arguments that are lists, in order.
-    lists: Vec<Rows>,
-    ret: Vec<Slot>,
+    /// The arguments that are lists or whole values, in order, and the same for the results.
+    bigs: [Vec<Big>; 2],
+    /// Which results are texts and lists that only get copied.
+    ret: Vec<usize>,
     limit: i64,
     stamps: Vec<Stamp>,
     types: std::marker::PhantomData<fn(A) -> R>,
@@ -714,61 +806,97 @@ impl Script {
     ///     let pick = rules.quick::<(&[Item], i64), i64>("pick")?;
     ///     let best = pick.call((&near, had))?;
     ///
+    /// A `Value` stands for a whole struct, such as the state of a game with all of its lists, and a `Vec` for a list that
+    /// comes back. What the function returns comes first, and then its `ref` parameters. With
+    /// `function step(ref world: World, events: Event[]): Hit[]` in the code:
+    ///
+    ///     let step = rules.quick::<(Value, &[Event]), (Vec<Hit>, Value)>("step")?;
+    ///     let (hits, world) = step.call((world, &events))?;
+    ///
     /// Two fields of the same type, or two cases of an enum, that change places in the code go unnoticed here, unless Rust
     /// has names for them too, see `fields!` and `cases!`.
-    pub fn quick<A: Args, R: Flat>(&self, name: &str) -> Result<Quick<A, R>, String> {
+    pub fn quick<A: Args, R: Gives>(&self, name: &str) -> Result<Quick<A, R>, String> {
         let v = &self.version;
         let f = v.functions.get(name).ok_or_else(|| format!("there is no function `{name}`"))?;
-        let mut params = vec![];
-        let mut held = vec![];
-        for &(ty, own) in &f.params {
-            for s in v.slots(ty) {
-                if s.is_ref() && !own {
-                    held.push(params.len());
-                }
-                params.push(part(s));
-            }
-        }
-        let ret = v.slots(f.ret);
-        let mut a = Takes::default();
+        let slots = f.params.iter().flat_map(|&(ty, own)| v.slots(ty).into_iter().map(move |s| (s, own)));
+        let held = slots.enumerate().filter(|(_, (s, own))| s.is_ref() && !own).map(|(k, _)| k).collect();
+        let (mut a, mut r) = (Takes::default(), Takes::default());
         A::takes(&mut a);
-        let takes: Vec<_> = f.params.iter().flat_map(|p| v.paths(p.0)).collect();
-        let (gives, given) = (v.paths(f.ret), names::<R>());
-        let all = [("takes", &params, a.parts, &takes, &a.names), ("returns", &ret.iter().map(|&s| part(s)).collect(), parts::<R>(), &gives, &given)];
-        for (what, code, rust, here, there) in all {
-            if *code != rust || rust.len() > MOST {
-                if let Some(other) = other_type((code, here), (&rust, there)) {
-                    return Err(format!("`{name}` {what} {other}"));
-                }
-                return Err(format!("`{name}` {what} {code:?}, and not {rust:?}"));
-            }
-        }
-        for (what, code, rust) in [("takes", &takes, &a.names), ("returns", &gives, &given)] {
-            if let Some(other) = other_name(code, rust) {
-                return Err(format!("`{name}` {what} {other}"));
-            }
-        }
-        let items: Vec<_> = f.params.iter().flat_map(|p| v.lists_in(p.0)).collect();
-        let lists = a.lists.iter().map(|&(k, rows)| {
-            let l = items[k].ok_or_else(|| format!("`{name}` takes a map, not a list"))?;
-            rows(v, name, l)
-        }).collect::<Result<_, String>>()?;
-        Ok(Quick { version: v.clone(), call: f.call, held, params: params.len(), lists, ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
+        R::gives(&mut r);
+        let params: Vec<_> = f.params.iter().map(|p| p.0).collect();
+        let (takes, _) = v.matching(&params, a).map_err(|why| format!("`{name}` takes {why}"))?;
+        let (gives, ret) = v.matching(&f.gives, r).map_err(|why| format!("`{name}` returns {why}"))?;
+        let params = params.iter().map(|&t| v.count(t)).sum();
+        Ok(Quick { version: v.clone(), call: f.call, held, params, bigs: [takes, gives], ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
     }
 }
-impl<A: Args, R: Flat> Quick<A, R> {
+impl Version {
+    /// Compares what the code has with what Rust has. Gives the lists and whole values among it, and which of the slots are
+    /// texts and lists outside of whole values.
+    fn matching(self: &Arc<Self>, types: &[Ty], rust: Takes) -> Result<(Vec<Big>, Vec<usize>), String> {
+        let kinds: Vec<Slot> = types.iter().flat_map(|&t| self.slots(t)).collect();
+        let code: Vec<Part> = kinds.iter().map(|&s| part(s)).collect();
+        let here: Vec<Name> = types.iter().flat_map(|&t| self.paths(t)).collect();
+        let (mut parts, mut names, mut bigs, mut whole) = (vec![], vec![], vec![], vec![]);
+        let mut next = rust.bigs.into_iter().peekable();
+        for (k, (p, n)) in rust.parts.into_iter().zip(rust.names).enumerate() {
+            let at = parts.len();
+            match next.next_if(|b| b.0 == k) {
+                Some((_, None)) => {
+                    let mut start = 0;
+                    let ty = types.iter().find(|&&t| {
+                        let from = start;
+                        start += self.count(t);
+                        from == at && start > from
+                    });
+                    let Some(&ty @ (Ty::Struct(_) | Ty::Enum(_) | Ty::List(_) | Ty::Map(_))) = ty else {
+                        let what = ty.map_or("no whole value".into(), |&t| self.show(t));
+                        return Err(format!("{what} where Rust has a `Value`, which stands for a whole struct, enum, list or map"));
+                    };
+                    let to = at + self.count(ty);
+                    parts.extend(&code[at..to]);
+                    names.extend_from_slice(&here[at..to]);
+                    whole.extend(at..to);
+                    bigs.push((at, Err(ty)));
+                    continue;
+                }
+                Some((_, Some(fitting))) => bigs.push((at, Ok(fitting))),
+                None => {}
+            }
+            parts.push(p);
+            names.push(n);
+        }
+        if code != parts || parts.len() > MOST {
+            return Err(other_type((&code, &here), (&parts, &names)).unwrap_or_else(|| format!("{code:?}, and not {parts:?}")));
+        }
+        if let Some(other) = other_name(&here, &names) {
+            return Err(other);
+        }
+        let items: Vec<_> = types.iter().flat_map(|&t| self.lists_in(t)).collect();
+        let bigs = bigs.into_iter().map(|(at, big)| Ok(match big {
+            Err(ty) => Big(Kind::Value(self.clone(), ty, self.slots(ty))),
+            Ok(fitting) => Big(Kind::List(fitting(self, items[at].ok_or("a map, not a list")?).map_err(|why| format!("a list: {why}"))?)),
+        })).collect::<Result<_, String>>()?;
+        Ok((bigs, (0..kinds.len()).filter(|k| kinds[*k].is_ref() && !whole.contains(k)).collect()))
+    }
+}
+impl<A: Args, R: Gives> Quick<A, R> {
     pub fn call(&self, args: A::With<'_>) -> Result<R, String> {
         let (mut from, mut to) = ([0i64; MOST], [0i64; MOST]);
+        // Dropping a value locks the heap, so this comes first.
+        if A::wrong(&args, &mut self.bigs[0].iter()) {
+            return Err("a `Value` here isn't what the function takes, or comes from another version of the code. `adopt` carries it over".into());
+        }
         let _heap = self.version.heap.lock();
-        A::fill(args, &mut self.lists.iter(), &mut Sink(from[..self.params].iter_mut()));
+        A::fill(args, &mut self.bigs[0].iter(), &mut Sink(from[..self.params].iter_mut()));
         let mut report = Report::empty();
         let failed = unsafe { jit_call(self.call, self.limit, self.version.given.as_ptr(), from.as_ptr(), to.as_mut_ptr(), &mut report) } != 0;
         if failed {
             return Err(failure(&self.version, &self.stamps, report));
         }
         self.held.iter().for_each(|&k| unsafe { rt_release(from[k]) });
-        let result = R::take(&mut Source(to.iter()));
-        unsafe { release(&self.ret, &to[..self.ret.len()]) };
+        let result = R::get(&mut Source(to.iter()), &mut self.bigs[1].iter());
+        self.ret.iter().for_each(|&k| unsafe { rt_release(to[k]) });
         Ok(result)
     }
 }

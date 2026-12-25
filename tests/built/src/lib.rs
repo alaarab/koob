@@ -81,6 +81,7 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
         writeln!(out, "{}", s.call("bits", [n.into()])?.text()).unwrap();
     }
     writeln!(out, "{:?}", s.call("shuffle", [1.into()])).unwrap();
+    writeln!(out, "{:?}", s.quick::<i64, (i64, i64)>("shuffle").unwrap().call(1)).unwrap();
     let quick = s.quick::<(i64, i64), i64>("share")?;
     writeln!(out, "{:?} {:?} {:?}", quick.call((-7, 2)), quick.call((7, 0)), quick.call((i64::MIN, -1))).unwrap();
     let places = w.get("places")?;

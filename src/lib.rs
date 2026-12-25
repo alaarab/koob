@@ -18,7 +18,7 @@ modules!(live: bots drive editor jit live picture);
 pub mod cli;
 
 pub use built::Built;
-pub use script::{Args, Case, Engine, Flat, Object, Quick, Script, Value};
+pub use script::{Args, Engine, Flat, Object, Quick, Script, UncheckedCase, Value};
 #[doc(hidden)]
 pub use layout::Cell;
 #[doc(hidden)]

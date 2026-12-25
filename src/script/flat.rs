@@ -113,11 +113,14 @@ impl<T: Flat + 'static> Args for &[T] {
     }
 }
 macro_rules! number {
-    ($t:ty, $part:ident, $cell:expr, $take:expr, $give:expr) => {
+    ($t:ty, $part:ident, $cell:expr, $take:expr, $give:expr $(, $names:expr)?) => {
         impl Flat for $t {
             fn parts(out: &mut Vec<Part>) {
                 out.push(Part::$part);
             }
+            $(fn names(out: &mut Vec<Name>) {
+                $names(out)
+            })?
             fn take(from: &mut Source) -> $t {
                 $take(from.next())
             }
@@ -138,11 +141,12 @@ number!(bool, Byte, Some(Cell::Byte), |x| x != 0, |x: &bool| *x as i64);
 // These run while the heap is locked.
 number!(String, Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
 
-/// The number of an enum's case that holds nothing, counted from 0. With `cases!` the names count too.
+/// The number of an enum's case, counted from 0, for a program that doesn't know the code's enums. **Nothing notices when two
+/// cases change places in the code**, or whether there is a case with this number. `cases!` compares the names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub struct Case(pub u8);
-number!(Case, Byte, Some(Cell::Byte), |x| Case(x as u8), |x: &Case| x.0 as i64);
+pub struct UncheckedCase(pub u8);
+number!(UncheckedCase, Byte, Some(Cell::Byte), |x| UncheckedCase(x as u8), |x: &UncheckedCase| x.0 as i64, |out: &mut Vec<Name>| out.push(Name { number: true, ..Name::default() }));
 
 impl Flat for () {
     fn parts(_: &mut Vec<Part>) {}
@@ -241,37 +245,37 @@ macro_rules! fields {
         $crate::args!($name);
     )+};
 }
-/// Makes enums whose cases hold nothing, and have to be the ones that the code has, with the same names in the same order:
+/// Makes enums for those of the code. Their cases have to be the ones that the code has, with the same names in the same order:
 ///
 ///     koob::cases! {
 ///         #[derive(Clone, Copy, PartialEq)]
 ///         pub enum Kind { Add, Remove }
 ///     }
 ///
-/// They can be a field in `fields!`, a part of a tuple, or stand alone. A `Case` instead only has the number, so nothing
-/// notices there when two of them change places.
+/// They can be a field in `fields!`, a part of a tuple, or stand alone. If a case holds something, this is the first part of
+/// the enum's value, and what all of its cases hold comes after it. An `UncheckedCase` instead only has the number.
 #[macro_export]
 macro_rules! cases {
     ($($(#[$about:meta])* $see:vis enum $name:ident { $($(#[$on:meta])* $case:ident),+ $(,)? })+) => {$(
         $(#[$about])* #[repr(u8)] $see enum $name { $($(#[$on])* $case),+ }
         impl $crate::Flat for $name {
             fn parts(out: &mut Vec<$crate::Part>) {
-                <$crate::Case as $crate::Flat>::parts(out);
+                <$crate::UncheckedCase as $crate::Flat>::parts(out);
             }
             fn names(out: &mut Vec<$crate::Name>) {
                 $crate::names_of_cases(&[$(stringify!($case)),+], out);
             }
             fn take(from: &mut $crate::Source) -> Self {
-                let $crate::Case(at) = <$crate::Case as $crate::Flat>::take(from);
+                let $crate::UncheckedCase(at) = <$crate::UncheckedCase as $crate::Flat>::take(from);
                 $(if at == $name::$case as u8 { return $name::$case; })+
                 unreachable!("the code has the same cases")
             }
             fn give(&self, to: &mut $crate::Sink) {
                 let at = match self { $($name::$case => $name::$case as u8),+ };
-                $crate::Flat::give(&$crate::Case(at), to);
+                $crate::Flat::give(&$crate::UncheckedCase(at), to);
             }
             fn memory(at: usize, out: &mut Vec<(usize, Option<$crate::Cell>)>) {
-                <$crate::Case as $crate::Flat>::memory(at, out);
+                <$crate::UncheckedCase as $crate::Flat>::memory(at, out);
             }
         }
         $crate::args!($name);
@@ -279,7 +283,7 @@ macro_rules! cases {
 }
 #[doc(hidden)]
 pub fn names_of_cases(cases: &[&str], out: &mut Vec<Name>) {
-    out.push(Name { path: String::new(), cases: cases.iter().map(|c| c.trim_start_matches("r#").into()).collect() });
+    out.push(Name { path: String::new(), cases: cases.iter().map(|c| c.trim_start_matches("r#").into()).collect(), number: false });
 }
 #[doc(hidden)]
 pub fn names_within<T: Flat>(field: &str, out: &mut Vec<Name>) {
@@ -302,7 +306,14 @@ fn other_name(code: &[Name], rust: &[Name]) -> Option<String> {
         let without = if c.path.is_empty() { " without a name" } else { "" };
         return Some(format!("{}{without} where Rust has `{}`", what(c), r.path));
     }
-    let (c, r) = both.find(|(c, r)| !r.cases.is_empty() && c.cases != r.cases)?;
+    // A number has to be asked for, and so has the number of a case.
+    let (c, r) = both.find(|(c, r)| if r.number { c.cases.is_empty() } else { c.cases != r.cases })?;
+    if r.number {
+        return Some(format!("{} that is no enum where Rust has an `UncheckedCase`", what(c)));
+    }
+    if r.cases.is_empty() {
+        return Some(format!("{} that is an enum where Rust has no names for the cases. Use `koob::cases!` there, or `koob::UncheckedCase` for the number alone", what(c)));
+    }
     let k = (0..).find(|&k| c.cases.get(k) != r.cases.get(k))?;
     Some(match (c.cases.get(k), r.cases.get(k)) {
         (Some(a), Some(b)) => format!("{} with the case `{a}` where Rust has `{b}`", what(c)),

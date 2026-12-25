@@ -141,6 +141,10 @@ pub fn run() -> Result<String, String> {
     other.give("facing", |s: Turned| s);
     let turned = Script::built(built!("parts"), other).err().unwrap();
     assert!(turned.ends_with("`facing` takes a value with the case `Left` where Rust has `Right`"), "{turned}");
+    let mut other = engine();
+    other.give("facing", |s: bool| s);
+    let number = Script::built(built!("parts"), other).err().unwrap();
+    assert!(number.contains("`facing` takes a value that is an enum where Rust has no names for the cases"), "{number}");
     let s = Script::built(built!("parts"), engine())?;
     assert_eq!(s.quick::<Side, Side>("around")?.call(Side::Left)?, Side::Right);
     let turned = s.quick::<Turned, Turned>("around").err().unwrap();

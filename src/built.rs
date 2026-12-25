@@ -61,6 +61,8 @@ macro_rules! built {
 pub struct Name {
     pub path: String,
     pub cases: Vec<String>,
+    /// Rust asked for the number of the case alone.
+    pub number: bool,
 }
 /// The names of what is in the field `name`.
 pub(crate) fn within(name: &str, inner: Vec<Name>) -> Vec<Name> {
@@ -201,7 +203,7 @@ impl Writer {
 impl About {
     /// `build::describe` writes this, in the same order.
     fn read(r: &mut Reader, built: Built) -> About {
-        let name = |r: &mut Reader| Name { path: r.text(), cases: r.list(|r| r.text()) };
+        let name = |r: &mut Reader| Name { path: r.text(), cases: r.list(|r| r.text()), number: false };
         About {
             single: r.int() != 0,
             files: r.list(|r| r.text()),

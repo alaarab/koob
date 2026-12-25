@@ -36,7 +36,7 @@ use {
 };
 
 mod flat;
-pub use flat::{names_of_cases, names_within, Args, Case, Engine, Flat, Part, Quick, Rows, Sink, Source, Takes};
+pub use flat::{names_of_cases, names_within, Args, Engine, Flat, Part, Quick, Rows, Sink, Source, Takes, UncheckedCase};
 #[cfg(any(target_family = "wasm", windows))]
 mod host;
 

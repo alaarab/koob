@@ -97,6 +97,19 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
     if (h !== String(wasm.state_hash())) throw new Error("another state");
     return `an hour again in ${(u - t).toFixed(0)} ms, back to the middle in ${(v - u).toFixed(1)} ms, ${saved.length} copies of ${(wasm.memory.buffer.byteLength / 1e6).toFixed(1)} MB`;
   }));
+  // A Space tap fits entirely between two steps. Score it only on the fired edge.
+  await edit(head, head + "\n  if (input.fired && !input.fire) world.score++", () => !problem);
+  const tap = await page.evaluate(() => {
+    again();
+    playing = false;
+    dispatchEvent(new KeyboardEvent("keydown", { code: "Space" }));
+    dispatchEvent(new KeyboardEvent("keyup", { code: "Space" }));
+    step();
+    return script() + `expect world.score == 1\nexpect hash(world) == ${wasm.state_hash()}\n`;
+  });
+  writeFileSync(folder + "/script.txt", tap);
+  execFileSync(koob, ["drive", folder, folder + "/script.txt"], { timeout: 15000 });
+
   // Nobody else can read the code.
   const { request } = require("node:http");
   const status = await new Promise(async r => request(await address, { headers: { host: "evil.example:8000" } }, x => r(x.statusCode)).end());

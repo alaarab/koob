@@ -121,6 +121,12 @@ function script() {
     for (let k = 0; k < 10; k++) if (i[15] >> k & 1) keys.push(String(k));
     for (const [at, name, letter] of [[4, "Left", "A"], [5, "Right", "D"], [6, "Up", "W"], [7, "Down", "S"], [8, "Space"]])
       if (i[at] && !keys.includes(letter)) keys.push(name);
+    // Space can go up and down again, or down and up, between two steps.
+    if (i[9]) {
+      if (held.has("Space")) say("release Space");
+      say("hold Space");
+      held.add("Space");
+    }
     const up = [...held].filter(k => !keys.includes(k)), down = keys.filter(k => !held.has(k));
     if (up.length) say("release " + up.join(" "));
     if (down.length) say("hold " + down.join(" "));

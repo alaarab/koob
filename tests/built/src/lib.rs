@@ -148,7 +148,14 @@ fn compare(what: &str, got: &str) -> Result<(), String> {
         return Ok(());
     }
     // Git can change the ends of lines.
-    let expected = EXPECTED.replace('\r', "");
+    let mut expected = EXPECTED.replace('\r', "");
+    // Without the optimizer the code takes more steps, and that is all.
+    let mut got = got.to_string();
+    if std::env::var_os("SKIP_OPTIMIZER").is_some() {
+        for s in [&mut got, &mut expected] {
+            *s = s.lines().map(|l| l.strip_suffix(" steps").and_then(|l| l.rsplit_once(", ")).map_or(l, |(l, _)| l)).collect::<Vec<_>>().join("\n");
+        }
+    }
     match got.lines().zip(expected.lines()).find(|(a, b)| a != b) {
         Some((a, b)) => Err(format!("{what}, the code says\n{a}\nand not\n{b}")),
         None if got.lines().count() != expected.lines().count() => Err(format!("{what}, the code says\n{got}")),

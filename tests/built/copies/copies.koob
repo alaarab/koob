@@ -44,6 +44,14 @@ function both(w: World, from: World, how: int, then: int, n: int): World {
   change(own, then, n)
   return own
 }
+// Changes two states, and what it returns is a part of one of them.
+function pair(ref w: World, ref from: World, how: int, then: int, n: int): string[] {
+  combine(w, from, how)
+  change(w, then, n)
+  change(from, (then + 3) % 10, n)
+  return w.names
+}
+function leaves(w: World): Leaf[] { return w.mids[0].leaves }
 // Changes what it got, and then fails.
 function fails(w: World, from: World, how: int, then: int): int {
   let own = both(w, from, how, then, 1)

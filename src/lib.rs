@@ -18,11 +18,11 @@ modules!(live: bots drive editor jit live picture);
 pub mod cli;
 
 pub use built::Built;
-pub use script::{Args, Engine, Flat, Object, Quick, Script, UncheckedCase, Value};
+pub use script::{Args, Engine, Flat, Gives, Object, Quick, Script, UncheckedCase, Value};
 #[doc(hidden)]
 pub use layout::Cell;
 #[doc(hidden)]
-pub use script::{names_of_cases, names_within, Name, Part, Rows, Sink, Source, Takes};
+pub use script::{names_of_cases, names_within, Big, Name, Part, Rows, Sink, Source, Takes};
 
 /// The language's name, which is also the extension of its files. It comes from Cargo.toml.
 pub const NAME: &str = env!("CARGO_PKG_NAME");

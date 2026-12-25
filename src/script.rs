@@ -36,7 +36,7 @@ use {
 };
 
 mod flat;
-pub use flat::{names_of_cases, names_within, Args, Engine, Flat, Part, Quick, Rows, Sink, Source, Takes, UncheckedCase};
+pub use flat::{names_of_cases, names_within, Args, Big, Engine, Gives, Flat, Part, Quick, Rows, Sink, Source, Takes, UncheckedCase};
 #[cfg(any(target_family = "wasm", windows))]
 mod host;
 
@@ -238,7 +238,8 @@ pub(crate) struct Function {
     pub call: Call,
     /// Each parameter's type, and whether the function takes it over.
     pub params: Vec<(Ty, bool)>,
-    pub ret: Ty,
+    /// What it returns, if that is something, and then the new values of its `ref` parameters.
+    pub gives: Vec<Ty>,
 }
 
 /// The machine code: in memory that `jit` made, or a part of this program.
@@ -323,10 +324,10 @@ impl Version {
         let name = |s: Sym| names.plain(s);
         let heap = Heap::new()?;
         let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
-        let functions = all.iter().enumerate().filter(|(_, &i)| !p.is_made(i)).filter_map(|(k, &i)| {
+        let functions = all.iter().enumerate().filter(|(_, &i)| !p.is_made(i)).map(|(k, &i)| {
             let s = &p.signatures[i];
             let params = s.params.iter().map(|q| (q.1, q.2)).collect();
-            Some((name(p.funcs[i].1.name), Function { call: code.call(k), params, ret: s.gives()? }))
+            (name(p.funcs[i].1.name), Function { call: code.call(k), params, gives: s.all() })
         });
         Ok(Version {
             heap,
@@ -574,9 +575,14 @@ impl Object {
         Object { version: version.clone(), ty, slots }
     }
     /// Gives the slots away, and leaves nothing to drop.
-    unsafe fn into_slots(mut self) -> Vec<i64> {
+    unsafe fn into_slots(self) -> Vec<i64> {
+        let kinds = self.version.slots(self.ty);
+        self.into_these(&kinds)
+    }
+    /// The same if it is known what the slots are.
+    unsafe fn into_these(mut self, kinds: &[Slot]) -> Vec<i64> {
         let slots = std::mem::take(&mut self.slots);
-        let_go(&self.version.slots(self.ty), &slots);
+        let_go(kinds, &slots);
         slots
     }
     /// Lets `f` change the slots, which only count once in the meantime. What nothing else refers
@@ -1089,13 +1095,18 @@ impl Script {
     /// Calls a function. An argument that is moved in here can be changed in place, so a game
     /// that passes on its state copies nothing. To keep the old state, pass a clone.
     /// A function that returns nothing and has one `ref` parameter gives back its new value.
-    /// Others with `ref` parameters can only be called from the language itself.
+    /// Others with `ref` parameters give back more than one value, which only `quick` can take.
     pub fn call<const N: usize>(&self, name: &str, args: [Value; N]) -> Result<Value, String> {
         let v = &self.version;
         let f = v.functions.get(name).ok_or_else(|| format!("there is no function `{name}`"))?;
         if f.params.len() != N {
             return Err(format!("`{name}` takes {} arguments, not {N}", f.params.len()));
         }
+        let ret = match f.gives[..] {
+            [] => Ty::Unit,
+            [t] => t,
+            _ => return Err(format!("`{name}` gives back {} values, and only `quick` can take more than one", f.gives.len())),
+        };
         // These go after the lock.
         let mut later = vec![];
         let _heap = v.heap.lock();
@@ -1123,18 +1134,18 @@ impl Script {
             unsafe { release(&kinds, &slots) };
             return Err(e);
         }
-        let mut out = vec![0i64; v.count(f.ret)];
+        let mut out = vec![0i64; v.count(ret)];
         let mut report = Report::empty();
         let failed = unsafe { jit_call(f.call, self.limit, v.given.as_ptr(), slots.as_ptr(), out.as_mut_ptr(), &mut report) } != 0;
         if failed {
             return Err(failure(v, &self.stamps, report));
         }
         held.iter().for_each(|&x| unsafe { rt_release(x) });
-        Ok(match f.ret {
-            Ty::List(_) | Ty::Map(_) | Ty::Struct(_) | Ty::Enum(_) => Value::Object(unsafe { Object::with(v, f.ret, out) }),
+        Ok(match ret {
+            Ty::List(_) | Ty::Map(_) | Ty::Struct(_) | Ty::Enum(_) => Value::Object(unsafe { Object::with(v, ret, out) }),
             _ => unsafe {
-                let x = read(v, f.ret, &out);
-                release(&v.slots(f.ret), &out);
+                let x = read(v, ret, &out);
+                release(&v.slots(ret), &out);
                 x
             },
         })

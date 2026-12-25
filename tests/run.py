@@ -223,6 +223,12 @@ def bots():
         out = fixed(2)
         assert "0 failed, 2 passed" in out, out
         assert "0 failed, 0 passed, 2 cached" in call("test", d)
+        # A bot that fails itself has given no input to play again, but its seed.
+        with tempfile.TemporaryDirectory() as own:
+            bot = pathlib.Path(own) / f"main.{name}"
+            bot.write_text('function start(): int { return 0 }\nfunction bot(s: int, seed: int): int { return [1][s] }\nfunction step(s: int, by: int): int { return s + by }\nnever("negative", (s: int) => s < 0)\n')
+            out = call("test", own, code=1)
+            assert f"{bot}:2: there is no item 1 in a list or string of 1, on turn 2 of game 1, with the seed 1000067" in out and not (bot.parent / "replays").exists(), out
         # A rule about two states.
         write("s.at = Math.min(s.at, 20)", far + '\nnever("back by three", (a: State, b: State) => b.at == a.at - 3)')
         assert "this was true after 1 step\n    before: { at: 0, held: 0 }\n    after:  { at: -3, held: 0 }" in call("test", d, code=1)
@@ -590,7 +596,7 @@ if shutil.which("node"):
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "alarm", "--test", "border", "--test", "save").strip().splitlines()[-1]
 
 
 def timed(name, job):

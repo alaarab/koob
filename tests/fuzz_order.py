@@ -116,7 +116,7 @@ class Writer:
             elif r < 0.5 and (inside or back):
                 x, y = self.int(scope)
                 k = rnd.randrange(2, 4)
-                end = rnd.choice(["break", "continue"] * inside + ["return"] * (4 if inside else 2) * back)
+                end = rnd.choice(["break", "continue"] * inside + ["return"] * (7 if inside else 2) * back)
                 self.used["return in a loop" if end == "return" and inside else end] += 1
                 a.append(f"if ({x} % {k} == 0) {end}")
                 b.append(f"if {y} % {k} == 0: {end}")
@@ -301,9 +301,17 @@ def run(path, *how, **env):
 enough = Enough(seconds, programs=100)
 count = clang = 0
 used = Counter()
+
+
+def rare():
+    """The shapes that come up in fewer than one of twenty programs."""
+    return [k for k in ("hidden", "store", "index", "changed items", "grows", "forEach", "return in a loop", "return", "fallback", "take", "splice", "sort", "at") if used[k] * 20 < count]
+
+
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / f"main.{ext}"
-    while enough.more(programs=count):
+    # In few programs one can be rare by chance, so then there are more of them.
+    while enough.more(programs=count) or count < 1000 and rare():
         w = Writer()
         scope = [Var("n", w.new(), "int", True), Var("xs", w.new(), "int[]", True), Var("rows", w.new(), "int[][]", True)]
         a, b = w.body(scope, 0, False, False, ["n", "xs", "rows"])
@@ -334,6 +342,5 @@ with tempfile.TemporaryDirectory() as d:
             clang += 1
         used += w.used
         count += 1
-rare = [k for k in ("hidden", "store", "index", "changed items", "grows", "forEach", "return in a loop", "return", "fallback", "take", "splice", "sort", "at") if used[k] * 20 < count]
-assert not rare, f"rare: {rare} in {used}"
+assert not rare(), f"rare: {rare()} in {used}"
 print(f"seed {seed}: {count} programs did what Python did, {clang} also after clang, with {used['hidden']} hidden names, {used['index']} indices that do something and {used['return'] + used['return in a loop']} returns in `forEach` {enough}")

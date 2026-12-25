@@ -30,7 +30,7 @@ game has been tried. The only Amper game with Koob in it is the practice game, a
 | 3D | Missing in Koob | Amper draws in 3D, and Koob only says where things are. Koob has no shaders, meshes or cameras. | Test: the practice game's 3D arena drew in a browser |
 | Sound | Partly | Rules can ask Amper to play or stop a sound by name. Koob can't mix or load sound itself, apart from simple tones on its own web pages. | Code. No test plays a sound through Amper. |
 | Network | Partly | Koob has no network. Amper sends the data. The practice game predicts moves with Koob rules and stayed correct with simulated packet loss. Its conversion between Koob and Amper's network types is written by hand. | Test, here, in one process. Never between two computers. |
-| Replays | Partly | The same input gives the same bits. A Koob state can be copied and compared, but there is no way to save one to a file or send it. | Test, here and GitHub, and code |
+| Replays | Partly | The same input gives the same bits. A Koob state can be copied, compared, and saved as bytes for a file or another computer. Newer code can read them, with fields and cases matched by name. Nothing in Amper uses that yet. | Test, here and GitHub |
 | Browser | Partly | Rules give the same bits in Chromium, Firefox and WebKit. The practice game ran in Chromium here with WebGL 2, and the player moved. | Test. Not tried: the game in Firefox, Safari or with WebGPU. |
 | Android | Partly | Rules give the same bits in the emulator (x86). For ARM phones they are only built. No Amper game with Koob was built for Android. | Test, GitHub |
 | iPhone | Partly | The same: the simulator on an Intel Mac, and only built for real iPhones. | Test, GitHub |
@@ -63,7 +63,13 @@ busy machine, no quiet timing, no long run for this rule.
 
 Since then, `quick` takes and gives such a state without writing and reading its lists around each call. In a neutral, made-up rule with 72 units,
 lists inside of lists and one to three events, a call took 130 ns against 55 in Rust, 2.4 times as long, on a busy M4. With an older copy of the state kept
-at each step it took 671 ns, and the way before took 2,087. This is not the trial's rule, whose number is still missing.
+at each step it took 671 ns, and the way before took 2,087. The trial's own rule for such a state, on a busy PC, the fastest of ten: 144 ns in Rust, 385 built in and 370 live.
+
+**Then a whole system of that game ran in Koob, with 0.1.1.** In 180 recorded matches all 32,033 fights were the same as in Rust: 60 matches built
+in with a call every 30 steps, 60 with a call at every step and the whole state compared, and 60 loaded live. On a busy PC a whole step took 19 %
+longer than with Rust alone with a call each second, and 42 % with one at every step. A changed number was in the next fight 40 ms after the save.
+Of eleven rules made wrong on purpose nine were found, one was refused at the start, and one is about a case that those matches don't have. Not
+measured: a quiet PC, and a run of many hours.
 
 **The trial also found a gap.** The cases of an enum were only compared with Rust by number, so two that changed places in the code went
 unnoticed, and one did what the other should. Now an enum in Rust needs names from `koob::cases!`, which are compared. The number alone is

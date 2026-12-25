@@ -287,7 +287,8 @@ separate process with its own file permissions and resource limits.
 their values by path. A `Vec` becomes a list. `reload` compiles again after a save, and `adopt` carries the running
 state over to the new code. After a mistake each `reload` compiles again, so ask a few times each second, not for every picture.
 In a path, `keys` and `values` are the lists of a map, which can only be read, so Rust can't reach entries with these two names. `limit` stops a script that never returns, after the same number of
-steps on every machine. Each `Script` has memory of its own, so a server can run one for each match, all
+steps on every machine. `save` turns a value into bytes for a file or another computer, and `Script::restore` reads them, also
+after the code has changed. Each `Script` has memory of its own, so a server can run one for each match, all
 at once on several threads.
 
 A shared tree can have many more paths than nodes. Adoption copies each shared list once.

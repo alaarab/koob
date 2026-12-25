@@ -7,6 +7,12 @@ koob::fields! {
     struct Vec3 { x: f32, y: f32, z: f32 }
     struct Swapped { x: f32, z: f32, y: f32 }
 }
+koob::cases! {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Side { Left, Right }
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Turned { Right, Left }
+}
 
 const EXPECTED: &str = include_str!("../expected.txt");
 
@@ -14,6 +20,7 @@ fn engine() -> Engine {
     let mut e = Engine::default();
     e.give("raycast", |(from, _, length): (Vec3, [f32; 3], f64)| length - from.x as f64 / 3.0);
     e.give("say", |(what, loud): (String, bool)| if loud { what.to_uppercase() } else { what });
+    e.give("facing", |s: Side| if s == Side::Left { Side::Right } else { Side::Left });
     e
 }
 
@@ -130,6 +137,14 @@ pub fn run() -> Result<String, String> {
     other.give("raycast", |(from, _, _): (Swapped, [f32; 3], f64)| (from.x + from.y + from.z) as f64);
     let swapped = Script::built(built!("parts"), other).err().unwrap();
     assert!(swapped.ends_with("`raycast` takes `y` where Rust has `z`"), "{swapped}");
+    let mut other = engine();
+    other.give("facing", |s: Turned| s);
+    let turned = Script::built(built!("parts"), other).err().unwrap();
+    assert!(turned.ends_with("`facing` takes a value with the case `Left` where Rust has `Right`"), "{turned}");
+    let s = Script::built(built!("parts"), engine())?;
+    assert_eq!(s.quick::<Side, Side>("around")?.call(Side::Left)?, Side::Right);
+    let turned = s.quick::<Turned, Turned>("around").err().unwrap();
+    assert_eq!(turned, "`around` takes a value with the case `Left` where Rust has `Right`");
     if Script::LIVE {
         let live = all(|name, _, path| {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);

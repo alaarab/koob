@@ -1,5 +1,5 @@
-//! Checks that names of fields in Rust have to be the ones in the code.
-use koob::{Engine, Script, NAME};
+//! Checks that names of fields and cases in Rust have to be the ones in the code.
+use koob::{Case, Engine, Script, NAME};
 use std::path::PathBuf;
 
 fn folder(name: &str, code: &str) -> PathBuf {
@@ -65,4 +65,105 @@ function start(): World { return { units: [move({ at: { x: 1, y: 2 }, type: 3, n
     let w = s.call("start", []).unwrap();
     assert_eq!(why(w.read::<At>("units", "at").err()), "At has `y` where Rust has `x`");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+koob::cases! {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Kind { Add, Remove, r#Move }
+    #[derive(Debug, PartialEq)]
+    enum Two { Add, Remove }
+}
+koob::fields! {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct Change { kind: Kind, by: i64 }
+    struct Inside { change: Change, on: bool }
+    #[derive(Debug)]
+    struct Less { kind: Kind }
+    #[derive(Debug)]
+    struct More { kind: Kind, by: i64, to: i64 }
+    #[derive(Debug)]
+    struct Text { kind: Kind, by: String }
+}
+
+#[test]
+fn names_of_cases() {
+    const CODE: &str = "enum Kind { Add, Remove, Move }
+enum Move { Stay, Go(n: int) }
+type Change = { kind: Kind, by: int }
+type Inside = { change: Change, on: boolean }
+type World = { all: Change[], kinds: Kind[], sum: int }
+declare function next(k: Kind): Kind { return k }
+function turn(k: Kind): Kind uses Engine { return next(k) }
+function apply(sum: int, c: Change): int { return match (c.kind) { Kind.Add => sum + c.by, Kind.Remove => sum - c.by, _ => c.by } }
+function total(all: Change[]): int { let sum = 0; for (const c of all) sum = apply(sum, c); return sum }
+function both(c: Change): Inside { return { change: c, on: true } }
+function go(n: int): Move { return n > 0 ? Move.Go(n) : Move.Stay }
+function start(): World { return { all: [{ kind: Kind.Remove, by: 2 }], kinds: [Kind.Move, Kind.Add], sum: 0 } }
+";
+    let next = |k: Kind| match k { Kind::Add => Kind::Remove, Kind::Remove => Kind::Move, Kind::Move => Kind::Add };
+    let engine = || {
+        let mut e = Engine::default();
+        e.give("next", next);
+        e
+    };
+    let load = |from: &str, to: &str| {
+        assert!(CODE.contains(from), "{from}");
+        Script::load_with(folder("cases", &CODE.replace(from, to)), engine())
+    };
+    let s = load("", "").unwrap();
+    let turn = s.quick::<Kind, Kind>("turn").unwrap();
+    for k in [Kind::Add, Kind::Remove, Kind::Move] {
+        assert_eq!(turn.call(k).unwrap(), next(k));
+    }
+    let change = |kind, by| Change { kind, by };
+    let all = [change(Kind::Add, 5), change(Kind::Remove, 2), change(Kind::Add, 1)];
+    assert_eq!(s.quick::<&[Change], i64>("total").unwrap().call(&all).unwrap(), 4);
+    let both = s.quick::<Change, Inside>("both").unwrap().call(all[1]).unwrap();
+    assert!(both.change == all[1] && both.on);
+    let mut w = s.call("start", []).unwrap();
+    assert_eq!(w.read::<Change>("all", "").unwrap(), [change(Kind::Remove, 2)]);
+    assert_eq!(w.read::<Kind>("kinds", "").unwrap(), [Kind::Move, Kind::Add]);
+    w.write("all", "", all.to_vec()).unwrap();
+    w.write("all", "kind", vec![Kind::Move, Kind::Add, Kind::Remove]).unwrap();
+    assert_eq!(w.read::<Change>("all", "").unwrap(), [change(Kind::Move, 5), change(Kind::Add, 2), change(Kind::Remove, 1)]);
+    // The number alone still works, also for an enum whose cases hold something.
+    assert_eq!(w.read::<Case>("all", "kind").unwrap(), [Case(2), Case(0), Case(1)]);
+    assert_eq!(s.quick::<i64, (Case, i64)>("go").unwrap().call(3).unwrap(), (Case(1), 3));
+
+    // Two cases change places. That is all the same to a number.
+    let why = |e: Option<String>| e.unwrap();
+    let swapped = load("{ Add, Remove, Move }", "{ Remove, Add, Move }");
+    assert!(why(swapped.err()).ends_with("`next` takes a value with the case `Remove` where Rust has `Add`"));
+    let without = |from: &str, to: &str| Script::load(folder("cases", &CODE.replace(from, to))).unwrap();
+    let s = without("{ Add, Remove, Move }", "{ Remove, Add, Move }");
+    let mut w = s.call("start", []).unwrap();
+    const OTHER: &str = "with the case `Remove` where Rust has `Add`";
+    assert_eq!(why(s.quick::<Kind, Kind>("turn").err()), format!("`turn` takes a value {OTHER}"));
+    assert_eq!(why(s.quick::<(i64, Change), i64>("apply").err()), format!("`apply` takes `kind` {OTHER}"));
+    assert_eq!(why(s.quick::<&[Change], i64>("total").err()), format!("`total` takes a list: Change has `kind` {OTHER}"));
+    assert_eq!(why(s.quick::<(Case, i64), Inside>("both").err()), format!("`both` returns `change.kind` {OTHER}"));
+    assert_eq!(why(w.read::<Change>("all", "").err()), format!("Change has `kind` {OTHER}"));
+    assert_eq!(why(w.read::<Kind>("kinds", "").err()), format!("Kind has a value {OTHER}"));
+    assert_eq!(why(w.write("all", "", all.to_vec()).err()), format!("Change has `kind` {OTHER}"));
+    assert_eq!(why(w.write("all", "kind", vec![Kind::Add]).err()), format!("Kind has a value {OTHER}"));
+
+    // One more, one less, and no enum at all.
+    let s = without("Move }\nenum", "Move, Swap }\nenum");
+    assert_eq!(why(s.quick::<Change, Inside>("both").err()), "`both` takes `kind` with the case `Swap`, which Rust doesn't have");
+    let s = without("", "");
+    assert_eq!(why(s.quick::<Two, Two>("turn").err()), "`turn` takes a value with the case `Move`, which Rust doesn't have");
+    let s = Script::load(folder("cases", "enum Kind { Add, Remove }\nfunction f(k: Kind, b: boolean): Kind { return k }")).unwrap();
+    assert_eq!(why(s.quick::<(Kind, bool), Two>("f").err()), "`f` takes a value without the case `Move`, which Rust has");
+    assert_eq!(why(s.quick::<(Two, Two), Two>("f").err()), "`f` takes a value without the case `Add`, which Rust has");
+    assert_eq!(s.quick::<(Two, bool), Two>("f").unwrap().call((Two::Remove, true)).unwrap(), Two::Remove);
+
+    // Where the types differ, the field has a name too.
+    let s = without("", "");
+    let w = s.call("start", []).unwrap();
+    assert_eq!(why(w.read::<Less>("all", "").err()), "Change has `by`, which Rust doesn't have");
+    assert_eq!(why(w.read::<More>("all", "").err()), "Change has no `to`, which Rust has");
+    assert_eq!(why(w.read::<Text>("all", "").err()), "Change has `by` as Int where Rust has Text");
+    assert_eq!(why(s.quick::<Less, Inside>("both").err()), "`both` takes `by`, which Rust doesn't have");
+    assert_eq!(why(w.read::<(Case, String)>("all", "").err()), "Change is [Byte, Int], not [Byte, Text]");
+    std::fs::remove_dir_all(folder("cases", "")).unwrap();
 }

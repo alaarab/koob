@@ -3,7 +3,7 @@
 //! has to get the same as when all of it runs on one thread, and nothing may be left in memory.
 //!
 //!     cargo run --release --features live --manifest-path tests/built/Cargo.toml --bin threads [SEED] [JOBS]
-use koob::{built, Engine, Script, Value};
+use koob::{built, Case, Engine, Script, Value};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Barrier, Mutex};
@@ -22,7 +22,8 @@ fn plain() -> Engine {
     e.give("say", |(what, loud): (String, bool)| if loud { what.to_uppercase() } else { what });
     e
 }
-fn parts(e: Engine) -> Script {
+fn parts(mut e: Engine) -> Script {
+    e.give("facing", |s: Case| s);
     Script::built(built!("parts"), e).unwrap()
 }
 thread_local! {

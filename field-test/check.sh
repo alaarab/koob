@@ -41,3 +41,45 @@ check stack $'3 4 +\ndup *' '49'
 check twentyone '' 'dealer 8426' 12 s
 check warehouse '' 'Delivered!' rrrlllddrrr
 check wrap '- red blue' '  blue' 6
+
+# Exercise the same timed inputs as the canvas games, without a window.
+"$koob" drive field-test/four - <<'GAME'
+0 touch 280 300
+0.1 lift
+0.7 expect world.past.length == 2
+0.8 touch 70 690
+0.9 lift
+1 expect world.past.length == 0
+GAME
+
+"$koob" drive field-test/warehouse - <<'GAME'
+0 touch 210 294
+0.1 lift
+0.2 expect world.board.pushes == 1
+0.3 touch 160 660
+0.4 lift
+0.5 expect world.board.pushes == 0
+0.6 touch 490 660
+0.7 lift
+0.8 expect world.room == 1
+GAME
+
+"$koob" drive field-test/twentyone - <<'GAME'
+0.1 touch 100 660
+0.2 lift
+0.3 touch 410 662
+0.4 lift
+0.5 expect world.hands.length == 2
+0.6 touch 170 663
+0.7 lift
+0.8 expect world.stage == "result"
+0.9 touch 170 663
+1.0 lift
+1.1 expect world.stage == "bet"
+GAME
+
+if [[ ${1:-} == --web ]]; then
+  for game in four warehouse twentyone; do
+    "$koob" web "field-test/$game" -o "target/games/$game"
+  done
+fi

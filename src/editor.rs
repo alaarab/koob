@@ -123,10 +123,12 @@ impl Server {
     fn program(&mut self, file: &Path) -> Option<&mut Program> {
         let mut root = file.parent()?;
         for up in root.ancestors().skip(1) {
-            if !self.top.as_ref().is_some_and(|t| up.starts_with(t)) || !holds_code(up) {
+            if !self.top.as_ref().is_some_and(|t| up.starts_with(t)) {
                 break;
             }
-            root = up;
+            if holds_code(up) {
+                root = up;
+            }
         }
         Some(self.programs.entry(root.into()).or_insert_with(|| Program {
             project: Project::open(&root.to_string_lossy(), false),

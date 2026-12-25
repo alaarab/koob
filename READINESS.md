@@ -81,7 +81,9 @@ It was found while asking why no test noticed some faults that had been planted 
 - `tests/fuzz_reference.py` writes each random program twice, for Koob and for Python, so a mistake that all of the compiler shares shows up too.
 - `tests/fuzz_copies.py` shares values in every way that the language has and changes one side in every way, three deep and more. A part of
   the programs runs in checked memory. `tests/built/src/copies.rs` does the same with values that Rust holds.
-- Each of them counts what it makes, and fails if one kind gets rare.
+- Both count what they make, and fail if one kind gets rare. Every random test now has a smallest number of programs or steps, prints it,
+  and fails below it. Before, the new test for copies once passed without having tried a single program. The page tests were skipped on GitHub
+  and shown as passed; they run there now.
 - The tests were tested: 81 faults were planted in the compiler, the runtime and the code for Rust, one at a time. The tests find 68 of
   them, most within 100 programs. The other 13 are all in the optimizer, and change no result as far as we can tell:
   - Two take an exact product for one of 32 bits. It is only read where it gets rounded, and writing it into 32 bits rounds it the same way.

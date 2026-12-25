@@ -1,0 +1,16 @@
+# What a game that has Koob rules built in can run into. READINESS.md says how to run it.
+[package]
+name = "host"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[features]
+live = ["koob/compiler"]
+
+[dependencies]
+koob = { path = "../..", default-features = false }
+[build-dependencies]
+koob = { path = "../..", default-features = false, features = ["build"] }
+
+[workspace]

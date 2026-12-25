@@ -93,6 +93,7 @@ fn cases() {
 fn script() {
     deep_code_in_a_small_thread();
     imports();
+    shared_tree();
     cases();
     assert_eq!(Script::live(), 0);
     let dir = folder("a", RULES);
@@ -362,4 +363,25 @@ fn deep_code_in_a_small_thread() {
         let e = load(name, value).err().unwrap();
         assert!(e.contains("too long") || e.contains("too deeply"), "{e}");
     }
+}
+
+/// Each level adds one list, including after migration.
+fn shared_tree() {
+    let dir = folder("shared-tree", r#"
+        type Tree = { n: int, kids: Tree[] }
+        function tree(): Tree {
+            let t: Tree = { n: 0, kids: [] }
+            for (let i = 0; i < 12; i++) t = { n: i, kids: [t, t] }
+            return t
+        }
+    "#);
+    let tree = Script::load(&dir).unwrap().call("tree", []).unwrap();
+    let next = Script::load(&dir).unwrap();
+    let before = Script::live();
+    let mut adopted = next.adopt(&tree).unwrap();
+    assert_eq!(Script::live() - before, 12);
+    assert_eq!(adopted.hash(), tree.hash());
+    adopted.set("kids.0.kids.0.n", 100).unwrap();
+    assert_eq!(adopted.get("kids.1.kids.0.n").unwrap().int(), 9);
+    std::fs::remove_dir_all(dir).unwrap();
 }

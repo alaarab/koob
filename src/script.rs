@@ -1275,7 +1275,7 @@ impl Script {
         };
         unsafe {
             let dest = Place::new(slots.as_mut_ptr(), slots.len());
-            if !carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, dest.clone()) || !to.complete(ty, dest) {
+            if !carry(&mut HashMap::new(), from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, dest.clone()) || !to.complete(ty, dest) {
                 release(&to.slots(ty), &slots);
                 return Err("a recursive case is missing its child after reload".into());
             }
@@ -1317,17 +1317,26 @@ impl Version {
     }
 }
 
-/// Fills in what it can at `to`, which holds an empty value.
-unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
+/// Fills in what it can at `to`. The first copy of a list or text stays owned by its
+/// destination for the rest of adoption. Later occurrences only need another reference.
+unsafe fn carry(copied: &mut HashMap<(i64, Ty), i64>, a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
     if !a.compatible(ta, b, tb) {
         return true;
+    }
+    if matches!(tb, Ty::List(_) | Ty::Text) {
+        if let Some(&new) = copied.get(&(from.get(0), tb)) {
+            rt_retain(new);
+            rt_release(to.get(0));
+            to.set(0, new);
+            return true;
+        }
     }
     let mut complete = true;
     match (ta, tb) {
         (Ty::Struct(x), Ty::Struct(y)) => {
             for (name, t, at) in &b.structs[y as usize].fields {
                 if let Some(f) = a.structs[x as usize].fields.iter().find(|f| f.0 == *name) {
-                    complete &= carry(a, f.1, from.part(f.2), b, *t, to.part(*at));
+                    complete &= carry(copied, a, f.1, from.part(f.2), b, *t, to.part(*at));
                 }
             }
         }
@@ -1338,11 +1347,12 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
             let (old_at, new_at) = (a.items(from.get(0), x), b.items(new, item));
             for i in 0..len {
                 new_at(i).set_all(&b.empty(item));
-                complete &= carry(a, x, old_at(i), b, item, new_at(i));
+                complete &= carry(copied, a, x, old_at(i), b, item, new_at(i));
                 complete &= b.complete(item, new_at(i));
             }
             rt_release(to.get(0));
             to.set(0, new);
+            copied.insert((from.get(0), tb), new);
         }
         // An enum whose cases moved would leave its keys out of order, so such a map starts empty.
         (Ty::Map(x), Ty::Map(y)) => {
@@ -1350,7 +1360,7 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
             let cases = |v: &Version, t: Ty| if let Ty::Enum(e) = t { v.enums[e as usize].cases.iter().map(|c| c.0.clone()).collect() } else { vec![] };
             if cases(b, to_key[0]).starts_with(&cases(a, from_key[0])) {
                 for k in 0..2 {
-                    complete &= carry(a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
+                    complete &= carry(copied, a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
                 }
             }
         }
@@ -1363,7 +1373,7 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
             to.set(0, i as i64);
             for (f, t) in had.iter().zip(&b.enums[y as usize].cases[i].1) {
                 if f.2 == t.2 {
-                    complete &= carry(a, f.0, from.part(f.1), b, t.0, to.part(t.1));
+                    complete &= carry(copied, a, f.0, from.part(f.1), b, t.0, to.part(t.1));
                 }
             }
         }
@@ -1371,7 +1381,9 @@ unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place
         (Ty::Text, Ty::Text) => {
             rt_release(to.get(0));
             let x = from.get(0);
-            to.set(0, jit_text((x as usize + HEADER) as *const u8, len_of(x) as i64));
+            let new = jit_text((x as usize + HEADER) as *const u8, len_of(x) as i64);
+            to.set(0, new);
+            copied.insert((x, tb), new);
         }
         (Ty::Float, Ty::Float) if b.single => to.set(0, (f64::from_bits(from.get(0) as u64) as f32 as f64).to_bits() as i64),
         (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Float, Ty::Float) => to.set(0, from.get(0)),

@@ -168,10 +168,16 @@ def speed():
     """An executable that isn't optimized is about three times as slow as `run`."""
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "build", "bench/speed/lang", "-o", f"{d}/native")
-        # Every second line is a time in milliseconds.
-        now, built = [[int(n) for n in out.split()[1::2]] for out in (run(compiler, "run", "bench/speed/lang"), run(f"{d}/native"))]
-    assert sum(built) < 1.5 * sum(now), f"{built} ms, and {now} ms with `run`"
-    return f"{built} ms, and {now} ms with `run`"
+        times = [], []
+        # Other checks run at the same time, so only the fastest of a few runs says something.
+        for _ in range(5):
+            for all, out in zip(times, (run(f"{d}/native"), run(compiler, "run", "bench/speed/lang"))):
+                # Every second line is a time in milliseconds.
+                all.append([int(n) for n in out.split()[1::2]])
+            built, now = [[min(t) for t in zip(*all)] for all in times]
+            if sum(built) < 1.5 * sum(now):
+                return f"{built} ms, and {now} ms with `run`"
+    raise AssertionError(f"{built} ms, and {now} ms with `run`")
 
 
 def play(game):

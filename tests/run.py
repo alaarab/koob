@@ -462,7 +462,14 @@ def built_in():
     return out + ", and without the optimizer"
 
 
-jobs = {f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]}
+class Jobs(dict):
+    """Two checks with one name would mean that one of them never runs."""
+    def __setitem__(self, name, job):
+        assert name not in self, f"two checks are called {name}"
+        super().__setitem__(name, job)
+
+
+jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
 jobs["failure messages"] = fails
 jobs["zero bytes in file paths"] = file_paths
 jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
@@ -470,6 +477,7 @@ jobs["subnormal remainder in the browser"] = lambda: browser("tests/limits", 1)
 for e in sorted((root / "examples").iterdir()):
     if any("function draw(" in f.read_text() for f in e.glob(f"*.{name}")):
         jobs[f"{e.name} in the browser"] = lambda e=e: browser(f"examples/{e.name}", 12000)
+jobs[f"order and names {seed}"] = lambda: run(sys.executable, "tests/fuzz_order.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
     jobs[f"random programs {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_values.py", compiler, s, seconds).strip()
 jobs[f"cached results {seed}"] = lambda: run(sys.executable, "tests/fuzz_cache.py", compiler, seed, seconds).strip()
@@ -535,7 +543,7 @@ if shutil.which("node"):
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
 
 
 def timed(name, job):
@@ -543,7 +551,6 @@ def timed(name, job):
     print(f"      {name} starts", flush=True)
     return job()
 
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state").strip().splitlines()[-1]
 
 failed = skips = 0
 with concurrent.futures.ThreadPoolExecutor(4) as pool:

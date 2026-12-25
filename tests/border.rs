@@ -345,3 +345,76 @@ fn migrate_state_and_bind_the_next_tick_together() {
     assert_eq!(tick.call(state).unwrap().get("n").unwrap().int(), 11);
     assert!(s.signature("step").is_none());
 }
+
+/// Random rules in two files that call each other. `load_restricted` has to refuse exactly those in which anything uses an effect, used or
+/// not, when they are loaded and when they change. The others have to do the same as with `load`.
+#[test]
+fn restricted_rules_at_random() {
+    let number = |name: &str, usual: u64| std::env::var(name).map_or(usual, |s| s.parse().unwrap());
+    let (seed, rounds) = (number("SEED", 1), number("ROUNDS", 150));
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 20) % n
+    };
+    const EFFECTS: [(&str, &str); 4] =
+        [("Console", "console.log(x)"), ("Clock", "sleep(0)"), ("Files", "fileExists(\"x\")"), ("Random", "Math.random()")];
+    let rules = Rules::new("random", "function f0(x: int): int { return x }");
+    let mut kept = Script::load_restricted(&rules.0).unwrap();
+    let want = |s: &mut Script, x: i64| s.call("f0", [x.into()]).map(|v| v.int());
+    let mut now = 5;
+    let mut refused = 0;
+    for round in 0..rounds {
+        let (count, calm) = (2 + below(6), below(2) == 0);
+        // The later ones are in the other file. Each can call those after it, and has the effects of all that it calls.
+        let (split, mut uses, mut files) = (1 + below(count), vec![0u8; count as usize], [String::new(), String::new()]);
+        for k in (0..count).rev() {
+            let mut code = String::new();
+            if !calm && below(5) == 0 {
+                let e = below(4) as usize;
+                uses[k as usize] |= 1 << e;
+                code += &format!("  {}\n", EFFECTS[e].1);
+            }
+            let mut value = format!("(x * {} + {k}) % 1000", 1 + below(9));
+            if k + 1 < count && below(4) > 0 {
+                let other = k + 1 + below(count - k - 1);
+                uses[k as usize] |= uses[other as usize];
+                value = if below(3) == 0 { format!("[x, {k}].map(y => f{other}(y))[0] + {k}") } else { format!("f{other}({value})") };
+            }
+            let names: Vec<_> = (0..4).filter(|e| uses[k as usize] >> e & 1 == 1).map(|e| EFFECTS[e].0).collect();
+            let uses = if names.is_empty() { String::new() } else { format!(" uses {}", names.join(", ")) };
+            let more = if k > 0 && below(4) == 0 { ", more: int = 0" } else { "" };
+            let head = format!("function f{k}(x: int{more}): int{uses}");
+            let export = if k >= split { "export " } else { "" };
+            files[(k >= split) as usize] += &format!("{export}{head} {{\n{code}  return {value}\n}}\n");
+        }
+        // Nothing calls this one.
+        let spare = !calm && below(4) == 0;
+        if spare {
+            files[(split < count && below(2) == 0) as usize] += "function spare<T>(x: T): T uses Files { writeFile(\"x\", \"\"); return x }\n";
+        }
+        let names: Vec<_> = (split..count).filter(|k| *k == split || files[0].contains(&format!("f{k}("))).map(|k| format!("f{k}")).collect();
+        let import = if names.is_empty() { String::new() } else { format!("import {{ {} }} from \"./other\"\n", names.join(", ")) };
+        let source = import + &files[0];
+        std::fs::write(rules.0.join(format!("other.{NAME}")), &files[1]).unwrap();
+        rules.write(&source);
+        let effects = spare || uses.iter().any(|&u| u != 0);
+        let what = format!("seed {seed}, round {round}:\n{source}\n// other\n{}", files[1]);
+        let mut open = Script::load(&rules.0).unwrap_or_else(|e| panic!("{e}\n{what}"));
+        let (fresh, again) = (Script::load_restricted(&rules.0), kept.reload());
+        assert_eq!(fresh.is_err(), effects, "{what}");
+        assert_eq!(again.is_err(), effects, "{what}");
+        if effects {
+            refused += 1;
+            assert!(again.unwrap_err().contains("restricted scripts cannot use"), "{what}");
+        } else {
+            now = want(&mut open, 5).unwrap();
+            assert_eq!(want(&mut fresh.unwrap(), 5), Ok(now), "{what}");
+        }
+        // After a change that is refused, the rules from before stay.
+        assert_eq!(want(&mut kept, 5), Ok(now), "{what}");
+    }
+    assert!(refused * 5 > rounds && refused * 5 < rounds * 4, "{refused} of {rounds}");
+}

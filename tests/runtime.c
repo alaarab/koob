@@ -69,7 +69,27 @@ static void retained_sort(void) {
     rt_release(VAL(sorted));
 }
 
+static void count_rounds(int64_t at, int64_t from, int64_t to) {
+    Slot *args = (Slot *)(uintptr_t)at;
+    args[0].i = to - from;
+    args[1].f = to - from;
+}
+static void short_loop(void) {
+#ifdef _WIN32
+    _putenv_s("MAX_CORES", "2");
+    _putenv_s("SHARE_ALL", "");
+#else
+    setenv("MAX_CORES", "2", 1);
+    unsetenv("SHARE_ALL");
+#endif
+    Slot sums[2] = {0};
+    rt_cores(VAL(count_rounds), VAL(sums), 0, 2, 5, 6);
+    assert(sums[0].i == 1 && sums[1].f == 1);
+    assert(helper_count == 0);
+}
+
 int main(void) {
+    short_loop();
     retained_sort();
     searches();
     assert(first.live == 0);

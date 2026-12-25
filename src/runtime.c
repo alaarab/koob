@@ -1668,7 +1668,7 @@ static Bell job_ready = BELL_QUIET, job_done = BELL_QUIET;
 #ifndef _WIN32
 static pthread_t helpers[MAX_HELPERS];
 #endif
-static int helper_count = -1, share_all;
+static int helper_limit = -1, helper_count, share_all;
 static struct {
     Rounds rounds;
     const Slot *args;
@@ -1788,14 +1788,16 @@ static int64_t core_count(void) {
 #else
 static int64_t core_count(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
 #endif
-static COLD void start_helpers(void) {
+static COLD void configure_helpers(void) {
     const char *most = getenv("MAX_CORES");
     int64_t n = most ? atoi(most) : core_count();
-    helper_count = 0;
+    helper_limit = n <= 1 ? 0 : n > MAX_HELPERS ? MAX_HELPERS : (int)n - 1;
     // The tests do this, with pieces of one round.
     share_all = getenv("SHARE_ALL") != NULL;
+}
+static COLD void start_helpers(void) {
 #ifdef _WIN32
-    while (helper_count < n - 1 && helper_count < MAX_HELPERS) {
+    while (helper_count < helper_limit) {
         HANDLE t = CreateThread(NULL, 8 << 20, helper_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (!t) break;
         CloseHandle(t);
@@ -1806,18 +1808,20 @@ static COLD void start_helpers(void) {
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8 << 20);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    while (helper_count < n - 1 && helper_count < MAX_HELPERS && !pthread_create(&helpers[helper_count], &attr, helper, NULL)) helper_count++;
+    while (helper_count < helper_limit && !pthread_create(&helpers[helper_count], &attr, helper, NULL)) helper_count++;
+    pthread_attr_destroy(&attr);
 #endif
+    helper_limit = helper_count;
 }
 RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to) {
     Rounds rounds = (Rounds)(uintptr_t)f;
     Slot *args = (Slot *)(uintptr_t)at, sums[m + 1];
-    if (helper_count < 0) {
+    if (helper_limit < 0) {
         go_away();
-        start_helpers();
+        configure_helpers();
         come_back();
     }
-    if (helper_count == 0 || in_rounds) {
+    if (helper_limit == 0 || in_rounds) {
         rounds(at, from, to);
         return;
     }
@@ -1832,7 +1836,12 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         took = nanoseconds() - start;
     }
     double each = share_all ? 1e5 : (double)took / (from - first), rest = each * (to - from);
-    if (rest < 40000) {
+    if (rest >= 40000 && !helper_count) {
+        go_away();
+        start_helpers();
+        come_back();
+    }
+    if (rest < 40000 || !helper_count) {
         if (from < to) {
             rounds(at, from, to);
             add_sums(sums, args + n, m);

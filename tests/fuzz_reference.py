@@ -406,8 +406,8 @@ class Gen:
             for j in dict.fromkeys((i, k)):
                 e = self.small(0)
                 self.line(pad, f"{l}[{j[0]}].xs = [{e[0]}, 1]", f"{l}[{j[1]}]['xs'] = [{e[1]}, 1]")
-            self.line(pad, f"{l}[{i[0]}].xs[1] = 2", f"{l}[{i[1]}]['xs'][1] = 2")
-            see = lambda x, j: (f"{x}[{j[0]}].xs[0]", f"{x}[{j[1]}]['xs'][0]")
+            self.line(pad, f"{l}[{i[0]}].xs[1] = 2", f"put({l}[{i[1]}]['xs'], 1, 2, @)")
+            see = lambda x, j: (f"{x}[{j[0]}].xs[0]", f"at({x}[{j[1]}]['xs'], 0, @)")
         copy = self.name("v")
         if rnd.random() < 0.6:
             shapes["lists shared by a copy"] += 1

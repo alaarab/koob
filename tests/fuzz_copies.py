@@ -588,14 +588,29 @@ def run(*cmd, **env):
     return r.stdout.splitlines() + ([f"exit {r.returncode}: {(r.stderr or r.stdout)[:3000]}"] if r.returncode else [])
 
 
+def checking(d):
+    """A compiler that adds the checks. It is a program of its own, because CLANG can only name one."""
+    if os.name == "nt":
+        return None
+    (d / "empty.c").write_text("int main(void) { return 0; }")
+    # With some versions of clang and macOS, even an empty program with these checks never ends.
+    for real in (os.environ.get("CLANG", "clang"), "/usr/bin/clang"):
+        clang = d / "clang"
+        clang.write_text(f'#!/bin/sh\nexec "{real}" "$@" {FLAGS}\n')
+        clang.chmod(0o755)
+        try:
+            if subprocess.run([clang, d / "empty.c", "-o", d / "empty"], capture_output=True).returncode == 0 and subprocess.run([d / "empty"], timeout=20).returncode == 0:
+                return clang
+        except subprocess.TimeoutExpired:
+            pass
+    sys.exit("no clang here can check memory, which needs its address sanitizer")
+
+
 def main():
     end, count, checked = time.time() + seconds, 0, 0
     name = pathlib.Path(compiler).name
     with tempfile.TemporaryDirectory() as d:
-        # A compiler that adds the checks, and is a program of its own because CLANG can only name one.
-        clang = pathlib.Path(d) / "clang"
-        clang.write_text(f'#!/bin/sh\nexec "{os.environ.get("CLANG", "clang")}" "$@" {FLAGS}\n')
-        clang.chmod(0o755)
+        clang = checking(pathlib.Path(d))
         path = pathlib.Path(d) / f"p.{name}"
         while time.time() < end:
             code, want = program()
@@ -606,7 +621,7 @@ def main():
             ways = {"without the optimizer": run(compiler, "run", path, SKIP_OPTIMIZER="1"), "with the optimizer": run(compiler, "run", path)}
             if count % 4 == 0:
                 ways["on several cores"] = run(compiler, "run", path, SHARE_ALL="1")
-            if count % 4 == 1 and os.name != "nt":
+            if count % 4 == 1 and clang:
                 checked += 1
                 skip = {"SKIP_OPTIMIZER": "1"} if checked % 4 == 0 else {}
                 ways["with checked memory"] = run(compiler, "build", path, "-o", f"{d}/built", CLANG=str(clang), **skip) or run(f"{d}/built")

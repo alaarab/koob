@@ -460,9 +460,11 @@ struct Parser<'a, 'n> {
     own_pop: bool,
 }
 
-/// Words that can't be names. `of` isn't one, because it only means something in the head of a loop.
-const KEYWORDS: [&str; 23] = [
-    "function", "test", "type", "interface", "enum", "const", "let", "while", "for", "in", "if", "else", "match", "return",
+/// Words that can't be names. `of` isn't one, because it only means something in the head of a loop,
+/// and `type` and `test` aren't, because they only do at the start of a definition. `match` is:
+/// up to its `{`, `match (x) { ... }` would look like a call.
+const KEYWORDS: [&str; 21] = [
+    "function", "interface", "enum", "const", "let", "while", "for", "in", "if", "else", "match", "return",
     "break", "continue", "expect", "uses", "true", "false", "export", "import", "delete",
 ];
 
@@ -524,7 +526,7 @@ pub fn parse(src: &str, names: &mut Names) -> Res<File> {
         // This isn't a keyword, so a program can still have a variable with that name.
         let declared = p.after() == Tok::Ident("function") && p.word("declare");
         if p.word("function") {
-            let mut name = p.name()?;
+            let mut name = p.new_name()?;
             if p.eat(".") {
                 let part = p.member()?;
                 let full = format!("{}.{part}", p.names.get(name));
@@ -563,14 +565,14 @@ pub fn parse(src: &str, names: &mut Names) -> Res<File> {
             file.rules.push(Rule { title, line, func: name });
             file.funcs.push(f);
         } else if p.word("interface") {
-            let name = p.name()?;
+            let name = p.new_name()?;
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("{")?;
             let fields = p.fields()?;
             file.structs.push(Struct { name, line, types, fields, print: p.print(start) });
         } else if p.word("type") {
-            let name = p.name()?;
+            let name = p.new_name()?;
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("=")?;
@@ -596,12 +598,12 @@ pub fn parse(src: &str, names: &mut Names) -> Res<File> {
             p.end()?;
             file.enums.push(Enum { name, line, types, strings: true, cases, print: p.print(start) });
         } else if p.word("enum") {
-            let name = p.name()?;
+            let name = p.new_name()?;
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("{")?;
             let cases = p.list("}", |p| {
-                let n = p.name()?;
+                let n = p.new_name()?;
                 let one = |p: &mut Self_| {
                     // A value can have a name, which only tells the reader what it is.
                     if matches!(p.ahead(1), Tok::P(":")) {
@@ -614,7 +616,7 @@ pub fn parse(src: &str, names: &mut Names) -> Res<File> {
             })?;
             file.enums.push(Enum { name, line, types, strings: false, cases, print: p.print(start) });
         } else if p.word("const") {
-            let mut name = p.name()?;
+            let mut name = p.new_name()?;
             if p.eat(".") {
                 let part = p.member()?;
                 let full = format!("{}.{part}", p.names.get(name));
@@ -1181,6 +1183,15 @@ impl<'a> Parser<'a, '_> {
             _ => self.fail("expected a name"),
         }
     }
+    /// The name of something new.
+    fn new_name(&mut self) -> Res<Sym> {
+        match self.peek() {
+            Tok::Ident(s) if KEYWORDS.contains(&s) || INSTEAD.iter().any(|i| i.0 == s) => {
+                Err(Error { line: self.line(), msg: format!("`{s}` is a reserved word, so this needs another name, such as `{s}_`") })
+            }
+            _ => self.name(),
+        }
+    }
     /// A name after a dot, where every word is fine.
     fn member(&mut self) -> Res<&'a str> {
         let Tok::Ident(s) = self.peek() else { return self.fail("expected a name") };
@@ -1449,7 +1460,7 @@ impl<'a> Parser<'a, '_> {
         self.need("(")?;
         let mut params = self.list(")", |p| {
             let by_ref = p.peek() == Tok::Ident("ref") && matches!(p.after(), Tok::Ident(_)) && p.word("ref");
-            let name = p.name()?;
+            let name = p.new_name()?;
             if !p.eat(":") {
                 let n = p.names.get(name);
                 return p.fail(&format!("say which type `{n}` is, as in `{n}: int`"));
@@ -1571,7 +1582,7 @@ impl<'a> Parser<'a, '_> {
             if self.at_word("mut") && matches!(self.after(), Tok::Ident(_)) {
                 return self.fail("what `let` names can already change, so leave out `mut`. Expected a name");
             }
-            let name = self.name()?;
+            let name = self.new_name()?;
             let ty = if self.eat(":") { Some(self.ty()?) } else { None };
             self.need("=")?;
             let value = self.expr()?;
@@ -1644,7 +1655,7 @@ impl<'a> Parser<'a, '_> {
         let parts = self.list(if list { "]" } else { "}" }, |p| {
             let field = p.member()?;
             let field = p.names.intern(field);
-            Ok((field, if !list && p.eat(":") { p.name()? } else { field }))
+            Ok((field, if !list && p.eat(":") { p.new_name()? } else { field }))
         })?;
         self.need("=")?;
         let value = self.expr()?;
@@ -1772,7 +1783,7 @@ impl<'a> Parser<'a, '_> {
         if !mutable && !self.word("const") {
             return self.fail(if matches!(self.after(), Tok::Ident("in" | "of")) { LIST } else { "expected `const` or `let`" });
         }
-        let name = self.name()?;
+        let name = self.new_name()?;
         if self.at_word("in") {
             return self.fail("expected `of`. For the keys of a map, use `for (const key of Object.keys(map))`");
         }
@@ -2137,7 +2148,7 @@ impl<'a> Parser<'a, '_> {
                 } else if self.names.get(n).starts_with(|c: char| c.is_ascii_lowercase()) && !self.at("(") {
                     return Ok(Pattern::Any(Some(n)));
                 }
-                let one = |p: &mut Self| Ok(if p.word("_") { None } else { Some(p.name()?) });
+                let one = |p: &mut Self| Ok(if p.word("_") { None } else { Some(p.new_name()?) });
                 return Ok(Pattern::Case(n, if self.eat("(") { Some(self.list(")", one)?) } else { None }));
             }
         };
@@ -2166,14 +2177,14 @@ impl<'a> Parser<'a, '_> {
     fn arrow(&mut self) -> Res<Kind> {
         let names = if self.eat("(") {
             self.list(")", |p| {
-                let n = p.name()?;
+                let n = p.new_name()?;
                 if p.at(":") {
                     return p.fail("leave out the types here, as in `(a, b) => a + b`. They come from the function that gets this one. Expected `,` or `)`");
                 }
                 Ok(n)
             })?
         } else {
-            vec![self.name()?]
+            vec![self.new_name()?]
         };
         self.need("=>")?;
         let line = self.line();
@@ -2318,6 +2329,9 @@ impl<'a> Parser<'a, '_> {
         } else if self.peek() == Tok::Tick {
             return self.template();
         } else {
+            if self.at_word("type") && matches!(self.after(), Tok::Ident(n) if n != "in") && self.toks[self.pos + 1].1 == line {
+                return Err(Error { line, msg: "a type goes next to functions, and not inside of one".into() });
+            }
             let n = self.name()?;
             let types = self.type_args();
             if self.at("(") && !self.new_line() {

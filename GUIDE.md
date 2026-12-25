@@ -31,7 +31,7 @@ and in folders inside it, is one program without imports (or [with them](#generi
 - **A function that changes what it is given says `ref`**, in its definition only: `function next(ref p: Parser): string { p.at++; return ... }`, and the call
   is just `next(p)` or `p.next()`. The argument is a `let` variable, a `ref` parameter, or a part of one: `hurt(w.enemies[i], 5)`. Without `ref`, a function has its own copy.
 - `===` and `==` are the same, and compare contents. `const` freezes everything inside, so use `let` for what changes.
-- `for (const x of xs) x.n += 1` changes the items in the list, and so does `for (const x of xs) hurt(x)`. `for (const c of text)` goes over the characters of a string. Outside of such a head, `of` is a name like any other.
+- `for (const x of xs) x.n += 1` changes the items in the list, and so does `for (const x of xs) hurt(x)`. `for (const c of text)` goes over the characters of a string. Outside of such a head, `of` is a name like any other. So are `type` and `test`, but `match` is reserved.
 - **`int` and `number`** are two types. `let x = 0` is an int with 64 bits. `/` always gives a number, so divide ints with `Math.trunc(a / b)`
   or `Math.floor(a / b)`, which are exact for all ints. `%` has the sign of the left side. Overflow and division by zero stop the program.
 - **Bit operations** `& | ^ ~ << >>` work on all 64 bits, so mask 32-bit arithmetic: `h = Math.imul(h ^ c, 16777619) & 0xffffffff`. There is no `>>>`: with the mask, `>>` is enough.

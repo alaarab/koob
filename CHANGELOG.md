@@ -2,6 +2,8 @@
 
 ## 0.1.4
 
+- **Fixed: a wrong result without an error.** Inside of `forEach`, `break` and `continue` in the condition of a `while` belong to the loop around that one,
+  as everywhere else. Until 0.1.3 `break` only ended the `while`, and `continue` could go on forever.
 - **Changed on Windows:** `console.log` and `console.error` end a line with `\n`, as on every other system, and a `\n` inside of a text stays one byte.
   Until 0.1.3 both became `\r\n`.
 - **Known on Windows, and measured:** while `koob watch` reads a file, Windows can refuse to let another program put a new one in its place. With saves

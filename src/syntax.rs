@@ -1146,16 +1146,6 @@ fn acts(e: &Expr) -> bool {
     });
     found
 }
-fn has_statements(e: &Expr) -> bool {
-    let mut found = false;
-    walk(e, &mut |k| found |= match k {
-        Kind::Block(b) => !b.stmts.is_empty(),
-        Kind::If(_, a, b) => !a.stmts.is_empty() || b.as_ref().is_some_and(|b| !b.stmts.is_empty()),
-        Kind::Match(_, arms) => arms.iter().any(|a| !a.body.stmts.is_empty()),
-        _ => false,
-    });
-    found
-}
 /// Whether an index in this place does.
 fn acting_place(place: &Expr) -> bool {
     match &place.kind {
@@ -2219,17 +2209,9 @@ impl<'a> Parser<'a, '_> {
                         out.push(Stmt { line, kind: ends(left) });
                     }
                     StmtKind::While(..) | StmtKind::For(..) => {
-                        // A condition with statements in it moves into the loop, where a `return` can end that.
-                        if let StmtKind::While(c, inner, _) = &mut s.kind {
-                            if has_statements(c) {
-                                let c = std::mem::replace(c, new(Kind::Bool(true)));
-                                let out = Block { stmts: vec![Stmt { line, kind: StmtKind::Break }], tail: None };
-                                let kind = StmtKind::Expr(new(Kind::If(Box::new(new(Kind::Not(Box::new(c)))), out, None)));
-                                inner.stmts.insert(0, Stmt { line, kind });
-                            }
-                        } else if let StmtKind::For(_, list, _) = &mut s.kind {
-                            any |= expr(p, list, left);
-                        }
+                        // What leaves a round in the condition or the list belongs to the loop around this one.
+                        let (StmtKind::While(head, ..) | StmtKind::For(_, head, _)) = &mut s.kind else { unreachable!() };
+                        any |= expr(p, head, left);
                         let (StmtKind::While(_, inner, _) | StmtKind::For(_, _, inner)) = &mut s.kind else { unreachable!() };
                         let n = left.unwrap_or_else(|| p.made_up());
                         let some = block(p, inner, Some(n));

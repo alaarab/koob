@@ -47,3 +47,27 @@ test("leaving loops in the condition of a loop", () => {
   }
   expect(out).toBe([105, 2105, 4105])
 })
+
+test("leaving loops in the condition of a loop inside of forEach", () => {
+  let out: int[] = []
+  const four = [0, 1, 2, 3]
+  four.forEach(k => {
+    for (let j = 0; j < 3; j++) {
+      while (match (k) {
+        0 => { out.push(100 + j); break }
+        1 => { out.push(200 + j); continue }
+        2 => { out.push(300 + j); return }
+        n => false
+      }) { out.push(-1) }
+      out.push(k * 10 + j)
+    }
+    out.push(1000 + k)
+  })
+  expect(out == [100, 1000, 200, 201, 202, 1001, 300, 30, 31, 32, 1003])
+  let ends: int[] = []
+  four.forEach(k => {
+    while (match (k) { 0 => { ends.push(1); return }, 1 => { ends.push(2); continue }, n => { ends.push(3); false } }) {}
+    ends.push(10 + k)
+  })
+  expect(ends == [1, 2, 3, 12, 3, 13])
+})

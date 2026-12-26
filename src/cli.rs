@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 const USAGE: &str = concat!(
     "usage: ", env!("CARGO_PKG_NAME"), " COMMAND PATH\n",
     "  new FOLDER                        start a program, with notes for AI agents\n",
-    "  test PATH [--no-cache] [--list]   run the tests that an edit could affect\n",
+    "  test [--profile] PATH [--no-cache] [--list]\n",
+    "                                    run the tests that an edit could affect\n",
     "  watch PATH                        run them again on every save\n",
-    "  run PATH [ARGUMENTS]              run main() right away\n",
+    "  run [--profile] PATH [ARGUMENTS]  run main() right away\n",
+    "  --profile                         show CPU time by function and line\n",
     "  build PATH -o FILE                make an optimized executable (needs clang)\n",
     "  play PATH                         play a game that changes on every save (needs clang and lld)\n",
     "  drive PATH SCRIPT                 play a game without a window, as a script says. SCRIPT is\n",
@@ -135,11 +137,11 @@ impl Project {
                 .collect();
             let funcs = reachable(&h.func_calls, pending.iter().flat_map(|&i| &h.test_calls[i]));
             let hashed = start.elapsed();
-            let code = (!pending.is_empty()).then(|| jit::compile(p, &funcs, &pending, false, None));
+            let code = jit::profile::tests(p, &funcs, &pending);
             let compiled = start.elapsed();
             for (k, &i) in pending.iter().enumerate() {
                 let (file, t) = p.tests[i];
-                let code = code.as_ref().unwrap();
+                let (code, _) = code.as_ref().unwrap();
                 match code.run(code.test(k), &t.fakes, timeout, TEST_MEMORY) {
                     Outcome::Done(_, leaked) => {
                         // This can only be a mistake in the compiler.
@@ -156,7 +158,8 @@ impl Project {
                     }
                 }
             }
-            if let Some(c) = code {
+            if let Some((c, timer)) = code {
+                drop(timer);
                 c.free();
             }
             ran.passed = pending.len() - ran.failed;
@@ -206,7 +209,7 @@ fn run(p: &mut Project) -> i32 {
     p.check(|prog| {
         let Some(i) = main_function(prog) else { return };
         let h = hash::hash(prog);
-        let jit = jit::compile(prog, &reachable(&h.func_calls, [i].iter()), &[], true, None);
+        let (jit, _timer) = jit::profile::compile(prog, &reachable(&h.func_calls, [i].iter()), &[], true);
         code = match jit.run(jit.func(i), &[], 0, MEMORY) {
             Outcome::Done(n, leaked) => {
                 assert_eq!(leaked, 0, "main left {leaked} values in memory");
@@ -359,10 +362,12 @@ pub fn main() {
         eprintln!("{msg}");
         std::process::exit(2)
     };
-    let args = std::env::args_os().skip(1).enumerate().map(|(i, a)| a.into_string().unwrap_or_else(|a| {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // The command and the program, which `--profile` can be between.
+    let named = 2 + args.get(1).is_some_and(|a| a == "--profile") as usize;
+    let args = args.into_iter().enumerate().map(|(i, a)| a.into_string().unwrap_or_else(|a| {
         let at = std::str::from_utf8(a.as_encoded_bytes()).map_or_else(|e| e.valid_up_to(), |s| s.len()) + 1;
-        // The first two are the command and the program.
-        let which = if i < 2 { format!("`{}`", a.to_string_lossy()) } else { format!("argument {}", i - 1) };
+        let which = if i < named { format!("`{}`", a.to_string_lossy()) } else { format!("argument {}", i + 1 - named) };
         fail(&format!("{which} isn't text: byte {at} isn't UTF-8"))
     }));
     let args: Vec<String> = args.collect();
@@ -377,18 +382,24 @@ pub fn main() {
             return create(dir).unwrap_or_else(|e| fail(&e));
         }
     }
-    let [cmd, path, rest @ ..] = &args[..] else { fail(USAGE) };
+    let [cmd, tail @ ..] = &args[..] else { fail(USAGE) };
+    let profile = matches!(cmd.as_str(), "run" | "test") && tail.first().is_some_and(|a| a == "--profile");
+    let [path, rest @ ..] = &tail[profile as usize..] else { fail(USAGE) };
+    if profile && !cfg!(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64"))) {
+        fail("--profile is not available on this system");
+    }
     if !Path::new(path).exists() {
         fail(&format!("there is no file or folder {path}"));
     }
     jit::init(rest);
     let flag = |f: &str| rest.iter().any(|a| a == f);
-    let cached = !flag("--no-cache");
+    let cached = !profile && !flag("--no-cache");
     let mut p = Project::open(path, cached);
     let refresh = |p: &mut Project| {
         if let Err(e) = p.refresh() {
             fail(&format!("{path}: {e}"));
         }
+        if profile { jit::profile::enable(p.file_names()); }
     };
     let code = match (cmd.as_str(), rest) {
         ("watch", []) => match on_save(&mut p, |_| (), |p, start| { p.test(start, true, false); }) {

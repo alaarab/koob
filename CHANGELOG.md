@@ -2,6 +2,8 @@
 
 ## 0.1.4
 
+- **New: `koob run --profile PATH` and `koob test --profile PATH`** show which functions and lines take the CPU time, library work included. Some systems take
+  only about 100 samples a second, so let it run for a few seconds. On Linux and macOS, not on Windows.
 - **Changed on Windows:** `console.log` and `console.error` end a line with `\n`, as on every other system, and a `\n` inside of a text stays one byte.
   Until 0.1.3 both became `\r\n`.
 - **Known on Windows, and measured:** while `koob watch` reads a file, Windows can refuse to let another program put a new one in its place. With saves

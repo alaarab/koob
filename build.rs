@@ -23,5 +23,8 @@ fn main() {
     }
     h.update(var("TARGET").as_bytes());
     println!("cargo:rustc-env=BUILD_ID={}", h.finalize().to_hex());
+    if live {
+        c::compiler().file("src/profile.c").compile("profile");
+    }
     c::compiler().file("src/runtime.c").define(if live { "JIT" } else { "HOSTED" }, None).compile("runtime");
 }

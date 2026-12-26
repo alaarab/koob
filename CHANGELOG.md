@@ -1,5 +1,9 @@
 # Changes
 
+## Next
+
+- **Changed, as in TypeScript:** `"abc".replaceAll("", "-")` gives `-a-b-c-`. Before, it gave `abc`, although `replace("", "-")` always gave `-abc`.
+
 ## 0.1.1
 
 **Copies of the source that call themselves 0.1.0 can compute wrong results without an error, in two cases. Please update.** The first point below

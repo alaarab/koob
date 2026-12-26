@@ -227,6 +227,8 @@ test("math", () => {
 })
 test("library", () => {
   expect("a,b,,c".split(",") == ["a", "b", "", "c"] && ["a", "b"].join("-") == "a-b" && "".split(",") == [""])
+  expect(["abc".replace("", "-"), "abc".replaceAll("", "-"), "abc".replaceAll("", "")]).toBe(["-abc", "-a-b-c-", "abc"])
+  expect(["".replace("", "-"), "".replaceAll("", "-"), "é🍐".replaceAll("", "-")]).toBe(["-", "-", "-é-🍐-"])
   expect("aXbX".replaceAll("X", "yy") == "ayybyy" && "hello".indexOf("lo") == 3 && "a".indexOf("ab") == -1)
   expect("a\r\nb\n\nc".lines() == ["a", "b", "", "c"] && "a\n".lines() == ["a"] && "  a  bc ".words() == ["a", "bc"])
   expect("  a b ".trim() == "a b" && "AbÉc".toLowerCase() == "abÉc" && "abc".startsWith("ab") && "abc".endsWith("bc"))

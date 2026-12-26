@@ -103,8 +103,9 @@ function join(parts: string[], by: string = ","): string {
   }
   return out
 }
+// An empty `old` is in front of each character and at the end, as in JavaScript.
 function replaceAll(s: string, old: string, by: string): string {
-  return old == "" ? s : s.split(old).join(by)
+  return (old == "" ? ["", ...s.split(""), ""] : s.split(old)).join(by)
 }
 // Only the first one, as in JavaScript.
 function replace(s: string, old: string, by: string): string {

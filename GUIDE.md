@@ -174,9 +174,10 @@ Everything there is. A name from JavaScript that isn't here doesn't exist. Your 
   `sort()` for numbers and strings. For several keys: `ps.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))`. Any other comparison works too.
   In `splice`, `slice` and `at`, a negative place counts from the end, as in TypeScript, also if it is in a variable.
 - **Maps**, `Record<string, T>` or `Record<int, T>`: `m[k]`, `m[k] = v`, `m[k] ?? other`, `k in m`, `delete m[k]`, `m.length`, `Object.keys(m)` and
-  `Object.values(m)`, both ordered by key from low to high.
+  `Object.values(m)`, both ordered by key from low to high. Adding a key between others moves those after it, so filling a very large map in mixed
+  order is slow: about 0.03 s for 25,000 keys and 0.6 s for 100,000. In order from low to high it is fast.
 - **Strings**: `length`, `slice(from, to)`, `substring`, `charAt(i)`, `indexOf(part, from)`, `includes`, `startsWith`, `endsWith`, `split(by)`, `lines()`, `words()` (split at white space),
-  `trim()`, `replace` (the first), `replaceAll`, `repeat(n)`, `padStart(n, " ")`, `padEnd`, `toLowerCase`, `toUpperCase`, `charCodeAt(i)`,
+  `trim()`, `replace` (the first), `replaceAll` (an empty string is in front of each character and at the end), `repeat(n)`, `padStart(n, " ")`, `padEnd`, `toLowerCase`, `toUpperCase`, `charCodeAt(i)`,
   `String.fromCodePoint(n)`, and for one character `isDigit(c)`, `isLetter(c)` (a to z), `isSpace(c)`.
 - **Numbers**: `isInt(s)` and `isNumber(s)` say if a string is one, then `parseInt(s)` and `parseFloat(s)` read it.
   Both stop the program at a string that is none. For one, `Number("bad")` gives `NaN` instead.

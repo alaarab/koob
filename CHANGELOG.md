@@ -8,6 +8,7 @@
 - **Fixed: wrong results without an error.** Your own `push`, `pop`, `shift`, `splice` or `at` takes the place of the language's, as the guide says. `xs.push(1)` still did what the language's does, and so did `xs.pop()` in most places.
   Your own `sortBy`, `reverse` and `forEach` were an error as a statement, and so was `Stack.push(s, 1)`.
   This only matters to a program with a function of its own called `push`, `pop`, `shift`, `splice` or `at`. Look for `function push(` and so on: `xs.push(1)` calls that one from now on. If you meant the language's, give yours another name.
+- `xs.sort(...)` with any comparison works on its own line, also in a row with others, as in `xs.reverse().sort((a, b) => (a - b) * 2)`. It was an error.
 - Fixed: `enum Text` was an error inside of the library, and `enum Never` broke a game's rules.
 - The message for a name that belongs to the language, such as `line`, says so.
 - Fixed: `choose(1, 2.5)` was an error where `choose(2.5, 1)` was none. An `int` for a type parameter now becomes a `number` if another argument is one.
@@ -26,11 +27,10 @@
 - **Fixed: wrong results without an error.** In `x => { if (a) return 1 else { const n = 2 } return n }` the last `n` was the one from the `else`, and a `return` in the condition of a loop inside of `forEach` ended the whole function.
 - **Fixed: wrong results without an error.** `const xs = xs.pop()`, with an outer list of the same name, took the item from the new variable instead of the outer list.
 - **Fixed: wrong results without an error.** `const i = rows[i].pop()`, with an outer `i`, read the item from one row and took it out of another, and so
-  did `shift`. This is in 0.1.1 and 0.1.2.
-- **Now an error:** `return` in a loop inside of what `sort` compares with. It ended the function around the `sort`, without an error in 0.1.1 and 0.1.2.
+  did `shift`. This is in 0.1.1.
+- **Now an error:** `return` in a loop inside of what `sort` compares with. It ended the function around the `sort`, without an error in 0.1.1.
 - **Fixed: wrong results without an error.** `for (...; xs.sort((a, b) => { ... }))` didn't sort `xs`. A comparison in `sort` that gives `NaN` turned the
-  two items around, and now they keep their order. Both are in 0.1.1 and 0.1.2. `xs.reverse().sort((a, b) => (a - b) * 2)` as a statement did nothing in 0.1.2,
-  and was an error in 0.1.1. Now it changes `xs`.
+  two items around, and now they keep their order. Both are in 0.1.1.
 - Fixed: `c ? [] : { 1: 2 }` ran out of stack. It's an error, because an empty map is `{}`.
 - **Changed, as in TypeScript:** `"abc".substring(2, 0)` gives `ab`, because the lower place comes first. Before, it gave an empty text.
 - **Changed, as in TypeScript:** `includes` finds `NaN` in a list of numbers. `indexOf` still gives -1 for it.

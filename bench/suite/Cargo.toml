@@ -1,0 +1,15 @@
+# The programs of lang/main.koob in Rust, on one core and on all. bench/suite.py builds and runs it.
+[package]
+name = "suite"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "suite"
+path = "suite.rs"
+
+[dependencies]
+rayon = "1"
+
+[workspace]

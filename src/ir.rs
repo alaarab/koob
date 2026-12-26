@@ -1372,6 +1372,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         let source = match e.cast.get() {
             Cast::Text(t) => t,
             Cast::Float | Cast::NumberText => Ty::Int,
+            Cast::None if e.ty.get() == Ty::Empty => want,
             Cast::None => e.ty.get(),
         };
         match &e.kind {
@@ -1517,9 +1518,10 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             Kind::If(c, a, b) => {
                 let c = self.expr(c, Ty::Bool).regs[0];
-                let (mut x, va) = self.inside(|l| l.block(a, want));
+                // An empty first branch can get its type from the second.
+                let (mut x, va) = self.inside(|l| l.block(a, source));
                 let (mut y, vb) = self.inside(|l| match b {
-                    Some(b) => l.block(b, if va.ty == Ty::Never { want } else { va.ty }),
+                    Some(b) => l.block(b, source),
                     None => Val { ty: Ty::Unit, regs: vec![], owned: true },
                 });
                 let ty = if matches!(va.ty, Ty::Never | Ty::Empty) { vb.ty } else { va.ty };

@@ -548,6 +548,23 @@ def browser(game, steps):
     return f"{steps} steps are the same in all three"
 
 
+def decimal_cache():
+    """Two literals with the same 64 bits can give different answers with 32."""
+    with tempfile.TemporaryDirectory() as d:
+        file = pathlib.Path(d) / f"main.{name}"
+        text = '''const FLOAT_BITS = 32
+function Reading(x: number): Html { return <p>{x > 1 ? "up" : "down"}</p> }
+function view(app: int): Html { return <Reading x={1.000000059604644775390625} /> }
+function start(): int { return 0 }
+test("middle", () => { expect(Page.text(view(0))).toBe("down") })
+'''
+        file.write_text(text)
+        run(compiler, "test", d)
+        file.write_text(text.replace("625}", "626}"))
+        assert "FAIL middle" in run(compiler, "test", d, code=1)
+    return "a change of the last digit is noticed"
+
+
 def optimized(file):
     """The tests in a file also hold in optimized code, both kinds of it."""
     text = (root / f"tests/{file}.{name}").read_text()
@@ -689,6 +706,8 @@ jobs["failure messages"] = fails
 jobs["zero bytes in file paths"] = file_paths
 jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
 jobs["subnormal remainder in the browser"] = lambda: browser("tests/limits", 1)
+jobs["reading decimals"] = lambda: browser("tests/decimals", 1)
+jobs["cached decimals"] = decimal_cache
 for e in sorted((root / "examples").iterdir()):
     if any("function draw(" in f.read_text() for f in e.glob(f"*.{name}")):
         jobs[f"{e.name} in the browser"] = lambda e=e: browser(f"examples/{e.name}", 12000)

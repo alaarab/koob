@@ -378,6 +378,15 @@ tests). Time from saving a one-line edit to the test results:
 
 `python3 bench/generate.py OUT 100 koob`, then `python3 bench/edit_loop.py target/release/koob OUT 5`.
 
+An optimized executable of 2,000 generated functions (36,000 lines) on an Apple M4, in seconds:
+
+| | Koob `build` | `cargo build --release` |
+|---|---|---|
+| All of it | 2.0 to 2.4 | 5.9 to 6.2 |
+| After a change to one line | 0.4 | 4.8 to 6.1 |
+
+The Rust is one crate there. Split into several, a change would take less. Koob keeps the pieces that didn't change in the user's folder for caches.
+
 Running time in `bench/speed`, in milliseconds:
 
 | | Koob `build` | Koob `run` | Rust `-O` | Go |

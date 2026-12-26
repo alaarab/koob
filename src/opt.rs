@@ -150,7 +150,7 @@ pub fn has_calls(code: &[Inst]) -> bool {
     calls(code, &mut |_| any = true);
     any
 }
-fn size(code: &[Inst]) -> usize {
+pub fn size(code: &[Inst]) -> usize {
     let mut n = 0;
     each(code, &mut |_| n += 1);
     n

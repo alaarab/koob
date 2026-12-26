@@ -586,6 +586,63 @@ def optimized(file):
     return f"{count} tests"
 
 
+def in_pieces():
+    """A large executable is compiled in pieces, and only what an edit changed is compiled again."""
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        env = {**os.environ, "XDG_CACHE_HOME": str(d / "kept"), "PIECE": "20"}
+        code, exe = d / "code", d / "native"
+        code.mkdir()
+        funcs = [f"""function f{i}(xs: int[], n: int): int {{
+  let all = 0
+  for (const x of xs) {{ all = (all * {i + 3} + x) % 1000003 }}
+  return n > 0 ? all + f{(i + 7) % 40}(xs, n - 1) : all
+}}
+""" for i in range(40)]
+        def write():
+            (code / f"a.{name}").write_text("".join(funcs[:20]))
+            (code / f"b.{name}").write_text("".join(funcs[20:]))
+            (code / f"main.{name}").write_text("function main() uses Console { const xs = args().map(a => parseInt(a)); console.log(f3(xs, 30)); console.log(xs[1]) }\n")
+        def build():
+            """How many pieces were compiled. The program has to do the same as with `run`, and fail on the same line."""
+            before = {f: f.stat().st_ino for f in d.glob("kept/*/objects/*.o")}
+            r = subprocess.run([compiler, "build", code, "-o", exe], env=env, capture_output=True, text=True, timeout=300)
+            assert r.returncode == 0, r.stdout + r.stderr
+            for given in (["5", "6", "7"], ["9"]):
+                live, built = (subprocess.run([*cmd, *given], capture_output=True, text=True, timeout=60) for cmd in ([compiler, "run", code], [exe]))
+                assert live.stdout == built.stdout != "" and live.returncode == built.returncode, (live, built)
+                assert live.stderr.split("\n")[0].split(name)[-1] == built.stderr.split("\n")[0].split(name)[-1], (live.stderr, built.stderr)
+            return sum(f not in before or before[f] != f.stat().st_ino for f in d.glob("kept/*/objects/*.o"))
+        write()
+        first = build()
+        assert first > 10, first
+        assert build() == 0
+        funcs[5] = funcs[5].replace("all = 0", "all = 1")
+        write()
+        assert (changed := build()) == 1, changed
+        # Only the piece with the lines changes, not those whose lines moved.
+        funcs[0] = "\n\n" + funcs[0]
+        write()
+        assert (changed := build()) == 1, changed
+        # A function more changes its own piece and perhaps where one ends.
+        funcs[10] = "function more(n: int): int { return n * 5 % 77 }\n" + funcs[10].replace("return n > 0", "return more(n) > 200")
+        write()
+        assert 1 <= (changed := build()) <= 4, changed
+        # What the disk damaged is made again.
+        for f in d.glob("kept/*/objects/*.o"):
+            f.write_bytes(b"nothing")
+        build()
+        # What changes while it runs is there only once. Without `static`, everything that a piece has of its own shows.
+        if sys.platform != "win32":
+            run(os.environ.get("CLANG", "clang"), "-std=gnu11", "-w", "-DPIECE", "-Dstatic=", "-D_Thread_local=", "-c", "src/runtime.c", "-o", d / "own.o")
+            if sys.platform == "darwin":
+                own = set(re.findall(r"\(__DATA,__(?:data|bss|common|thread_vars)\) .*?external _(\w+)", run("nm", "-m", d / "own.o")))
+            else:
+                own = {l.split()[-1] for l in run("nm", d / "own.o").splitlines() if l.split()[-2] in "BDC"}
+            assert "rt_empty" in own and own <= {"rt_empty", "chars", "guesses"}, own
+    return f"{first} pieces"
+
+
 def out_of_stack():
     """Endless calls end with a reason, in a built program too. What was printed before is not lost, even if it runs out while printing."""
     with tempfile.TemporaryDirectory() as d:
@@ -778,6 +835,7 @@ for f in ("trees", "change", "generics", "functions", "numbers"):
 jobs["the guide"] = guide
 jobs["what errors say"] = errors
 jobs["shared conditions"] = conditions
+jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
 def new():
     with tempfile.TemporaryDirectory() as d:

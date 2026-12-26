@@ -1,5 +1,5 @@
 """How long a random test goes on: until its time is over and it has done enough to say something."""
-import sys, time
+import atexit, itertools, os, shutil, sys, tempfile, time
 
 # A busy computer gets this many seconds more to reach the least.
 LONGER = 240
@@ -8,9 +8,17 @@ LONGER = 240
 class Enough:
     def __init__(self, seconds, **least):
         self.end, self.least = time.time() + seconds, least
+        # Two of three programs that gets built is cut into pieces, as large ones are. The same seed does the same.
+        self.pieces = itertools.cycle([None, "1", "30"])
+        # What is kept of them must not fill the folder of who runs this.
+        os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, os.environ["XDG_CACHE_HOME"], ignore_errors=True)
 
     def more(self, **done):
         """The keys are those of the least."""
+        os.environ.pop("PIECE", None)
+        if size := next(self.pieces):
+            os.environ["PIECE"] = size
         now, missing = time.time(), [f"{done[k]} {k.replace('_', ' ')} of at least {n}" for k, n in self.least.items() if done[k] < n]
         if now > self.end + LONGER and missing:
             sys.exit("this tested too little: " + ", ".join(missing))

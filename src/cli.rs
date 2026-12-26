@@ -2,7 +2,7 @@
 use crate::jit::{self, Outcome};
 use crate::project::{entry, reachable, Problem, Project};
 use crate::syntax::Test;
-use crate::{bots, cgen, check, drive, editor, hash, live, page, web, NAME};
+use crate::{bots, cgen, check, drive, editor, hash, live, objects, page, web, NAME};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -226,14 +226,19 @@ fn run(p: &mut Project) -> i32 {
     code
 }
 
+const SHARED: [&str; 8] = ["-std=gnu11", "-w", "-fbracket-depth=100000", "-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing", "-x", "c"];
 /// CLANG can name another one than the system's.
+fn clang_name() -> String {
+    std::env::var("CLANG").unwrap_or("clang".into())
+}
 fn clang(args: &[&str], source: &Path) -> bool {
-    let program = std::env::var("CLANG").unwrap_or("clang".into());
-    let shared = ["-std=gnu11", "-w", "-fbracket-depth=100000", "-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing", "-x", "c"];
-    match std::process::Command::new(&program).args(shared).arg(source).args(args).status() {
+    start_clang(std::process::Command::new(clang_name()).args(SHARED).arg(source).args(args))
+}
+fn start_clang(c: &mut std::process::Command) -> bool {
+    match c.status() {
         Ok(s) => s.success(),
         Err(e) => {
-            println!("could not start {program}, which this command needs: {e}");
+            println!("could not start {}, which this command needs: {e}", clang_name());
             false
         }
     }
@@ -258,15 +263,25 @@ fn build(p: &mut Project, out: &str) -> bool {
         let Some(i) = main_function(prog) else { return };
         let h = hash::hash(prog);
         let funcs = reachable(&h.func_calls, [i].iter());
-        let (code, _) = cgen::generate(prog, &funcs, cgen::Target::Native(i), &names);
-        let mut flags = vec!["-O3", "-o", out];
+        let pieces = cgen::native(prog, &funcs, i, &names);
+        let mut flags = vec!["-O3"];
         if cfg!(target_arch = "x86_64") {
             flags.push("-march=x86-64-v2");
         }
+        let mut link = vec!["-o", out];
         if !cfg!(windows) {
-            flags.extend(["-pthread", "-lm"]);
+            link.extend(["-pthread", "-lm"]);
         }
-        ok = with_source(&code, |c| clang(&flags, c));
+        if let [code] = &pieces[..] {
+            ok = with_source(code, |c| clang(&[&flags[..], &link].concat(), c));
+            return;
+        }
+        if !cfg!(windows) {
+            flags.push("-pthread");
+        }
+        let program = clang_name();
+        let flags = [&SHARED[..], &flags, &["-c"]].concat();
+        ok = objects::build(&program, &flags, &pieces, |files| start_clang(std::process::Command::new(&program).args(files).args(&link)));
     });
     ok
 }
@@ -286,7 +301,7 @@ pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, we
         made = target.and_then(|(roots, target)| {
             let h = hash::hash(prog);
             let funcs = reachable(&h.func_calls, roots.iter());
-            let (code, locs) = cgen::generate(prog, &funcs, target, &names);
+            let (code, locs) = cgen::generate(prog, &funcs, target);
             let wasm = std::env::temp_dir().join(format!("{NAME}-{}.wasm", std::process::id()));
             let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib", "-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
             let ok = with_source(&code, |c| clang(&[&flags[..], &[wasm.to_str().unwrap()]].concat(), c));

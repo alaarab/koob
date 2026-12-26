@@ -70,6 +70,21 @@ typedef unsigned long uintptr_t;
 #define RT static inline __attribute__((unused))
 #endif
 #define COLD __attribute__((cold, noinline))
+// A large executable is compiled in pieces, and each has a copy of this file. What changes while a program runs is there only once: STATE
+// says so, and START what it is at first. Anything `static` that isn't STATE has to work if each piece has its own.
+#if defined(PIECE)
+#define STATE extern
+#define START(...)
+#elif defined(PIECES)
+#define STATE
+#define START(...) = __VA_ARGS__
+#else
+#define STATE static
+#define START(...) = __VA_ARGS__
+#endif
+#if defined(PIECE) || defined(PIECES)
+#pragma GCC visibility push(hidden)
+#endif
 #ifdef __wasm__
 #define LOCAL
 #else
@@ -168,9 +183,9 @@ typedef struct Heap {
 } Heap;
 #if !defined(HOSTED) || defined(JIT)
 // The heap of a program. `jit_run` has it to itself, and starts over each time.
-static Heap first;
+STATE Heap first;
 #endif
-static LOCAL int64_t fail_a, fail_b;
+STATE LOCAL int64_t fail_a, fail_b;
 
 #if defined(__wasm__) && !defined(HOSTED)
 __attribute__((import_module("env"), import_name("fail"))) _Noreturn void host_fail(int code, int loc, double a, double b);
@@ -190,7 +205,7 @@ static char *put_int(char *to, int64_t n) {
     return put_text(to, c);
 }
 // What isn't text, and where. There is room for the longest path, and a shorter one if it isn't text itself.
-static LOCAL char not_text[4400];
+STATE LOCAL char not_text[4400];
 static const char *rt_reason(int64_t code) {
     static LOCAL char b[128];
     switch (code) {
@@ -211,7 +226,7 @@ static const char *rt_reason(int64_t code) {
     }
     return "unknown failure";
 }
-static LOCAL int64_t fail_loc;
+STATE LOCAL int64_t fail_loc;
 #endif
 
 #ifndef __wasm__
@@ -221,6 +236,7 @@ static LOCAL int64_t fail_loc;
 typedef struct { _Alignas(16) char kept[240]; } Jump[1];
 __attribute__((returns_twice)) int rt_jump_here(void *at);
 _Noreturn void rt_jump(void *at, int code);
+#ifndef PIECE
 __asm__(
     ".att_syntax\n.text\n.globl rt_jump_here\n.p2align 4\nrt_jump_here:\n"
     "movq (%rsp), %rax\nmovq %rax, (%rcx)\nleaq 8(%rsp), %rax\nmovq %rax, 8(%rcx)\n"
@@ -235,6 +251,7 @@ __asm__(
     "movaps 80(%rcx), %xmm6\nmovaps 96(%rcx), %xmm7\nmovaps 112(%rcx), %xmm8\nmovaps 128(%rcx), %xmm9\n"
     "movaps 144(%rcx), %xmm10\nmovaps 160(%rcx), %xmm11\nmovaps 176(%rcx), %xmm12\nmovaps 192(%rcx), %xmm13\n"
     "movaps 208(%rcx), %xmm14\nmovaps 224(%rcx), %xmm15\nmovl %edx, %eax\nmovq 8(%rcx), %rsp\njmpq *(%rcx)\n");
+#endif
 #define JUMP_HERE(at) rt_jump_here(at)
 #define JUMP(at, code) rt_jump(at, (int)(code))
 #elif defined(_WIN32)
@@ -253,8 +270,8 @@ typedef sigjmp_buf Jump;
 static LOCAL volatile int away, late;
 #endif
 // While several cores share a loop, a failure only ends the rounds that a core is doing.
-static LOCAL volatile int in_rounds = 0;
-static LOCAL Jump rounds_env;
+STATE LOCAL volatile int in_rounds START(0);
+STATE LOCAL Jump rounds_env;
 #endif
 
 #ifdef HOSTED
@@ -314,13 +331,16 @@ COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 }
 #endif
 #elif !defined(__wasm__)
-static const char *const *rt_files;
-static const int64_t (*rt_locs)[2];
+STATE const char *const *rt_files;
+// The number of a place, its file and its line.
+STATE const int64_t (*rt_locs)[3];
 static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
     fail_loc = loc;
     if (in_rounds) JUMP(rounds_env, code);
     fflush(stdout);
-    if (loc >= 0) fprintf(stderr, "%s:%lld: ", rt_files[rt_locs[loc][0]], (long long)rt_locs[loc][1]);
+    const int64_t (*at)[3] = rt_locs;
+    while (loc >= 0 && (*at)[0] != loc) at++;
+    if (loc >= 0) fprintf(stderr, "%s:%lld: ", rt_files[(*at)[1]], (long long)(*at)[2]);
     fprintf(stderr, "%s\n", rt_reason(code));
     exit(1);
 }
@@ -456,7 +476,7 @@ static COLD void region_grow(size_t need) {
     first.region_end = (char *)(uintptr_t)(have > (size_t)-1 ? (size_t)-1 : have);
 }
 #else
-static size_t region_limit = (size_t)1 << 36;
+STATE size_t region_limit START((size_t)1 << 36);
 #ifdef _WIN32
 static char *region_ready;
 static COLD void region_grow(size_t need) {
@@ -1863,7 +1883,7 @@ static void add_alt_stack(void) {
 #ifndef JIT
 // A program that was built says that it ran out of stack, as `run` does. Without this the system would end it without a word. Only the
 // first thread can run out: functions that call themselves never go to other cores.
-static volatile int printing;
+STATE volatile int printing;
 #define PRINTING(yes) (printing = (yes))
 static COLD void stack_is_over(void) {
     // It can't have been in the middle of printing if it gets here, so the lines before this one aren't lost.
@@ -1887,8 +1907,8 @@ static void watch_stack(void) {
 }
 #else
 // Where the stack begins, from where it grows down, and how far it can.
-static uintptr_t stack_top;
-static uint64_t stack_size = (uint64_t)8 << 20;
+STATE uintptr_t stack_top;
+STATE uint64_t stack_size START((uint64_t)8 << 20);
 static void on_fault(int sig, siginfo_t *info, void *context) {
     (void)context;
     uint64_t depth = stack_top - (uintptr_t)info->si_addr, near = 1 << 20;
@@ -1917,17 +1937,17 @@ static void watch_stack(void) {
 #endif
 #endif
 typedef union { int64_t i; double f; } Slot;
-static LOCAL volatile int sharing = 0;
+STATE LOCAL volatile int sharing START(0);
 typedef void (*Rounds)(int64_t args, int64_t from, int64_t to);
 enum { MAX_HELPERS = 63, SPIN = 4000 };
 
-static Lock job_lock = LOCK_OPEN;
-static Bell job_ready = BELL_QUIET, job_done = BELL_QUIET;
+STATE Lock job_lock START(LOCK_OPEN);
+STATE Bell job_ready START(BELL_QUIET), job_done START(BELL_QUIET);
 #ifndef _WIN32
-static pthread_t helpers[MAX_HELPERS];
+STATE pthread_t helpers[MAX_HELPERS];
 #endif
-static int helper_limit = -1, helper_count, share_all;
-static struct {
+STATE int helper_limit START(-1), helper_count, share_all;
+STATE struct {
     Rounds rounds;
     const Slot *args;
     Slot *sums;
@@ -2527,10 +2547,10 @@ RT void rt_print_error(int64_t s) { rt_print(s); }
 #ifndef PRINTING
 #define PRINTING(yes) ((void)0)
 #endif
-static int arg_count;
-static char **arg_list;
-static LOCAL uint64_t seed;
-static LOCAL int seeded;
+STATE int arg_count;
+STATE char **arg_list;
+STATE LOCAL uint64_t seed;
+STATE LOCAL int seeded;
 #ifdef JIT
 // One entry for each effect: whether it is faked, and the fake's state.
 static int fake[8];

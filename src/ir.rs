@@ -95,9 +95,10 @@ impl Body {
     }
 }
 
-/// Where in the source each `loc` is: a file and a line.
+/// Where in the source each `loc` is: a file and a line. The last field is the number of the first one, and only what has no calls
+/// can have another one than 0.
 #[derive(Default)]
-pub struct Locs(pub Vec<(usize, u32)>, pub Option<Calls>);
+pub struct Locs(pub Vec<(usize, u32)>, pub Option<Calls>, pub u32);
 
 #[derive(Default)]
 pub struct Calls {
@@ -117,7 +118,7 @@ pub const NO_CALL: u32 = u32::MAX;
 
 impl Locs {
     pub fn add(&mut self, at: (usize, u32), site: Site) -> u32 {
-        let id = self.0.len() as u32;
+        let id = self.2 + self.0.len() as u32;
         self.0.push(at);
         if let Some(calls) = &mut self.1 {
             calls.sites.push(site);
@@ -445,7 +446,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn loc(&mut self, line: u32) -> u32 {
         let at = (self.file, line);
         if self.locs.0.last() == Some(&at) && !matches!(self.locs.1.as_ref().and_then(|c| c.sites.last()), Some(Site::Call(_))) {
-            return self.locs.0.len() as u32 - 1;
+            return self.locs.2 + self.locs.0.len() as u32 - 1;
         }
         self.locs.add(at, Site::Line)
     }

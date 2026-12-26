@@ -68,6 +68,7 @@
 - **Fixed: wrong results without an error, with numbers at the edges.** In 0.1.1 `Math.min`, `Math.max` and `clamp` could ignore a `NaN` or give the wrong sign for zero, `Math.hypot` gave infinity or 0 for very large and very small sides,
   `Math.pow` gave 0 for small results such as `Math.pow(2, -1024)` and was wrong for some powers of `NaN`, `-0.0` and infinity, `Math.sin` and `Math.cos` of large angles gave numbers beyond 1, and `toFixed(0)` made 1 of the number just below 0.5.
 - **Fixed: a wrong result without an error.** With `set(xs.at(-1), grow(xs))`, where `set` has a `ref` parameter, 0.1.1 took the length after `grow`, so another item changed. The place comes first now, as for an assignment.
+- **Fixed: a wrong result without an error.** In 0.1.1 `const xs = empty ? [] : other` inside of a loop kept the list from the round before if `empty` was true, or crashed the program, and `empty ? {} : other` could crash the compiler.
 
 ## 0.1.1
 

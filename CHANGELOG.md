@@ -25,6 +25,9 @@
 - **Fixed: wrong results without an error, in the order of things.** `a[i][next(i)].pop()`, `rows[i].sortBy(...)` where the function changes `i`, `list.splice(0, 0, [i], next(i))` and `i in maps[next(i)]` used an `i` that something later had changed.
 - **Fixed: wrong results without an error.** In `x => { if (a) return 1 else { const n = 2 } return n }` the last `n` was the one from the `else`, and a `return` in the condition of a loop inside of `forEach` ended the whole function.
 - **Fixed: wrong results without an error.** `const xs = xs.pop()`, with an outer list of the same name, took the item from the new variable instead of the outer list.
+- **Fixed: wrong results without an error.** `const i = rows[i].pop()`, with an outer `i`, read the item from one row and took it out of another, and so
+  did `shift`. In `xs.splice(0, 0, c ? [i] : [9], [next(i)])` the first list got the `i` from after the call.
+- **Now an error:** `return` in a loop inside of what `sort` compares with. It ended the function around the `sort`.
 - **Now an error:** `- 2` on a line of its own after `return 10`. It was ignored. And `return`, `break` or `continue` inside of the last part of `for (...; ...; ...)`.
 - Your own `localeCompare` counts in `sort` too, `list.filter(...).forEach(...)` works, and so does the smallest int, `-9223372036854775808`. A variable called `sortCompare` in a comparison hung the compiler.
 - **Fixed for Rust: values lost without an error in `adopt` and `adopt_into`.** What a case holds was lost if a change of the code made its type hold itself, or ended that. A new field inside of a case ignored `base`. If two files have a

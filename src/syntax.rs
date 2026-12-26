@@ -2,7 +2,7 @@
 use crate::check::Ty;
 use crate::ir::{walk, walk_block};
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 pub mod html;
@@ -909,23 +909,30 @@ impl Block {
         self.tail.as_ref().is_some_and(|e| e.touches(n, how))
     }
 }
+/// What a statement can end: only the loop around it, as `break` does, also a round of it or the function, or only the function.
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    Loop,
+    Round,
+    Function,
+}
 impl Block {
-    fn breaks(&self) -> bool {
-        self.stmts.iter().any(|s| s.breaks()) || self.tail.as_ref().is_some_and(|e| e.breaks())
+    fn ends(&self, what: Ends) -> bool {
+        self.stmts.iter().any(|s| s.ends(what)) || self.tail.as_ref().is_some_and(|e| e.ends(what))
     }
 }
 impl Expr {
-    fn breaks(&self) -> bool {
+    fn ends(&self, what: Ends) -> bool {
         match &self.kind {
             Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) | Kind::Handler(_) | Kind::Each(..) => false,
-            Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter().any(|e| e.breaks()),
-            Kind::Component(_, v) => v.iter().any(|e| e.1.breaks()),
-            Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.breaks()) || v.iter().any(|e| e.key.breaks() || e.value.breaks()),
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => e.breaks(),
-            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.breaks() || b.breaks(),
-            Kind::If(c, a, b) => c.breaks() || a.breaks() || b.as_ref().is_some_and(|b| b.breaks()),
-            Kind::Block(b) => b.breaks(),
-            Kind::Match(x, arms) => x.breaks() || arms.iter().any(|a| a.body.breaks()),
+            Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter().any(|e| e.ends(what)),
+            Kind::Component(_, v) => v.iter().any(|e| e.1.ends(what)),
+            Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.ends(what)) || v.iter().any(|e| e.key.ends(what) || e.value.ends(what)),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => e.ends(what),
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.ends(what) || b.ends(what),
+            Kind::If(c, a, b) => c.ends(what) || a.ends(what) || b.as_ref().is_some_and(|b| b.ends(what)),
+            Kind::Block(b) => b.ends(what),
+            Kind::Match(x, arms) => x.ends(what) || arms.iter().any(|a| a.body.ends(what)),
         }
     }
     /// The same for an expression.
@@ -954,22 +961,25 @@ impl Expr {
     }
 }
 impl Stmt {
-    /// Whether a `break` in here ends the loop around it.
-    fn breaks(&self) -> bool {
+    /// Whether something in here ends what is around it.
+    fn ends(&self, what: Ends) -> bool {
         match &self.kind {
-            StmtKind::Break => true,
-            // One in their bodies ends these.
-            StmtKind::While(c, _, step) => c.breaks() || step.as_ref().is_some_and(|s| s.breaks()),
-            StmtKind::For(_, list, _) => list.breaks(),
-            StmtKind::Let { value: e, .. } | StmtKind::Return(Some(e)) | StmtKind::Expect(e) | StmtKind::Expr(e) => e.breaks(),
-            StmtKind::Assign(a, _, b) => a.breaks() || b.breaks(),
-            StmtKind::Mutate(a, _, b) => a.breaks() || b.as_ref().is_some_and(|b| b.breaks()),
-            StmtKind::Return(None) | StmtKind::Continue => false,
+            StmtKind::Break => what != Ends::Function,
+            StmtKind::Continue => what == Ends::Round,
+            StmtKind::Return(_) if what != Ends::Loop => true,
+            // Of what is in their bodies, only a `return` ends more than these.
+            StmtKind::While(_, b, _) | StmtKind::For(_, _, b) if what != Ends::Loop && b.ends(Ends::Function) => true,
+            StmtKind::While(c, _, step) => c.ends(what) || step.as_ref().is_some_and(|s| s.ends(what)),
+            StmtKind::For(_, list, _) => list.ends(what),
+            StmtKind::Let { value: e, .. } | StmtKind::Return(Some(e)) | StmtKind::Expect(e) | StmtKind::Expr(e) => e.ends(what),
+            StmtKind::Assign(a, _, b) => a.ends(what) || b.ends(what),
+            StmtKind::Mutate(a, _, b) => a.ends(what) || b.as_ref().is_some_and(|b| b.ends(what)),
+            StmtKind::Return(None) => false,
         }
     }
     /// Whether this is a loop that only a `return` can end.
     pub fn forever(&self) -> bool {
-        matches!(&self.kind, StmtKind::While(Expr { kind: Kind::Bool(true), .. }, b, _) if !b.breaks())
+        matches!(&self.kind, StmtKind::While(Expr { kind: Kind::Bool(true), .. }, b, _) if !b.ends(Ends::Loop))
     }
     fn each_mut(&mut self, f: &mut impl FnMut(&mut Expr)) {
         match &mut self.kind {
@@ -1007,31 +1017,43 @@ impl Stmt {
 }
 /// Gives what a block declares names of their own, so that nothing after it can mean them.
 fn set_apart(b: &mut Block, names: &mut Names) {
-    struct One(Sym, Sym);
-    impl rewrite::Rewrite for One {
-        fn name(&mut self, n: &mut Sym) {
-            if *n == self.0 {
-                *n = self.1;
-            }
-        }
-        // The function in `x.f()` is no variable.
-        fn is_part(&self, _: &Expr, _: Sym) -> bool {
-            true
-        }
-    }
     for k in 0..b.stmts.len() {
         let StmtKind::Let { name, .. } = &mut b.stmts[k].kind else { continue };
         let mut one = One(*name, names.apart(*name));
         *name = one.1;
         b.stmts[k + 1..].iter_mut().for_each(|s| rewrite::Rewrite::stmt(&mut one, s));
         b.tail.iter_mut().for_each(|e| rewrite::Rewrite::expr(&mut one, e));
-        // What is called is a function.
-        b.each_mut(&mut |e| if let Kind::Call(n, _) | Kind::Component(n, _) = &mut e.kind {
-            if *n == one.1 {
-                *n = one.0;
-            }
-        });
+        b.each_mut(&mut |e| one.keep_calls(e));
     }
+}
+/// Gives one variable another name.
+struct One(Sym, Sym);
+impl rewrite::Rewrite for One {
+    fn name(&mut self, n: &mut Sym) {
+        if *n == self.0 {
+            *n = self.1;
+        }
+    }
+    // The function in `x.f()` is no variable.
+    fn is_part(&self, _: &Expr, _: Sym) -> bool {
+        true
+    }
+}
+impl One {
+    /// What is called is a function, and keeps its name.
+    fn keep_calls(&self, e: &mut Expr) {
+        if let Kind::Call(n, _) | Kind::Component(n, _) = &mut e.kind {
+            if *n == self.1 {
+                *n = self.0;
+            }
+        }
+    }
+}
+/// The variables that code names.
+fn variables(e: &Expr) -> HashSet<Sym> {
+    let mut out = HashSet::new();
+    walk(e, &mut |k| if let Kind::Var(n) = k { out.insert(*n); });
+    out
 }
 /// The body of an `x => { ... }`, with the values that it returns as values of the block. What
 /// comes after `if (a) return b` becomes its `else`. A `return` in a loop stays.
@@ -1120,28 +1142,6 @@ fn acts(e: &Expr) -> bool {
 fn acts_inside(e: &Kind) -> bool {
     let Kind::Method(_, args) = e else { return false };
     acts_inside(&args[0].kind) || args[1..].iter().any(acts)
-}
-/// Whether any of these can end more than themselves. `inner` says that they are in a loop of their own.
-fn leaves_loop(stmts: &[Stmt], inner: bool) -> bool {
-    let block = |b: &Block, inner| leaves_loop(&b.stmts, inner) || b.tail.as_ref().is_some_and(|e| leaves_expr(e, inner));
-    fn leaves_expr(e: &Expr, inner: bool) -> bool {
-        let mut found = false;
-        // This also gets to the blocks further in, which only matters for a `break` in a loop there.
-        walk(e, &mut |k| found |= match k {
-            Kind::Block(b) => leaves_loop(&b.stmts, inner),
-            Kind::If(_, a, b) => leaves_loop(&a.stmts, inner) || b.as_ref().is_some_and(|b| leaves_loop(&b.stmts, inner)),
-            Kind::Match(_, arms) => arms.iter().any(|a| leaves_loop(&a.body.stmts, inner)),
-            _ => false,
-        });
-        found
-    }
-    stmts.iter().any(|s| match &s.kind {
-        StmtKind::Return(_) => true,
-        StmtKind::Break | StmtKind::Continue => !inner,
-        StmtKind::While(_, b, _) | StmtKind::For(_, _, b) => block(b, true),
-        StmtKind::Let { value: e, .. } | StmtKind::Expect(e) | StmtKind::Expr(e) | StmtKind::Assign(_, _, e) | StmtKind::Mutate(_, _, Some(e)) => leaves_expr(e, inner),
-        StmtKind::Mutate(_, _, None) => false,
-    })
 }
 fn has_statements(e: &Expr) -> bool {
     let mut found = false;
@@ -1640,22 +1640,29 @@ impl<'a> Parser<'a, '_> {
         let (mut count, mut items) = (count, items);
         if act {
             // These come before the list is read. One without a type of its own, such as `{ x: 1 }`, stays where it is.
-            fn first(p: &mut Parser, e: &mut Expr, stmts: &mut Vec<Stmt>) {
+            // `apart` gets the names of those that only wait in `stmts` until it is known what comes after them.
+            fn first(p: &mut Parser, e: &mut Expr, stmts: &mut Vec<Stmt>, apart: &mut Vec<Sym>) {
                 match &mut e.kind {
                     Kind::Text(_) | Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) => {}
-                    Kind::Spread(e) => first(p, e, stmts),
-                    Kind::List(v) => v.iter_mut().for_each(|e| first(p, e, stmts)),
+                    Kind::Spread(e) => first(p, e, stmts, apart),
+                    Kind::List(v) => v.iter_mut().for_each(|e| first(p, e, stmts, apart)),
                     Kind::Object(x, v) => {
-                        x.iter_mut().for_each(|x| first(p, x, stmts));
+                        x.iter_mut().for_each(|x| first(p, x, stmts, apart));
                         for e in v {
                             if e.name.is_none() {
-                                first(p, &mut e.key, stmts);
+                                first(p, &mut e.key, stmts, apart);
                             }
-                            first(p, &mut e.value, stmts);
+                            first(p, &mut e.value, stmts, apart);
                         }
                     }
                     // What is in these gets its type from the list.
-                    Kind::If(c, a, b) if [Some(&*a), b.as_ref()].iter().flatten().any(|b| b.stmts.is_empty() && matches!(b.tail.as_deref(), Some(Expr { kind: Kind::List(_) | Kind::Object(..), .. }))) => first(p, c, stmts),
+                    Kind::If(c, a, b) if [Some(&*a), b.as_ref()].iter().flatten().any(|b| b.stmts.is_empty() && matches!(b.tail.as_deref(), Some(Expr { kind: Kind::List(_) | Kind::Object(..), .. }))) => {
+                        first(p, c, stmts, apart);
+                        let (line, name) = (e.line, p.made_up());
+                        apart.push(name);
+                        let value = std::mem::replace(e, Expr::new(line, Kind::Var(name)));
+                        stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    }
                     _ => {
                         let (line, name) = (e.line, p.made_up());
                         let value = std::mem::replace(e, Expr::new(line, Kind::Var(name)));
@@ -1663,7 +1670,31 @@ impl<'a> Parser<'a, '_> {
                     }
                 }
             }
-            count.iter_mut().chain(&mut items).for_each(|e| first(self, e, &mut stmts));
+            let mut apart = vec![];
+            count.iter_mut().chain(&mut items).for_each(|e| first(self, e, &mut stmts, &mut apart));
+            for waits in apart.into_iter().rev() {
+                let k = stmts.iter().position(|s| matches!(&s.kind, StmtKind::Let { name, .. } if *name == waits)).unwrap();
+                let StmtKind::Let { value, .. } = &stmts[k].kind else { unreachable!() };
+                let mut both: Vec<Sym> = stmts[k + 1..].iter().filter_map(|s| match &s.kind {
+                    StmtKind::Let { value, .. } if acts(value) => Some(variables(value)),
+                    _ => None,
+                }).flatten().filter(|n| variables(value).contains(n)).collect();
+                both.sort_unstable();
+                both.dedup();
+                // Then it needs a type of its own.
+                if acts(value) && !both.is_empty() {
+                    continue;
+                }
+                let StmtKind::Let { mut value, .. } = stmts.remove(k).kind else { unreachable!() };
+                for n in both {
+                    // What something after it changes is still the old one here.
+                    let one = One(n, self.names.apart(n));
+                    rewrite::Rewrite::expr(&mut One(one.0, one.1), &mut value);
+                    value.each_mut(&mut |e| one.keep_calls(e));
+                    stmts.insert(k, Stmt { line, kind: StmtKind::Let { name: one.1, mutable: false, ty: None, value: new(Kind::Var(n)) } });
+                }
+                count.iter_mut().chain(&mut items).for_each(|e| e.each_mut(&mut |e| if matches!(e.kind, Kind::Var(n) if n == waits) { *e = value.clone() }));
+            }
         }
         let mut all = vec![new(Kind::Spread(Box::new(new(Kind::Method(slice, vec![place.clone(), new(Kind::Int(0)), at()])))))];
         all.extend(items);
@@ -2054,8 +2085,8 @@ impl<'a> Parser<'a, '_> {
             }
             let (before, value, then) = self.taken(value);
             b.stmts.extend(before);
-            if matches!(&then, Some(Stmt { kind: StmtKind::Mutate(place, ..), .. }) if root(place) == Some(name)) {
-                // `const xs = xs.pop()` takes the item out of the old one.
+            if matches!(&then, Some(Stmt { kind: StmtKind::Mutate(place, ..), .. }) if variables(place).contains(&name)) {
+                // `const xs = xs.pop()` takes the item out of the old one, and `const i = rows[i].pop()` out of the old row.
                 let item = self.made_up();
                 b.stmts.push(Stmt { line, kind: StmtKind::Let { name: item, mutable: false, ty: None, value } });
                 b.stmts.extend(then);
@@ -2350,7 +2381,7 @@ impl<'a> Parser<'a, '_> {
         let cond = if self.at(";") { Expr::new(line, Kind::Bool(true)) } else { self.expr()? };
         self.need(";")?;
         let step = if self.at(")") { None } else { Some(Box::new(Stmt { line, kind: self.simple(line)?.0 })) };
-        if step.as_ref().is_some_and(|s| leaves_loop(std::slice::from_ref(s), false)) {
+        if step.as_ref().is_some_and(|s| s.ends(Ends::Round)) {
             return Err(Error { line, msg: "`return`, `break` and `continue` don't work between the parentheses of `for`. Put this into the loop".into() });
         }
         self.need(")")?;
@@ -2666,6 +2697,10 @@ impl<'a> Parser<'a, '_> {
         let Kind::Each(names, body) = &args[1].kind else { return bad };
         let [a, b] = names[..] else { return bad };
         let line = e.line;
+        // It becomes a part of a loop, which this would end.
+        if body.ends(Ends::Round) {
+            return Err(Error { line, msg: "`return`, `break` and `continue` don't work inside of a loop in what `sort` compares with. Give that a function of its own".into() });
+        }
         let new = |k| Box::new(Expr::new(line, k));
         // `a.x - b.x || b.y - a.y`, from what counts most to what counts least.
         let mut parts = vec![&**body];

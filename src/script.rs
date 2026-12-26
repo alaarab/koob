@@ -228,15 +228,16 @@ impl Place {
 
 pub(crate) struct Struct {
     pub name: String,
-    /// The file that it is from, if the code comes from files. Two of them can have a type of the same name.
-    pub home: String,
+    /// The file that it is from, if the code comes from files: from its project's folder, and as errors show it, which
+    /// built code doesn't know. Two files can have a type of the same name.
+    pub home: [String; 2],
     /// Name, type and first slot.
     pub fields: Vec<(String, Ty, usize)>,
     pub slots: Vec<Slot>,
 }
 pub(crate) struct Enum {
     pub name: String,
-    pub home: String,
+    pub home: [String; 2],
     /// Each case's name and the storage type, first slot and boxing of each payload.
     pub cases: Vec<(String, Vec<(Ty, usize, bool)>)>,
     pub slots: Vec<Slot>,
@@ -345,7 +346,7 @@ impl Version {
         Ok((v, a.files))
     }
     #[cfg(live)]
-    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: &[String]) -> Result<Version, String> {
+    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: [&[String]; 2]) -> Result<Version, String> {
         let name = |s: Sym| names.plain(s);
         let heap = Heap::new()?;
         let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
@@ -364,13 +365,13 @@ impl Version {
             given: vec![],
             structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
                 name: p.shown(s.name, crate::check::Global::Struct(i)),
-                home: home(p, files, Ty::Struct(i)),
+                home: files.map(|f| home(p, f, Ty::Struct(i))),
                 fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
                 slots: s.slots.to_vec(),
             }).collect(),
             enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
                 name: p.shown(e.name, crate::check::Global::Enum(i)),
-                home: home(p, files, Ty::Enum(i)),
+                home: files.map(|f| home(p, f, Ty::Enum(i))),
                 cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
                 slots: e.slots.to_vec(),
             }).collect(),
@@ -1125,7 +1126,7 @@ fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Ver
     roomy(|| {
         let mut p = Project::open(&path.to_string_lossy(), false);
         p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
-        let files = p.inside();
+        let files = [p.inside(), p.file_names()];
         let mut version = None;
         p.checked(|program| {
             // Include private functions, unused generic definitions and imported files.
@@ -1151,7 +1152,7 @@ fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Ver
                 }
             }
             let all = (0..program.funcs.len()).filter(|&i| !restricted || program.funcs[i].1.uses == 0).collect();
-            version = Some(Version::new(program, program.names, engine, all, &files));
+            version = Some(Version::new(program, program.names, engine, all, [&files[0], &files[1]]));
         })?;
         Ok((Arc::new(version.unwrap()?), p.outside_read()))
     })
@@ -1185,7 +1186,7 @@ impl Script {
         p.checked(|program| {
             let roots: Vec<usize> = (0..program.funcs.len()).filter(|&i| program.names.get(program.funcs[i].1.name).starts_with(space)).collect();
             let funcs = reachable(&hash::hash(program).func_calls, roots.iter());
-            version = Some(Version::new(program, program.names, &engine, funcs, &[]));
+            version = Some(Version::new(program, program.names, &engine, funcs, [&[]; 2]));
         })?;
         let stamps = p.file_names().into_iter().skip(1).map(Stamp::fixed).collect();
         Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
@@ -1344,6 +1345,10 @@ impl Script {
             Value::Case(name, items) => {
                 let mut bases = match base {
                     Some(Value::Case(other, bases)) if other == *name => bases,
+                    Some(Value::Object(o)) if o.case() == name => {
+                        let base = Value::Object(o);
+                        (0..items.len()).map_while(|i| base.get(&i.to_string()).ok()).collect()
+                    }
                     _ => vec![],
                 }.into_iter();
                 return Ok(Value::Case(name.clone(), items.iter().map(|x| self.adopt_into(x, bases.next())).collect::<Result<_, _>>()?));
@@ -1398,7 +1403,7 @@ impl Version {
     }
     /// Whether two structs or two enums are the same one. Files can have types of the same name, and then it has to be from the same file.
     fn same(&self, t: Ty, other: &Version, u: Ty) -> bool {
-        fn of(v: &Version, t: Ty) -> (&str, &str) {
+        fn of(v: &Version, t: Ty) -> (&str, &[String; 2]) {
             match t {
                 Ty::Struct(s) => (&v.structs[s as usize].name, &v.structs[s as usize].home),
                 Ty::Enum(e) => (&v.enums[e as usize].name, &v.enums[e as usize].home),
@@ -1406,11 +1411,25 @@ impl Version {
             }
         }
         let ((name, home), (other_name, other_home)) = (of(self, t), of(other, u));
-        let one = |v: &Version| match t {
-            Ty::Struct(_) => v.structs.iter().filter(|s| s.name == name).count() == 1,
-            _ => v.enums.iter().filter(|e| e.name == name).count() == 1,
+        if name != other_name {
+            return false;
+        }
+        let all = |v: &Version| -> Vec<[String; 2]> {
+            match t {
+                Ty::Struct(_) => v.structs.iter().filter(|s| s.name == name).map(|s| s.home.clone()).collect(),
+                _ => v.enums.iter().filter(|e| e.name == name).map(|e| e.home.clone()).collect(),
+            }
         };
-        name == other_name && (home == other_home || one(self) && one(other))
+        let (here, there) = (all(self), all(other));
+        if here.len() == 1 && there.len() == 1 {
+            return true;
+        }
+        // Two folders can hold the same file, and then its place says more than what it is called from there.
+        let known = |all: &[[String; 2]], home: &str| !home.is_empty() && all.iter().any(|h| h[1] == home);
+        if known(&here, &other_home[1]) || known(&there, &home[1]) {
+            return home[1] == other_home[1];
+        }
+        home[0] == other_home[0]
     }
     /// This version's type with the same name and kind as another version's.
     fn like(&self, other: &Version, t: Ty) -> Option<Ty> {
@@ -1497,8 +1516,8 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
                             _ => (f.0, from.part(f.1)),
                         };
                         // What is shared stays shared if it has the same base.
-                        let key = (from.get(f.1), t.0, to.get(t.1));
-                        if let Some(&new) = copied.get(&key).filter(|_| f.2) {
+                        let key = f.2.then(|| (from.get(f.1), t.0, to.get(t.1)));
+                        if let Some(&new) = key.and_then(|k| copied.get(&k)) {
                             rt_retain(new);
                             rt_release(to.get(t.1));
                             to.set(t.1, new);
@@ -1516,7 +1535,7 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
                         }
                         complete &= carry(copied, a, old, old_at, b, item, at.clone());
                         complete &= b.complete(item, at);
-                        if f.2 {
+                        if let Some(key) = key {
                             copied.insert(key, new);
                         }
                         rt_release(to.get(t.1));

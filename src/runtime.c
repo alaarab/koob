@@ -2580,10 +2580,23 @@ RT int64_t rt_random(int64_t n) {
     seed += 0x9e3779b97f4a7c15;
     return n > 0 ? (uint64_t)rt_hash_int(0, seed) % n : 0;
 }
+// C on Windows turns each new line into two characters, also one inside of a text. A program prints the same everywhere.
+#ifdef _WIN32
+static void as_it_is(FILE *f) {
+    static char done[2];
+    if (done[f == stderr]) return;
+    fflush(f);
+    _setmode(_fileno(f), _O_BINARY);
+    done[f == stderr] = 1;
+}
+#else
+#define as_it_is(f) ((void)0)
+#endif
 RT void rt_print(int64_t s) {
     if (FAKED(3)) return;
     go_away();
     PRINTING(1);
+    as_it_is(stdout);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
     putchar('\n');
     PRINTING(0);
@@ -2594,6 +2607,7 @@ RT void rt_print_error(int64_t s) {
     go_away();
     PRINTING(1);
     fflush(stdout);
+    as_it_is(stderr);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stderr);
     fputc('\n', stderr);
     PRINTING(0);

@@ -960,13 +960,15 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.bin(Bin::Lt, r, zero, 0)
     }
     /// Only a negative index passed to `.at` is relative to the length.
-    fn index(&mut self, list: R, i: R, relative: bool) -> R {
-        if !relative {
-            return i;
-        }
+    fn relative_index(&mut self, i: R, list: impl FnOnce(&mut Self) -> R) -> R {
         let (negative, out, len) = (self.negative(i), self.reg(false), self.reg(false));
         self.emit(Inst::Copy(out, i));
-        self.emit(Inst::If(negative, vec![Inst::Len(len, list), Inst::Bin(Bin::AddFast, out, len, i, 0)], vec![]));
+        let (code, _) = self.inside(|l| {
+            let list = list(l);
+            l.emit(Inst::Len(len, list));
+            l.emit(Inst::Bin(Bin::AddFast, out, len, i, 0));
+        });
+        self.emit(Inst::If(negative, code, vec![]));
         out
     }
     /// The parts of a map at `h`: its keys and its values.
@@ -1064,12 +1066,20 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn indices(&mut self, e: &'p Expr) -> Vec<Val> {
         match &e.kind {
             Kind::Field(x, _) => self.indices(x),
-            Kind::Index(x, i, _) => {
+            Kind::Index(x, i, relative) => {
                 let mut v = self.indices(x);
-                let key = self.key_type(self.place_type(x));
-                // A later one could change the variable that a text comes from.
-                let i = self.owned(i, key);
-                let i = Val { regs: self.copy(&i), ..i };
+                let t = self.place_type(x);
+                let key = self.key_type(t);
+                // A later argument can change the key or the length that `.at` counts from.
+                let mut i = self.owned(i, key);
+                i.regs = if *relative && matches!(t, Ty::List(_)) {
+                    vec![self.relative_index(i.regs[0], |l| {
+                        let (h, t) = l.home(x, &mut v.iter());
+                        l.read(&h, t).regs[0]
+                    })]
+                } else {
+                    self.copy(&i)
+                };
                 self.live.push(Live { name: None, ty: key, regs: i.regs.clone(), owned: true });
                 v.push(i);
                 v
@@ -1094,7 +1104,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Home::Memory(r, l, o) => Home::Memory(r, l, o + at as u32),
                 }, ty)
             }
-            Kind::Index(x, _, relative) => {
+            Kind::Index(x, _, _) => {
                 let (h, t) = self.home(x, indices);
                 if let Ty::Map(m) = t {
                     let keys = self.read(&Self::map_part(&h, 0), Ty::Int).regs[0];
@@ -1114,7 +1124,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let item = self.p.types.item(l);
                 let at = self.reg(false);
                 let loc = self.loc(e.line);
-                let i = self.index(list, indices.next().unwrap().regs[0], *relative);
+                let i = indices.next().unwrap().regs[0];
                 self.emit(Inst::Item(at, list, i, self.p.layout(l).size, loc));
                 (Home::Memory(at, l, 0), item)
             }
@@ -1703,7 +1713,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let to = self.known_item(self.p.types.map_lists(m)[1], list.regs[1], at);
                     return (to, self.p.types.map(m).1, holder);
                 }
-                let i = self.index(list.regs[0], i.regs[0], *relative);
+                let i = if *relative { self.relative_index(i.regs[0], |_| list.regs[0]) } else { i.regs[0] };
                 match t {
                     Ty::Text => {
                         // The result is new, or lasts forever, so it doesn't need the holder.

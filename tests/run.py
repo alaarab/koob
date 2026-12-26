@@ -708,6 +708,7 @@ jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()
 jobs["own functions with the library's names"] = lambda: run(sys.executable, "tests/own_names.py", compiler).strip()
+jobs[f"ref arguments and callbacks {seed}"] = lambda: run(sys.executable, "tests/fuzz_calls.py", compiler, seed, seconds).strip()
 jobs[f"programs split into files {seed}"] = lambda: run(sys.executable, "tests/fuzz_modules.py", compiler, seed, seconds).strip()
 jobs[f"watch {seed}"] = lambda: run(sys.executable, "tests/fuzz_watch.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):

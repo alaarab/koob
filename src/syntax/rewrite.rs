@@ -125,7 +125,7 @@ pub trait Rewrite {
                     for p in &mut a.patterns {
                         match p {
                             Pattern::Any(Some(n)) => self.name(n),
-                            Pattern::Case(_, Some(names)) => names.iter_mut().flatten().for_each(|n| self.name(n)),
+                            Pattern::Case(_, names, of) => names.iter_mut().flatten().flatten().chain(of).for_each(|n| self.name(n)),
                             _ => {}
                         }
                     }

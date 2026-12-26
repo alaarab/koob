@@ -2,7 +2,7 @@
 use crate::check::Ty;
 use crate::ir::{walk, walk_block};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub mod html;
@@ -236,8 +236,8 @@ pub enum Pattern {
     Bool(bool),
     Text(Rc<str>),
     /// A case, and the names for its values, where `_` names nothing. Without the
-    /// parentheses, none of them get a name.
-    Case(Sym, Option<Vec<Option<Sym>>>),
+    /// parentheses, none of them get a name. The last is `Shape` in `Shape.Circle(r)`.
+    Case(Sym, Option<Vec<Option<Sym>>>, Option<Sym>),
 }
 
 #[derive(Clone)]
@@ -389,6 +389,8 @@ pub struct File {
     pub imports: Vec<Import>,
     /// The names that other files can import.
     pub exports: Vec<Sym>,
+    /// The names that it sees, if files import from each other. Without that it sees all.
+    pub sees: Option<HashSet<Sym>>,
     pub funcs: Vec<Func>,
     pub tests: Vec<Test>,
     pub rules: Vec<Rule>,
@@ -2463,15 +2465,14 @@ impl<'a> Parser<'a, '_> {
             Tok::Ident("false") => Pattern::Bool(false),
             Tok::Ident("_") => Pattern::Any(None),
             _ => {
-                let mut n = self.name()?;
-                // `Shape.Circle(r)` is the same as `Circle(r)`.
+                let (mut n, mut of) = (self.name()?, None);
                 if self.eat(".") {
-                    n = self.name()?;
+                    of = Some(std::mem::replace(&mut n, self.name()?));
                 } else if self.names.get(n).starts_with(|c: char| c.is_ascii_lowercase()) && !self.at("(") {
                     return Ok(Pattern::Any(Some(n)));
                 }
                 let one = |p: &mut Self| Ok(if p.word("_") { None } else { Some(p.new_name()?) });
-                return Ok(Pattern::Case(n, if self.eat("(") { Some(self.list(")", one)?) } else { None }));
+                return Ok(Pattern::Case(n, if self.eat("(") { Some(self.list(")", one)?) } else { None }, of));
             }
         };
         self.pos += 1;
@@ -2766,7 +2767,7 @@ impl Replace<'_> {
                     for p in &mut a.patterns {
                         match p {
                             Pattern::Any(Some(n)) => self.bind(n),
-                            Pattern::Case(_, Some(names)) => names.iter_mut().flatten().for_each(|n| self.bind(n)),
+                            Pattern::Case(_, Some(names), _) => names.iter_mut().flatten().for_each(|n| self.bind(n)),
                             _ => {}
                         }
                     }

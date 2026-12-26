@@ -90,3 +90,21 @@ function only(): int { return firstOf([4], 0) + find([1, 2], 1).or(0) }
 test("a function that calls one", () => {
   expect(only()).toBe(6)
 })
+
+function either<T>(first: boolean, a: T, b: T): T { return first ? a : b }
+function fold<T, U>(xs: T[], start: U, f: (sum: U, x: T) => U): U { let sum = start; for (const x of xs) sum = f(sum, x); return sum }
+function mapTwice<T>(x: T, f: (x: T) => T, last: T): T[] { return [f(x), f(f(x)), last] }
+function put<T>(x: T, ref to: T) { to = x }
+test("an int can still become a number, wherever the number is", () => {
+  expect(either(true, 1, 2.5)).toBe(1)
+  expect(either(false, 1, 2.5) + either(false, 2.5, 1)).toBe(3.5)
+  const seven = 7
+  expect(either(false, seven, seven / 2)).toBe(3.5)
+  expect([either(true, 7, 2) % 4, either(false, 7, 2)]).toBe([3, 2])
+  expect(keep([1.5], Option.Some(2))).toBe([1.5, 2])
+  expect(mapTwice(1, x => x / 2, 0.25)).toBe([0.5, 0.25, 0.25])
+  expect(mapTwice(1, x => x * 2, 5)).toBe([2, 4, 5])
+  let half = 0.5
+  put(3, half)
+  expect(half).toBe(3)
+})

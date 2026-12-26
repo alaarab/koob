@@ -161,7 +161,7 @@ test("find", () => {
   what it imports, so two files can both have a `helper`.
 - `export function hurt(...)`, and in another file `import { hurt, Enemy, update as updateEnemy } from "./enemies"`. The path starts with `./` or `../` and has no `.koob`. It can lead
   out of the folder, to code that programs share. Two files can import from each other. No packages, `import *`, or `default`.
-- `start`, `update`, `view`, `main` and so on are those of the file that no other file imports from.
+- `start`, `update`, `view`, `main` and so on are those of the file that no other file imports from, or of the only file that has one.
 
 ## Library
 

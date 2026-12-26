@@ -1,5 +1,11 @@
 # Changes
 
+## Next
+
+- Fixed: `choose(1, 2.5)` was an error where `choose(2.5, 1)` was none. An `int` now becomes a `number` for a type parameter wherever the `number` comes.
+- Fixed: with imports, `const p = { score: 1 }` could be an error because of a type that only another file sees. The types that a file sees now come first.
+- **Now an error:** more types than a type has parameters, as in `Box<int, string>` for `Box<T>`, and the name of another enum in a `match`, as in `Other.Ready => ...`. Both were ignored.
+
 ## 0.1.1
 
 **Copies of the source that call themselves 0.1.0 can compute wrong results without an error, in two cases. Please update.** The first point below

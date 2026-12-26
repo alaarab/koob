@@ -334,6 +334,8 @@ pub struct Program<'a> {
     /// How many structs and enums are laid out.
     laid: cell::Cell<(usize, usize)>,
     pub by_name: HashMap<Sym, Global>,
+    /// The names that each file sees. One that isn't in here sees all.
+    sees: HashMap<usize, &'a HashSet<Sym>>,
     pub changing: Changing,
     pub names: &'a Names,
     pub types: Types,
@@ -591,6 +593,8 @@ impl<'a> Program<'a> {
             Global::Enum(i) => Ty::Enum(i),
             _ => unreachable!(),
         };
+        // Only a function can have more than its type parameters: the functions that it gets.
+        self.as_many(&self.generics[k].1, &types, line)?;
         if let Some(g) = self.already(k, &types, line)? {
             return Ok(as_type(g));
         }
@@ -613,13 +617,19 @@ impl<'a> Program<'a> {
         self.remember(k, types, new);
         Ok(as_type(new))
     }
+    /// Makes sure that there is a type for each type parameter, and no more.
+    fn as_many(&self, g: &Generic, types: &[Ty], line: u32) -> Res<()> {
+        let (name, params) = (self.names.get(g.name()), g.types());
+        if params.len() == types.len() {
+            return Ok(());
+        }
+        let s = if params.len() == 1 { "" } else { "s" };
+        err(line, format!("`{name}` has {} type parameter{s}, not {}", params.len(), types.len()))
+    }
     /// Makes sure that these types can take the places of the type parameters.
     fn allowed(&self, g: &Generic, types: &[Ty], line: u32) -> Res<()> {
+        self.as_many(g, types, line)?;
         let (name, params) = (self.names.get(g.name()), g.types());
-        if params.len() != types.len() {
-            let s = if params.len() == 1 { "" } else { "s" };
-            return err(line, format!("`{name}` has {} type parameter{s}, not {}", params.len(), types.len()));
-        }
         let meaning = Self::meaning(g, types);
         for (q, &t) in params.iter().zip(types) {
             if matches!(t, Ty::Unit | Ty::Never | Ty::Empty) {
@@ -974,6 +984,7 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         stand_ins: RefCell::default(),
         laid: cell::Cell::default(),
         by_name: HashMap::new(),
+        sees: files.iter().enumerate().filter_map(|(i, f)| Some((f.file.unwrap_or(i), f.sees.as_ref()?))).collect(),
         changing: Changing::new(files),
         names,
         types: Types::default(),
@@ -1124,7 +1135,7 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
             }
             let sig = p.signature(*fi, &f, &mut errors);
             if errors.len() == before {
-                errors.extend(p.function(&f, &sig, None).err().map(|e| (*fi, p.made_with(g, types, e))));
+                errors.extend(p.function(*fi, &f, &sig, None).err().map(|e| (*fi, p.made_with(g, types, e))));
             }
             if errors.len() > before {
                 break;
@@ -1133,11 +1144,11 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
     }
     let written = p.funcs.len();
     for i in 0..written {
-        errors.extend(p.function(&p.funcs[i].1, &p.signatures[i], Some(i)).err().map(|e| (p.funcs[i].0, e)));
+        errors.extend(p.function(p.funcs[i].0, &p.funcs[i].1, &p.signatures[i], Some(i)).err().map(|e| (p.funcs[i].0, e)));
     }
     for (i, &(fi, t)) in p.tests.iter().enumerate() {
         let allowed = t.fakes.iter().fold(t.uses, |a, f| a | 1 << f.0);
-        let mut c = Checker::new(&p, Ty::Unit, allowed, "this test".into());
+        let mut c = Checker::new(&p, fi, Ty::Unit, allowed, "this test".into());
         c.of = Some((true, i));
         if let Err(e) = c.block(&t.body, Ty::Unit).and_then(|ty| c.fits(ty, Ty::Unit, t.line, "the test")) {
             errors.push((fi, e));
@@ -1146,7 +1157,7 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
     // What was made for certain types can lead to more of that.
     let mut i = written;
     while errors.is_empty() && i < p.funcs.len() {
-        if let Err(e) = p.function(&p.funcs[i].1, &p.signatures[i], Some(i)) {
+        if let Err(e) = p.function(p.funcs[i].0, &p.funcs[i].1, &p.signatures[i], Some(i)) {
             let from = p.from.borrow().get(&Global::Func(i)).cloned();
             let e = match from {
                 Some((k, types)) => p.made_with(&p.generics[k].1, &types, e),
@@ -1169,6 +1180,8 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
 
 struct Checker<'p, 'a> {
     p: &'p Program<'a>,
+    /// Where this is written.
+    file: usize,
     /// Name, type, and whether it can change.
     vars: Vec<(Sym, Ty, bool)>,
     /// Names for the items of a list, each of which is a copy.
@@ -1206,14 +1219,14 @@ enum Function {
 
 impl<'a> Program<'a> {
     /// Checks what a function does. `i` is its number, if there will be code for it.
-    fn function(&self, f: &Func, sig: &Signature, i: Option<usize>) -> Res<()> {
+    fn function(&self, file: usize, f: &Func, sig: &Signature, i: Option<usize>) -> Res<()> {
         let owner = match self.names.get(f.name) {
             n if n.starts_with("Page.On") => "this handler".into(),
             n if n.starts_with(RULE) => "this rule".into(),
             "function" => "this function".into(),
             n => format!("`{n}`"),
         };
-        let mut c = Checker::new(self, sig.ret, f.uses, owner);
+        let mut c = Checker::new(self, file, sig.ret, f.uses, owner);
         c.vars = sig.params.clone();
         c.of = i.map(|i| (false, i));
         for (q, s) in f.params.iter().zip(&sig.params) {
@@ -1231,8 +1244,8 @@ impl<'a> Program<'a> {
 }
 
 impl<'p, 'a> Checker<'p, 'a> {
-    fn new(p: &'p Program<'a>, ret: Ty, allowed: Effects, owner: String) -> Self {
-        Checker { p, vars: vec![], items: vec![], ret, allowed, owner, loops: 0, of: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
+    fn new(p: &'p Program<'a>, file: usize, ret: Ty, allowed: Effects, owner: String) -> Self {
+        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, loops: 0, of: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
     }
     fn matches(&self, got: Ty, want: Ty) -> bool {
         got == want || got == Ty::Never || got == Ty::Empty && matches!(want, Ty::List(_) | Ty::Map(_))
@@ -1589,9 +1602,17 @@ impl<'p, 'a> Checker<'p, 'a> {
                 Ok(())
             }
             (Pattern::Int(_), Ty::Int) | (Pattern::Bool(_), Ty::Bool) | (Pattern::Text(_), Ty::Text) => Ok(()),
-            (Pattern::Case(n, names), Ty::Enum(i)) => {
+            (Pattern::Case(n, names, of), Ty::Enum(i)) => {
                 let e = &p.types.enums[i as usize];
                 let f = p.names.get(*n);
+                if let Some(of) = of.filter(|&of| of != e.name) {
+                    let (name, right) = (p.names.get(of), p.names.get(e.name));
+                    return err(arm.line, match (p.same(of, e.name), p.by_name.contains_key(&of)) {
+                        (true, false) => format!("there is no enum `{name}`"),
+                        (true, true) => format!("this value is the `{right}` of another file. Write only `{f}`"),
+                        _ => format!("this value is `{right}`, not `{name}`. Write `{right}.{f}`, or only `{f}`"),
+                    });
+                }
                 let Some(c) = e.find(*n) else {
                     return err(arm.line, format!("`{}` has no case `{f}`", p.names.get(e.name)));
                 };
@@ -1623,7 +1644,7 @@ impl<'p, 'a> Checker<'p, 'a> {
         }
         // Two patterns for the same case are the same, whatever names they give.
         let same = |a: &Pattern, b: &Pattern| match (a, b) {
-            (Pattern::Case(a, _), Pattern::Case(b, _)) => a == b,
+            (Pattern::Case(a, ..), Pattern::Case(b, ..)) => a == b,
             _ => a == b,
         };
         let mut seen: Vec<&Pattern> = vec![];
@@ -1669,7 +1690,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             Ty::Enum(e) => {
                 let cases = self.p.types.enums[e as usize].cases.iter().map(|c| c.name);
                 let left = cases.filter(|&n| !seen.iter().any(|s| match s {
-                    Pattern::Case(m, _) => *m == n,
+                    Pattern::Case(m, ..) => *m == n,
                     Pattern::Text(s) => **s == *self.p.names.get(n),
                     _ => false,
                 }));
@@ -1938,6 +1959,10 @@ impl<'p, 'a> Checker<'p, 'a> {
                 _ => {}
             }
         }
+        // Those that this file sees come first, whatever else there is in other files.
+        if let Some(sees) = p.sees.get(&self.file).filter(|s| all.iter().any(|x| s.contains(&x.0))) {
+            all.retain(|x| sees.contains(&x.0));
+        }
         match all[..] {
             [(_, Global::Struct(i))] => {
                 self.depends_on(i);
@@ -2058,11 +2083,17 @@ impl<'p, 'a> Checker<'p, 'a> {
         let mut known: Vec<(Sym, Option<Ty>)> = g.types().iter().map(|q| (q.name, None)).collect();
         let mut loose = vec![];
         // Those that say little themselves come last, when most is known.
-        // What a function gives back can say what another one gets.
+        // What a function gives back can say what another one gets. One that gets an `int` waits if a
+        // value after it can still make that a number.
+        let has = |q: &TypeExpr, n: Sym| Self::unknown(q, &[(n, None)]);
+        let waits = |i: usize, params: &[(bool, TypeExpr)], loose: &[Sym]| {
+            let after = |n: Sym| given[i + 1..].iter().any(|g| !matches!(g.0, TypeExpr::Func(..)) && has(g.0, n));
+            loose.iter().any(|&n| params.iter().any(|q| has(&q.1, n)) && after(n))
+        };
         for late in [false, true, true] {
             for (i, ((q, e, by_ref), t)) in given.iter().zip(&mut types).enumerate() {
                 if let TypeExpr::Func(params, ret) = q {
-                    if t.is_some() || !Self::unknown(q, &known) || params.iter().any(|q| Self::unknown(&q.1, &known)) {
+                    if t.is_some() || !Self::unknown(q, &known) || params.iter().any(|q| Self::unknown(&q.1, &known)) || !late && waits(i, params, &loose) {
                         continue;
                     }
                     let meaning: Vec<_> = known.iter().filter_map(|k| Some((k.0, k.1?))).collect();
@@ -2079,7 +2110,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                     self.learn(ret.as_ref().unwrap(), gives, &mut known, &mut loose, true);
                     continue;
                 }
-                if t.is_some() || !Self::unknown(q, &known) || self.unsure(e) && (!late || self.empty(e)) {
+                if t.is_some() || !Self::unknown(q, &known) && !loose.iter().any(|&n| has(q, n)) || self.unsure(e) && (!late || self.empty(e)) {
                     continue;
                 }
                 let own = if *by_ref { self.place(e)? } else { self.expr(e, Ty::Unit)? };

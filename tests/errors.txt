@@ -255,6 +255,42 @@ function f<T>(x: T, n: int) { if (n > 0) f([x], n - 1) }
 function g() { f(1, 3) }
 => 1: `f` leads to itself with another type each time, so there is no end to the types it needs. This is where `T` is int[][][][][][][][][][][][]
 ---
+type G<T> = { x: T }
+function f(g: G<int, string>) {}
+=> 2: `G` has 1 type parameter, not 2
+---
+enum E<T, U> { A(T), B(U) }
+function f(g: E<int, string, int>) {}
+=> 2: `E` has 2 type parameters, not 3
+---
+enum State { Ready, Busy }
+function f(s: State): int { return match (s) { Unrelated.Ready => 1, Busy => 2 } }
+=> 2: this value is `State`, not `Unrelated`. Write `State.Ready`, or only `Ready`
+---
+enum State { Ready, Busy }
+enum Other { Ready, Busy }
+function f(s: State): int { return match (s) { State.Ready => 1, Other.Busy => 2 } }
+=> 3: this value is `State`, not `Other`. Write `State.Busy`, or only `Busy`
+---
+import { make } from "./b"
+function f(): int { return match (make()) { Shape.Circle(r) => r, Dot => 0 } }
+--- b
+export enum Shape { Dot, Circle(int) }
+export function make(): Shape { return Shape.Dot }
+=> 2: there is no enum `Shape`. Write `import { Shape } from "./b"` at the top of this file
+---
+import { make } from "./b"
+enum Shape { Dot, Circle(int) }
+function f(): int { return match (make()) { Shape.Circle(r) => r, Dot => 0 } }
+--- b
+export enum Shape { Dot, Circle(int) }
+export function make(): Shape { return Shape.Dot }
+=> 3: this value is the `Shape` of another file. Write only `Circle`
+---
+function choose<T>(a: T, b: T): T { return a }
+function f(): int { return choose(1, 2.5) }
+=> 2: the returned value should be int, but it is number. Round it, as in `Math.floor(x)`
+---
 import { hurt } from "./b"
 function f() {}
 --- b

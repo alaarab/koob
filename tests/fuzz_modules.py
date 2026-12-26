@@ -9,6 +9,8 @@ rnd = random.Random(seed)
 root = pathlib.Path(__file__).resolve().parent.parent
 ext = pathlib.Path(compiler).name
 START = re.compile(r"^(?:export )?(function|type|interface|enum|const|test|never)\b[ (]*([\w.]*)")
+# A type that needs no other one.
+PLAIN = re.compile(r"(?:export )?(?:type|interface) (\w+)( = |\s*)(\{ (?:\w+: (?:int|number|string|boolean)(?:\[\])*(?:, )?)+ \})\s*")
 # What the compiler looks for by name has to be in a file that nothing imports from.
 FIXED = {"start", "update", "draw", "view", "step", "bot", "sound", "main"}
 
@@ -37,7 +39,7 @@ def outcome(path):
 programs = ["tests/language", "tests/trees", "tests/change", "tests/generics", "tests/functions", "tests/lists", "examples/json/json", "examples/squeeze/squeeze", "examples/rocks/rocks", "examples/todo/todo", "examples/count/count"]
 wants = {}
 enough = Enough(seconds, programs=20)
-count = files = decoys = 0
+count = files = decoys = same = 0
 while enough.more(programs=count):
     program = rnd.choice(programs)
     source = root / f"{program}.{ext}"
@@ -57,13 +59,15 @@ while enough.more(programs=count):
     for name, text in all_pieces:
         k = where[head(name)] if name else 0
         parts[k].append(re.sub(r"^(?=function|type|interface|enum|const)", "export ", text, flags=re.M) if name else text)
+    # A file that nobody imports from can have types with the same fields as those of others.
+    twins = [m for _, text in all_pieces if (m := PLAIN.fullmatch(text)) and rnd.random() < 0.5]
     with tempfile.TemporaryDirectory() as d:
         dirs = [pathlib.Path("."), pathlib.Path("a"), pathlib.Path("a/b")]
         paths = [rnd.choice(dirs) / f"part{k}" for k in range(n)]
         imports = 0
         for k in range(n):
             text = "".join(parts[k])
-            uses = [x for x in names if where[x] != k and words[x].search(text)]
+            uses = [x for x in names if where[x] != k and (words[x].search(text) or any(m[1] == x for m in twins))]
             top = ""
             for j in range(n):
                 some = [x for x in uses if where[x] == j]
@@ -81,6 +85,9 @@ while enough.more(programs=count):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(top + text)
             files += 1
+        if twins:
+            same += len(twins)
+            (pathlib.Path(d) / f"twins.{ext}").write_text("".join(f"type Twin{i} = {m[3]}\n" for i, m in enumerate(twins)))
         if not imports:
             # Then all files see each other, and a name can't be there twice.
             continue
@@ -93,4 +100,4 @@ while enough.more(programs=count):
             pathlib.Path(d).mkdir(exist_ok=True)
             sys.exit(f"{program} in {n} files, which are in {keep}:\n{e}")
     count += 1
-print(f"seed {seed}: {count} programs did the same in {files} files, with {decoys} other things of the same names {enough}")
+print(f"seed {seed}: {count} programs did the same in {files} files, with {decoys} other things of the same names and {same} types with the same fields {enough}")

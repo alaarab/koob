@@ -454,6 +454,9 @@ impl Out {
                     Bin::FSub => float("-"),
                     Bin::FMul => float("*"),
                     Bin::FDiv => float("/"),
+                    // Either NaN wins. For equal zeros, the sign decides.
+                    Bin::FMin => format!("r{r} = r{x} != r{x} || r{x} < r{y} || (r{x} == r{y} && __builtin_signbit(r{x})) ? r{x} : r{y};"),
+                    Bin::FMax => format!("r{r} = r{x} != r{x} || r{x} > r{y} || (r{x} == r{y} && !__builtin_signbit(r{x})) ? r{x} : r{y};"),
                 }
             }
             Inst::Un(op, r, a) => match op {

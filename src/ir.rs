@@ -98,7 +98,7 @@ impl Body {
 pub struct Locs(pub Vec<(usize, u32)>);
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 43] = [
+const INTERNAL: [(&str, &str, &str); 45] = [
     ("slice", "iii", "i"),
     ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
@@ -108,6 +108,8 @@ const INTERNAL: [(&str, &str, &str); 43] = [
     ("char_at", "iii", "i"),
     ("fmod", "ff", "f"),
     ("parse_float", "i", "f"),
+    ("parse_single", "i", "f"),
+    ("checked_single", "ii", "f"),
     ("sort_by", "iii", "i"),
     ("empty_list", "", "i"),
     ("find_int", "ii", "i"),
@@ -408,6 +410,11 @@ impl<'p, 'a> Lower<'p, 'a> {
         r
     }
     fn runtime(&mut self, name: &'static str, args: Vec<R>, float: bool) -> R {
+        let name = match name {
+            "parse_float" if self.p.single => "parse_single",
+            "checked_float" if self.p.single => "checked_single",
+            _ => name,
+        };
         let r = self.reg(float);
         self.emit(Inst::Runtime(Some(r), name, args));
         if !float || !self.p.single {
@@ -1387,9 +1394,9 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let es = h.captures.iter().filter(|c| used.iter().any(|u| u.0 == c.0)).map(|c| &c.1).collect();
                 self.case_of(i, h.name, es)
             }
-            Kind::Float(n) => {
+            Kind::Float((n, f)) => {
                 let r = self.reg(true);
-                self.emit(Inst::Float(r, if self.p.single { *n as f32 as f64 } else { *n }));
+                self.emit(Inst::Float(r, if self.p.single { *f as f64 } else { *n }));
                 self.val(Ty::Float, r)
             }
             Kind::Bool(b) => {

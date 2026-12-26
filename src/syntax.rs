@@ -204,7 +204,7 @@ impl Expr {
 #[derive(Clone)]
 pub enum Kind {
     Int(i64),
-    Float(f64),
+    Float((f64, f32)),
     Bool(bool),
     Text(Rc<str>),
     Var(Sym),
@@ -1467,7 +1467,7 @@ impl<'a> Parser<'a, '_> {
                     (1, s.as_bytes())
                 }
                 Tok::Int(n) => (2, &n.to_le_bytes()),
-                Tok::Float(n) => (3, &n.to_bits().to_le_bytes()),
+                Tok::Float((n, f)) => (3, &((n.to_bits() as u128) << 32 | f.to_bits() as u128).to_le_bytes()),
                 Tok::Str(s) => (4, s.as_bytes()),
                 Tok::Tick => (7, &[]),
                 Tok::Piece(s) => (13, s.as_bytes()),
@@ -1527,7 +1527,7 @@ impl<'a> Parser<'a, '_> {
                 format!("`{s}`")
             }
             Tok::Int(n) => format!("`{n}`"),
-            Tok::Float(n) => format!("`{n}`"),
+            Tok::Float((n, _)) => format!("`{n}`"),
             Tok::Str(s) => format!("\"{s}\""),
             Tok::Tick => "a text in backticks".into(),
             Tok::Piece(s) => format!("`{s}`"),
@@ -2495,7 +2495,7 @@ impl<'a> Parser<'a, '_> {
             let e = self.unary()?;
             let kind = match e.kind {
                 Kind::Int(n) if n > 0 => Kind::Int(-n),
-                Kind::Float(n) => Kind::Float(-n),
+                Kind::Float((n, f)) => Kind::Float((-n, -f)),
                 _ => Kind::Neg(Box::new(e)),
             };
             Expr::new(line, kind)

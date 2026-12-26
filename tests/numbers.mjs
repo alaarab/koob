@@ -15,6 +15,8 @@ for (const x of [NaN, Infinity, -Infinity]) {
 const view = new DataView(new ArrayBuffer(8));
 const bits = n => { for (let i = 0; i < n; i++) view.setUint8(i, Math.random() * 256); };
 const doubles = [], singles = [];
+// Reading 7.038531e-26 as a double puts it on the middle. It belongs just below.
+singles.push(7.038531308148791e-26, -7.038531308148791e-26, 7.038530691851209e-26);
 // Powers of two are where the shortest digits are hardest to find.
 for (let e = -1070; e < 1024; e++) doubles.push(2 ** e, -(2 ** e), 2 ** e * (1 + 2 ** -52), 2 ** e * (1 - 2 ** -53));
 for (let e = -148; e < 128; e++) singles.push(2 ** e, -(2 ** e));

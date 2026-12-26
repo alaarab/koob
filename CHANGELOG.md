@@ -2,6 +2,7 @@
 
 ## Next
 
+- **Fixed: wrong results in 0.1.1 with `const FLOAT_BITS = 32`.** A decimal literal, `parseFloat`, `Number.parseFloat` or `Number(text)` could round twice. For example, `1.000000059604644775390626` gave 1 instead of the next number above it.
 - **Fixed: wrong results without an error.** If a program had its own `charCodeAt`, `slice` or `indexOf` with the same parameters as the language's, `trim`, `words`, `split`, `toUpperCase`, `splice` and others called that one. With other parameters it
   was an error inside of the library. Your own `split`, `join`, `repeat` and `padStart` work now too. The same goes for pages, and for what plays a game by itself.
 - **Fixed: wrong results without an error.** `key in map` and `map[key] ?? other` called the program's own `has` or `get`, if a function got one as a parameter with that name. With imports, own ones crashed the compiler.

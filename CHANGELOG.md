@@ -16,7 +16,8 @@
 - **Changed, as in TypeScript:** `"abc".replaceAll("", "-")` gives `-a-b-c-`. Before, it gave `abc`, although `replace("", "-")` always gave `-abc`.
 - **Fixed: wrong results without an error, in the order of things.** `a[i][next(i)].pop()`, `rows[i].sortBy(...)` where the function changes `i`, `list.splice(0, 0, [i], next(i))` and `i in maps[next(i)]` used an `i` that something later had changed.
 - **Fixed: wrong results without an error.** In `x => { if (a) return 1 else { const n = 2 } return n }` the last `n` was the one from the `else`, and a `return` in the condition of a loop inside of `forEach` ended the whole function.
-- **Now an error:** `- 2` on a line of its own after `return 10`. It was ignored.
+- **Fixed: wrong results without an error.** `const xs = xs.pop()`, with an outer list of the same name, took the item from the new variable instead of the outer list.
+- **Now an error:** `- 2` on a line of its own after `return 10`. It was ignored. And `return`, `break` or `continue` inside of the last part of `for (...; ...; ...)`.
 - Your own `localeCompare` counts in `sort` too, `list.filter(...).forEach(...)` works, and so does the smallest int, `-9223372036854775808`. A variable called `sortCompare` in a comparison hung the compiler.
 - **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
 - **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.

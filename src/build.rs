@@ -36,7 +36,10 @@ pub fn folder(name: &str, path: impl AsRef<Path>) -> Result<(), String> {
     println!("cargo:rerun-if-env-changed=SKIP_OPTIMIZER");
     let var = |name: &str| std::env::var(name).map_err(|_| format!("only a build script can do this, because it needs {name}"));
     // Two packages in one program can use the same name.
-    let id: String = format!("built_{}_{name}", var("CARGO_PKG_NAME")?).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let whole = format!("built_{}_{name}", var("CARGO_PKG_NAME")?);
+    let mut id: String = whole.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    // `a-b` and `a_b` are two, and so are `a` and `A`, which can be one file.
+    id = format!("{id}_{}", &blake3::hash(whole.as_bytes()).to_hex()[..12]);
     let out = PathBuf::from(var("OUT_DIR")?);
     let file = out.join(format!("{id}.c"));
     std::fs::write(&file, roomy(|| source(path, &id))?).map_err(|e| format!("{}: {e}", file.display()))?;

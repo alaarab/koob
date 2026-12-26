@@ -940,8 +940,14 @@ impl<A: Args, R: Gives> Quick<A, R> {
         }
         self.held.iter().for_each(|&k| unsafe { rt_release(from[k]) });
         bigs.next = self.bigs[1].iter();
-        let result = R::get(&mut Source(to.iter()), &mut bigs);
-        self.ret.iter().for_each(|&k| unsafe { rt_release(to[k]) });
-        Ok(result)
+        // Also if reading the result panics.
+        struct Done<'a>(&'a [usize], &'a [i64]);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.iter().for_each(|&k| unsafe { rt_release(self.1[k]) });
+            }
+        }
+        let done = Done(&self.ret, to);
+        Ok(R::get(&mut Source(done.1.iter()), &mut bigs))
     }
 }

@@ -163,6 +163,10 @@ pub fn run() -> Result<String, String> {
     assert!(number.contains("`facing` takes a value that is an enum where Rust has no names for the cases"), "{number}");
     let s = Script::built(built!("parts"), engine())?;
     assert_eq!(s.quick::<Side, Side>("around")?.call(Side::Left)?, Side::Right);
+    // Two names that are one in C.
+    for (built, n) in [(built!("names-1"), 1), (built!("names_1"), 2)] {
+        assert_eq!(Script::built(built, Engine::default())?.call("which", [])?.int(), n);
+    }
     let turned = s.quick::<Turned, Turned>("around").err().unwrap();
     assert_eq!(turned, "`around` takes a value with the case `Left` where Rust has `Right`");
     if Script::LIVE {

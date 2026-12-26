@@ -236,7 +236,7 @@ pub(crate) fn wanted(p: &Program, names: &Names) -> Vec<(usize, Wanted)> {
 fn paths(p: &Program, names: &Names, t: Ty) -> Vec<Name> {
     match t {
         Ty::Struct(s) => p.types.structs[s as usize].fields.iter().flat_map(|f| within(names.get(f.0), paths(p, names, f.1))).collect(),
-        Ty::Enum(e) => of_enum(p.types.enums[e as usize].cases.iter().map(|c| names.get(c.name).into()).collect(), p.types.slots(t).len()),
+        Ty::Enum(e) => of_enum(p.types.enums[e as usize].cases.iter().map(|c| names.get(c.name).into()).collect(), p.types.slots(t).len(), p.types.enums[e as usize].cases.iter().flat_map(|c| &c.fields).map(|&(t, at)| (at, paths(p, names, t)))),
         _ => vec![Name::default(); p.types.slots(t).len()],
     }
 }

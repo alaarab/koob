@@ -14,6 +14,11 @@
 - Fixed: with imports, `const p = { score: 1 }` could be an error because of a type that only another file sees. The types that a file sees now come first.
 - **Now an error:** more types than a type has parameters, as in `Box<int, string>` for `Box<T>`, and the name of another enum in a `match`, as in `Other.Ready => ...`. Both were ignored.
 - **Changed, as in TypeScript:** `"abc".replaceAll("", "-")` gives `-a-b-c-`. Before, it gave `abc`, although `replace("", "-")` always gave `-abc`.
+- **Fixed for Rust: values lost without an error in `adopt` and `adopt_into`.** What a case holds was lost if a change of the code made its type hold itself, or ended that. A new field inside of a case ignored `base`. If two files have a
+  type of the same name, a value could become the other one's. `adopt` also carries over what is inside of a `Value::List` or `Value::Case` now.
+- **Fixed for Rust: `build::folder` with two names such as `a-b` and `a_b`** gave both the same code.
+- **Now an error for Rust:** a `bool` in `quick` for an enum that is inside of another one, where every case but the first was `true`. Such an enum can have its own type from `cases!` now.
+- Fixed for Rust: `set` with a conversion that reads from the same script waited forever, `==` on one thread could read a count that another one was changing, and a panic while a `quick` call reads its result kept its lists in memory.
 - **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
 - **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.
 - **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and

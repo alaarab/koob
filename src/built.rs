@@ -72,13 +72,23 @@ pub struct Name {
 pub(crate) fn within(name: &str, inner: Vec<Name>) -> Vec<Name> {
     inner.into_iter().map(|n| Name { path: if n.path.is_empty() { name.into() } else { format!("{name}.{}", n.path) }, ..n }).collect()
 }
-/// The names of an enum's slots. The first one says which case it is.
-pub(crate) fn of_enum(cases: Vec<String>, slots: usize) -> Vec<Name> {
-    let mut all = vec![Name::default(); slots];
-    if let Some(first) = all.first_mut() {
-        first.cases = cases;
+/// The names of an enum's slots. The first one says which case it is. `held` is what the cases hold, with the first slot of each.
+pub(crate) fn of_enum(cases: Vec<String>, slots: usize, held: impl IntoIterator<Item = (usize, Vec<Name>)>) -> Vec<Name> {
+    let mut all: Vec<Option<Vec<String>>> = vec![None; slots];
+    for (at, names) in held {
+        for (one, n) in all[at..].iter_mut().zip(names) {
+            match one {
+                None => *one = Some(n.cases),
+                Some(old) if *old == n.cases => {}
+                // Only an `UncheckedCase` can stand for this.
+                Some(old) => *old = vec!["another one for each case around it".into()],
+            }
+        }
     }
-    all
+    if let Some(first) = all.first_mut() {
+        *first = Some(cases);
+    }
+    all.into_iter().map(|c| Name { cases: c.unwrap_or_default(), ..Name::default() }).collect()
 }
 
 /// A function that the program around the code has to give it.
@@ -212,8 +222,8 @@ impl About {
             single: r.int() != 0,
             files: r.list(|r| r.text()),
             locs: r.list(|r| (r.int(), r.int() as u32)),
-            structs: r.list(|r| Struct { name: r.text(), fields: r.list(|r| (r.text(), r.ty(), r.int())), slots: r.list(|r| r.slot()) }),
-            enums: r.list(|r| Enum { name: r.text(), cases: r.list(|r| (r.text(), r.list(|r| (r.ty(), r.int(), false)))), slots: r.list(|r| r.slot()) }),
+            structs: r.list(|r| Struct { home: String::new(), name: r.text(), fields: r.list(|r| (r.text(), r.ty(), r.int())), slots: r.list(|r| r.slot()) }),
+            enums: r.list(|r| Enum { home: String::new(), name: r.text(), cases: r.list(|r| (r.text(), r.list(|r| (r.ty(), r.int(), false)))), slots: r.list(|r| r.slot()) }),
             lists: r.list(|r| r.ty()),
             maps: r.list(|r| ([r.ty(), r.ty()], [r.int() as u32, r.int() as u32])),
             functions: r.list(|r| {

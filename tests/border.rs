@@ -418,3 +418,84 @@ fn restricted_rules_at_random() {
     }
     assert!(refused * 5 > rounds && refused * 5 < rounds * 4, "{refused} of {rounds}");
 }
+
+#[test]
+fn adopt_knows_the_file_of_a_type_and_what_a_case_holds() {
+    let rules = Rules::new("homes", "import { other } from \"./a\"\nexport type State = { hp: int }\nfunction start(): State { return { hp: 17 } }\n");
+    std::fs::write(rules.0.join(format!("a.{NAME}")), "type State = { coins: int }\nexport function other(): State { return { coins: 3 } }\n").unwrap();
+    let mut s = rules.load();
+    let olds = [s.call("start", []).unwrap(), s.call("other", []).unwrap()];
+    rules.write("import { other } from \"./a\"\nexport type State = { hp: int, more: int }\nfunction start(): State { return { hp: 1, more: 2 } }\n");
+    assert!(s.reload().unwrap());
+    assert_eq!(s.adopt(&olds[0]).unwrap().get("hp").unwrap().int(), 17);
+    assert_eq!(s.adopt(&olds[1]).unwrap().get("coins").unwrap().int(), 3);
+}
+
+#[test]
+fn a_case_keeps_its_values_when_its_type_starts_or_stops_to_hold_itself() {
+    let nested = "type Part = { n: int, next: Expr }
+        enum Expr { End, Wrap(Part) }
+        function start(): Expr { return Expr.Wrap({ n: 17, next: Expr.Wrap({ n: 18, next: Expr.End }) }) }";
+    let flat = "type Part = { n: int, lives: int }
+        enum Expr { End, Wrap(Part) }
+        function start(): Expr { return Expr.Wrap({ n: 1, lives: 3 }) }";
+    let rules = Rules::new("boxes", nested);
+    let mut s = rules.load();
+    let x = s.call("start", []).unwrap();
+    rules.write(flat);
+    assert!(s.reload().unwrap());
+    let y = s.adopt(&x).unwrap();
+    assert_eq!((y.get("0.n").unwrap().int(), y.get("0.lives").unwrap().int()), (17, 0));
+    // What is new in the same case comes from the base.
+    let y = s.adopt_into(&x, Some(s.call("start", []).unwrap())).unwrap();
+    assert_eq!((y.get("0.n").unwrap().int(), y.get("0.lives").unwrap().int()), (17, 3));
+    rules.write(&nested.replace("enum Expr { End,", "enum Expr { End, Other(string),"));
+    assert!(s.reload().unwrap());
+    let z = s.adopt(&y).unwrap();
+    assert_eq!(z.get("0.n").unwrap().int(), 17);
+    assert_eq!(z.get("0.next").unwrap(), s.adopt(&z.get("0.next").unwrap()).unwrap());
+    // Also inside of what Rust put together.
+    let Value::List(all) = s.adopt(&Value::List(vec![x, y])).unwrap() else { panic!() };
+    assert_eq!(all.iter().map(|x| x.get("0.n").unwrap().int()).collect::<Vec<_>>(), [17, 17]);
+}
+
+koob::cases! {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Paint { Solid, None }
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Color { Red, Green, Blue }
+}
+#[test]
+fn an_enum_inside_of_an_enum_is_no_boolean() {
+    let rules = Rules::new("inside", "enum Color { Red, Green, Blue }
+        enum Paint { Solid(Color), None }
+        enum Mixed { One(Color), Two(boolean) }
+        function paint(): Paint { return Paint.Solid(Color.Blue) }
+        function mixed(): Mixed { return Mixed.One(Color.Blue) }");
+    let s = rules.load();
+    assert!(s.quick::<(), (Paint, bool)>("paint").is_err());
+    assert_eq!(s.quick::<(), (Paint, Color)>("paint").unwrap().call(()).unwrap(), (Paint::Solid, Color::Blue));
+    assert!(s.quick::<(), (koob::UncheckedCase, bool)>("mixed").is_err());
+    assert_eq!(s.quick::<(), (koob::UncheckedCase, koob::UncheckedCase)>("mixed").unwrap().call(()).unwrap().1.0, 2);
+}
+
+/// A conversion can read a value of the same script.
+struct NumberFrom(Value);
+impl From<NumberFrom> for Value {
+    fn from(x: NumberFrom) -> Value {
+        x.0.get("n").unwrap()
+    }
+}
+#[test]
+fn what_goes_into_set_can_come_from_the_same_script() {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rules = Rules::new("into", "type State = { n: int, m: int }\nfunction start(): State { return { n: 7, m: 0 } }");
+        let mut w = rules.load().call("start", []).unwrap();
+        let from = NumberFrom(w.clone());
+        w.set("m", from).unwrap();
+        assert_eq!(w.get("m").unwrap().int(), 7);
+        done.send(()).unwrap();
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(60)).expect("it waits for itself");
+}

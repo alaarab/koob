@@ -1639,62 +1639,18 @@ impl<'a> Parser<'a, '_> {
         stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
         let (mut count, mut items) = (count, items);
         if act {
-            // These come before the list is read. One without a type of its own, such as `{ x: 1 }`, stays where it is.
-            // `apart` gets the names of those that only wait in `stmts` until it is known what comes after them.
-            fn first(p: &mut Parser, e: &mut Expr, stmts: &mut Vec<Stmt>, apart: &mut Vec<Sym>) {
-                match &mut e.kind {
-                    Kind::Text(_) | Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) => {}
-                    Kind::Spread(e) => first(p, e, stmts, apart),
-                    Kind::List(v) => v.iter_mut().for_each(|e| first(p, e, stmts, apart)),
-                    Kind::Object(x, v) => {
-                        x.iter_mut().for_each(|x| first(p, x, stmts, apart));
-                        for e in v {
-                            if e.name.is_none() {
-                                first(p, &mut e.key, stmts, apart);
-                            }
-                            first(p, &mut e.value, stmts, apart);
-                        }
-                    }
-                    // What is in these gets its type from the list.
-                    Kind::If(c, a, b) if [Some(&*a), b.as_ref()].iter().flatten().any(|b| b.stmts.is_empty() && matches!(b.tail.as_deref(), Some(Expr { kind: Kind::List(_) | Kind::Object(..), .. }))) => {
-                        first(p, c, stmts, apart);
-                        let (line, name) = (e.line, p.made_up());
-                        apart.push(name);
-                        let value = std::mem::replace(e, Expr::new(line, Kind::Var(name)));
-                        stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
-                    }
-                    _ => {
-                        let (line, name) = (e.line, p.made_up());
-                        let value = std::mem::replace(e, Expr::new(line, Kind::Var(name)));
-                        stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
-                    }
-                }
+            // These come before the list is read. They get their types from a list of the same type.
+            if let Some(count) = &mut count {
+                let name = self.made_up();
+                let value = std::mem::replace(count, new(Kind::Var(name)));
+                stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
             }
-            let mut apart = vec![];
-            count.iter_mut().chain(&mut items).for_each(|e| first(self, e, &mut stmts, &mut apart));
-            for waits in apart.into_iter().rev() {
-                let k = stmts.iter().position(|s| matches!(&s.kind, StmtKind::Let { name, .. } if *name == waits)).unwrap();
-                let StmtKind::Let { value, .. } = &stmts[k].kind else { unreachable!() };
-                let mut both: Vec<Sym> = stmts[k + 1..].iter().filter_map(|s| match &s.kind {
-                    StmtKind::Let { value, .. } if acts(value) => Some(variables(value)),
-                    _ => None,
-                }).flatten().filter(|n| variables(value).contains(n)).collect();
-                both.sort_unstable();
-                both.dedup();
-                // Then it needs a type of its own.
-                if acts(value) && !both.is_empty() {
-                    continue;
-                }
-                let StmtKind::Let { mut value, .. } = stmts.remove(k).kind else { unreachable!() };
-                for n in both {
-                    // What something after it changes is still the old one here.
-                    let one = One(n, self.names.apart(n));
-                    rewrite::Rewrite::expr(&mut One(one.0, one.1), &mut value);
-                    value.each_mut(&mut |e| one.keep_calls(e));
-                    stmts.insert(k, Stmt { line, kind: StmtKind::Let { name: one.1, mutable: false, ty: None, value: new(Kind::Var(n)) } });
-                }
-                count.iter_mut().chain(&mut items).for_each(|e| e.each_mut(&mut |e| if matches!(e.kind, Kind::Var(n) if n == waits) { *e = value.clone() }));
-            }
+            let name = self.made_up();
+            let value = new(Kind::Method(slice, vec![place.clone(), new(Kind::Int(0)), new(Kind::Int(0))]));
+            stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: true, ty: None, value } });
+            let list = new(Kind::List(std::mem::take(&mut items)));
+            stmts.push(Stmt { line, kind: StmtKind::Assign(new(Kind::Var(name)), None, list) });
+            items.push(new(Kind::Spread(Box::new(new(Kind::Var(name))))));
         }
         let mut all = vec![new(Kind::Spread(Box::new(new(Kind::Method(slice, vec![place.clone(), new(Kind::Int(0)), at()])))))];
         all.extend(items);

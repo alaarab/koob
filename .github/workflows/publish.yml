@@ -1,0 +1,112 @@
+# Publishes a version to crates.io and npm, without a login or a stored token: both know this file and trust it.
+#   gh workflow run publish.yml --ref v0.1.4                    only tries it
+#   gh workflow run publish.yml --ref v0.1.4 -f publish=true    publishes, which can't be undone
+# What is out already is skipped, so it can run again if only one of the two worked.
+name: Publish
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Really publish. Otherwise it is only tried
+        type: boolean
+        default: false
+  # Tries itself when it changes.
+  pull_request:
+    paths: [.github/workflows/publish.yml]
+permissions:
+  contents: read
+concurrency:
+  group: publishing-${{ github.head_ref || 'a-version' }}
+env:
+  PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+jobs:
+  look:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      crate: ${{ steps.out.outputs.crate }}
+      npm: ${{ steps.out.outputs.npm }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: A tag of this version, in main, with every check green
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          [ "$GITHUB_REF" = "refs/tags/v$version" ] || stop "$GITHUB_REF isn't the tag v$version"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || stop "this commit isn't in main"
+          grep -qxF "## $version" CHANGELOG.md || stop "CHANGELOG.md has nothing about $version"
+          green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/platforms.yml/runs?head_sha=$GITHUB_SHA&event=push" -q '[.workflow_runs[] | select(.conclusion == "success")] | length')
+          [ "$green" -gt 0 ] || stop "Platforms isn't green for this commit in main"
+      - name: What is out already
+        id: out
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          # Any other answer than yes or no stops this, so that a registry that is down isn't taken for one without the version.
+          is_out() {
+            case $(curl -s -o /dev/null -A koob-publish -w '%{http_code}' "$1") in 200) echo yes;; 404) echo no;; *) echo "::error::no clear answer from $1" >&2; return 1;; esac
+          }
+          crate=$(is_out "https://crates.io/api/v1/crates/koob/$version")
+          npm=$(is_out "https://registry.npmjs.org/koob/$version")
+          printf 'crate=%s\nnpm=%s\n' "$crate" "$npm" | tee -a "$GITHUB_OUTPUT"
+
+  packages:
+    needs: look
+    uses: ./.github/workflows/packages.yml
+
+  crate:
+    needs: [look, packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'release' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # `packages` has built and installed it.
+      - if: env.PUBLISH != 'true'
+        run: cargo publish --locked --no-verify --dry-run
+      - if: env.PUBLISH == 'true' && needs.look.outputs.crate == 'no'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - if: env.PUBLISH == 'true' && needs.look.outputs.crate == 'no'
+        run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  npm:
+    needs: [look, packages, crate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'release' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm
+      - name: npm can do it without a token from 11.5.1 on
+        run: |
+          npm --version
+          printf '11.5.1\n%s\n' "$(npm --version)" | sort -VC
+      - if: env.PUBLISH != 'true'
+        run: npm publish ./koob-*.tgz --access public --dry-run
+      - if: env.PUBLISH == 'true' && needs.look.outputs.npm == 'no'
+        run: npm publish ./koob-*.tgz --access public

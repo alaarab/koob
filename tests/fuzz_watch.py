@@ -22,7 +22,15 @@ with tempfile.TemporaryDirectory() as d:
         elif how == 1:
             new = path.with_suffix(".new")
             new.write_text(code)
-            os.replace(new, path)
+            for wait in range(200):
+                try:
+                    os.replace(new, path)
+                    break
+                except PermissionError:
+                    # Windows refuses it while someone reads the old one, and an editor tries again.
+                    if sys.platform != "win32" or wait == 199:
+                        raise
+                    time.sleep(0.005)
         else:
             with open(path, "w") as f:
                 time.sleep(rng.random() * 0.004)

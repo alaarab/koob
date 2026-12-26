@@ -356,6 +356,10 @@ with Python, copies that have to stay copies in checked memory, random edits wit
 12,000 steps of the game compared between the compiler, an executable and WebAssembly, and, with
 PLAYWRIGHT set, a real browser that plays while the code changes.
 
+GitHub runs all of it for each change on Linux and on a Mac with an Apple processor. On Windows it runs without the real browser,
+without checked memory and without `rename.sh`. On a Mac with an Intel processor only a part runs: the tests that are written in the
+language, code that is loaded live and built in, the tests for Rust, and one executable. The random programs don't run there.
+
 ## Speed
 
 On 4 cores, for the same generated project in each language (36,000 to 41,000 lines, 2,000

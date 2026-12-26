@@ -32,7 +32,7 @@ for (const [size, all, show] of [[64, doubles, String], [32, singles, x => Strin
   writeFileSync(file, xs.join("\n"));
   writeFileSync(join(d, "main." + process.argv[3]), `const FLOAT_BITS = ${size}
 function main() uses Files, Console { for (const l of readFile(${JSON.stringify(file)}).lines()) console.log(parseFloat(l)) }`);
-  const got = execFileSync(process.argv[2], ["run", d], { maxBuffer: 1e9 }).toString().trim().split("\n");
+  const got = execFileSync(process.argv[2], ["run", d], { maxBuffer: 1e9 }).toString().trim().split(/\r?\n/);
   xs.forEach((x, i) => {
     const want = show(x);
     if (want !== got[i]) throw new Error(`${size} bits: ${want} in the browser, ${got[i]} here`);

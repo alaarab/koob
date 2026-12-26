@@ -56,7 +56,8 @@ def answer(s, by, i, j):
 
 def cases():
     def text(n):
-        return "".join(rng.choices("aaabZé☀😀\0\r\n", k=n))
+        # On Windows the end of a line in the input is one character for a program, so there is no \r in front of a \n.
+        return "".join(rng.choices("aaabZé☀😀\0\t\n" if sys.platform == "win32" else "aaabZé☀😀\0\r\n", k=n))
 
     for _ in range(100):
         s, by = text(rng.randrange(24)), text(rng.randrange(8))

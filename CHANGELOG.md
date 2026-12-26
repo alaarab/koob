@@ -74,6 +74,10 @@
   In 0.1.1 such a program could go on after the inner loop with values that were given back already, stand still, or make the compiler crash.
 - **Fixed: wrong results without an error, with numbers at the edges.** In 0.1.1 `Math.min`, `Math.max` and `clamp` could ignore a `NaN` or give the wrong sign for zero, `Math.hypot` gave infinity or 0 for very large and very small sides,
   `Math.pow` gave 0 for small results such as `Math.pow(2, -1024)` and was wrong for some powers of `NaN`, `-0.0` and infinity, `Math.sin` and `Math.cos` of large angles gave numbers beyond 1, and `toFixed(0)` made 1 of the number just below 0.5.
+- **Tested more on Windows:** all checks run there now, except those with a real browser, checked memory and `rename.sh`. Until 0.1.1 only a part did,
+  and on a Mac with an Intel processor that is still so. The README says which.
+- **Known on Windows:** `console.log` ends a line with `\r\n`, and a `\n` inside of a text becomes that too. While `koob watch` or `koob play` reads a file,
+  Windows can refuse to let an editor put a new file in its place. The old file stays as it was, and saving again works.
 
 ## 0.1.1
 

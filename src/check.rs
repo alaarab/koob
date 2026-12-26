@@ -2863,6 +2863,10 @@ impl<'p, 'a> Checker<'p, 'a> {
                 }
                 if ta == Ty::Never || ta == Ty::Empty && tb != Ty::Never {
                     self.fits(ta, tb, e.line, "the first branch")?;
+                    if ta == Ty::Empty && matches!(tb, Ty::List(_) | Ty::Map(_)) {
+                        // Now we know whether this needs [] or {}.
+                        self.block(a, tb)?;
+                    }
                     return Ok(tb);
                 }
                 self.fits(tb, ta, e.line, "the `else` branch")?;

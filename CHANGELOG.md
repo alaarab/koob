@@ -29,7 +29,9 @@
   did `shift`. This is in 0.1.1 and 0.1.2.
 - **Now an error:** `return` in a loop inside of what `sort` compares with. It ended the function around the `sort`, without an error in 0.1.1 and 0.1.2.
 - **Fixed: wrong results without an error.** `for (...; xs.sort((a, b) => { ... }))` didn't sort `xs`. A comparison in `sort` that gives `NaN` turned the
-  two items around, and now they keep their order. Both are in 0.1.1 and 0.1.2.
+  two items around, and now they keep their order. Both are in 0.1.1 and 0.1.2. `xs.reverse().sort((a, b) => (a - b) * 2)` as a statement did nothing in 0.1.2,
+  and was an error in 0.1.1. Now it changes `xs`.
+- Fixed: `c ? [] : { 1: 2 }` ran out of stack. It's an error, because an empty map is `{}`.
 - **Changed, as in TypeScript:** `"abc".substring(2, 0)` gives `ab`, because the lower place comes first. Before, it gave an empty text.
 - **Changed, as in TypeScript:** `includes` finds `NaN` in a list of numbers. `indexOf` still gives -1 for it.
 - **Now an error:** `- 2` on a line of its own after `return 10`. It was ignored. And `return`, `break` or `continue` inside of the last part of `for (...; ...; ...)`.

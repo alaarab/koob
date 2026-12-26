@@ -596,3 +596,6 @@ function view(app: int): Html { return <Box children={<b>A</b>} n={1}>B</Box> }
 ---
 function f(): int[] { return [2, 1].sort((a, b) => { while (a > b) { return 7 } return a - b }) }
 => 1: `return`, `break` and `continue` don't work inside of a loop in what `sort` compares with. Give that a function of its own
+---
+function f(c: boolean): int { return (c ? [] : { 1: 2 }).length }
+=> 1: an empty map is `{}`

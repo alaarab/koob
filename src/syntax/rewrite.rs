@@ -174,32 +174,41 @@ impl Put<'_> {
     }
 }
 
-/// A part of the library with other names for some functions. `keep` is a variable that stays as it is.
-pub fn renamed(f: &File, to: &HashMap<Sym, Sym>, keep: Option<Sym>, names: &Names) -> File {
+/// A part of the library with other names for some functions and types.
+pub fn renamed(f: &File, to: &HashMap<Sym, Sym>, names: &Names) -> File {
     struct Renamed<'a> {
         to: &'a HashMap<Sym, Sym>,
         /// `Text` and `space` for `Text.space`.
         parts: HashMap<(Sym, Sym), Sym>,
-        keep: Option<Sym>,
     }
     impl Rewrite for Renamed<'_> {
         fn name(&mut self, n: &mut Sym) {
-            if self.keep != Some(*n) {
-                *n = self.to.get(n).copied().unwrap_or(*n);
+            *n = self.to.get(n).copied().unwrap_or(*n);
+        }
+        fn ty(&mut self, t: &mut TypeExpr) {
+            match t {
+                TypeExpr::Name(n) => self.name(n),
+                TypeExpr::With(n, v) => {
+                    self.name(n);
+                    v.iter_mut().for_each(|t| self.ty(t));
+                }
+                TypeExpr::List(t) => self.ty(t),
+                TypeExpr::Map(k, v) => {
+                    self.ty(k);
+                    self.ty(v);
+                }
+                TypeExpr::Func(v, ret) => {
+                    v.iter_mut().for_each(|t| self.ty(&mut t.1));
+                    ret.iter_mut().for_each(|t| self.ty(t));
+                }
+                TypeExpr::Known(_) => {}
             }
         }
         fn whole(&mut self, e: &mut Expr) {
-            match &mut e.kind {
-                Kind::Method(n, args) => {
-                    let new = if let Kind::Var(x) = args[0].kind { self.parts.get(&(x, *n)) } else { None };
-                    if let Some(&new) = new {
-                        e.kind = Kind::Call(new, args.drain(1..).collect());
-                    } else {
-                        *n = self.to.get(n).copied().unwrap_or(*n);
-                    }
+            if let Kind::Method(n, args) = &mut e.kind {
+                if let Some(&new) = if let Kind::Var(x) = args[0].kind { self.parts.get(&(x, *n)) } else { None } {
+                    e.kind = Kind::Call(new, args.drain(1..).collect());
                 }
-                Kind::Call(n, _) => *n = self.to.get(n).copied().unwrap_or(*n),
-                _ => {}
             }
         }
     }
@@ -207,11 +216,21 @@ pub fn renamed(f: &File, to: &HashMap<Sym, Sym>, keep: Option<Sym>, names: &Name
         let (x, n) = names.get(*n).split_once('.')?;
         Some(((names.find(x)?, names.find(n)?), *new))
     };
-    let mut to = Renamed { to, parts: to.iter().filter_map(part).collect(), keep };
+    let mut to = Renamed { to, parts: to.iter().filter_map(part).collect() };
     let mut f = f.clone();
     for f in &mut f.funcs {
         to.func(f);
         f.print.names.iter_mut().for_each(|n| to.name(n));
+    }
+    for s in &mut f.structs {
+        to.name(&mut s.name);
+        s.fields.iter_mut().for_each(|f| to.ty(&mut f.1));
+        s.print.names.iter_mut().for_each(|n| to.name(n));
+    }
+    for e in &mut f.enums {
+        to.name(&mut e.name);
+        e.cases.iter_mut().flat_map(|c| &mut c.1).for_each(|t| to.ty(t));
+        e.print.names.iter_mut().for_each(|n| to.name(n));
     }
     f
 }

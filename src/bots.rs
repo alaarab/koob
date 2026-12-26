@@ -7,7 +7,7 @@ use crate::drive;
 use crate::hash::{self, Hash};
 use crate::project::{entry, Project};
 use crate::script::{Script, Value};
-use crate::syntax::Names;
+use crate::syntax::{Names, RULE};
 use crate::{web, NAME};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -58,6 +58,7 @@ pub struct Game {
     /// The first fields of the input.
     fields: Vec<String>,
     pub rules: Vec<Rule>,
+    own_no_input: bool,
     /// Covers all that the rules and the bots can reach.
     hash: Hash,
 }
@@ -135,6 +136,7 @@ impl Game {
             parts,
             fields,
             rules,
+            own_no_input: !matches!(p.names.find("noInput").and_then(|n| p.by_name.get(&n)), Some(&Global::Func(i)) if p.funcs[i].0 == 0),
             hash: *all.finalize().as_bytes(),
         })
     }
@@ -187,7 +189,8 @@ impl Game {
             writeln!(simpler, "      if (part == {i}) input{path} = {}", if *ty == Ty::Float { format!("round ? Math.round(input{path}) : 0") } else { zero.into() }).unwrap();
             writeln!(zeros, "    if (part == {i} && input{path} == {zero}) return true").unwrap();
         }
-        let shown = if self.keys {
+        // A replay is code of the program, where `noInput` can be another function.
+        let shown = if self.keys && !self.own_no_input {
             let fields: String = self.fields.iter().map(|f| format!("  if (input.{f} != none.{f}) out += `, {f}: ${{input.{f}}}`\n")).collect();
             format!("  const none = {no_input}()\n  let out = \"\"\n{fields}  return out == \"\" ? \"noInput()\" : `{{ ...noInput()${{out}} }}`")
         } else {
@@ -341,7 +344,7 @@ function Play.random(input: Input, step: int, game: int): Input {{
 }
 /// Adds a rule that isn't in the program, as the first line of a file.
 pub fn always(&mut self, text: &str, file: usize) {
-    self.rules.push(Rule { title: format!("not ({text})"), file, line: 1, func: "Never.always".into(), before: false });
+    self.rules.push(Rule { title: format!("not ({text})"), file, line: 1, func: format!("{RULE}always"), before: false });
 }
 }
 

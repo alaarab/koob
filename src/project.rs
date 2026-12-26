@@ -78,9 +78,16 @@ impl Project {
         for n in check::BUILTINS.iter().map(|b| b.0).chain(check::SPECIALS.map(|s| s.0)).chain(["length"]) {
             names.intern(n);
         }
-        let own = rewrite::builtins(&mut names);
+        let mut own = rewrite::builtins(&mut names);
         let prelude = syntax::parse_own(PRELUDE, &mut names).unwrap_or_else(|e| panic!("prelude: {e:?}"));
-        let prelude = rewrite::renamed(&prelude, &own, None, &names);
+        // These are only for the library. A program can have something else called `Text`.
+        for f in &prelude.funcs {
+            let n = names.get(f.name).to_string();
+            if n.starts_with("Text.") || n.starts_with("Input.") {
+                own.insert(f.name, names.builtin(&n));
+            }
+        }
+        let prelude = rewrite::renamed(&prelude, &own, &names);
         let dir = PathBuf::from(dir);
         let mut passed = HashSet::new();
         if cached {
@@ -239,7 +246,7 @@ impl Project {
         if errors.is_empty() {
             if rewrite::replaces(&files) {
                 let to = rewrite::replaced(&files, names.to_mut());
-                library = rewrite::renamed(files[0], &to, None, &names);
+                library = rewrite::renamed(files[0], &to, &names);
                 files[0] = &library;
             }
             let given = files.iter().any(|f| f.funcs.iter().any(syntax::Func::takes_functions));

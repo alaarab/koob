@@ -1,0 +1,3 @@
+export function M.pow(a: number, b: number): number { return 99 }
+export function M.max(a: int, b: int): int { return 99 }
+export function one(): int { return 1 }

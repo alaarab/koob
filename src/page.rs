@@ -114,11 +114,31 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
             to.insert(n, f.name);
         }
     }
-    let library = |text: &str, names: &mut Names| {
-        let file = parse_own(text, names).unwrap_or_else(|e| panic!("page: {e:?}"));
-        rewrite::renamed(&file, &to, Some(state.name), names)
-    };
-    let mut prelude = library(PRELUDE, &mut names);
+    let parsed = |text: &str, names: &mut Names| parse_own(text, names).unwrap_or_else(|e| panic!("page: {e:?}"));
+    let mut prelude = parsed(PRELUDE, &mut names);
+    // What only the library uses can have any name in the program.
+    for f in &prelude.funcs {
+        let n = names.get(f.name).to_string();
+        if !n.contains('.') {
+            to.insert(f.name, names.builtin(&n));
+        }
+    }
+    let known = |n: &str| matches!(n, "Html" | "Event" | "Handler");
+    let mut types = to.clone();
+    for n in prelude.structs.iter().map(|s| s.name).chain(prelude.enums.iter().map(|e| e.name)) {
+        let text = names.get(n).to_string();
+        if !known(&text) {
+            types.insert(n, names.builtin(&text));
+        }
+    }
+    for (i, f) in files.iter().enumerate().skip(1) {
+        let all = f.structs.iter().map(|s| (s.name, s.line)).chain(f.enums.iter().map(|e| (e.name, e.line)));
+        if let Some((n, line)) = all.map(|(n, line)| (names.get(n), line)).find(|n| known(n.0)) {
+            return Err(vec![(i, Error { line, msg: check::belongs(n) })]);
+        }
+    }
+    prelude = rewrite::renamed(&prelude, &types, &names);
+    let library = |text: &str, names: &mut Names| rewrite::renamed(&parsed(text, names), &to, names);
     prelude.file = Some(own);
 
     // First everything is checked but the insides of the handlers, which says what they take along.
@@ -146,7 +166,8 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
     let known: Vec<Known> = known.iter().map(|(file, handler, captures)| Known { file: *file, handler, captures: captures.clone() }).collect();
     let effects = |h: &Handler| {
         let mut e = 0;
-        for n in &h.print.names {
+        // The state and what the handler takes along are variables, whatever else has their names.
+        for n in h.print.names.iter().filter(|&&n| n != state.name && h.captures.iter().all(|c| c.0 != n)) {
             for f in files.iter().flat_map(|f| &f.funcs).filter(|f| f.name == *n) {
                 e |= f.uses;
             }
@@ -177,7 +198,7 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
         let name = format!("Page.{}", names.get(h.name));
         let name = names.intern(&name);
         let mut ty = |text: &str| {
-            let f = library(&format!("type T = {{ x: {text} }}"), &mut names);
+            let f = parsed(&format!("type T = {{ x: {text} }}"), &mut names);
             f.structs.into_iter().next().unwrap().fields.pop().unwrap().1
         };
         let param = |name, ty| Param { name, ty, mutable: false, by_ref: false, default: None };

@@ -222,6 +222,9 @@ pub const SPECIALS: [(&str, Special); 29] = [
     ("reverse", Special::Reverse), ("charCodeAt", Special::CharCode), ("toString", Special::Text),
 ];
 
+pub fn belongs(name: &str) -> String {
+    format!("`{name}` belongs to the language, so this needs another name, such as `{name}_`")
+}
 /// Those that a program can have its own function in place of.
 pub fn replaceable() -> impl Iterator<Item = (&'static str, Special)> {
     SPECIALS.into_iter().filter(|s| s.1.replaceable())
@@ -484,7 +487,7 @@ impl<'a> Program<'a> {
     }
     /// A type that every program with HTML has.
     fn page_type(&self, name: &str) -> Ty {
-        match self.names.find(name).and_then(|n| self.by_name.get(&n)) {
+        match self.names.find_builtin(name).or_else(|| self.names.find(name)).and_then(|n| self.by_name.get(&n)) {
             Some(&Global::Struct(i)) => Ty::Struct(i),
             Some(&Global::Enum(i)) => Ty::Enum(i),
             _ => Ty::Unit,
@@ -1006,7 +1009,8 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         p.by_name.insert(names.find(n).unwrap(), Global::Special(s));
     }
     // What the compiler and the library call.
-    p.by_name.extend(replaceable().map(|(n, s)| (names.find_builtin(n).unwrap(), Global::Special(s))));
+    let all: Vec<_> = p.by_name.iter().filter_map(|(&n, &g)| Some((names.find_builtin(names.get(n))?, g))).collect();
+    p.by_name.extend(all);
     let mut by_name = std::mem::take(&mut p.by_name);
     let mut library: HashSet<Sym> = by_name.keys().copied().collect();
     for (fi, f) in files.iter().enumerate() {
@@ -1018,7 +1022,7 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
             // A program can have its own function with the name of a list function.
             if old.is_some_and(|o| !matches!(o, Global::Special(s) if s.replaceable())) || builtin_type {
                 let name = names.get(name);
-                let msg = if name.starts_with(RULE) { "there are two rules with this name".into() } else if library.contains(&n) && !added { format!("`{name}` belongs to the language, so this needs another name, such as `{name}_`") } else { format!("`{name}` is already defined") };
+                let msg = if name.starts_with(RULE) { "there are two rules with this name".into() } else if library.contains(&n) && !added { belongs(name) } else { format!("`{name}` is already defined") };
                 errors.push((fi, Error { line, msg }));
             }
             if added { library.insert(n) } else { library.remove(&n) };
@@ -1898,8 +1902,8 @@ impl<'p, 'a> Checker<'p, 'a> {
             Global::Generic(k) => matches!(self.p.generics[*k].1, Generic::Func(_)),
             _ => true,
         });
-        let hidden = ["Page.", "Play.", "Input.", "Text.", RULE];
-        let near = all.map(|g| self.p.names.get(*g.0)).filter(|n| !hidden.iter().any(|h| n.starts_with(h)));
+        let hidden = ["Page.", "Play."];
+        let near = all.map(|g| self.p.names.get(*g.0)).filter(|n| !hidden.iter().any(|h| n.starts_with(h)) && !Names::is_builtin(n));
         let low = last.to_lowercase();
         let of = name.split_once('.').map_or(String::new(), |n| n.0.to_lowercase());
         if low == "log" && of != "math" {

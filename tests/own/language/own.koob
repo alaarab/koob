@@ -33,3 +33,12 @@ test("the program calls the program's", () => {
   expect("a,b".split(",")).toBe(["?"])
   expect([{ n: 1, s: "" }].sortBy(1)).toBe(none)
 })
+enum Text { Short, Long(int) }
+function gives(m: Record<string, int>, has: (m: Record<string, int>, k: string) => boolean, get: (m: Record<string, int>, k: string, o: int) => int): string {
+  return `${"x" in m} ${m["x"] ?? 0} ${has(m, "x")} ${get(m, "x", 0)}`
+}
+test("operators don't call the program's functions either", () => {
+  const m: Record<string, int> = {}
+  expect(gives(m, (m, k) => true, (m, k, o) => 7)).toBe("false 0 true 7")
+  expect(Text.Long(2) == Text.Short).toBe(false)
+})

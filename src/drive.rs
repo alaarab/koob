@@ -7,7 +7,7 @@ use crate::check::Program;
 use crate::jit::{self, Outcome};
 use crate::picture::{Canvas, Draw};
 use crate::project::{entry, reachable, Project};
-use crate::syntax::Names;
+use crate::syntax::{Names, RULE};
 use crate::{hash, page, web, NAME};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_char;
@@ -272,6 +272,10 @@ fn seconds(s: &str) -> Option<f64> {
 
 /// Writes the script as code: functions that keep its line numbers, and the game's loop.
 fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
+    // Only code that the compiler writes has such names.
+    if let Some(i) = script.lines().position(|l| l.contains(Names::TAG)) {
+        return Err(Error(i + 1, "unexpected character".into()));
+    }
     let mut w = Writer { update: game.update(), held: game.held().into(), input: game.input.clone(), draws: game.draws, ..Writer::default() };
     w.now = Some(0);
     if game.keys {
@@ -423,7 +427,10 @@ pub fn random(p: &mut Project, games: i64, seconds: f64, always: Option<&str>) -
     let mut game = game(p)?;
     let mut code = String::new();
     if let Some(a) = always {
-        code = format!("function Never.always(world: {}): boolean {{ return !({a}) }}\n", game.world);
+        if a.contains(Names::TAG) {
+            return Err("unexpected character in this condition".into());
+        }
+        code = format!("function {RULE}always(world: {}): boolean {{ return !({a}) }}\n", game.world);
         game.always(a, p.file_names().len() - page::FILES.len());
     }
     let start = std::time::Instant::now();

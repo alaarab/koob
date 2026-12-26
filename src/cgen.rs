@@ -620,7 +620,7 @@ fn check_layouts(p: &Program) {
         let l = p.layout(l);
         (l.size, l.cells.iter().map(|c| c.0).collect::<Vec<_>>())
     };
-    let find = |n: &str| p.by_name[&p.names.find(n).unwrap()];
+    let find = |n: &str| p.by_name[&p.names.find_builtin(n).or_else(|| p.names.find(n)).unwrap()];
     let (Global::Struct(html), Global::Enum(part)) = (find("Html"), find("HtmlPart")) else { unreachable!() };
     assert_eq!(at(Ty::Struct(html)), (24, vec![0, 8, 16]));
     assert_eq!(at(Ty::Enum(part)), (40, vec![32, 0, 8, 16, 24]));

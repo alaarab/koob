@@ -79,6 +79,9 @@ impl Names {
     pub fn written(n: &str) -> String {
         format!("{n}{}{}", Self::TAG, Self::BUILTIN)
     }
+    pub fn is_builtin(n: &str) -> bool {
+        n.split_once(Self::TAG).is_some_and(|n| n.1.parse() == Ok(Self::BUILTIN))
+    }
     pub fn find_builtin(&self, n: &str) -> Option<Sym> {
         self.find(&Self::written(n))
     }
@@ -359,7 +362,7 @@ pub struct Rule {
     pub func: Sym,
 }
 /// How the functions behind rules start. The rest comes from the rule's title.
-pub const RULE: &str = "Never.";
+pub const RULE: &str = "Play.rule_";
 
 #[derive(Clone)]
 pub struct Struct {
@@ -1383,7 +1386,7 @@ impl<'a> Parser<'a, '_> {
         let (mut stmts, place) = self.pinned_for(place, acts(&i));
         let length = new(Kind::Field(Box::new(place.clone()), self.names.intern("length")));
         let (from, at) = (self.made_up(), self.made_up());
-        let max = self.names.intern("Math.max");
+        let max = self.names.builtin("Math.max");
         let back = new(Kind::Bin(Op::Add, Box::new(new(Kind::Var(from))), Box::new(length.clone())));
         let back = new(Kind::Call(max, vec![back, new(Kind::Int(0))]));
         let first = from_end(new(Kind::Var(from)), back);
@@ -1401,7 +1404,7 @@ impl<'a> Parser<'a, '_> {
         let new = |k| Expr::new(line, k);
         let act = items.iter().any(acts) || count.as_ref().is_some_and(acts);
         let (mut stmts, place) = self.pinned_for(place, act || acts(&i));
-        let (from, slice, max) = (self.made_up(), self.names.builtin("slice"), self.names.intern("Math.max"));
+        let (from, slice, max) = (self.made_up(), self.names.builtin("slice"), self.names.builtin("Math.max"));
         let at = || new(Kind::Var(from));
         stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
         let (mut count, mut items) = (count, items);
@@ -2201,13 +2204,13 @@ impl<'a> Parser<'a, '_> {
             };
             left = Expr::new(line, match (t, op) {
                 (_, Some(op)) => Kind::Bin(op, Box::new(left), Box::new(right)),
-                (Tok::P("**"), _) => Kind::Call(self.names.intern("Math.pow"), vec![left, right]),
-                (Tok::Ident(_), _) => Kind::Call(self.names.intern("has"), vec![right, left]),
+                (Tok::P("**"), _) => Kind::Call(self.names.builtin("Math.pow"), vec![left, right]),
+                (Tok::Ident(_), _) => Kind::Call(self.names.builtin("has"), vec![right, left]),
                 _ => {
                     let Kind::Index(m, k, _) = left.kind else {
                         return Err(Error { line, msg: "`??` needs something like `map[key]` on its left".into() });
                     };
-                    Kind::Call(self.names.intern("get"), vec![*m, *k, right])
+                    Kind::Call(self.names.builtin("get"), vec![*m, *k, right])
                 }
             });
         }
@@ -2338,7 +2341,7 @@ impl<'a> Parser<'a, '_> {
                 }
             }
         }
-        let mut code = parse(MERGE, self.names).expect("MERGE is fine").funcs.remove(0).body;
+        let mut code = parse_own(&MERGE.replace("Math.min", &Names::written("Math.min")), self.names).expect("MERGE is fine").funcs.remove(0).body;
         let [these, comparison, from] = ["sortThese", "sortCompare", "sortFrom"].map(|n| self.names.intern(n));
         code.tail = Some(Box::new(Expr::new(line, Kind::Var(from))));
         // The two items have the names from the comparison, and all else a new one, so that the comparison can use any name.

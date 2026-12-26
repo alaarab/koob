@@ -369,7 +369,7 @@ with tempfile.TemporaryDirectory() as d:
             out = run(compiler, "build", path, "-o", f"{d}/built")
             got["built"] = out + run(f"{d}/built")
         for how, text in got.items():
-            clean = lambda s: s.replace("ran out of memory", "").strip()
+            clean = lambda s: re.sub(r"ran out of memory.*", "", s).strip()
             if not same_text(clean(want), clean(text), how == "built"):
                 keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_opt_{seed}_{count}.{pathlib.Path(compiler).name}"
                 keep.write_text(path.read_text())

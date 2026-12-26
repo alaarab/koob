@@ -21,7 +21,7 @@ function main() uses Console {
 }
 ```
 
-`koob new app` starts a program in a folder, `koob run .` runs main(), `koob test .` runs the tests, `koob build . -o app` makes an executable. Every `.koob` file in the folder,
+`koob new app` starts a program in a folder, `koob run .` runs main(), `koob test .` runs the tests, `koob build . -o app` makes an executable. A program may use half of the computer's memory, or as many GB as `MAX_MEMORY` in the environment says. Every `.koob` file in the folder,
 and in folders inside it, is one program without imports (or [with them](#generics-and-modules)). To try something out, use a folder somewhere else.
 
 ## What differs from TypeScript

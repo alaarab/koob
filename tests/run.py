@@ -699,6 +699,45 @@ function main() uses Console {
     return "says so in 4 ways"
 
 
+def memory():
+    """A program stops before it takes all memory from the others, and says how it can get more."""
+    if sys.platform == "win32":
+        import ctypes
+        # The size of what comes back, how full it is, and then how much there is in all.
+        found = (ctypes.c_uint64 * 8)(64)
+        assert ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(found))
+        all_ = found[1]
+    else:
+        all_ = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGESIZE")
+
+    def says(limit):
+        gb = lambda b: f"{(b >> 20) * 10 // 1024 / 10:g} GB"
+        more = min(2 * limit, 64 << 30)
+        return f"ran out of memory. A program may use {gb(limit)}" + (f" here. MAX_MEMORY={gb(more)[:-3]} allows {gb(more)}" if limit < 64 << 30 else "")
+
+    usual = min(all_ // 2 & ~0xffff, 64 << 30)
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / f"main.{name}").write_text("""
+function main() uses Console {
+  // The loop asks for all of its memory at once, so it fails before any of it is touched.
+  if (args().length > 0) { let xs: int[] = []; for (let i = 0; i < 20_000_000_000; i++) xs.push(i); console.log(xs.length) }
+  let s = "x"
+  console.log("before")
+  while (s.length < 1_000_000_000) s = s + s
+}
+test("t", () => { let s = "x"; while (s != "") { s = s + s } })
+""")
+        run(compiler, "build", d, "-o", f"{d}/native")
+        for cmd in ([compiler, "run", d], [f"{d}/native"]):
+            for set_, more, want in (("0.125", [], says(1 << 27)), ("0.5", [], says(1 << 29)), (None, ["much"], says(usual)), ("none", ["much"], says(usual)), ("64", ["much"], says(64 << 30)), ("1000", ["much"], says(64 << 30))):
+                env = {k: v for k, v in os.environ.items() if k != "MAX_MEMORY"} | ({"MAX_MEMORY": set_} if set_ else {})
+                r = subprocess.run(cmd + more, capture_output=True, text=True, timeout=20, env=env)
+                assert (r.returncode, r.stdout, r.stderr.splitlines()[0]) == (1, "" if more else "before\n", want), (cmd, set_, want, r)
+        r = subprocess.run([compiler, "test", d], capture_output=True, text=True, timeout=60, env={**os.environ, "MAX_MEMORY": "0.125"})
+        assert "ran out of memory. A test may use 1 GB\n" in r.stdout, r
+    return f"stops at {usual / 2**30:g} GB unless told otherwise"
+
+
 def conditions():
     """A short program with exponentially many paths through its conditions."""
     with tempfile.TemporaryDirectory() as d:
@@ -874,6 +913,7 @@ jobs["what errors say"] = errors
 jobs["shared conditions"] = conditions
 jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
+jobs["a program that runs out of memory"] = memory
 def new():
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "new", f"{d}/app")

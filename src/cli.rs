@@ -66,9 +66,9 @@ fn create(dir: &str) -> Result<(), String> {
 }
 
 pub const TIMEOUT_MS: i64 = 2000;
-/// How much memory a test may use, and a program.
+/// How much memory a test may use. For a program, the runtime finds out what the computer has.
 const TEST_MEMORY: i64 = 1 << 30;
-pub const MEMORY: i64 = 1 << 36;
+pub const MEMORY: i64 = 0;
 
 impl Project {
     /// Runs each test that has no cached pass, prints the results, and returns whether all is well.

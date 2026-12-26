@@ -206,6 +206,15 @@ static char *put_int(char *to, int64_t n) {
 }
 // What isn't text, and where. There is room for the longest path, and a shorter one if it isn't text itself.
 STATE LOCAL char not_text[4400];
+// How many bytes a program may use, or 0 before it is known, and whether it asked for more. A test has a limit of its own.
+STATE size_t region_limit START(0);
+STATE int over_limit START(0), limit_of_test START(0);
+#define MOST_MEMORY ((size_t)1 << 36)
+static char *put_gigabytes(char *to, size_t bytes) {
+    size_t tenths = (bytes >> 20) * 10 / 1024;
+    to = put_int(to, tenths / 10);
+    return tenths % 10 ? put_int(put_text(to, "."), tenths % 10) : to;
+}
 static const char *rt_reason(int64_t code) {
     static LOCAL char b[128];
     switch (code) {
@@ -216,7 +225,16 @@ static const char *rt_reason(int64_t code) {
         return b;
     case STACK: return "ran out of stack, which often means that a function calls itself forever";
     case TIMEOUT: return "took too long";
-    case MEMORY: return "ran out of memory";
+    case MEMORY: {
+        char *to = put_text(b, "ran out of memory");
+        if (!over_limit) return b;
+        to = put_text(put_gigabytes(put_text(to, limit_of_test ? ". A test may use " : ". A program may use "), region_limit), " GB");
+        if (limit_of_test || region_limit >= MOST_MEMORY) return b;
+        size_t more = region_limit < MOST_MEMORY / 2 ? 2 * region_limit : MOST_MEMORY;
+        to = put_text(put_gigabytes(put_text(to, " here. MAX_MEMORY="), more), " allows ");
+        put_text(put_gigabytes(to, more), " GB");
+        return b;
+    }
     case NUMBER: return "this string isn't a whole number";
     case BAD_FLOAT: return "this string isn't a number";
     case IO: return "a file can't be read or written";
@@ -476,19 +494,39 @@ static COLD void region_grow(size_t need) {
     first.region_end = (char *)(uintptr_t)(have > (size_t)-1 ? (size_t)-1 : have);
 }
 #else
-STATE size_t region_limit START((size_t)1 << 36);
+// Half of what the computer has, or as many GB as MAX_MEMORY says. A program that never stops asking for more has to fail before the
+// computer has none left for the others.
+static COLD size_t most_memory(void) {
+    const char *own = getenv("MAX_MEMORY");
+    double bytes = own ? atof(own) * (1 << 30) : 0;
+    if (!(bytes >= 1 << 20)) {
+#ifdef _WIN32
+        MEMORYSTATUSEX all = {.dwLength = sizeof all};
+        bytes = GlobalMemoryStatusEx(&all) ? (double)all.ullTotalPhys / 2 : 0;
+#else
+        bytes = (double)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE) / 2;
+#endif
+    }
+    // It has to end where a page does.
+    return bytes > 0 && bytes < MOST_MEMORY ? (size_t)bytes & ~(size_t)0xffff : MOST_MEMORY;
+}
+static COLD _Noreturn void too_much(void) {
+    over_limit = 1;
+    rt_fail(MEMORY, -1);
+}
 #ifdef _WIN32
 static char *region_ready;
 static COLD void region_grow(size_t need) {
 #ifdef JIT
     if (HEAP != &first) return add_region(HEAP, need);
 #endif
+    if (!region_limit) region_limit = most_memory();
     if (!first.region) {
-        first.region = VirtualAlloc(NULL, (size_t)1 << 36, MEM_RESERVE, PAGE_READWRITE);
+        first.region = VirtualAlloc(NULL, MOST_MEMORY, MEM_RESERVE, PAGE_READWRITE);
         if (!first.region) rt_fail(MEMORY, -1);
         first.region_next = first.region_end = region_ready = first.region;
     }
-    if (need > (size_t)(first.region + region_limit - first.region_next)) rt_fail(MEMORY, -1);
+    if (need > (size_t)(first.region + region_limit - first.region_next)) too_much();
     size_t have = region_ready - first.region, want = first.region_next - first.region + need;
     if (want > have) {
         // At least half as much again, so that this doesn't happen often.
@@ -504,13 +542,14 @@ static COLD void region_grow(size_t need) {
 #ifdef JIT
     if (HEAP != &first) return add_region(HEAP, need);
 #endif
+    if (!region_limit) region_limit = most_memory();
     if (!first.region) {
-        first.region = mmap(NULL, (size_t)1 << 36, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        first.region = mmap(NULL, MOST_MEMORY, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (first.region == MAP_FAILED) { first.region = NULL; rt_fail(MEMORY, -1); }
         first.region_next = first.region;
     }
     first.region_end = first.region + region_limit;
-    if (need > (size_t)(first.region_end - first.region_next)) rt_fail(MEMORY, -1);
+    if (need > (size_t)(first.region_end - first.region_next)) too_much();
 }
 #endif
 #endif
@@ -3249,7 +3288,7 @@ static void empty_heap(void) {
     first.live = 0;
 }
 Run *jit_first(void) { return &first.run; }
-// Runs f from a clean start. `fakes` holds a flag and a starting value for each effect.
+// Runs f from a clean start, with 0 for `memory` if it may use what a program may. `fakes` holds a flag and a starting value for each effect.
 int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out, const void *map, Record visit, Trace *calls) {
     lines = map;
     record = visit;
@@ -3259,7 +3298,8 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
     fake_file_count = 0;
     seeded = fake[1];
     if (seeded) seed = (uint64_t)fake_state[1] ^ 0x5bd1e995;
-    region_limit = memory;
+    limit_of_test = memory != 0, over_limit = 0;
+    region_limit = memory ? (size_t)memory : most_memory();
     empty_heap();
     first.run.steps = INT64_MAX;
     HEAP = &first;

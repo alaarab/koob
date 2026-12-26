@@ -1608,7 +1608,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 if let Some(of) = of.filter(|&of| of != e.name) {
                     let (name, right) = (p.names.get(of), p.names.get(e.name));
                     // Without the enum's name, a small letter starts a name for any value.
-                    let hint = if f.starts_with(|c: char| c.is_ascii_lowercase()) { String::new() } else { format!(". Write only `{f}`") };
+                    let hint = if f.starts_with(|c: char| c.is_ascii_uppercase()) { format!(". Write only `{f}`") } else { String::new() };
                     return err(arm.line, match (p.same(of, e.name), p.by_name.contains_key(&of)) {
                         (true, false) => format!("there is no enum `{name}`"),
                         (true, true) => format!("this value is the `{right}` of another file{hint}"),
@@ -2071,9 +2071,22 @@ impl<'p, 'a> Checker<'p, 'a> {
             _ => self.empty(e),
         }
     }
+    /// Whether a call in `e` is of something generic, which can become something else by what it is used as.
+    fn has_generic(&self, e: &Expr) -> bool {
+        let mut found = false;
+        crate::ir::walk(e, &mut |k: &Kind| {
+            let n = match k {
+                Kind::Call(n, _) => *n,
+                Kind::Method(n, args) => self.spaced(*n, args).0,
+                _ => return,
+            };
+            found |= matches!(self.p.by_name.get(&n), Some(Global::Generic(_)));
+        });
+        found
+    }
     /// Looks at one more value for a type parameter that is an int only because of a value before it.
     fn widen(&mut self, (q, e, by_ref): &(&TypeExpr, &Expr, bool), t: &mut Option<Ty>, known: &mut [(Sym, Option<Ty>)], loose: &mut Vec<Sym>) -> Res<()> {
-        if t.is_none() && matches!(q, TypeExpr::Name(n) if loose.contains(n)) && !self.unsure(e) {
+        if t.is_none() && matches!(q, TypeExpr::Name(n) if loose.contains(n)) && !self.unsure(e) && !self.has_generic(e) {
             let own = if *by_ref { self.place(e)? } else { self.expr(e, Ty::Unit)? };
             *t = Some(own);
             self.learn(q, own, known, loose, !by_ref);

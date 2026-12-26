@@ -118,3 +118,10 @@ test("what else says that it is an int still counts", () => {
   expect(chain(1, x => x, x => x, x => x, 2)).toBe(1)
   expect(chain(1, x => x / 2, x => x * 2, x => x + 1, 2.5)).toBe(2)
 })
+function later<T extends int | number>(x: int, a: T = 0, b: T = 0): T { return b }
+function less<T extends int | number>(a: T, b: T): T { return a - b }
+function lessTwice(): number { return less(0, less(9007199254740993, 9007199254740992)) }
+test("a generic call as an argument still becomes what it is used as", () => {
+  expect(later(0, 1, later(0))).toBe(0)
+  expect(lessTwice()).toBe(0)
+})

@@ -99,3 +99,17 @@ test("functions that call themselves", () => {
   const k = 3
   expect(count(4, x => x * k)).toBe(30)
 })
+
+function isOdd(f: () => number): boolean { return f() % 2 == 1 }
+function askOdd(f: () => int): boolean { return isOdd(f) }
+function addTwice(f: (x: int) => number): number { return f(1) + f(2) }
+function pass(f: (x: int) => int): number { return addTwice(f) }
+function chain<A, B, C, D, E>(i: (x: D) => E, h: (x: C) => D, g: (x: B) => C, f: (x: A) => B, x: A): E { return i(h(g(f(x)))) }
+test("a function that goes on to another one gives what that one wants", () => {
+  expect(askOdd(() => 9007199254740993)).toBe(false)
+  let n = 0
+  expect(pass(x => { n += x
+    return x * 2 })).toBe(6)
+  expect(n).toBe(3)
+  expect(chain(x => x + 0.5, x => x.length, x => `${x}!`, x => x * 2, 21)).toBe(3.5)
+})

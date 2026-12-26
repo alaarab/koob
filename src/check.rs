@@ -815,8 +815,8 @@ impl<'a> Program<'a> {
         }
         // Someone who writes this most likely expects the caller to see it.
         let lost = |q: &&Param| !q.by_ref && !fixed(q) && (f.body.changes_part(q.name) || self.changing.passes(self.names, &f.body, q.name));
-        let gives = |t: Ty| self.types.contains(sig.ret, t, &mut vec![]);
-        if let (true, Some((q, _))) = (sig.ret != Ty::Unit && !f.declared, f.params.iter().zip(&sig.params).find(|(q, s)| lost(q) && !gives(s.1))) {
+        let gives = |t: Ty| self.types.contains(sig.ret, t, &mut vec![]) || sig.refs.iter().any(|&r| sig.params.get(r).is_some_and(|r| self.types.contains(r.1, t, &mut vec![])));
+        if let (true, Some((q, _))) = ((sig.ret != Ty::Unit || !sig.refs.is_empty()) && !f.declared, f.params.iter().zip(&sig.params).find(|(q, s)| lost(q) && !gives(s.1))) {
             let (n, q) = (self.names.get(f.name), self.names.get(q.name));
             let msg = if sig.ret != Ty::Unit && sig.ret == self.page_type("Html") {
                 format!("this changes `{q}` while the page is shown. To do that later, name it first, as in `const go = () => {q}.count++`, or give it to something that starts with `on`")
@@ -2128,7 +2128,11 @@ impl<'p, 'a> Checker<'p, 'a> {
         let mut loose = vec![];
         // Those that say little themselves come last, when most is known.
         // What a function gives back can say what another one gets.
-        for late in [false, true, true] {
+        // Each round but the first two can only go on from what the one before it found.
+        let mut round = 0;
+        loop {
+            let late = round > 0;
+            let before = known.clone();
             for (i, (q, e, by_ref)) in given.iter().enumerate() {
                 if let TypeExpr::Func(params, ret) = q {
                     if types[i].is_some() || !Self::unknown(q, &known) || params.iter().any(|q| Self::unknown(&q.1, &known)) {
@@ -2163,6 +2167,10 @@ impl<'p, 'a> Checker<'p, 'a> {
             if let Some(ret) = ret {
                 self.learn(ret, want, &mut known, &mut loose, false);
             }
+            round += 1;
+            if round > 2 && known == before {
+                break;
+            }
         }
         for (k, q) in known.iter_mut().zip(g.types()) {
             if let (Some(Ty::Int), Limit::Types(v), true) = (k.1, &q.limit, loose.contains(&k.0)) {
@@ -2177,7 +2185,17 @@ impl<'p, 'a> Checker<'p, 'a> {
             let how = if let Generic::Func(_) = g { format!("`{name}<{ints}>(...)`") } else { format!("`const x: {name}<{ints}> = ...`") };
             return err(line, format!("nothing here says what `{}` of `{name}` is. Write it, as in {how}", p.names.get(*n)));
         }
-        let all: Vec<Ty> = known.iter().map(|k| k.1.unwrap()).collect();
+        let mut all: Vec<Ty> = known.iter().map(|k| k.1.unwrap()).collect();
+        // `Option.Some([1])` as an `Option<number[]>`: what it is used as says it all, and the values become that.
+        if let (Some(TypeExpr::With(..) | TypeExpr::List(_) | TypeExpr::Map(..)), true) = (ret, functions.is_empty()) {
+            let mut used: Vec<(Sym, Option<Ty>)> = known.iter().map(|k| (k.0, None)).collect();
+            self.learn(ret.unwrap(), want, &mut used, &mut vec![], false);
+            let used: Vec<Ty> = used.iter().filter_map(|k| k.1).collect();
+            if used.len() == all.len() && used != all {
+                all = used;
+                types.fill(None);
+            }
+        }
         p.allowed(g, &all, line)?;
         Ok((all, types))
     }
@@ -2215,7 +2233,10 @@ impl<'p, 'a> Checker<'p, 'a> {
             let (want, gives) = p.func_type(&types_of[i], e.line)?;
             self.settle(e.line)?;
             let function = match functions.iter().position(|x| x.0 == at) {
-                Some(k) => functions.swap_remove(k).1,
+                Some(k) => match functions.swap_remove(k).1 {
+                    Function::Known(t) if (p.as_given(t).unwrap().ret, gives) == (Ty::Int, Ty::Float) => self.function(a, name, &want, Some(gives))?,
+                    f => f,
+                },
                 None => self.function(a, name, &want, Some(gives))?,
             };
             let got = self.gives(&function);
@@ -2249,6 +2270,12 @@ impl<'p, 'a> Checker<'p, 'a> {
         if let Some((_, n)) = changed.iter().find(|c| used.iter().any(|u| u.0 != c.0 && u.1 == c.1)) {
             let n = p.names.get(*n);
             return err(e.line, format!("two arguments of `{name}` use `{n}` here, and one of them changes it. Give the other one a copy, as in `const old = {n}`"));
+        }
+        // A function takes along what its variables hold when it is made, so nothing after it may change them.
+        let later = |k: usize, n: Sym| args.iter().skip_while(|a| a.0 != k).skip(1).any(|a| !is_function(a.0) && !refs.contains(&a.0) && (a.1.changes(n) || p.changing.passes_in(p.names, a.1, n)));
+        if let Some((_, n)) = used.iter().find(|u| is_function(u.0) && later(u.0, u.1)) {
+            let n = p.names.get(*n);
+            return err(e.line, format!("a function for `{name}` uses `{n}`, and an argument after it changes that. Give that one a line of its own first"));
         }
         if let (Some((_, n)), Kind::Component(..)) = (changed.first(), &e.kind) {
             return err(e.line, format!("this changes `{}`, and a page can't change while it is shown", p.names.get(*n)));
@@ -2310,8 +2337,14 @@ impl<'p, 'a> Checker<'p, 'a> {
                     let how = if got != need { format!("takes {}, and `{name}` gives it {need}", values(got)) } else { format!("is {}, which takes other values than `{name}` gives it", p.show(t)) };
                     return err(e.line, format!("`{}` {how}", p.names.get(*n)));
                 }
-                self.uses(name, g.uses, e.line)?;
-                return Ok(Function::Known(t));
+                if (g.ret, gives) != (Ty::Int, Some(Ty::Float)) {
+                    self.uses(name, g.uses, e.line)?;
+                    return Ok(Function::Known(t));
+                }
+                // Its ints have to become numbers, so this is `x => f(x)`.
+                let params: Vec<Sym> = (0..want.len()).map(made_up).collect();
+                let args = params.iter().map(|&n| Expr::new(e.line, Kind::Var(n))).collect();
+                (params, value_block(Expr::new(e.line, Kind::Call(*n, args))))
             }
             Kind::Each(names, body) => {
                 if let Some(t) = self.again(e, want, gives)? {
@@ -2658,11 +2691,12 @@ impl<'p, 'a> Checker<'p, 'a> {
                     Ty::List(l) => p.types.item(l),
                     _ => Ty::Unit,
                 };
+                let mut empty = vec![];
                 for (k, x) in items.iter().enumerate() {
                     if let Kind::Spread(l) = &x.kind {
                         let hint = if item == Ty::Unit { Ty::Unit } else { p.types.list_of(item) };
                         match self.expr(l, hint)? {
-                            Ty::Empty => {}
+                            Ty::Empty => empty.push((x, l)),
                             Ty::List(l) if item == Ty::Unit => item = p.types.item(l),
                             Ty::List(l) if p.types.item(l) == item => {}
                             t => return err(x.line, format!("`...` needs a list of the same type, not {}", p.show(t))),
@@ -2686,7 +2720,16 @@ impl<'p, 'a> Checker<'p, 'a> {
                         _ => self.fits(t, item, x.line, "this item")?,
                     }
                 }
-                if item == Ty::Unit { Ty::Empty } else { p.types.list_of(item) }
+                if item == Ty::Unit {
+                    return Ok(Ty::Empty);
+                }
+                let list = p.types.list_of(item);
+                // What was empty before the first item is of the same type.
+                for (x, l) in empty {
+                    self.expr(l, list)?;
+                    x.ty.set(l.ty.get());
+                }
+                list
             }
             Kind::Spread(_) => return err(e.line, "`...` only works in a list, or first in `{ }`".into()),
             Kind::Object(None, entries) if matches!(want, Ty::Map(_)) || entries.iter().any(|x| x.name.is_none()) => {
@@ -3107,7 +3150,11 @@ fn cast(e: &Expr, to: Ty) {
         Kind::If(_, a, Some(b)) => [a, b].into_iter().for_each(block),
         Kind::Block(b) => block(b),
         Kind::Match(_, arms) => arms.iter().for_each(|a| block(&a.body)),
-        _ => e.cast.set(if to == Ty::Text { Cast::Text(from) } else { Cast::Float }),
+        _ => e.cast.set(match (to, e.cast.get()) {
+            (Ty::Text, Cast::Float) => Cast::NumberText,
+            (Ty::Text, _) => Cast::Text(from),
+            _ => Cast::Float,
+        }),
     }
 }
 fn block_to_float(b: &Block) {

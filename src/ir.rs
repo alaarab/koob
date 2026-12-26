@@ -1345,6 +1345,11 @@ impl<'p, 'a> Lower<'p, 'a> {
                 v = self.val(Ty::Float, r);
             }
             Cast::Text(_) => v = self.into_text(v),
+            Cast::NumberText => {
+                let r = self.un(Un::ToFloat, v.regs[0]);
+                v = self.val(Ty::Float, r);
+                v = self.into_text(v);
+            }
         }
         if v.ty == Ty::Never && want != Ty::Unit {
             // Code after this never runs, but it still needs registers to name.
@@ -1355,7 +1360,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn evaluate(&mut self, e: &'p Expr, want: Ty) -> Val {
         let source = match e.cast.get() {
             Cast::Text(t) => t,
-            Cast::Float => Ty::Int,
+            Cast::Float | Cast::NumberText => Ty::Int,
             Cast::None => e.ty.get(),
         };
         match &e.kind {

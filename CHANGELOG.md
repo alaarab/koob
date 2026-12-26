@@ -14,6 +14,9 @@
 - Fixed: with imports, `const p = { score: 1 }` could be an error because of a type that only another file sees. The types that a file sees now come first.
 - **Now an error:** more types than a type has parameters, as in `Box<int, string>` for `Box<T>`, and the name of another enum in a `match`, as in `Other.Ready => ...`. Both were ignored.
 - **Changed, as in TypeScript:** `"abc".replaceAll("", "-")` gives `-a-b-c-`. Before, it gave `abc`, although `replace("", "-")` always gave `-abc`.
+- **Fixed: wrong results without an error.** Three rare ones: a function that gives `int` and goes on as one that gives `number`, `"" + (c ? 1 : 0.5)` with ints over 2^53, and a function as an argument whose variable a later argument changes, as in `read(() => x, bump(x))`. The last one is now an error.
+- **Now an error:** a function with a `ref` parameter that changes a list or an object which isn't `ref` and doesn't come back. The change was lost, which is an error in all other functions.
+- Fixed: `[...match (x) { _ => [] }, 1]` crashed the compiler, four or more functions in one call were too many to find their types, and `Option.Some([1])` can be an `Option<number[]>`.
 - **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
 - **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.
 - **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and

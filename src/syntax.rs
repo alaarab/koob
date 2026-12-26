@@ -191,6 +191,8 @@ pub enum Cast {
     Float,
     /// Something next to a string, with its type before conversion.
     Text(Ty),
+    /// An int that becomes a number and then text, as in `"" + (c ? 1 : 0.5)`.
+    NumberText,
 }
 
 impl Expr {

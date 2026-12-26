@@ -61,6 +61,8 @@ pub struct Game {
     fields: Vec<(String, String)>,
     /// What writes all of an input as code.
     whole: String,
+    /// The functions for that.
+    coders: String,
     pub rules: Vec<Rule>,
     own_no_input: bool,
     /// Covers all that the rules and the bots can reach.
@@ -101,10 +103,11 @@ impl Game {
         };
         let mut parts = vec![];
         parts_of(p, input, "", &mut parts);
+        let mut coder = Coder { p, made: vec![] };
         let fields = match input {
             Ty::Struct(s) => p.types.structs[s as usize].fields.iter().map(|f| {
                 let name = p.names.get(f.0).to_string();
-                (name.clone(), as_code(p, f.1, &format!("input.{name}")))
+                (name.clone(), coder.code(f.1, &format!("input.{name}")))
             }).collect(),
             _ => vec![],
         };
@@ -142,7 +145,8 @@ impl Game {
             bot,
             parts,
             fields,
-            whole: as_code(p, input, "input"),
+            whole: coder.code(input, "input"),
+            coders: coder.made.iter().map(|m| &*m.1).collect(),
             chance: entry(p, "draw").is_some_and(|f| p.funcs[f].1.uses & RANDOM != 0),
             rules,
             own_no_input: !matches!(p.names.find("noInput").and_then(|n| p.by_name.get(&n)), Some(&Global::Func(i)) if p.funcs[i].0 == 0),
@@ -209,7 +213,7 @@ impl Game {
         }
         // A replay is code of the program, where `noInput` can be another function.
         let shown = if self.keys && !self.own_no_input {
-            let fields: String = self.fields.iter().map(|(f, code)| format!("  if (input.{f} != none.{f}) out += `, {f}: {code}`\n")).collect();
+            let fields: String = self.fields.iter().map(|(f, code)| format!("  if (`{code}` != `{}`) out += `, {f}: {code}`\n", code.replace("(input.", "(none."))).collect();
             format!("  const none = {no_input}()\n  let out = \"\"\n{fields}  return out == \"\" ? \"noInput()\" : `{{ ...noInput()${{out}} }}`")
         } else {
             format!("  return `{}`", self.whole)
@@ -289,7 +293,7 @@ function {MADE}.number(x: number): string {{
   if (x != 0 && x / 2 == x) return x > 0 ? \"(1.0 / 0.0)\" : \"(-1.0 / 0.0)\"
   // Without a point it would be an integer, and maybe too large for one.
   const text = `${{x}}`
-  return Math.abs(x) > 1e15 && x < 1e21 && x > -1e21 ? text + \".0\" : text
+  return Math.abs(x) > 1e15 && Math.abs(x) < 1e21 && !text.includes(\".\") ? text + \".0\" : text
 }}
 // A list shows its items the way that they are written in code.
 function {MADE}.item<T>(x: T): string {{
@@ -310,7 +314,7 @@ function {MADE}.states(inputs: {input}[]): string[] {{
   return [`${{before}}`, `${{world}}`]
 }}
 ",
-            helpers = if self.keys { self.helpers() } else { String::new() },
+            helpers = if self.keys { self.helpers() } else { String::new() } + &self.coders,
             checks = self.checks(),
             // Nobody can press W without going up.
             steer = if self.keys { steer() } else { String::new() },
@@ -327,18 +331,75 @@ fn steer() -> String {
     let down = Names::written("keyDown");
     [("W", "up"), ("A", "left"), ("S", "down"), ("D", "right")].map(|(key, way)| format!("    if (input.{down}(\"{key}\")) input.{way} = true\n")).concat()
 }
-/// The inside of a text that shows `place` as code. A number that has no way to write it is a calculation.
-fn as_code(p: &Program, t: Ty, place: &str) -> String {
-    match t {
-        Ty::Float => format!("${{{MADE}.number({place})}}"),
-        Ty::Struct(s) if !p.types.structs[s as usize].fields.is_empty() => {
-            let fields: Vec<_> = p.types.structs[s as usize].fields.iter().map(|f| {
-                let name = p.names.get(f.0);
-                format!("{name}: {}", as_code(p, f.1, &format!("{place}.{name}")))
-            }).collect();
-            format!("{{ {} }}", fields.join(", "))
+/// Writes values as code. A text of a list or a case does that too, but not for each number.
+struct Coder<'a, 'b> {
+    p: &'a Program<'b>,
+    /// Lists and enums with numbers inside, and a function for each.
+    made: Vec<(Ty, String)>,
+}
+impl Coder<'_, '_> {
+    /// The inside of a text that shows `place` as code. A number that has no way to write it is a calculation.
+    fn code(&mut self, t: Ty, place: &str) -> String {
+        let types = &self.p.types;
+        match t {
+            Ty::Float => format!("${{{MADE}.number({place})}}"),
+            Ty::Struct(s) if !types.structs[s as usize].fields.is_empty() => {
+                let fields: Vec<_> = types.structs[s as usize].fields.iter().map(|f| {
+                    let name = self.p.names.get(f.0);
+                    format!("{name}: {}", self.code(f.1, &format!("{place}.{name}")))
+                }).collect();
+                format!("{{ {} }}", fields.join(", "))
+            }
+            Ty::List(_) | Ty::Enum(_) if self.numbers(t, &mut vec![]) => {
+                let k = self.made.iter().position(|m| m.0 == t).unwrap_or_else(|| {
+                    let k = self.made.len();
+                    self.made.push((t, String::new()));
+                    let body = self.each(t);
+                    self.made[k].1 = format!("function {MADE}.code{k}(x: {}): string {{\n{body}}}\n", self.p.show(t));
+                    k
+                });
+                format!("${{{MADE}.code{k}({place})}}")
+            }
+            _ => format!("${{{MADE}.item({place})}}"),
         }
-        _ => format!("${{{MADE}.item({place})}}"),
+    }
+    fn each(&mut self, t: Ty) -> String {
+        let types = &self.p.types;
+        match t {
+            Ty::List(l) => format!("  let out = \"\"\n  for (const a of x) out += (out == \"\" ? \"\" : \", \") + `{}`\n  return \"[\" + out + \"]\"\n", self.code(types.item(l), "a")),
+            Ty::Enum(e) => {
+                let shown = self.p.show(t);
+                let name = shown.split('<').next().unwrap();
+                let mut out = String::from("  let out = \"\"\n  match (x) {\n");
+                for c in &types.enums[e as usize].cases {
+                    let case = self.p.names.get(c.name);
+                    let (names, codes): (Vec<_>, Vec<_>) = c.fields.iter().zip(&c.boxed).enumerate().map(|(i, (f, &boxed))| {
+                        // What holds itself is in a list of one in memory, and nowhere else.
+                        let t = if let (Ty::List(l), true) = (f.0, boxed) { types.item(l) } else { f.0 };
+                        (format!("a{i}"), self.code(t, &format!("a{i}")))
+                    }).unzip();
+                    let [names, codes] = [names, codes].map(|v| if v.is_empty() { String::new() } else { format!("({})", v.join(", ")) });
+                    writeln!(out, "    {case}{names} => {{ out = `{name}.{case}{codes}` }}").unwrap();
+                }
+                out + "  }\n  return out\n"
+            }
+            _ => unreachable!(),
+        }
+    }
+    /// Whether there are numbers in a value that aren't an `int`.
+    fn numbers(&self, t: Ty, seen: &mut Vec<Ty>) -> bool {
+        if seen.contains(&t) {
+            return false;
+        }
+        seen.push(t);
+        let types = &self.p.types;
+        match t {
+            Ty::Float => true,
+            Ty::List(l) => self.numbers(types.item(l), seen),
+            Ty::Struct(s) => types.structs[s as usize].fields.iter().any(|f| self.numbers(f.1, seen)),
+            Ty::Enum(e) => types.enums[e as usize].cases.iter().flat_map(|c| &c.fields).any(|f| self.numbers(f.0, seen)),
+            _ => false,
+        }
     }
 }
 fn parts_of(p: &Program, t: Ty, path: &str, out: &mut Vec<(String, Ty)>) {
@@ -435,7 +496,8 @@ impl Player<'_> {
         self.call(name, args).unwrap_or_else(|e| panic!("{name}: {e}"))
     }
     /// Plays, and returns what went wrong, and after how many steps.
-    fn play<const N: usize>(&mut self, name: &str, args: [Value; N]) -> Option<(Fault, i64)> {
+    /// If the code failed inside of a step, that one counts too. After all `steps`, it was the drawing.
+    fn play<const N: usize>(&mut self, name: &str, args: [Value; N], steps: i64) -> Option<(Fault, i64)> {
         let r = self.call(name, args);
         let done = drive::played().step;
         match r {
@@ -445,7 +507,7 @@ impl Player<'_> {
                 let (at, why) = e.split_once(": ").unwrap_or(("", &e));
                 // A place in the code around the game says nothing.
                 let at = if at.starts_with("the bots:") { "" } else { at };
-                Some((Fault::Crash(at.into(), why.into()), done + 1))
+                Some((Fault::Crash(at.into(), why.into()), done + (done < steps) as i64))
             }
         }
     }
@@ -456,7 +518,7 @@ impl Player<'_> {
         let size = |v: &Value| v.clone().object().len() as i64;
         // Takes over a change if the fault stays, and drops what comes after it.
         let attempt = |p: &mut Self, inputs: &mut Value, new: Value| -> bool {
-            match p.play("again", [new.clone(), number.into()]) {
+            match p.play("again", [new.clone(), number.into()], size(&new)) {
                 Some((f, steps)) if f.like(fault) => {
                     *inputs = p.get("first", [new, steps.into()]);
                     true
@@ -564,7 +626,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
     let mut out = Searched { games: 0, seconds: 0.0, found: None };
     while out.games < games && player.left > 0 {
         out.games += 1;
-        let broken = player.play("run", [out.games.into(), steps.into()]);
+        let broken = player.play("run", [out.games.into(), steps.into()], steps);
         let Some((fault, count)) = broken else {
             out.seconds += seconds;
             continue;
@@ -606,7 +668,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
         }
         let mut simple = player.simplify(&fault, inputs.clone(), out.games);
         player.short = None;
-        let (fault, count) = match player.play("again", [simple.clone(), out.games.into()]) {
+        let (fault, count) = match player.play("again", [simple.clone(), out.games.into()], simple.clone().object().len() as i64) {
             Some(r) if r.0.like(&fault) => r,
             _ => {
                 simple = inputs;
@@ -742,7 +804,7 @@ impl Project {
                         Some(f) => {
                             let mut text = f.text;
                             // Nobody should trust a replay that shows something else.
-                            let shows = |script: &String| f.late || drive::replay(self, &game, "the replay", script).is_err();
+                            let shows = |script: &String| f.late || drive::shows(self, &game, script);
                             let script = f.script.clone().filter(shows);
                             if f.script.is_some() && script.is_none() {
                                 text += "\n  Playing the same moves again doesn't show it, so there is no replay";

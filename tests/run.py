@@ -279,6 +279,10 @@ def bots():
         ("large", game.format("number", "0.0", "number", "return i", "function bot(w: number, seed: int): number { return 2.0 ** 63.0 }\nnever(\"large\", (w: number) => w > 1e18)"), "input 9223372036854776000.0"),
         ("inside", "interface Push { a: number, b: string }\n" + game.format("number", "0.0", "Push", "return i.a", "function bot(w: number, seed: int): Push { return { a: 0.0 / 0.0, b: \"x\\n\" } }\nnever(\"inside\", (w: number) => w != w)"), 'input { a: (0.0 / 0.0), b: "x\\n" }'),
         ("the-bots-stopped-the-game", game.format("int", "0", "int", "return i", simple + 'function draw(w: int) uses Canvas, Random { expect(randomInt(6) != 5) }\nnever("other", (w: int) => false)'), "chance "),
+        ("fraction", game.format("number", "0.0", "number", "return i", "function bot(w: number, seed: int): number { return 1000000000000000.5 }\nnever(\"fraction\", (w: number) => w == 1000000000000000.5)"), "input 1000000000000000.5\n"),
+        ("list", game.format("boolean", "false", "number[]", "return 1 / i[1] < 0", "function bot(w: boolean, seed: int): number[] { return [0.0 / 0.0, -0.0] }\nnever(\"list\", (w: boolean) => w)"), "input [(0.0 / 0.0), -0.0]"),
+        ("case", "enum Move { Stay, By(number, string), Both(Move, Move[]) }\n" + game.format("boolean", "false", "Move", "return match (i) { Both(a, b) => 1 / part(b[0]) < 0, _ => w }", "function part(m: Move): number { return match (m) { By(x, _) => x, _ => 1.0 } }\nfunction bot(w: boolean, seed: int): Move { return Move.Both(Move.Stay, [Move.By(-0.0, \"a\")]) }\nnever(\"case\", (w: boolean) => w)"), 'input Move.Both(Move.Stay, [Move.By(-0.0, "a")])'),
+        ("place", game.format("boolean", "false", "Input", "return 1 / i.x < 0", "function bot(w: boolean): Input { return { ...noInput(), x: -0.0 } }\nnever(\"place\", (w: boolean) => w)"), "x: -0.0"),
         ("moving", game.format("int", "0", "Input", 'return i.keyDown("W") ? 1 : 0', 'never("moving", (w: int) => w == 1)'), "up: true, letters: 4194304"),
         ("rule", game.format("int", "0", "int", "return i", simple + 'never("!", (w: int) => w == 1)'), "input 1"),
     ]:
@@ -296,6 +300,18 @@ def bots():
         fixed(1)
         out = call("drive", d, "--random", "1", "--seconds", "4.1", "--always", "world < 246", code=1)
         assert "after 246 steps" in out, out
+        # Drawing fails without a step, and what is shown plays after `always` too.
+        (d / f"main.{name}").write_text(game.format("int", "0", "int", "return w", simple + "function draw(w: int) uses Canvas, Random { expect(randomInt(100) < 0) }"))
+        out = call("drive", d, "--random", "1", "--seconds", "1", "--always", "true", code=1)
+        assert ", after 0 steps" in out, out
+        (d / "script").write_text(out.split("play this script:\n")[1])
+        assert "this expectation is false" in call("drive", d, d / "script", code=1)
+        seen = set()
+        for start in ("chance 7", "0s chance 7", "always true\n0.0 chance 7"):
+            (d / f"main.{name}").write_text(game.format("int", "0", "int", "return w", "function draw(w: int) uses Canvas, Random, Console { console.log(randomInt(1000000)) }"))
+            (d / "script").write_text(start + "\ndraw\n")
+            seen.add(call("drive", d, d / "script").split("\n")[0])
+        assert len(seen) == 1, seen
         # Replays also run in a game without rules.
         (d / f"main.{name}").write_text(game.format("int", "0", "int", "return w + 1", ""))
         (d / "replays").mkdir()

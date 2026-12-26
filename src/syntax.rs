@@ -504,6 +504,8 @@ struct Parser<'a, 'n> {
     hidden: u32,
     /// The variables that `merge` puts sorted lists in.
     merged: Vec<Sym>,
+    /// Those of them where comparing does more than that.
+    acting: Vec<Sym>,
     /// Whether there was any HTML.
     page: bool,
     /// Whether a type can't have `|` after it.
@@ -550,7 +552,7 @@ pub const SPACES: [&str; 8] = ["Math", "console", "Date", "Object", "String", "N
 /// What is a statement, and has no value.
 const CHANGES: [&str; 5] = ["push", "pop", "shift", "splice", "forEach"];
 /// Functions of lists that the parser turns into other code, unless a program has its own.
-const OPERATIONS: [&str; 9] = ["push", "pop", "shift", "splice", "forEach", "at", "sort", "sortBy", "reverse"];
+const OPERATIONS: [&str; 10] = ["push", "pop", "shift", "splice", "forEach", "at", "sort", "sortBy", "reverse", "localeCompare"];
 pub type Operations = BTreeSet<String>;
 
 /// What a file and those around it need to know about each other before they can be read. It comes
@@ -654,7 +656,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
     for n in MADE_UP.into_iter().chain(["function"]) {
         names.intern(n);
     }
-    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own, given: vec![] };
+    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], acting: vec![], page: false, alone: true, own, given: vec![] };
     let mut file = File::default();
     loop {
         let line = p.line();
@@ -961,9 +963,31 @@ impl Stmt {
         }
     }
 }
+/// Gives what a block declares names of their own, so that nothing after it can mean them.
+fn set_apart(b: &mut Block, names: &mut Names) {
+    struct One(Sym, Sym);
+    impl rewrite::Rewrite for One {
+        fn name(&mut self, n: &mut Sym) {
+            if *n == self.0 {
+                *n = self.1;
+            }
+        }
+        // The function in `x.f()` is no variable.
+        fn is_part(&self, _: &Expr, _: Sym) -> bool {
+            true
+        }
+    }
+    for k in 0..b.stmts.len() {
+        let StmtKind::Let { name, .. } = &mut b.stmts[k].kind else { continue };
+        let mut one = One(*name, names.apart(*name));
+        *name = one.1;
+        b.stmts[k + 1..].iter_mut().for_each(|s| rewrite::Rewrite::stmt(&mut one, s));
+        b.tail.iter_mut().for_each(|e| rewrite::Rewrite::expr(&mut one, e));
+    }
+}
 /// The body of an `x => { ... }`, with the values that it returns as values of the block. What
 /// comes after `if (a) return b` becomes its `else`. A `return` in a loop stays.
-fn returned(mut b: Block) -> Block {
+fn returned(mut b: Block, names: &mut Names) -> Block {
     let leaves = |b: &Block| b.tail.is_none() && matches!(b.stmts.last(), Some(Stmt { kind: StmtKind::Return(Some(_)), .. }));
     let early = b.stmts.iter().position(|s| matches!(&s.kind, StmtKind::Expr(Expr { kind: Kind::If(_, a, _), .. }) if leaves(a)));
     if let Some(k) = early {
@@ -971,10 +995,13 @@ fn returned(mut b: Block) -> Block {
         let Some(Stmt { line, kind: StmtKind::Expr(Expr { kind: Kind::If(c, a, other), .. }) }) = b.stmts.pop() else { unreachable!() };
         let mut other = other.unwrap_or(NOTHING);
         if !leaves(&other) {
+            if !rest.is_empty() || b.tail.is_some() {
+                set_apart(&mut other, names);
+            }
             other.stmts.extend(rest);
             other.tail = b.tail.take().or(other.tail);
         }
-        b.tail = Some(Box::new(Expr::new(line, Kind::If(c, returned(a), Some(returned(other))))));
+        b.tail = Some(Box::new(Expr::new(line, Kind::If(c, returned(a, names), Some(returned(other, names))))));
     } else if leaves(&b) {
         let Some(Stmt { kind: StmtKind::Return(Some(e)), .. }) = b.stmts.pop() else { unreachable!() };
         b.tail = Some(Box::new(e));
@@ -1034,6 +1061,21 @@ fn acts(e: &Expr) -> bool {
     let mut found = false;
     walk(e, &mut |k| found |= match k {
         Kind::Call(..) | Kind::Method(..) | Kind::Component(..) => true,
+        Kind::Block(b) => !b.stmts.is_empty(),
+        Kind::If(_, a, b) => !a.stmts.is_empty() || b.as_ref().is_some_and(|b| !b.stmts.is_empty()),
+        Kind::Match(_, arms) => arms.iter().any(|a| !a.body.stmts.is_empty()),
+        _ => false,
+    });
+    found
+}
+/// Whether what a list is sorted by can, in `list.sortBy(...).reverse()`.
+fn acts_inside(e: &Kind) -> bool {
+    let Kind::Method(_, args) = e else { return false };
+    acts_inside(&args[0].kind) || args[1..].iter().any(acts)
+}
+fn has_statements(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |k| found |= match k {
         Kind::Block(b) => !b.stmts.is_empty(),
         Kind::If(_, a, b) => !a.stmts.is_empty() || b.as_ref().is_some_and(|b| !b.stmts.is_empty()),
         Kind::Match(_, arms) => arms.iter().any(|a| !a.body.stmts.is_empty()),
@@ -1320,12 +1362,14 @@ impl<'a> Parser<'a, '_> {
             Kind::If(c, a, b) => Kind::If(c, self.discard(a), b.map(|b| self.discard(b))),
             // The same for a list that `merge` sorts. It starts with `let from = list`.
             Kind::Block(mut b) if matches!(b.tail.as_deref(), Some(Expr { kind: Kind::Var(n), .. }) if self.merged.contains(n)) => {
+                let Some(Kind::Var(from)) = b.tail.as_ref().map(|e| e.kind.clone()) else { unreachable!() };
                 let StmtKind::Let { value, .. } = &mut b.stmts[0].kind else { unreachable!() };
                 if root(value).is_none() {
                     return StmtKind::Expr(Expr { kind: Kind::Block(b), ..e });
                 }
                 let line = e.line;
-                let (mut stmts, place) = self.pinned(value.clone());
+                let place = value.clone();
+                let (mut stmts, place) = self.pinned_for(place, self.acting.contains(&from));
                 *value = place.clone();
                 stmts.push(Stmt { line, kind: StmtKind::Assign(place, None, Expr { kind: Kind::Block(b), ..e }) });
                 return StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None })));
@@ -1336,7 +1380,8 @@ impl<'a> Parser<'a, '_> {
                 let mut kind = Kind::Method(f, args);
                 if let Some(place) = self.sorted(&kind) {
                     let place = place.clone();
-                    let (mut stmts, place) = self.pinned(place);
+                    // Its functions can change an index.
+                    let (mut stmts, place) = self.pinned_for(place, acts_inside(&kind));
                     if stmts.is_empty() {
                         return StmtKind::Assign(place, None, Expr { kind, ..e });
                     }
@@ -1533,16 +1578,28 @@ impl<'a> Parser<'a, '_> {
         let (mut count, mut items) = (count, items);
         if act {
             // These come before the list is read. One without a type of its own, such as `{ x: 1 }`, stays where it is.
-            let mut first = |e: &mut Expr| {
-                let e = if let Kind::Spread(x) = &mut e.kind { x } else { e };
-                if !matches!(e.kind, Kind::Object(..) | Kind::List(_) | Kind::Text(_) | Kind::Int(_) | Kind::Float(_) | Kind::Bool(_)) {
-                    let name = self.made_up();
-                    let value = std::mem::replace(e, Expr::new(line, Kind::Var(name)));
-                    stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+            fn first(p: &mut Parser, e: &mut Expr, stmts: &mut Vec<Stmt>) {
+                match &mut e.kind {
+                    Kind::Text(_) | Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) => {}
+                    Kind::Spread(e) => first(p, e, stmts),
+                    Kind::List(v) => v.iter_mut().for_each(|e| first(p, e, stmts)),
+                    Kind::Object(x, v) => {
+                        x.iter_mut().for_each(|x| first(p, x, stmts));
+                        for e in v {
+                            if e.name.is_none() {
+                                first(p, &mut e.key, stmts);
+                            }
+                            first(p, &mut e.value, stmts);
+                        }
+                    }
+                    _ => {
+                        let (line, name) = (e.line, p.made_up());
+                        let value = std::mem::replace(e, Expr::new(line, Kind::Var(name)));
+                        stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    }
                 }
-            };
-            count.iter_mut().for_each(&mut first);
-            items.iter_mut().for_each(&mut first);
+            }
+            count.iter_mut().chain(&mut items).for_each(|e| first(self, e, &mut stmts));
         }
         let mut all = vec![new(Kind::Spread(Box::new(new(Kind::Method(slice, vec![place.clone(), new(Kind::Int(0)), at()])))))];
         all.extend(items);
@@ -1904,6 +1961,9 @@ impl<'a> Parser<'a, '_> {
             }
             // An expression is only the block's value if nothing comes after it.
             b = self.discard(b);
+            if matches!(b.stmts.last(), Some(Stmt { kind: StmtKind::Return(Some(_)), .. })) && self.at("-") {
+                return Err(Error { line: self.line(), msg: "this is a line of its own, and nothing after `return` runs. For a subtraction, write the `-` at the end of the line before".into() });
+            }
             self.stmt(&mut b)?;
         }
         self.depth -= 1;
@@ -2054,7 +2114,7 @@ impl<'a> Parser<'a, '_> {
         let Kind::Method(f, args) = &e.kind else { return Ok((StmtKind::Expr(e), true)) };
         let own = self.is_own(*f, args);
         let f = self.names.get(*f).to_string();
-        if own || root(&args[0]).is_none() || !CHANGES.contains(&&*f) || self.taking(&e.kind).is_some() {
+        if own || root(&args[0]).is_none() && f != "forEach" || !CHANGES.contains(&&*f) || self.taking(&e.kind).is_some() {
             return Ok((StmtKind::Expr(e), true));
         }
         let Kind::Method(_, args) = e.kind else { unreachable!() };
@@ -2112,7 +2172,19 @@ impl<'a> Parser<'a, '_> {
                         }
                         out.push(Stmt { line, kind: ends(left) });
                     }
-                    StmtKind::While(_, inner, _) | StmtKind::For(_, _, inner) => {
+                    StmtKind::While(..) | StmtKind::For(..) => {
+                        // A condition with statements in it moves into the loop, where a `return` can end that.
+                        if let StmtKind::While(c, inner, _) = &mut s.kind {
+                            if has_statements(c) {
+                                let c = std::mem::replace(c, new(Kind::Bool(true)));
+                                let out = Block { stmts: vec![Stmt { line, kind: StmtKind::Break }], tail: None };
+                                let kind = StmtKind::Expr(new(Kind::If(Box::new(new(Kind::Not(Box::new(c)))), out, None)));
+                                inner.stmts.insert(0, Stmt { line, kind });
+                            }
+                        } else if let StmtKind::For(_, list, _) = &mut s.kind {
+                            any |= expr(p, list, left);
+                        }
+                        let (StmtKind::While(_, inner, _) | StmtKind::For(_, _, inner)) = &mut s.kind else { unreachable!() };
                         let n = left.unwrap_or_else(|| p.made_up());
                         let some = block(p, inner, Some(n));
                         any |= some;
@@ -2177,6 +2249,8 @@ impl<'a> Parser<'a, '_> {
     /// With `all`, what comes next could change any index.
     fn pinned_for(&mut self, mut place: Expr, all: bool) -> (Vec<Stmt>, Expr) {
         let mut before = vec![];
+        // What one index calls can change those in front of it.
+        let all = all || acting_place(&place);
         pin(&mut place, all, &mut before, self.names);
         (before, place)
     }
@@ -2334,7 +2408,17 @@ impl<'a> Parser<'a, '_> {
             left = Expr::new(line, match (t, op) {
                 (_, Some(op)) => Kind::Bin(op, Box::new(left), Box::new(right)),
                 (Tok::P("**"), _) => Kind::Call(self.names.builtin("Math.pow"), vec![left, right]),
-                (Tok::Ident(_), _) => Kind::Call(self.names.builtin("has"), vec![right, left]),
+                (Tok::Ident(_), _) => {
+                    let has = self.names.builtin("has");
+                    if matches!(left.kind, Kind::Int(_) | Kind::Text(_)) || !acts(&left) && !acts(&right) {
+                        Kind::Call(has, vec![right, left])
+                    } else {
+                        // The key comes first.
+                        let name = self.made_up();
+                        let has = Expr::new(line, Kind::Call(has, vec![right, Expr::new(line, Kind::Var(name))]));
+                        Kind::Block(Block { stmts: vec![Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value: left } }], tail: Some(Box::new(has)) })
+                    }
+                }
                 _ => {
                     let Kind::Index(m, k, _) = left.kind else {
                         return Err(Error { line, msg: "`??` needs something like `map[key]` on its left".into() });
@@ -2351,7 +2435,11 @@ impl<'a> Parser<'a, '_> {
     fn operand(&mut self) -> Res<Expr> {
         self.deeper()?;
         let line = self.line();
-        let e = if self.eat("-") {
+        let e = if self.at("-") && self.after() == Tok::Int(i64::MIN) {
+            // The lexer only gives this one if it's behind a minus.
+            self.pos += 2;
+            Expr::new(line, Kind::Int(i64::MIN))
+        } else if self.eat("-") {
             let e = self.unary()?;
             let kind = match e.kind {
                 Kind::Int(n) if n > 0 => Kind::Int(-n),
@@ -2471,10 +2559,13 @@ impl<'a> Parser<'a, '_> {
         code.tail = Some(Box::new(Expr::new(line, Kind::Var(from))));
         // The two items have the names from the comparison, and all else a new one, so that the comparison can use any name.
         let new = [("sortA", a), ("sortB", b)].map(|(n, own)| (self.names.intern(n), own));
-        let mut own = Own { names: self.names, new: new.into_iter().chain([(these, these), (comparison, comparison)]).collect() };
+        let mut own = Own { names: self.names, new: new.into_iter().collect() };
         rewrite::Rewrite::block(&mut own, &mut code);
-        let from = own.new[&from];
+        let [these, comparison, from] = [these, comparison, from].map(|n| own.new[&n]);
         self.merged.push(from);
+        if acts(compare) {
+            self.acting.push(from);
+        }
         code.each_mut(&mut |e| {
             e.line = line;
             match e.kind {
@@ -2520,7 +2611,7 @@ impl<'a> Parser<'a, '_> {
         for part in &parts {
             let (x, y, text) = match &part.kind {
                 Kind::Bin(Op::Sub, x, y) => (&**x, &**y, false),
-                Kind::Method(f, v) if v.len() == 2 && self.names.get(*f) == "localeCompare" => (&v[0], &v[1], true),
+                Kind::Method(f, v) if v.len() == 2 && self.names.get(*f) == "localeCompare" && !self.is_own(*f, v) => (&v[0], &v[1], true),
                 _ => {
                     *e = self.merge(line, args[0].clone(), a, b, body);
                     return Ok(());
@@ -2608,7 +2699,7 @@ impl<'a> Parser<'a, '_> {
     fn pattern(&mut self) -> Res<Pattern> {
         let minus = self.eat("-");
         let p = match self.peek() {
-            Tok::Int(n) => Pattern::Int(if minus { -n } else { n }),
+            Tok::Int(n) => Pattern::Int(if minus { n.wrapping_neg() } else { n }),
             _ if minus => return self.fail("expected a whole number"),
             Tok::Str(s) => Pattern::Text(unescape(s, self.line())?),
             Tok::Ident("true") => Pattern::Bool(true),
@@ -2663,7 +2754,7 @@ impl<'a> Parser<'a, '_> {
         let line = self.line();
         let body = if self.at("{") && !self.object_next() {
             let b = self.block()?;
-            Expr::new(line, Kind::Block(returned(b)))
+            Expr::new(line, Kind::Block(returned(b, self.names)))
         } else {
             // `x => total += x`
             match self.simple(line)?.0 {
@@ -2791,6 +2882,9 @@ impl<'a> Parser<'a, '_> {
         } else if self.word("false") {
             Kind::Bool(false)
         } else if let Tok::Int(n) = self.peek() {
+            if n == i64::MIN {
+                return Err(Error { line, msg: format!("`{}` is not a 64-bit integer", n.unsigned_abs()) });
+            }
             self.pos += 1;
             Kind::Int(n)
         } else if let Tok::Float(n) = self.peek() {

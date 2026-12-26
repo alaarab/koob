@@ -531,3 +531,12 @@ function f(): int { while (true) { const x = match (true) { true => { break }, f
 enum Outcome { win, lose }
 function f(o: Outcome): int { return match (o) { win => 10 } }
 => 2: `win` names any value here, but it is also a case of `Outcome`. Write `Outcome.win` for the case, or use another name
+---
+function f(): int {
+  return 10
+    - 2
+}
+=> 3: this is a line of its own, and nothing after `return` runs. For a subtraction, write the `-` at the end of the line before
+---
+function f(): number { return 0.5 - 9223372036854775808 }
+=> 1: `9223372036854775808` is not a 64-bit integer

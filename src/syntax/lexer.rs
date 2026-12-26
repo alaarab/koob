@@ -251,7 +251,9 @@ impl<'a> Lexer<'a> {
         } else if float {
             text.parse().ok().map(Tok::Float)
         } else {
-            text.parse().ok().map(Tok::Int)
+            // The smallest int has a minus in front, and no other int is as large without it.
+            let minus = self.out.last().is_some_and(|t| t.0 == Tok::P("-"));
+            text.parse().ok().or((minus && text == "9223372036854775808").then_some(i64::MIN)).map(Tok::Int)
         };
         let Some(tok) = tok else {
             return self.fail(self.line, format!("`{written}` is not a {}", if float { "number" } else { "64-bit integer" }));

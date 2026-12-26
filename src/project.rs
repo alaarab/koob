@@ -11,7 +11,7 @@ const PRELUDE: &str = include_str!("prelude.txt");
 
 pub struct Source {
     /// `None` if the file was saved so recently that a second save could have the same time.
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Option<(SystemTime, u64, Moved)>,
     content: blake3::Hash,
     parsed: Result<File, syntax::Error>,
     text: String,
@@ -23,7 +23,7 @@ pub struct Source {
 }
 
 impl Source {
-    fn new(stamp: Option<(SystemTime, u64)>, text: String, others: Operations, names: &mut Names) -> Source {
+    fn new(stamp: Option<(SystemTime, u64, Moved)>, text: String, others: Operations, names: &mut Names) -> Source {
         let (shared, parsed) = syntax::parse(&text, names, &others);
         Source { stamp, content: blake3::hash(text.as_bytes()), parsed, text, shared, others, added: false }
     }
@@ -42,6 +42,10 @@ pub struct Project {
     pub names: Names,
     prelude: File,
     files: Vec<(PathBuf, Source)>,
+    /// Whether the last `refresh` failed, so that nobody knows what it saw.
+    missed: bool,
+    /// Those that only an import led to, and not the folder.
+    imported: HashSet<PathBuf>,
     /// What an editor holds and may not have saved, which goes before the files on disk.
     pub open: HashMap<PathBuf, String>,
     pub passed: HashSet<Hash>,
@@ -77,6 +81,17 @@ pub fn find(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// When something last happened to a file, also if that gave it an old time, as copying does.
+pub type Moved = (i64, i64);
+#[cfg(unix)]
+pub fn moved(m: &std::fs::Metadata) -> Moved {
+    use std::os::unix::fs::MetadataExt;
+    (m.ctime(), m.ctime_nsec())
+}
+#[cfg(not(unix))]
+pub fn moved(_: &std::fs::Metadata) -> Moved {
+    (0, 0)
+}
 /// Whether a file's time is old enough for the next save to get another one. Some file systems only
 /// count in steps of two seconds. A time in the future says nothing.
 pub fn settled(time: SystemTime) -> bool {
@@ -105,7 +120,7 @@ impl Project {
             let bytes = std::fs::read(cache_file(&dir)).unwrap_or_default();
             passed.extend(bytes.chunks_exact(32).map(|c| Hash::try_from(c).unwrap()));
         }
-        Project { dir, names, prelude, files: vec![], open: HashMap::new(), passed }
+        Project { dir, names, prelude, files: vec![], missed: false, imported: HashSet::new(), open: HashMap::new(), passed }
     }
 
     /// Reads the files that changed since the last call, and those that they import. Returns whether
@@ -117,21 +132,32 @@ impl Project {
         let mut seen: HashSet<PathBuf> = paths.iter().map(|p| modules::normal(p)).collect();
         let mut old: HashMap<_, _> = self.files.drain(..).collect();
         let mut changed = false;
+        self.imported.clear();
         let mut paths = VecDeque::from(paths);
         while let Some(p) = paths.pop_front() {
-            let (s, new) = self.read(&p, old.remove(&p))?;
+            let before = old.remove(&p);
+            let (s, new) = match self.read(&p, before) {
+                Ok(read) => read,
+                Err(e) => {
+                    // What changed until here still has to be seen next time.
+                    self.files.extend(old);
+                    self.missed = true;
+                    return Err(e);
+                }
+            };
             changed |= new;
             for i in &s.shared.imports {
                 let to = modules::target(&p, &i.from);
                 if !seen.contains(&to) && to.is_file() {
                     seen.insert(to.clone());
+                    self.imported.insert(to.clone());
                     paths.push_back(to);
                 }
             }
             self.files.push((p, s));
         }
         self.share();
-        Ok(changed || !old.is_empty())
+        Ok(std::mem::take(&mut self.missed) || changed || !old.is_empty())
     }
     /// The functions of lists that the program has its own of, and whether it has imports.
     fn operations(&self) -> (Operations, bool) {
@@ -157,7 +183,7 @@ impl Project {
     /// A file as it is now, and whether it is different from before.
     fn read(&mut self, p: &Path, old: Option<Source>) -> std::io::Result<(Source, bool)> {
         let m = std::fs::metadata(p)?;
-        let stamp = (m.modified()?, m.len());
+        let stamp = (m.modified()?, m.len(), moved(&m));
         if let Some(text) = self.open.get(p) {
             let content = blake3::hash(text.as_bytes());
             return Ok(match old {
@@ -228,9 +254,7 @@ impl Project {
     }
     /// The same, with the hash of what was read.
     pub fn outside_read(&self) -> Vec<(PathBuf, [u8; 32])> {
-        let dir = modules::normal(&self.dir);
-        let own = |p: &Path| modules::normal(p).starts_with(&dir) || dir.as_os_str().is_empty() && !matches!(p.components().next(), Some(std::path::Component::ParentDir));
-        self.files.iter().filter(|(p, s)| !s.added && !own(p)).map(|f| (f.0.clone(), *f.1.content.as_bytes())).collect()
+        self.files.iter().filter(|(p, s)| !s.added && self.imported.contains(p)).map(|f| (f.0.clone(), *f.1.content.as_bytes())).collect()
     }
     /// The name of a file as errors show it. The first one is the prelude.
     pub fn file_names(&self) -> Vec<String> {

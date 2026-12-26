@@ -335,6 +335,60 @@ def watch_replays():
     return "noticed an edited and a deleted replay"
 
 
+def imports():
+    """What a test imports can change by its name alone, or in a file outside of the folder."""
+    import queue, threading
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        write = lambda file, text: (d / f"{file}.{name}").write_text(text)
+        (d / "app").mkdir()
+
+        def check(want, *args, **how):
+            out = subprocess.run([compiler, "test", *args], capture_output=True, text=True, timeout=60, **how)
+            assert want in out.stdout, out.stdout + out.stderr
+
+        write("lib", "export function probe(s: string, i: int): int { return 1 }\n")
+        code = 'import { probe as NAME } from "../lib"\ntest("x", () => { expect("a".charCodeAt(0)).toBe("a".length) })\n'
+        write("app/main", code.replace("NAME", "charCodeAt"))
+        check("1 passed, 0 cached", d / "app")
+        check("1 cached", d / "app")
+        write("app/main", code.replace("NAME", "length"))
+        check("1 failed", d / "app")
+        # The same file, through its folder's parent.
+        write("lib", 'import { E } from "./app/main"\nexport function get(): E { return E.A }\n')
+        write("app/main", 'import { get } from "../lib"\nexport enum E { A }\ntest("x", () => { expect(get()).toBe(E.A) })\n')
+        check("0 failed, 1 passed", ".", cwd=d / "app")
+        # A file next to the folder can have its name.
+        write("app", "export const x = 1\n")
+        write("app/main", 'import { x } from "../app"\ntest("x", () => { expect(x).toBe(1) })\n')
+        check("0 failed, 1 passed", ".", cwd=d / "app")
+        write("lib", "export const b = 1\nconst FLOAT_BITS = 32\n")
+        write("app/main", 'import { b } from "../lib"\nconst FLOAT_BITS = 32\ntest("x", () => { expect(16777217.0 == 16777216.0) })\n')
+        check("0 failed, 1 passed", d / "app")
+
+        write("lib", "export const answer = 1\n")
+        write("app/main", 'import { answer } from "../lib"\ntest("x", () => { expect(answer).toBe(1) })\n')
+        results = queue.Queue()
+        with subprocess.Popen([compiler, "watch", "."], cwd=d / "app", stdout=subprocess.PIPE, text=True) as watcher:
+            threading.Thread(target=lambda: [results.put(line) for line in watcher.stdout if " cached. " in line], daemon=True).start()
+            try:
+                assert "0 failed" in results.get(timeout=15)
+                # Saved again until it is seen, because the first can come before the folder is watched.
+                for k in range(15):
+                    write("lib", f"export const answer = {k + 2}\n")
+                    try:
+                        assert "1 failed" in results.get(timeout=2)
+                        break
+                    except queue.Empty:
+                        pass
+                else:
+                    raise AssertionError("didn't see a change outside of the folder")
+            finally:
+                watcher.kill()
+                watcher.wait(timeout=5)
+    return "noticed other names, one file with two paths, and a change outside of the folder"
+
+
 PROGRAMS = """
 calendar | 2024 1 | 1 tea | 1: tea
 csv | | "a,b",c | a,b\\tc
@@ -536,7 +590,7 @@ class Jobs(dict):
         super().__setitem__(name, job)
 
 
-jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", "tests/own/language", "tests/own/imports", "tests/own/page", "tests/own/game", "tests/seen", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
+jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", "tests/own/language", "tests/own/imports", "tests/own/names", "tests/own/page", "tests/own/game", "tests/seen", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
 jobs["failure messages"] = fails
 jobs["zero bytes in file paths"] = file_paths
 jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
@@ -575,6 +629,7 @@ jobs["rules that bots try to break"] = bots
 jobs["programs with input"] = programs
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()
 jobs["watching replays"] = watch_replays
+jobs["imports that change"] = imports
 
 
 def page(path):

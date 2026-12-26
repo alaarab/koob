@@ -17,6 +17,11 @@
 - **Fixed: wrong results without an error.** Three rare ones: a function that gives `int` and goes on as one that gives `number`, `"" + (c ? 1 : 0.5)` with ints over 2^53, and a function as an argument whose variable a later argument changes, as in `read(() => x, bump(x))`. The last one is now an error.
 - **Now an error:** a function with a `ref` parameter that changes a list or an object which isn't `ref` and doesn't come back. The change was lost, which is an error in all other functions.
 - Fixed: `[...match (x) { _ => [] }, 1]` crashed the compiler, four or more functions in one call were too many to find their types, and `Option.Some([1])` can be an `Option<number[]>`.
+- **Fixed: a test could stay "cached" although it fails now**, after a change of only the new name in an import, as from `a as b` to `a as c`.
+- **Fixed: wrong results without an error, with imports.** `Ops as Object` still called the language's `Object.keys`, a variable with the name of an enum called the language's function instead of the imported one, and
+  `const FLOAT_BITS = 32` in two files that import from each other did nothing. If two files want something else there, it is an error now. A pattern that is also a case of the enum was no error if an import had that name.
+- Fixed: `koob watch .` and `reload` with the folder `.` didn't notice a change in an import from outside of the folder, a file saved with its old time and size wasn't read again, and a file that went away in the middle of a save could hide another change.
+- Fixed: `Vec as v` in an import crashed the compiler at `v.length()`, and a file that was imported through the parent folder counted as another one.
 - **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
 - **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.
 - **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and

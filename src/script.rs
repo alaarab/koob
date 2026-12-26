@@ -32,7 +32,7 @@ use {
     crate::check::Program,
     crate::hash,
     crate::jit,
-    crate::project::{find, reachable, roomy, settled, Project},
+    crate::project::{find, moved, reachable, roomy, settled, Project},
     crate::syntax::{Names, Sym},
 };
 
@@ -1040,6 +1040,8 @@ fn why(v: &Version, files: &[Stamp], report: Report) -> String {
 struct Stamp {
     path: PathBuf,
     time: SystemTime,
+    #[cfg_attr(not(live), allow(dead_code))]
+    moved: (i64, i64),
     size: u64,
     /// The hash of what it holds, if another save could still have the same time.
     #[cfg_attr(not(live), allow(dead_code))]
@@ -1048,12 +1050,12 @@ struct Stamp {
 impl Stamp {
     /// For code that isn't loaded again.
     fn fixed(path: String) -> Stamp {
-        Stamp { path: path.into(), time: SystemTime::UNIX_EPOCH, size: 0, content: None }
+        Stamp { path: path.into(), time: SystemTime::UNIX_EPOCH, moved: (0, 0), size: 0, content: None }
     }
     /// Whether this is still what the file holds, if `new` is what it is like now.
     #[cfg(live)]
     fn holds(&self, new: &Stamp) -> bool {
-        let same = (&self.path, self.time, self.size) == (&new.path, new.time, new.size);
+        let same = (&self.path, self.time, self.moved, self.size) == (&new.path, new.time, new.moved, new.size);
         same && self.content.is_none_or(|c| new.content.or_else(|| content(&new.path).ok()) == Some(c))
     }
 }
@@ -1068,7 +1070,7 @@ fn stamps(path: &PathBuf, more: &[PathBuf]) -> Result<Vec<Stamp>, String> {
         let m = std::fs::metadata(&path)?;
         let time = m.modified()?;
         let content = if settled(time) { None } else { Some(content(&path)?) };
-        Ok(Stamp { path, time, size: m.len(), content })
+        Ok(Stamp { path, time, moved: moved(&m), size: m.len(), content })
     };
     let read = || -> std::io::Result<Vec<_>> {
         let mut files = vec![];

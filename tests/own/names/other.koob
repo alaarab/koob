@@ -1,0 +1,3 @@
+export function code(s: string, i: int): int { return 7 }
+export function Ops.keys(m: Record<string, int>): string[] { return ["mine"] }
+export function Vec.zz(): int { return 8 }

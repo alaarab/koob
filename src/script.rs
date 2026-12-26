@@ -228,12 +228,15 @@ impl Place {
 
 pub(crate) struct Struct {
     pub name: String,
+    /// The file that it is from, if the code comes from files. Two of them can have a type of the same name.
+    pub home: String,
     /// Name, type and first slot.
     pub fields: Vec<(String, Ty, usize)>,
     pub slots: Vec<Slot>,
 }
 pub(crate) struct Enum {
     pub name: String,
+    pub home: String,
     /// Each case's name and the storage type, first slot and boxing of each payload.
     pub cases: Vec<(String, Vec<(Ty, usize, bool)>)>,
     pub slots: Vec<Slot>,
@@ -307,6 +310,19 @@ impl Drop for Version {
     }
 }
 
+/// The file that a type is from, and those of the types it was made for.
+pub(crate) fn home(p: &Program, files: &[String], t: Ty) -> String {
+    let (file, g) = match t {
+        Ty::Struct(s) => (p.structs[s as usize].0, crate::check::Global::Struct(s)),
+        Ty::Enum(e) => (p.enums[e as usize].0, crate::check::Global::Enum(e)),
+        Ty::List(l) => return home(p, files, p.types.item(l)),
+        Ty::Map(m) => return format!("{} {}", home(p, files, p.types.map(m).0), home(p, files, p.types.map(m).1)),
+        _ => return String::new(),
+    };
+    let made = p.made_for(g).unwrap_or_default().into_iter().map(|t| home(p, files, t)).collect::<Vec<_>>().join(" ");
+    format!("{} {made}", files.get(file).map_or("", |f| f))
+}
+
 impl Version {
     fn built(b: Built, engine: &Engine) -> Result<(Version, Vec<String>), String> {
         let a: About = b.about();
@@ -329,7 +345,7 @@ impl Version {
         Ok((v, a.files))
     }
     #[cfg(live)]
-    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>) -> Result<Version, String> {
+    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: &[String]) -> Result<Version, String> {
         let name = |s: Sym| names.plain(s);
         let heap = Heap::new()?;
         let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
@@ -348,11 +364,13 @@ impl Version {
             given: vec![],
             structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
                 name: p.shown(s.name, crate::check::Global::Struct(i)),
+                home: home(p, files, Ty::Struct(i)),
                 fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
                 slots: s.slots.to_vec(),
             }).collect(),
             enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
                 name: p.shown(e.name, crate::check::Global::Enum(i)),
+                home: home(p, files, Ty::Enum(i)),
                 cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
                 slots: e.slots.to_vec(),
             }).collect(),
@@ -380,7 +398,10 @@ impl Version {
     fn paths(&self, t: Ty) -> Vec<Name> {
         match t {
             Ty::Struct(s) => self.structs[s as usize].fields.iter().flat_map(|f| within(&f.0, self.paths(f.1))).collect(),
-            Ty::Enum(e) => of_enum(self.enums[e as usize].cases.iter().map(|c| c.0.clone()).collect(), self.count(t)),
+            Ty::Enum(e) => {
+                let cases = &self.enums[e as usize].cases;
+                of_enum(cases.iter().map(|c| c.0.clone()).collect(), self.count(t), cases.iter().flat_map(|c| &c.1).map(|f| (f.1, self.paths(f.0))))
+            }
             _ => vec![Name::default(); self.count(t)],
         }
     }
@@ -791,11 +812,13 @@ impl Object {
         let version = self.version.clone();
         // These go after the lock.
         let mut later = vec![];
+        // This can be code that uses the heap too.
+        let to = to.into();
         let _heap = version.heap.lock();
         unsafe {
             // The first search finds mistakes before anything is copied.
             let (ty, _) = Lookup { access: Access::CheckWrite, ..self.lookup() }.find(path)?;
-            let new = lower(&version, ty, to.into(), &mut later)?;
+            let new = lower(&version, ty, to, &mut later)?;
             self.change(|o| {
                 let (dest, at) = o.find(path)?;
                 assert_eq!(dest, ty);
@@ -942,9 +965,13 @@ impl Drop for Object {
 impl PartialEq for Object {
     /// Values from different versions of the code are never equal.
     fn eq(&self, other: &Object) -> bool {
-        Arc::ptr_eq(&self.version, &other.version)
-            && self.ty == other.ty
-            && self.version.slots(self.ty).iter().zip(self.slots.iter().zip(&other.slots)).all(|(k, (&a, &b))| unsafe {
+        if !Arc::ptr_eq(&self.version, &other.version) || self.ty != other.ty {
+            return false;
+        }
+        let kinds = self.version.slots(self.ty);
+        // Comparing lists looks at how many hold them, which another thread can change.
+        let _heap = kinds.iter().any(|k| matches!(k, Slot::List(_))).then(|| self.version.heap.lock());
+        kinds.iter().zip(self.slots.iter().zip(&other.slots)).all(|(k, (&a, &b))| unsafe {
                 match k {
                     Slot::Int | Slot::Byte => a == b,
                     Slot::Float => f64::from_bits(a as u64) == f64::from_bits(b as u64),
@@ -1098,6 +1125,7 @@ fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Ver
     roomy(|| {
         let mut p = Project::open(&path.to_string_lossy(), false);
         p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
+        let files = p.inside();
         let mut version = None;
         p.checked(|program| {
             // Include private functions, unused generic definitions and imported files.
@@ -1123,7 +1151,7 @@ fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Ver
                 }
             }
             let all = (0..program.funcs.len()).filter(|&i| !restricted || program.funcs[i].1.uses == 0).collect();
-            version = Some(Version::new(program, program.names, engine, all));
+            version = Some(Version::new(program, program.names, engine, all, &files));
         })?;
         Ok((Arc::new(version.unwrap()?), p.outside_read()))
     })
@@ -1157,7 +1185,7 @@ impl Script {
         p.checked(|program| {
             let roots: Vec<usize> = (0..program.funcs.len()).filter(|&i| program.names.get(program.funcs[i].1.name).starts_with(space)).collect();
             let funcs = reachable(&hash::hash(program).func_calls, roots.iter());
-            version = Some(Version::new(program, program.names, &engine, funcs));
+            version = Some(Version::new(program, program.names, &engine, funcs, &[]));
         })?;
         let stamps = p.file_names().into_iter().skip(1).map(Stamp::fixed).collect();
         Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
@@ -1306,9 +1334,22 @@ impl Script {
     pub fn adopt(&self, old: &Value) -> Result<Value, String> {
         self.adopt_into(old, None)
     }
-    /// The same, but a new field starts as what `base` has there, such as a fresh state.
+    /// The same, but a new field starts as what `base` has there, such as a fresh state. This doesn't reach into
+    /// lists, where nobody knows which item of `base` is meant.
     pub fn adopt_into(&self, old: &Value, base: Option<Value>) -> Result<Value, String> {
-        let Value::Object(o) = old else { return Ok(old.clone()) };
+        let all = |items: &[Value]| items.iter().map(|x| self.adopt(x)).collect::<Result<Vec<_>, _>>();
+        let o = match old {
+            Value::Object(o) => o,
+            Value::List(items) => return Ok(Value::List(all(items)?)),
+            Value::Case(name, items) => {
+                let mut bases = match base {
+                    Some(Value::Case(other, bases)) if other == *name => bases,
+                    _ => vec![],
+                }.into_iter();
+                return Ok(Value::Case(name.clone(), items.iter().map(|x| self.adopt_into(x, bases.next())).collect::<Result<_, _>>()?));
+            }
+            _ => return Ok(old.clone()),
+        };
         if Arc::ptr_eq(&o.version, &self.version) {
             return Ok(old.clone());
         }
@@ -1348,19 +1389,34 @@ impl Version {
     /// A name can stay the same when an enum becomes a struct, also inside a list or map.
     fn compatible(&self, t: Ty, other: &Version, u: Ty) -> bool {
         match (t, u) {
-            (Ty::Struct(_), Ty::Struct(_)) | (Ty::Enum(_), Ty::Enum(_)) => self.show(t) == other.show(u),
+            (Ty::Struct(_), Ty::Struct(_)) | (Ty::Enum(_), Ty::Enum(_)) => self.same(t, other, u),
             (Ty::List(x), Ty::List(y)) => self.compatible(self.lists[x as usize], other, other.lists[y as usize]),
             (Ty::Map(x), Ty::Map(y)) => self.maps[x as usize].0.into_iter().zip(other.maps[y as usize].0)
                 .all(|(k, l)| self.compatible(k, other, l)),
             _ => t == u,
         }
     }
+    /// Whether two structs or two enums are the same one. Files can have types of the same name, and then it has to be from the same file.
+    fn same(&self, t: Ty, other: &Version, u: Ty) -> bool {
+        fn of(v: &Version, t: Ty) -> (&str, &str) {
+            match t {
+                Ty::Struct(s) => (&v.structs[s as usize].name, &v.structs[s as usize].home),
+                Ty::Enum(e) => (&v.enums[e as usize].name, &v.enums[e as usize].home),
+                _ => unreachable!(),
+            }
+        }
+        let ((name, home), (other_name, other_home)) = (of(self, t), of(other, u));
+        let one = |v: &Version| match t {
+            Ty::Struct(_) => v.structs.iter().filter(|s| s.name == name).count() == 1,
+            _ => v.enums.iter().filter(|e| e.name == name).count() == 1,
+        };
+        name == other_name && (home == other_home || one(self) && one(other))
+    }
     /// This version's type with the same name and kind as another version's.
     fn like(&self, other: &Version, t: Ty) -> Option<Ty> {
-        let name = other.show(t);
         match t {
-            Ty::Struct(_) => self.structs.iter().position(|s| s.name == name).map(|i| Ty::Struct(i as u32)),
-            Ty::Enum(_) => self.enums.iter().position(|e| e.name == name).map(|i| Ty::Enum(i as u32)),
+            Ty::Struct(_) => (0..self.structs.len() as u32).map(Ty::Struct).find(|&s| self.same(s, other, t)),
+            Ty::Enum(_) => (0..self.enums.len() as u32).map(Ty::Enum).find(|&e| self.same(e, other, t)),
             Ty::List(_) => (0..self.lists.len() as u32).map(Ty::List).find(|&l| self.compatible(l, other, t)),
             Ty::Map(_) => (0..self.maps.len() as u32).map(Ty::Map).find(|&m| self.compatible(m, other, t)),
             _ => Some(t),
@@ -1370,12 +1426,12 @@ impl Version {
 
 /// Fills in what it can at `to`. The first copy of a list or text stays owned by its
 /// destination for the rest of adoption. Later occurrences only need another reference.
-unsafe fn carry(copied: &mut HashMap<(i64, Ty), i64>, a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
+unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
     if !a.compatible(ta, b, tb) {
         return true;
     }
     if matches!(tb, Ty::List(_) | Ty::Text) {
-        if let Some(&new) = copied.get(&(from.get(0), tb)) {
+        if let Some(&new) = copied.get(&(from.get(0), tb, 0)) {
             rt_retain(new);
             rt_release(to.get(0));
             to.set(0, new);
@@ -1403,7 +1459,7 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty), i64>, a: &Version, ta: Ty, from:
             }
             rt_release(to.get(0));
             to.set(0, new);
-            copied.insert((from.get(0), tb), new);
+            copied.insert((from.get(0), tb, 0), new);
         }
         // An enum whose cases moved would leave its keys out of order, so such a map starts empty.
         (Ty::Map(x), Ty::Map(y)) => {
@@ -1418,13 +1474,55 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty), i64>, a: &Version, ta: Ty, from:
         (Ty::Enum(x), Ty::Enum(y)) => {
             let (name, had) = &a.enums[x as usize].cases[from.get(0) as usize];
             let Some(i) = b.enums[y as usize].find(name) else { return true };
-            let kinds = b.slots(tb);
-            release(&kinds, &to.all(kinds.len()));
-            to.set_all(&b.empty(tb));
-            to.set(0, i as i64);
+            // With the same case, what is new in it starts as it already is.
+            if to.get(0) != i as i64 {
+                let kinds = b.slots(tb);
+                release(&kinds, &to.all(kinds.len()));
+                to.set_all(&b.empty(tb));
+                to.set(0, i as i64);
+            }
             for (f, t) in had.iter().zip(&b.enums[y as usize].cases[i].1) {
-                if f.2 == t.2 {
-                    complete &= carry(copied, a, f.0, from.part(f.1), b, t.0, to.part(t.1));
+                match (f.0, t.0) {
+                    // What holds itself is in a list of one, and a change of the code can make or end that.
+                    (Ty::List(x), _) if f.2 && !t.2 => {
+                        let x = a.lists[x as usize];
+                        if len_of(from.get(f.1)) == 1 {
+                            complete &= carry(copied, a, x, a.items(from.get(f.1), x)(0), b, t.0, to.part(t.1));
+                        }
+                    }
+                    (_, Ty::List(y)) if t.2 && (!f.2 || len_of(from.get(f.1)) == 1 && len_of(to.get(t.1)) == 1) => {
+                        let item = b.lists[y as usize];
+                        let (old, old_at) = match f.0 {
+                            Ty::List(x) if f.2 => (a.lists[x as usize], a.items(from.get(f.1), a.lists[x as usize])(0)),
+                            _ => (f.0, from.part(f.1)),
+                        };
+                        // What is shared stays shared if it has the same base.
+                        let key = (from.get(f.1), t.0, to.get(t.1));
+                        if let Some(&new) = copied.get(&key).filter(|_| f.2) {
+                            rt_retain(new);
+                            rt_release(to.get(t.1));
+                            to.set(t.1, new);
+                            continue;
+                        }
+                        let new = rt_list(b.code().desc(y), 1);
+                        let at = b.items(new, item)(0);
+                        if len_of(to.get(t.1)) == 1 {
+                            let (kinds, base) = (b.slots(item), b.items(to.get(t.1), item)(0));
+                            let base = base.all(kinds.len());
+                            retain(&kinds, &base);
+                            at.set_all(&base);
+                        } else {
+                            at.set_all(&b.empty(item));
+                        }
+                        complete &= carry(copied, a, old, old_at, b, item, at.clone());
+                        complete &= b.complete(item, at);
+                        if f.2 {
+                            copied.insert(key, new);
+                        }
+                        rt_release(to.get(t.1));
+                        to.set(t.1, new);
+                    }
+                    _ => complete &= carry(copied, a, f.0, from.part(f.1), b, t.0, to.part(t.1)),
                 }
             }
         }
@@ -1434,7 +1532,7 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty), i64>, a: &Version, ta: Ty, from:
             let x = from.get(0);
             let new = jit_text((x as usize + HEADER) as *const u8, len_of(x) as i64);
             to.set(0, new);
-            copied.insert((x, tb), new);
+            copied.insert((x, tb, 0), new);
         }
         (Ty::Float, Ty::Float) if b.single => to.set(0, (f64::from_bits(from.get(0) as u64) as f32 as f64).to_bits() as i64),
         (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Float, Ty::Float) => to.set(0, from.get(0)),

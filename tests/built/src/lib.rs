@@ -163,6 +163,21 @@ pub fn run() -> Result<String, String> {
     assert!(number.contains("`facing` takes a value that is an enum where Rust has no names for the cases"), "{number}");
     let s = Script::built(built!("parts"), engine())?;
     assert_eq!(s.quick::<Side, Side>("around")?.call(Side::Left)?, Side::Right);
+    // Two names that are one in C.
+    for (built, n) in [(built!("names-1"), 1), (built!("names_1"), 2)] {
+        assert_eq!(Script::built(built, Engine::default())?.call("which", [])?.int(), n);
+    }
+    // Two types of the same name, in two files.
+    let homes = || Script::built(built!("homes"), Engine::default());
+    let (from, mut to) = (homes()?, vec![homes()?]);
+    if Script::LIVE {
+        to.push(Script::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("homes"))?);
+    }
+    for s in to {
+        assert_eq!(s.adopt(&from.call("start", [])?)?.get("hp")?.int(), 17);
+        assert_eq!(s.adopt(&from.call("other", [])?)?.get("coins")?.int(), 3);
+        assert_eq!(from.adopt(&s.call("other", [])?)?.get("coins")?.int(), 3);
+    }
     let turned = s.quick::<Turned, Turned>("around").err().unwrap();
     assert_eq!(turned, "`around` takes a value with the case `Left` where Rust has `Right`");
     if Script::LIVE {

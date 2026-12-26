@@ -9,6 +9,7 @@ koob::cases! {
 const CODE: &str = "enum Kind { A, B }
 function begin(): int[] { return [1] }
 function echo(ref k: Kind, xs: int[]): int[] { return xs }
+function after(k: Kind, ref xs: int[]): Kind { return k }
 ";
 
 #[test]
@@ -25,6 +26,17 @@ fn panic() {
         // There is no such case, so after the list Rust can't go on, and has to let go of the list again.
         assert!(catch_unwind(AssertUnwindSafe(|| call(255))).is_err());
         assert_eq!(call(1).1, Kind::B);
+        // The same for a list that Rust has already copied.
+        let echo = s.quick::<(UncheckedCase, &[i64]), (Vec<i64>, Kind)>("echo").unwrap();
+        let before = Script::live();
+        assert!(catch_unwind(AssertUnwindSafe(|| echo.call((UncheckedCase(255), &[1, 2])).unwrap())).is_err());
+        assert_eq!(Script::live(), before);
+        // And for what comes after that place, which nobody has read yet.
+        let after = s.quick::<(UncheckedCase, &[i64]), (Kind, Value)>("after").unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| after.call((UncheckedCase(255), &[1, 2])).unwrap())).is_err());
+        assert_eq!(Script::live(), before);
+        assert_eq!(after.call((UncheckedCase(1), &[1, 2])).unwrap().1.object().len(), 2);
+        assert_eq!(Script::live(), before);
         done.send(()).unwrap();
     });
     wait.recv_timeout(std::time::Duration::from_secs(60)).expect("the rules stay locked");

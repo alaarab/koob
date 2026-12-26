@@ -262,6 +262,13 @@ impl Project {
         std::iter::once("prelude".to_string()).chain(own).chain(page::FILES.map(String::from)).collect()
     }
 
+    /// The same files as `file_names`, by where they are in the project. That is the same on every computer.
+    pub fn inside(&self) -> Vec<String> {
+        let dir = if self.dir.is_dir() { &self.dir } else { self.dir.parent().unwrap() };
+        let own = self.files.iter().map(|f| crate::modules::relative(&dir.join("x"), &f.0));
+        std::iter::once(String::new()).chain(own).chain(page::FILES.map(String::from)).collect()
+    }
+
     pub fn check(&self, then: impl FnOnce(&check::Program)) -> bool {
         match self.checked(then) {
             Ok(()) => return true,

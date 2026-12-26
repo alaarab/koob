@@ -1,0 +1,2 @@
+type State = { coins: int }
+export function other(): State { return { coins: 3 } }

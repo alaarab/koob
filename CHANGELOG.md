@@ -1,5 +1,14 @@
 # Changes
 
+## 0.1.5
+
+- **`koob build` is faster for large programs.** It compiles them in pieces side by side, and keeps the pieces in the user's folder for caches, up to 500 MB and for two
+  weeks. A generated program of 36,000 lines takes 2.0 to 2.4 s instead of 4.7 on an Apple M4, and 0.4 s after a change to one line. Small programs are built as before.
+- When a program or a test fails, the message also shows the calls that led there, each with its file and line. This works with `run` and `test`, but not in executables. A program that runs out of time or stack shows no calls. On Windows only integer overflow and division by zero can show them, and not always.
+- Small functions that call themselves more than once, as for trees, are faster in `run`, `test` and executables.
+- `match` on a parameter that the function doesn't change is faster, because it no longer counts who holds the value.
+- Loops that call a function with a `match` on its parameter can now run on several cores.
+
 ## 0.1.4
 
 **Every version until 0.1.3 can compute a wrong result without an error, in one rare kind of program. Please update if you have it:** a `while` inside of
@@ -14,12 +23,6 @@
   Until 0.1.3 both became `\r\n`.
 - **Known on Windows, and measured:** while `koob watch` reads a file, Windows can refuse to let another program put a new one in its place. With saves
   like an editor's that happened in 0 of 654, and with a new save every few milliseconds in 10 of 2,673. The old file stays as it was, and saving again works.
-- **`koob build` is faster for large programs.** It compiles them in pieces side by side, and keeps the pieces in the user's folder for caches, up to 500 MB and for two
-  weeks. A generated program of 36,000 lines takes 2.0 to 2.4 s instead of 4.7 on an Apple M4, and 0.4 s after a change to one line. Small programs are built as before.
-- When a program or a test fails, the message also shows the calls that led there, each with its file and line. This works with `run` and `test`, but not in executables. A program that runs out of time or stack shows no calls. On Windows only integer overflow and division by zero can show them, and not always.
-- Small functions that call themselves more than once, as for trees, are faster in `run`, `test` and executables.
-- `match` on a parameter that the function doesn't change is faster, because it no longer counts who holds the value.
-- Loops that call a function with a `match` on its parameter can now run on several cores.
 
 ## 0.1.3
 

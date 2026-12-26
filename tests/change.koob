@@ -539,6 +539,13 @@ test("the place comes first, and then the value", () => {
   rows[i].splice(step(i), step(i), step(i), i)
   expect(rows == [[2, 3, 2, 3], [4, 5, 6]])
 })
+function addTo(ref x: int, by: int) { x += by }
+test("a ref counts from the end before the next argument grows the list", () => {
+  let xs = [1]
+  xs.at(-1).addTo(enlarge(xs, 2))
+  expect(xs).toBe([3, 2])
+})
+
 test("a value that changes the place", () => {
   let xs = [1, 2]
   xs[1] += enlarge(xs, 5)

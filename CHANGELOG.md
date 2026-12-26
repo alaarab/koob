@@ -66,6 +66,7 @@
 - In 0.1.1 `String` left out the opening brace of an empty object.
 - **Fixed: the last bit of some decimals with `FLOAT_BITS = 32`.** In the code and in `parseFloat`, 0.1.1 rounded to 64 bits first and to 32 after that, which can give the number next to the right one.
 - **Fixed: a wrong result without an error.** With `set(xs.at(-1), grow(xs))`, where `set` has a `ref` parameter, 0.1.1 took the length after `grow`, so another item changed. The place comes first now, as for an assignment, so what comes before `.at` has to be there already, also if a later argument would add it.
+- **Fixed: a wrong result without an error.** In 0.1.1 `const xs = empty ? [] : other` inside of a loop kept the list from the round before if `empty` was true, or crashed the program, and `empty ? {} : other` could crash the compiler.
 
 ## 0.1.1
 

@@ -720,6 +720,7 @@ for s in (seed, seed + 1):
     jobs[f"broken source {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_source.py", compiler, s, seconds).strip()
 jobs[f"random maps {seed}"] = lambda: run(sys.executable, "tests/fuzz_maps.py", compiler, seed, seconds).strip()
 jobs[f"random texts {seed}"] = lambda: run(sys.executable, "tests/fuzz_texts.py", compiler, seed, seconds).strip()
+jobs[f"stable sorts and nested lists {seed}"] = lambda: run(sys.executable, "tests/fuzz_collections.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
 jobs["copy coverage limits"] = copy_coverage
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()

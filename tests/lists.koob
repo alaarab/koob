@@ -74,3 +74,14 @@ test("a list in a list is only shared until one of them changes", () => {
     expect(before[0][0] + 1 == grid[0][0])
   }
 })
+
+test("an empty first branch takes its type from the other one", () => {
+  for (const empty of [false, true, false]) {
+    const xs = empty ? [] : [1]
+    expect(xs.length == (empty ? 0 : 1))
+    const spread = empty ? [...[]] : [1]
+    expect(spread == xs)
+    const m = empty ? {} : { 1: [2] }
+    expect((m[1] ?? []).length == xs.length)
+  }
+})

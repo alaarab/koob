@@ -679,3 +679,39 @@ test("substring and includes do what they do in TypeScript", () => {
   expect(xs.includes(0.5) && !xs.includes(2) && ![1.5].includes(nan))
   expect("abc".replace("b", "[$&]")).toBe("a[$&]c")
 })
+test("a sort in the step of a loop sorts, and one with NaN keeps the order", () => {
+  let xs = [3, 1, 2]
+  let ys = [2, 1]
+  for (let i = 0; i < 2; xs.sort((a, b) => { return a - b })) {
+    i++
+    if (i == 1) continue
+    expect(xs).toEqual([1, 2, 3])
+    ys = [1, 2]
+  }
+  for (let i = 0; i < 1; ys.reverse()) i++
+  expect(ys).toEqual([2, 1])
+  expect([1, 2].sort((a, b) => 0 / 0 * (a - b))).toEqual([1, 2])
+})
+test("what an else does counts, also if more comes after it", () => {
+  let i = 0
+  const ys = [1, 2].map(x => {
+    if (x == 2) return 0
+    else orderBump(i)
+    i *= 10
+    return i
+  })
+  expect(ys).toEqual([10, 0])
+  expect(i).toBe(10)
+  const zs = [1].map(x => {
+    if (x == 2) return 0
+    else orderBump(i)
+    orderBump(i)
+  })
+  expect(zs).toEqual([12]);
+  [1].forEach(x => {
+    if (x == 2) return
+    else orderBump(i)
+    orderBump(i)
+  })
+  expect(i).toBe(14)
+})

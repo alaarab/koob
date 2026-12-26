@@ -1067,6 +1067,10 @@ fn returned(mut b: Block, names: &mut Names) -> Block {
         if !leaves(&other) {
             if !rest.is_empty() || b.tail.is_some() {
                 set_apart(&mut other, names);
+                // Its last value isn't the result then, but what it does counts.
+                if let Some(e) = other.tail.take() {
+                    other.stmts.push(Stmt { line: e.line, kind: StmtKind::Expr(*e) });
+                }
             }
             other.stmts.extend(rest);
             other.tail = b.tail.take().or(other.tail);
@@ -1095,7 +1099,8 @@ const MERGE: &str = "function f() {
         if (sortI < sortMiddle && sortJ < sortEnd) {
           const sortA = sortFrom[sortI]
           const sortB = sortFrom[sortJ]
-          sortFirst = sortCompare <= 0
+          // NaN says that they are equal.
+          sortFirst = !(sortCompare > 0)
         }
         if (sortFirst) {
           sortTo[sortK] = sortFrom[sortI]
@@ -2336,7 +2341,15 @@ impl<'a> Parser<'a, '_> {
     fn rounds(&mut self, line: u32) -> Res<Stmt> {
         let cond = if self.at(";") { Expr::new(line, Kind::Bool(true)) } else { self.expr()? };
         self.need(";")?;
-        let step = if self.at(")") { None } else { Some(Box::new(Stmt { line, kind: self.simple(line)?.0 })) };
+        let step = if self.at(")") {
+            None
+        } else {
+            let kind = match self.simple(line)?.0 {
+                StmtKind::Expr(e) => self.discard_expr(e),
+                kind => kind,
+            };
+            Some(Box::new(Stmt { line, kind }))
+        };
         if step.as_ref().is_some_and(|s| s.ends(Ends::Round)) {
             return Err(Error { line, msg: "`return`, `break` and `continue` don't work between the parentheses of `for`. Put this into the loop".into() });
         }

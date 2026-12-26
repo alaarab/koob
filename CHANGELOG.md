@@ -1,5 +1,10 @@
 # Changes
 
+## 0.1.4
+
+- **Changed on Windows:** `console.log` and `console.error` end a line with `\n`, as on every other system, and a `\n` inside of a text stays one byte.
+  Until 0.1.3 both became `\r\n`.
+
 ## 0.1.3
 
 **0.1.1 can compute wrong results without an error, in rare kinds of programs. Please update.** The points marked **Fixed** say which. 0.1.2 was never published.

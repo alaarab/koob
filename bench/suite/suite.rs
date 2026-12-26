@@ -1,7 +1,9 @@
-// The programs of lang/main.koob in ordinary, safe Rust.
+// The programs of lang/main.koob in ordinary, safe Rust. With the argument `cores` it uses all cores, with rayon, where a loop
+// can do that and gets faster. The other programs stay as they are.
+use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::hint::black_box;
-use std::time::Instant;
+use std::time::SystemTime;
 #[derive(Clone, Copy)]
 struct Body { x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, mass: f64 }
 fn gravity(b: &mut Vec<Body>, dt: f64) {
@@ -167,21 +169,169 @@ fn run_shapes() -> f64 {
     total
 }
 fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+fn collatz(limit: i64) -> i64 {
+    let (mut best, mut i) = (0, 1);
+    while i < limit {
+        let (mut n, mut steps) = (i, 0);
+        while n != 1 {
+            n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 };
+            steps += 1;
+        }
+        if steps > best { best = steps }
+        i += 1;
+    }
+    best
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Mode { Patrol, Chase, Attack }
+#[derive(Clone, Copy)]
+// Nothing reads `y`, but copying a level has to copy it, as the other language does.
+#[allow(dead_code)]
+struct Enemy { x: f64, y: f64, mode: Mode, wait: i64, hits: i64 }
+#[derive(Clone)]
+struct Level { tick: i64, enemies: Vec<Enemy>, players: Vec<(f64, f64)> }
+fn level(count: i64) -> Level {
+    Level {
+        tick: 0,
+        enemies: (0..count).map(|i| Enemy { x: (i * 7919 % 1000) as f64 * 0.1, y: 0.0, mode: Mode::Patrol, wait: 0, hits: 0 }).collect(),
+        players: (0..4).map(|i| (i as f64 * 25.0 + 10.0, 0.0)).collect(),
+    }
+}
+fn tick(l: &mut Level, seconds: f64) {
+    let speed = 2.0;
+    for (i, e) in l.enemies.iter_mut().enumerate() {
+        e.mode = Mode::Patrol;
+        let mut dx = if (l.tick + i as i64) % 120 < 60 { speed } else { -speed };
+        for p in &l.players {
+            let gap = p.0 - e.x;
+            if gap.abs() < 1.0 {
+                e.mode = Mode::Attack;
+                dx = 0.0;
+                if e.wait == 0 { e.hits += 1; e.wait = 30; }
+                break;
+            }
+            if gap.abs() < 6.0 {
+                e.mode = Mode::Chase;
+                dx = if gap < 0.0 { -speed } else { speed };
+            }
+        }
+        if e.wait > 0 { e.wait -= 1; }
+        e.x += dx * seconds;
+    }
+    l.tick += 1;
+}
+fn total(l: &Level) -> i64 { black_box(l).enemies.iter().map(|e| e.hits).sum() }
+fn enemies() -> i64 {
+    let mut l = level(black_box(1000));
+    for _ in 0..20000 { tick(&mut l, 1.0 / 60.0); }
+    total(&l)
+}
+fn rollback() -> i64 {
+    let mut past = vec![level(black_box(1000))];
+    for t in 0..1000 {
+        let mut l = if past.len() == 9 { past[1].clone() } else { past[0].clone() };
+        past.clear();
+        past.push(l.clone());
+        while past.len() < (t + 2).min(9) { tick(&mut l, 1.0 / 60.0); past.push(l.clone()); }
+    }
+    total(past.last().unwrap())
+}
+
+mod cores {
+    use super::*;
+    fn multiply(a: &[Vec<f64>], b: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
+        (0..n).into_par_iter().map(|y| (0..n).map(|x| {
+            let mut s = 0.0;
+            for k in 0..n { s += a[y][k] * b[k][x]; }
+            s
+        }).collect()).collect()
+    }
+    pub fn run_matrix() -> f64 {
+        let n = black_box(400);
+        let m = multiply(&grid(n, 3), &grid(n, 7), n);
+        m[17][33] + m[399][399]
+    }
+    pub fn run_sparks() -> f64 {
+        let mut all: Vec<Spark> = (0..black_box(50_000)).map(|i| {
+            let a = (i % 100) as f64;
+            Spark { x: a, y: a * 0.5, vx: a * 0.1, vy: 0.0 - a * 0.2, life: 10.0 + a }
+        }).collect();
+        for _ in 0..400 { all = all.par_iter().map(|s| move_spark(s, 0.01)).collect(); }
+        black_box(&all).iter().map(|s| s.x + s.y).sum()
+    }
+    pub fn run_fractal() -> i64 {
+        let n = black_box(600);
+        (0..n).into_par_iter().map(|py| (0..n).map(|px| escape(px as f64 / 300.0 - 1.5, py as f64 / 300.0 - 1.0, 200)).sum::<i64>()).sum()
+    }
+    pub fn run_life() -> i64 {
+        let w = black_box(512i64);
+        let mut now: Vec<bool> = (0..w * w).map(|i| i * 31 % 7 < 3).collect();
+        for _ in 0..50 {
+            let old = &now;
+            now = (0..w).into_par_iter().flat_map_iter(|y| (0..w).map(move |x| {
+                let mut n = 0;
+                for dy in -1..2 {
+                    for dx in -1..2 {
+                        if (dx != 0 || dy != 0) && old[((y + dy + w) % w * w + (x + dx + w) % w) as usize] { n += 1; }
+                    }
+                }
+                n == 3 || n == 2 && old[(y * w + x) as usize]
+            })).collect();
+        }
+        now.iter().filter(|c| **c).count() as i64
+    }
+    pub fn run_words() -> i64 {
+        let text: String = (0..black_box(300_000i64)).into_par_iter().map(|i| "w".to_string() + &(i * 7919 % 5000).to_string() + " ").collect();
+        let counts = text.par_split_whitespace().fold(HashMap::new, |mut m: HashMap<&str, i64>, w| { *m.entry(w).or_insert(0) += 1; m })
+            .reduce(HashMap::new, |mut a, b| { for (w, n) in b { *a.entry(w).or_insert(0) += n; } a });
+        counts.values().max().unwrap() * 100_000 + counts.len() as i64
+    }
+    pub fn run_sort() -> i64 {
+        let mut seed = black_box(42i64);
+        let mut xs: Vec<i64> = (0..1_000_000).map(|_| { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; seed }).collect();
+        xs.par_sort();
+        xs[0] + xs[500_000]
+    }
+    pub fn fib(n: i64) -> i64 {
+        if n < 25 { return super::fib(n); }
+        let (a, b) = rayon::join(|| fib(n - 1), || fib(n - 2));
+        a + b
+    }
+    pub fn collatz(limit: i64) -> i64 {
+        (1..limit).into_par_iter().map(|i| {
+            let (mut n, mut steps) = (i, 0);
+            while n != 1 {
+                n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 };
+                steps += 1;
+            }
+            steps
+        }).max().unwrap()
+    }
+}
+
+// Counted in whole milliseconds, as Date.now() does, so that both are rounded the same way.
+fn now() -> u128 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() }
 fn show<T: std::fmt::Display>(name: &str, f: impl Fn() -> T) {
-    let t = Instant::now();
+    let t = now();
     println!("{name} {}", f());
-    println!("{}", t.elapsed().as_millis());
+    println!("{}", now() - t);
 }
 fn main() {
+    let all = std::env::args().any(|a| a == "cores");
+    // Its threads start before the first program.
+    if all { rayon::broadcast(|_| ()); }
     show("gravity", run_bodies);
-    show("matrix", run_matrix);
+    show("matrix", if all { cores::run_matrix } else { run_matrix });
     show("primes", run_primes);
-    show("sparks", run_sparks);
-    show("fractal", run_fractal);
-    show("maze", || (0..40).map(|s| walk_maze(black_box(400), 400, s)).sum::<i64>());
-    show("life", run_life);
-    show("words", run_words);
-    show("sort", run_sort);
+    show("sparks", if all { cores::run_sparks } else { run_sparks });
+    show("fractal", if all { cores::run_fractal } else { run_fractal });
+    show("maze", || if all { (0..40).into_par_iter().map(|s| walk_maze(black_box(400), 400, s)).sum::<i64>() } else { (0..40).map(|s| walk_maze(black_box(400), 400, s)).sum() });
+    show("life", if all { cores::run_life } else { run_life });
+    show("words", if all { cores::run_words } else { run_words });
+    show("sort", if all { cores::run_sort } else { run_sort });
     show("shapes", run_shapes);
-    show("fib", || fib(black_box(38)));
+    show("fib", || if all { cores::fib(black_box(38)) } else { fib(black_box(38)) });
+    show("collatz", || if all { cores::collatz(black_box(3_000_000)) } else { collatz(black_box(3_000_000)) });
+    show("enemies", enemies);
+    show("rollback", rollback);
 }

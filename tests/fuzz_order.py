@@ -298,12 +298,22 @@ def run(path, *how, **env):
     return r.stdout + r.stderr
 
 
+# Each of these has to come up ten times. Which ones a short run has is chance, so it goes on until all are there. If the first
+# thousand programs don't have them, the generator hardly makes them any more, and that is a fault of this test.
+KINDS = ("hidden", "store", "index", "changed items", "grows", "forEach", "return in a loop", "return", "fallback", "take", "splice", "sort", "at")
+LEAST, MOST = 10, 1000
+
+
+def rare():
+    return [k for k in KINDS if used[k] < LEAST]
+
+
 enough = Enough(seconds, programs=100)
 count = clang = 0
 used = Counter()
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / f"main.{ext}"
-    while enough.more(programs=count):
+    while enough.more(programs=count) or rare() and count < MOST:
         w = Writer()
         scope = [Var("n", w.new(), "int", True), Var("xs", w.new(), "int[]", True), Var("rows", w.new(), "int[][]", True)]
         a, b = w.body(scope, 0, False, False, ["n", "xs", "rows"])
@@ -334,6 +344,5 @@ with tempfile.TemporaryDirectory() as d:
             clang += 1
         used += w.used
         count += 1
-rare = [k for k in ("hidden", "store", "index", "changed items", "grows", "forEach", "return in a loop", "return", "fallback", "take", "splice", "sort", "at") if used[k] * 20 < count]
-assert not rare, f"rare: {rare} in {used}"
+assert not rare(), f"rare: {rare()} in {count} programs, with {used}"
 print(f"seed {seed}: {count} programs did what Python did, {clang} also after clang, with {used['hidden']} hidden names, {used['index']} indices that do something and {used['return'] + used['return in a loop']} returns in `forEach` {enough}")

@@ -9,6 +9,7 @@
 use crate::built::{of_enum, within, Name, Wanted};
 use crate::check::*;
 use crate::syntax::*;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 pub type R = u32;
@@ -61,8 +62,9 @@ pub enum Inst {
     Item(R, R, R, u32, u32),
     /// The same without a check, for an index that is known to be good.
     KnownItem(R, R, R, u32),
-    Call(Vec<R>, usize, Vec<R>),
-    Runtime(Option<R>, &'static str, Vec<R>),
+    /// The last number on both sorts of calls remembers who called whom.
+    Call(Vec<R>, usize, Vec<R>, u32),
+    Runtime(Option<R>, &'static str, Vec<R>, u32),
     /// Calls a function of the program around this one, given by its address.
     Given(Vec<R>, i64, Vec<R>),
     /// Calls `f`, which does some of the rounds of a loop, for all of them. The cores share that
@@ -95,7 +97,34 @@ impl Body {
 
 /// Where in the source each `loc` is: a file and a line.
 #[derive(Default)]
-pub struct Locs(pub Vec<(usize, u32)>);
+pub struct Locs(pub Vec<(usize, u32)>, pub Option<Calls>);
+
+#[derive(Default)]
+pub struct Calls {
+    pub sites: Vec<Site>,
+    /// The function made for a named argument and the name it calls.
+    pub wrappers: HashMap<usize, Sym>,
+}
+
+/// For a trace, a location can also stand for a call or for a location
+/// copied into a caller. Both numbers refer to earlier locations.
+pub enum Site {
+    Line,
+    Call(u32),
+    Inside(u32, u32),
+}
+pub const NO_CALL: u32 = u32::MAX;
+
+impl Locs {
+    pub fn add(&mut self, at: (usize, u32), site: Site) -> u32 {
+        let id = self.0.len() as u32;
+        self.0.push(at);
+        if let Some(calls) = &mut self.1 {
+            calls.sites.push(site);
+        }
+        id
+    }
+}
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
 const INTERNAL: [(&str, &str, &str); 45] = [
@@ -309,6 +338,8 @@ pub struct Lower<'p, 'a> {
     regs: Vec<bool>,
     code: Vec<Inst>,
     live: Vec<Live>,
+    /// How many names at the start of `live` are parameters.
+    params: usize,
     /// The loops whose body this is in.
     loops: Vec<Round<'p>>,
     head: Option<Head>,
@@ -339,8 +370,8 @@ fn prefix_and_suffix_need_no_temporary_text() {
             let b = Lower::func(p, &mut Locs::default(), i);
             let mut direct = false;
             crate::opt::each(&b.code, &mut |i| {
-                assert!(!matches!(i, Inst::Runtime(_, "slice", _)));
-                direct |= matches!(i, Inst::Runtime(_, "slice_eq", _));
+                assert!(!matches!(i, Inst::Runtime(_, "slice", _, _)));
+                direct |= matches!(i, Inst::Runtime(_, "slice_eq", _, _));
             });
             assert!(direct);
         }
@@ -367,7 +398,7 @@ fn literal_operands_are_checked_once() {
 impl<'p, 'a> Lower<'p, 'a> {
     fn new(p: &'p Program<'a>, locs: &'p mut Locs, file: usize, ret: Ty) -> Self {
         Lower {
-            p, locs, file, ret, refs: &[], regs: vec![], code: vec![], live: vec![], loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
+            p, locs, file, ret, refs: &[], regs: vec![], code: vec![], live: vec![], params: 0, loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
         }
     }
     pub fn func(p: &'p Program<'a>, locs: &'p mut Locs, i: usize) -> Body {
@@ -375,6 +406,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         let sig = &p.signatures[i];
         let mut l = Lower::new(p, locs, file, sig.ret);
         l.refs = &sig.refs;
+        l.params = sig.params.len();
         for &(name, ty, mutable) in &sig.params {
             let regs = l.fresh(ty);
             l.live.push(Live { name: Some(name), ty, regs, owned: mutable });
@@ -412,10 +444,10 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn loc(&mut self, line: u32) -> u32 {
         let at = (self.file, line);
-        if self.locs.0.last() != Some(&at) {
-            self.locs.0.push(at);
+        if self.locs.0.last() == Some(&at) && !matches!(self.locs.1.as_ref().and_then(|c| c.sites.last()), Some(Site::Call(_))) {
+            return self.locs.0.len() as u32 - 1;
         }
-        self.locs.0.len() as u32 - 1
+        self.locs.add(at, Site::Line)
     }
     fn int(&mut self, n: i64) -> R {
         let r = self.reg(false);
@@ -434,7 +466,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             _ => name,
         };
         let r = self.reg(float);
-        self.emit(Inst::Runtime(Some(r), name, args));
+        self.emit(Inst::Runtime(Some(r), name, args, NO_CALL));
         if !float || !self.p.single {
             return r;
         }
@@ -451,7 +483,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.round(r)
     }
     fn run(&mut self, name: &'static str, args: Vec<R>) {
-        self.emit(Inst::Runtime(None, name, args));
+        self.emit(Inst::Runtime(None, name, args, NO_CALL));
     }
     fn bin(&mut self, op: Bin, a: R, b: R, loc: u32) -> R {
         let float = matches!(op, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv | Bin::FMin | Bin::FMax);
@@ -625,9 +657,11 @@ impl<'p, 'a> Lower<'p, 'a> {
     /// Runs the first arm that fits. The matched value stays in `live`, because the names in
     /// the arms borrow its parts, also when an arm changes the variable that it came from.
     fn choose(&mut self, x: &'p Expr, arms: &'p [Arm], mut run: impl FnMut(&mut Self, &'p Block)) {
-        let v = self.owned(x, Ty::Unit);
+        // The caller holds a read-only parameter for the whole call. No arm can replace it.
+        let borrowed = matches!(x.kind, Kind::Var(n) if self.find(n).is_some_and(|i| i < self.params && !self.live[i].owned && !self.refs.contains(&i)));
+        let v = if borrowed { self.expr(x, Ty::Unit) } else { self.owned(x, Ty::Unit) };
         let v = Val { regs: self.copy(&v), ..v };
-        self.live.push(Live { name: None, ty: v.ty, regs: v.regs.clone(), owned: true });
+        self.live.push(Live { name: None, ty: v.ty, regs: v.regs.clone(), owned: v.owned });
         let single = |q: &Pattern| matches!(q, Pattern::Text(s) if byte_key(s).is_some());
         let key = (v.ty == Ty::Text && arms.iter().any(|a| a.patterns.iter().any(single))).then(|| self.text_key(v.regs[0]));
         let parts: Vec<_> = arms.iter().enumerate().map(|(i, arm)| {
@@ -1430,6 +1464,24 @@ impl<'p, 'a> Lower<'p, 'a> {
         }
         v
     }
+    /// The checker made a function to call this name. Remember which one
+    /// here, where we can still tell a name from an explicit arrow.
+    fn named_argument(&mut self, e: &'p Expr, want: Ty) -> Val {
+        let value = self.p.written(e).unwrap();
+        if let Some(calls) = &mut self.locs.1 {
+            let name = match &e.kind {
+                Kind::Var(n) => *n,
+                Kind::Field(x, n) => {
+                    let Kind::Var(space) = x.kind else { unreachable!() };
+                    self.p.spaced(space, *n).unwrap()
+                }
+                _ => unreachable!(),
+            };
+            let f = self.p.as_given(value.ty.get()).unwrap().func.unwrap();
+            calls.wrappers.insert(f, name);
+        }
+        self.expr(value, want)
+    }
     fn evaluate(&mut self, e: &'p Expr, want: Ty) -> Val {
         let source = match e.cast.get() {
             Cast::Text(t) => t,
@@ -1469,7 +1521,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             Kind::Var(n) => match self.find(*n) {
                 Some(i) => Val { ty: self.live[i].ty, regs: self.live[i].regs.clone(), owned: false },
-                None if self.p.written(e).is_some() => self.expr(self.p.written(e).unwrap(), want),
+                None if self.p.written(e).is_some() => self.named_argument(e, want),
                 None => {
                     let Global::Const(i) = self.p.by_name[n] else { unreachable!() };
                     let c: &'p Expr = &self.p.consts[i].1.value;
@@ -1477,7 +1529,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 }
             },
             // The name of a function, such as `Math.sqrt`.
-            Kind::Field(..) if self.p.written(e).is_some() => self.expr(self.p.written(e).unwrap(), want),
+            Kind::Field(..) if self.p.written(e).is_some() => self.named_argument(e, want),
             Kind::Field(..) | Kind::Index(..) => self.part(e),
             Kind::List(items) if items.iter().any(|x| matches!(x.kind, Kind::Spread(_))) => {
                 self.spread(items, source)
@@ -1557,7 +1609,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 // In startsWith and endsWith the last instruction made a temporary slice
                 // just for this comparison. Nothing has changed its inputs since then.
                 if *op == Op::Eq && v[0].ty == Ty::Text && v[0].owned {
-                    if let Some(Inst::Runtime(Some(r), "slice", args)) = self.code.last() {
+                    if let Some(Inst::Runtime(Some(r), "slice", args, _)) = self.code.last() {
                         if *r == v[0].regs[0] && *r != v[1].regs[0] {
                             let mut args = args.clone();
                             self.code.pop();
@@ -2221,7 +2273,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             let Kind::Call(_, all) = &self.p.written(e).unwrap().kind else { unreachable!() };
             let i = g.func.unwrap();
             let want: Vec<Ty> = self.p.signatures[i].params.iter().map(|q| q.1).collect();
-            return self.call_func(i, &all.iter().collect::<Vec<_>>(), &want);
+            return self.call_func(i, &all.iter().collect::<Vec<_>>(), &want, line);
         }
         let es: Vec<&'p Expr> = args.iter().collect();
         match self.p.by_name[&n] {
@@ -2266,7 +2318,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let given = es.len();
                 let rest = self.p.funcs[i].1.params[given..].iter().map(|q| q.default.as_ref().unwrap());
                 let es: Vec<&Expr> = es.into_iter().chain(rest).collect();
-                self.call_func(i, &es, &want)
+                self.call_func(i, &es, &want, line)
             }
             _ => unreachable!(),
         }
@@ -2275,19 +2327,24 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn each_of(&self, each: bool, e: &'p Expr) -> &'p Expr {
         if each && !matches!(e.kind, Kind::Each(..)) { self.p.written(e).unwrap() } else { e }
     }
-    fn call_func(&mut self, i: usize, es: &[&'p Expr], want: &[Ty]) -> Val {
+    fn call_func(&mut self, i: usize, es: &[&'p Expr], want: &[Ty], line: u32) -> Val {
+        let site = self.site(i, line);
         let sig = &self.p.signatures[i];
         if !sig.refs.is_empty() {
-            return self.call_changing(i, es, want);
+            return self.call_changing(i, es, want, site);
         }
         let vals = self.all_with(es, want, |k| sig.params[k].2);
-        self.call_with(i, vals)
+        self.call_with(i, vals, site)
     }
-    fn call_with(&mut self, i: usize, vals: Vec<Val>) -> Val {
+    /// Remembers a call for the trace of a failure.
+    fn site(&mut self, i: usize, line: u32) -> u32 {
+        if self.locs.1.is_some() { self.locs.add((self.file, line), Site::Call(i as u32)) } else { NO_CALL }
+    }
+    fn call_with(&mut self, i: usize, vals: Vec<Val>, site: u32) -> Val {
         let sig = &self.p.signatures[i];
         let regs = vals.iter().flat_map(|v| v.regs.clone()).collect();
         let out = self.fresh(sig.ret);
-        self.emit(Inst::Call(out.clone(), i, regs));
+        self.emit(Inst::Call(out.clone(), i, regs, site));
         for (v, p) in vals.iter().zip(&sig.params) {
             if !p.2 {
                 self.done(v);
@@ -2297,7 +2354,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     /// A call that changes some of its arguments. Their values move into the function and back,
     /// so a list that nothing else holds is never copied.
-    fn call_changing(&mut self, i: usize, es: &[&'p Expr], want: &[Ty]) -> Val {
+    fn call_changing(&mut self, i: usize, es: &[&'p Expr], want: &[Ty], site: u32) -> Val {
         let sig = &self.p.signatures[i];
         let depth = self.live.len();
         // A function changes some of what it takes along, and only has a copy of the rest.
@@ -2369,7 +2426,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         let mut all = out.clone();
         let news: Vec<Vec<R>> = homes.iter().map(|h| self.fresh(h.1)).collect();
         all.extend(news.iter().flatten());
-        self.emit(Inst::Call(all, i, regs));
+        self.emit(Inst::Call(all, i, regs, site));
         for (k, ((home, ty), new)) in homes.iter().zip(&news).enumerate() {
             if back.contains(&k) {
                 self.done(&Val { ty: *ty, regs: new.clone(), owned: true });
@@ -2396,13 +2453,14 @@ impl<'p, 'a> Lower<'p, 'a> {
         let mut order: Vec<usize> = args.iter().filter_map(|a| sig.params.iter().position(|q| self.p.same(a.0, q.0))).collect();
         order.extend((0..es.len()).filter(|k| !order.contains(k)).collect::<Vec<_>>());
         if order.is_sorted() || !sig.refs.is_empty() {
-            return self.call_func(i, &es, &want);
+            return self.call_func(i, &es, &want, e.line);
         }
         let (es, want): (Vec<_>, Vec<_>) = order.iter().map(|&k| (es[k], want[k])).unzip();
         let vals = self.all_with(&es, &want, |k| sig.params[order[k]].2);
         let mut vals: Vec<_> = order.into_iter().zip(vals).collect();
         vals.sort_by_key(|v| v.0);
-        self.call_with(i, vals.into_iter().map(|v| v.1).collect())
+        let site = self.site(i, e.line);
+        self.call_with(i, vals.into_iter().map(|v| v.1).collect(), site)
     }
     /// A list with one item.
     fn single(&mut self, v: Val) -> Val {

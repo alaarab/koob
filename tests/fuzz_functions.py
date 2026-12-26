@@ -11,6 +11,10 @@ ext = pathlib.Path(compiler).name
 
 LIBRARY = """
 type Bat = { hp: int, name: string, bag: int[] }
+enum Batch<T> { Items(T[]), Empty }
+function visit<T>(batch: Batch<T>, f: (x: T) => void) {
+  match (batch) { Items(xs) => { for (const x of xs) f(x) }, Empty => {} }
+}
 function each<T>(xs: T[], f: (x: T) => void) { for (const x of xs) f(x) }
 function passed<T>(xs: T[], f: (x: T) => void) { each(xs, f) }
 function wrapped<T>(xs: T[], f: (x: T) => void) { each(xs, x => f(x)) }
@@ -27,6 +31,13 @@ function mapped<T, U>(xs: T[], f: (x: T) => U): U[] {
 }
 function mapped2<T, U>(xs: T[], f: (x: T) => U): U[] { return mapped(xs, f) }
 function folded<T, A>(xs: T[], i: int, a: A, f: (a: A, x: T) => A): A { return i >= xs.length ? a : folded(xs, i + 1, f(a, xs[i]), f) }
+function rangeEach(lo: int, hi: int, f: (i: int) => void) {
+  if (lo >= hi) return
+  const mid = (lo + hi) >> 1
+  rangeEach(lo, mid, f)
+  f(mid)
+  rangeEach(mid + 1, hi, f)
+}
 function times(n: int, f: (i: int) => void) { for (let i = 0; i < n; i++) f(i) }
 function both<T>(x: T, f: (x: T) => void, g: (x: T) => void) {
   f(x)
@@ -129,9 +140,10 @@ class Writer:
         dot = lambda f, x, rest: f"{f}({x}, {rest})" if x[0] == "[" or rnd.random() < 0.5 else f"{x}.{f}({rest})"
         if kind == 0:
             [x], _, head, a, b = self.function(scope, depth, [item])
-            f = rnd.choice(["each", "passed", "wrapped"])
+            f = rnd.choice(["each", "passed", "wrapped", "visit"])
+            source = f"Batch.Items({xs})" if f == "visit" else xs
             own = self.new()
-            return [dot(f, xs, f"{head} => {block(a)}")], [f"const {own}: {listed} = {xs}", f"for (const {x} of {own}) {block(b)}"], []
+            return [dot(f, source, f"{head} => {block(a)}")], [f"const {own}: {listed} = {xs}", f"for (const {x} of {own}) {block(b)}"], []
         if kind == 1:
             places = [(n, t) for n, t, c in scope if c and t in ITEMS]
             if not places:
@@ -164,8 +176,9 @@ class Writer:
                 [f"const {own}: {listed} = {xs}", f"let {out}: {t} = {first}", f"for (const {x} of {own}) {block([f'const {acc} = {out}'] + b + [f'{out} = {v}'])}"], [(out, t, False)])
         if kind == 5:
             [i], _, head, a, b = self.function(scope, depth, ["int"])
-            n = rnd.randrange(4)
-            return [f"times({n}, {head} => {block(a)})"], [f"for (const {i} of {list(range(n)) if n else '[0].slice(1)'}) {block(b)}"], []
+            n = rnd.randrange(7)
+            call = rnd.choice(["times(", "rangeEach(0, "])
+            return [f"{call}{n}, {head} => {block(a)})"], [f"for (const {i} of {list(range(n)) if n else '[0].slice(1)'}) {block(b)}"], []
         if kind == 6:
             # Two functions can't use what one of them changes, so the second one sees only constants.
             t = rnd.choice(["int", "string", "Bat"])

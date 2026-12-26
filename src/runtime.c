@@ -1252,6 +1252,8 @@ static Equal *equal_slot(Equal *table, size_t cap, Obj *a, Obj *b) {
 // preceded it, so count each visit instead: against the script's steps, or against what
 // Rust allows in `left`, which is below zero afterwards if that wasn't enough.
 typedef struct { Obj *a, *b; int64_t i, k; } Visit;
+// Given as the `h` of a comparison, numbers have to be the same bits.
+enum { EXACT = 2 };
 static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left) {
     Visit local[16], *stack = local;
     size_t depth = 1, room = 16, count = 0, cap = 0;
@@ -1263,6 +1265,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
 #endif
 #endif
     stack[0] = (Visit){a, b, 0, 0};
+    int exact = b && h == EXACT;
     if (b) h = 1;
     while (depth) {
         Visit *v = &stack[depth - 1];
@@ -1270,7 +1273,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
         const Desc *d = a->desc;
         if (!v->i && !v->k) {
             if (b) {
-                if (same_list(a, b)) { depth--; continue; }
+                if (exact ? a == b : same_list(a, b)) { depth--; continue; }
                 if (a->len != b->len) { h = 0; break; }
                 if (!a->len || (cap && equal_slot(seen, cap, a, b)->a)) { depth--; continue; }
                 if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) {
@@ -1313,7 +1316,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
             }
             stack[depth++] = (Visit){OBJ(p), OBJ(q), 0, 0};
         } else if (b) {
-            if (kind == 2 ? !rt_text_eq(p, q) : IS_FLOAT(kind) ? as_float(p) != as_float(q) : p != q) { h = 0; break; }
+            if (kind == 2 ? !rt_text_eq(p, q) : IS_FLOAT(kind) && !exact ? as_float(p) != as_float(q) : p != q) { h = 0; break; }
         } else {
             if (left && kind == 2 && (*left -= OBJ(p)->len / 8) < 0) goto over;
             h = kind == 2 ? rt_hash_text(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p)) : rt_hash_int(h, p);
@@ -1330,10 +1333,7 @@ over:
 RT int64_t rt_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 0, NULL); }
 // Whether nobody can tell them apart. `==` can't say that of numbers: 1 / x is another one for each of the two zeros.
 RT int64_t rt_list_same(int64_t x, int64_t y) {
-    const Obj *a = OBJ(x), *b = OBJ(y);
-    if (a == b) return 1;
-    if (!a->desc->floats) return rt_list_eq(x, y);
-    return !a->desc->refs && a->len == b->len && !memcmp(BYTES(a), BYTES(b), a->len * a->desc->size);
+    return x == y || walk_lists(OBJ(x), OBJ(y), EXACT, 0, NULL);
 }
 RT int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0, NULL); }
 #ifdef HOSTED

@@ -16,13 +16,22 @@ function Sign(xs: number[]): Html {
 function Dot(x: int): Html { return <circle cx={x} cy="10" r="5" /> }
 function Group(children: Html): Html { return <g>{children}</g> }
 
+type Item = { name: string, price: number }
+function Count(xs: Item[]): Html {
+  for (const x of xs) return <i>{x.name}</i>
+  return <i>none</i>
+}
+
 function view(app: App): Html {
+  const none = ""
   let i = 0
   const chosen = "b"
   const text = String.fromCodePoint(MARK) + "A"
   const second = "B"
   const [a, b] = [<input key="abc" title="one" />, <input key={hash("abc")} title="two" />]
   return <main>
+    <select size="2" value={none} id="none"><option value="">None</option><option value="a">A</option></select>
+    <p id="count"><Count xs={app.on ? [{ name: "Tea", price: 2.5 }] : []} /></p>
     <div onClick={() => app.log += "outer "}><button onClick={e => app.log += `inner ${e.checked} `}>Go</button></div>
     <div onClick={e => app.log += `label ${e.value} `} title="Go on"><b>Go on</b></div>
     <button value="v" onClick={e => app.log += `value ${e.value} `}>Value</button>
@@ -68,6 +77,9 @@ test("a key reaches what is around the field, and only Enter sends a form", () =
   expect(Page.press(start(), "Mail", "Enter").log).toBe("sent ")
   expect(Page.press(start(), "Words", "Enter").log).toBe("")
   expect(Page.click(start(), "Send").log).toBe("sent ")
+  expect(Page.press(start(), "Send", " ").log).toBe("sent ")
+  expect(Page.press(start(), "Value", "Enter").log).toBe("value v ")
+  expect(Page.press(start(), "Send", "a").log).toBe("")
 })
 test("arguments of a component run in the order that they are written in", () => {
   expect(Page.html(view(start())).includes("<p id=\"pair\">1,0,7</p>"))

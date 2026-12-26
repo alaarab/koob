@@ -9,7 +9,7 @@ const assert = require("node:assert");
   await page.waitForSelector("#page > *");
   const is = async (what, want) => assert.deepEqual(await page.evaluate(what), want);
   const log = () => document.getElementById("log").textContent;
-  const chosen = () => { const s = document.querySelector("select"); return [s.value, s.selectedOptions[0].textContent]; };
+  const chosen = () => { const s = document.querySelector("select:not(#none)"); return [s.value, s.selectedOptions[0].textContent]; };
   const button = name => page.getByRole("button", { name, exact: true });
 
   // A picture's parts are a picture's too, wherever they were made.
@@ -20,9 +20,13 @@ const assert = require("node:assert");
   await is(() => [...document.getElementById("mark").childNodes].map(x => x.textContent).filter(Boolean), ["\u{feff}A", "B"]);
   await is(() => [document.getElementById("sign").textContent, document.getElementById("pair").textContent], ["Infinity", "1,0,7"]);
   await is(chosen, ["b", "Second"]);
+  // A form whose field has this name looks like that.
+  await page.evaluate(() => { top_.root.getElementsByTagName = "a field"; });
   await page.getByTitle("one").fill("first");
   await page.getByTitle("two").fill("second");
+  await is(() => [document.getElementById("none").selectedIndex, document.getElementById("count").textContent], [0, "none"]);
   await button("Swap").click();
+  await is(() => document.getElementById("count").textContent, "Tea");
   await is(chosen, ["b", "First"]);
   await is(() => document.getElementById("sign").textContent, "-Infinity");
   // The same field moves, with what was typed.

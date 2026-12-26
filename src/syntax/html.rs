@@ -377,7 +377,11 @@ impl Parser<'_, '_> {
             self.pos += 1;
             p.template += "</>";
             let children = self.html(p, line);
-            args.push((self.names.intern("children"), children));
+            let name = self.names.intern("children");
+            if args.iter().any(|x| x.0 == name) {
+                return Err(Error { line, msg: "`children` is given twice: as an attribute, and between the tags".into() });
+            }
+            args.push((name, children));
         }
         let call = Expr::new(line, Kind::Component(self.names.intern(name), args));
         let Some(key) = key else { return Ok(call) };

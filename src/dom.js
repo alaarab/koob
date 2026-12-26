@@ -211,6 +211,7 @@ function changeList(piece, slot) {
 // ---- The page ----
 
 const host = document.getElementById("page");
+const selects = Element.prototype.getElementsByTagName;
 let top_, changing = false;
 function show(p, n, text, bytes) {
   if (!n) return;
@@ -225,7 +226,9 @@ function show(p, n, text, bytes) {
     host.replaceChildren(top_.root);
   } else change(top_);
   // Also if only the choices changed.
-  for (const x of [top_.root, ...top_.root.getElementsByTagName("select")]) if (x.localName === "select" && x.shownValue !== undefined && x.value !== x.shownValue) x.value = x.shownValue;
+  // In a list that shows several, no choice looks like "" too. And a form's fields can have the names of what a form can do.
+  for (const x of [top_.root, ...selects.call(top_.root, "select")])
+    if (x.localName === "select" && x.shownValue !== undefined && (x.value !== x.shownValue || x.selectedIndex < 0)) x.value = x.shownValue;
   for (const f of later) f();
   later = [];
   changing = false;

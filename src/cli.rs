@@ -127,6 +127,7 @@ impl Project {
     ) -> Result<Ran, String> {
         let mut new = vec![];
         let mut ran = Ran::default();
+        let names = self.file_names();
         self.checked(|p| {
             let front = start.elapsed();
             let h = hash::hash(p);
@@ -140,7 +141,7 @@ impl Project {
             for (k, &i) in pending.iter().enumerate() {
                 let (file, t) = p.tests[i];
                 let code = code.as_ref().unwrap();
-                match code.run(code.test(k), &t.fakes, timeout, TEST_MEMORY) {
+                match code.run_with_files(code.test(k), &t.fakes, timeout, TEST_MEMORY, &names) {
                     Outcome::Done(_, leaked) => {
                         // This can only be a mistake in the compiler.
                         assert_eq!(leaked, 0, "{} left {leaked} values in memory", t.name);
@@ -207,7 +208,7 @@ fn run(p: &mut Project) -> i32 {
         let Some(i) = main_function(prog) else { return };
         let h = hash::hash(prog);
         let jit = jit::compile(prog, &reachable(&h.func_calls, [i].iter()), &[], true, None);
-        code = match jit.run(jit.func(i), &[], 0, MEMORY) {
+        code = match jit.run_with_files(jit.func(i), &[], 0, MEMORY, &names) {
             Outcome::Done(n, leaked) => {
                 assert_eq!(leaked, 0, "main left {leaked} values in memory");
                 if prog.signatures[i].ret == check::Ty::Int { n as i32 } else { 0 }

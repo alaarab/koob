@@ -36,8 +36,8 @@ pub fn plain<'b>(bodies: impl Iterator<Item = (usize, &'b Body)>) -> Plain {
 fn is_plain(code: &[Inst], plain: &Plain, stores: bool) -> bool {
     let mut fine = true;
     each(code, &mut |i| match i {
-        Inst::Runtime(_, name, _) => fine &= PLAIN.contains(name),
-        Inst::Call(_, f, _) => fine &= plain.contains_key(f),
+        Inst::Runtime(_, name, _, _) => fine &= PLAIN.contains(name),
+        Inst::Call(_, f, ..) => fine &= plain.contains_key(f),
         Inst::Store(..) => fine &= stores,
         Inst::Cores { .. } | Inst::Given(..) => fine = false,
         _ => {}
@@ -48,7 +48,7 @@ fn cost(code: &[Inst], plain: &Plain) -> u64 {
     let one = |i: &Inst| match i {
         Inst::Loop(x) => 16 * cost(x, plain),
         Inst::If(_, x, y) => 1 + (cost(x, plain) + cost(y, plain)) / 2,
-        Inst::Call(_, f, _) => 5 + plain.get(f).copied().unwrap_or(10),
+        Inst::Call(_, f, ..) => 5 + plain.get(f).copied().unwrap_or(10),
         Inst::Runtime(..) => 20,
         Inst::Bin(Bin::FDiv | Bin::Div | Bin::Rem | Bin::DivFast | Bin::RemFast, ..) | Inst::Un(Un::Sqrt, ..) => 8,
         Inst::Int(..) | Inst::Float(..) | Inst::Text(..) | Inst::Desc(..) | Inst::Copy(..) => 0,
@@ -275,7 +275,7 @@ fn never_fails(code: &[Inst]) -> bool {
     let mut fine = true;
     each(code, &mut |i| match i {
         Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..) | Inst::Item(..) => fine = false,
-        Inst::Runtime(_, name, _) => fine &= ["sin", "cos", "atan2", "exp", "ln", "pow", "noise", "fmod"].contains(name),
+        Inst::Runtime(_, name, _, _) => fine &= ["sin", "cos", "atan2", "exp", "ln", "pow", "noise", "fmod"].contains(name),
         Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. } | Inst::Loop(_) | Inst::Rounds(..) | Inst::Return(_) => fine = false,
         _ => {}
     });
@@ -307,7 +307,7 @@ fn room(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
                             Inst::Desc(d, desc),
                             Inst::Len(len, list),
                             Inst::Bin(Bin::SubWrap, base, len, l.i, 0),
-                            Inst::Runtime(Some(new), "extend", vec![list, d, n]),
+                            Inst::Runtime(Some(new), "extend", vec![list, d, n], crate::ir::NO_CALL),
                             Inst::Copy(list, new),
                         ]);
                         let Inst::KnownItem(to, _, _, size) = x[k + 3] else { unreachable!() };
@@ -324,7 +324,7 @@ fn room(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
 /// The list, and its type, that the four instructions at `k` add an item to, if nothing else
 /// in the loop uses it.
 fn one_push(f: &Func, code: &[Inst], k: usize) -> Option<(R, u32)> {
-    let [Inst::Runtime(Some(new), "push", args), Inst::Copy(list, a), Inst::Runtime(Some(last), "last", of), Inst::KnownItem(_, b, c, _)] =
+    let [Inst::Runtime(Some(new), "push", args, _), Inst::Copy(list, a), Inst::Runtime(Some(last), "last", of, _), Inst::KnownItem(_, b, c, _)] =
         &code[k..k + 4]
     else {
         return None;
@@ -372,7 +372,7 @@ fn groups(f: &Func, code: &[Inst]) -> Groups {
             join(&mut group, *a, *b);
             join(&mut names, *a, *b);
         }
-        Inst::Runtime(Some(a), name, args) if SAME_LIST.contains(name) => {
+        Inst::Runtime(Some(a), name, args, _) if SAME_LIST.contains(name) => {
             join(&mut group, *a, args[0]);
             join(&mut names, *a, args[0]);
         }
@@ -397,15 +397,15 @@ fn just_made(before: &[Inst], code: &[Inst], groups: &Groups) -> HashMap<R, R> {
     for i in &before[after.map_or(0, |k| k + 1)..] {
         match i {
             // The old list stays in use, and can be the same.
-            Inst::Runtime(Some(r), "reuse", args) => {
+            Inst::Runtime(Some(r), "reuse", args, _) => {
                 let name = groups.names[args[0] as usize];
                 made.extend(groups.names.iter().enumerate().filter(|n| *n.1 == name).map(|n| (n.0 as R, *r)));
             }
-            Inst::Runtime(Some(r), "extend" | "unique", args) => {
+            Inst::Runtime(Some(r), "extend" | "unique", args, _) => {
                 made.insert(args[0], *r);
                 made.insert(*r, *r);
             }
-            Inst::Runtime(Some(r), "list", _) => {
+            Inst::Runtime(Some(r), "list", _, _) => {
                 made.insert(*r, *r);
             }
             Inst::Copy(a, b) => {
@@ -560,7 +560,7 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
     }
     let mut passes = false;
     each(code, &mut |i| {
-        if let Inst::Call(_, _, args) | Inst::Runtime(_, _, args) = i {
+        if let Inst::Call(_, _, args, _) | Inst::Runtime(_, _, args, _) = i {
             passes |= args.iter().any(|&a| bases.contains_key(&group(a)));
         }
     });

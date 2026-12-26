@@ -38,4 +38,5 @@ FAIL s
   tests/fails/fails.koob:38: this string isn't a number
 FAIL a loop around it is on the next line
   tests/fails/grow.koob:3: integer overflow, or division by zero
+  in grow, called from tests/fails/grow.koob:7
 20 failed, 0 passed, 0 cached

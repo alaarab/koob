@@ -101,6 +101,9 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
     for t in tests.iter_mut() {
         cores::body(t, &plain, share.then_some(first), &mut chunks);
     }
+    if share {
+        done.iter_mut().flatten().chain(&mut chunks).for_each(check_first);
+    }
     if p.single {
         done.iter_mut().flatten().chain(tests).chain(&mut chunks).for_each(single::body);
     }
@@ -119,6 +122,125 @@ fn body(p: &Program, b: &mut Body) {
     b.code = o.block(code);
     b.regs = o.regs;
     remove_unused(b);
+}
+
+/// How much code a small choice may have for `check_first`.
+const CHOICE: usize = 12;
+
+/// Moves the checks out of small choices such as `n % 2 == 0 ? n / 2 : 3 * n + 1`: if `n` is in the range where nothing can fail,
+/// the choice runs without checks. Clang can then compute both sides and take one, where a processor would often guess wrong.
+/// Otherwise it runs as it was, so it fails at the same place.
+fn check_first(b: &mut Body) {
+    let mut writes = vec![0; b.regs.len()];
+    let mut ints = Map::default();
+    each(&b.code, &mut |i| {
+        registers(&mut i.clone(), &mut |r, w| writes[*r as usize] += w as u32);
+        if let Inst::Int(r, n) = *i {
+            ints.insert(r, n);
+        }
+    });
+    ints.retain(|r, _| writes[*r as usize] == 1);
+    fn block(code: &mut Vec<Inst>, regs: &mut Vec<bool>, ints: &Map<R, i64>, in_loop: bool) {
+        let mut k = 0;
+        while k < code.len() {
+            if let Some((x, low, high)) = Some(&code[k]).filter(|_| in_loop).and_then(|i| choice(i, ints)) {
+                let mut reg = || {
+                    regs.push(false);
+                    regs.len() as R - 1
+                };
+                let (l, h, above, below, fits) = (reg(), reg(), reg(), reg(), reg());
+                let slow = code[k].clone();
+                let mut fast = slow.clone();
+                if let Inst::If(_, yes, no) = &mut fast {
+                    for i in yes.iter_mut().chain(no) {
+                        if let Inst::Bin(op, ..) = i {
+                            *op = match *op {
+                                Bin::Add => Bin::AddFast,
+                                Bin::Sub => Bin::SubFast,
+                                Bin::Mul => Bin::MulFast,
+                                op => op,
+                            };
+                        }
+                    }
+                }
+                let new = [
+                    Inst::Int(l, low), Inst::Int(h, high), Inst::Bin(Bin::Ge, above, x, l, 0), Inst::Bin(Bin::Le, below, x, h, 0),
+                    Inst::Bin(Bin::And, fits, above, below, 0), Inst::If(fits, vec![fast], vec![slow]),
+                ];
+                k += new.len();
+                code.splice(k - new.len()..=k - new.len(), new);
+                continue;
+            }
+            match &mut code[k] {
+                Inst::If(_, yes, no) => [yes, no].into_iter().for_each(|c| block(c, regs, ints, in_loop)),
+                Inst::Loop(c) => block(c, regs, ints, true),
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    block(&mut b.code, &mut b.regs, &ints, false);
+}
+/// If all checks in a small choice depend on one register: that register, and its smallest and its largest number without a failure.
+fn choice(i: &Inst, ints: &Map<R, i64>) -> Option<(R, i64, i64)> {
+    let Inst::If(_, yes, no) = i else { return None };
+    if yes.len() + no.len() > CHOICE {
+        return None;
+    }
+    let mut found: Option<(R, i64, i64)> = None;
+    let mut checks = 0;
+    for side in [yes, no] {
+        // What each register holds that this side has written: a number, or `by * x + more` for a register `x` of before.
+        let mut now: Map<R, Option<(i128, R, i128)>> = Map::default();
+        let mut own: Map<R, i64> = Map::default();
+        for i in side {
+            let int = |r: &R, own: &Map<R, i64>| if now.contains_key(r) { own.get(r).copied() } else { ints.get(r).copied() };
+            let of = |r: &R| now.get(r).copied().unwrap_or(Some((1, *r, 0)));
+            let (r, value, n) = match *i {
+                Inst::Int(r, n) => (r, None, Some(n)),
+                Inst::Copy(r, a) => (r, of(&a), int(&a, &own)),
+                Inst::Bin(op @ (Bin::Add | Bin::Sub | Bin::Mul), r, a, b, _) => {
+                    let (a, n) = match (int(&a, &own), int(&b, &own)) {
+                        (_, Some(n)) => (a, n as i128),
+                        (Some(n), None) if op != Bin::Sub => (b, n as i128),
+                        _ => return None,
+                    };
+                    let (by, x, more) = of(&a)?;
+                    let (by, more) = match op {
+                        Bin::Add => (by, more + n),
+                        Bin::Sub => (by, more - n),
+                        _ => (by.checked_mul(n)?, more.checked_mul(n)?),
+                    };
+                    // Numbers this large are not worth it, and with them the sums below could be too large themselves.
+                    if by <= 0 || by > 1 << 32 || more.abs() > 1 << 62 {
+                        return None;
+                    }
+                    // The smallest and the largest `x` for which the result fits.
+                    let low = (i64::MIN as i128 - more).div_euclid(by) + ((i64::MIN as i128 - more).rem_euclid(by) != 0) as i128;
+                    let high = (i64::MAX as i128 - more).div_euclid(by);
+                    let (_, l, h) = found.filter(|f| f.0 == x).or(found.is_none().then_some((x, i64::MIN, i64::MAX)))?;
+                    let (l, h) = ((l as i128).max(low), (h as i128).min(high));
+                    if l > h {
+                        return None;
+                    }
+                    found = Some((x, l as i64, h as i64));
+                    checks += 1;
+                    (r, Some((by, x, more)), None)
+                }
+                // These can fail in ways that no range of `x` tells.
+                Inst::Bin(Bin::Div | Bin::Rem, ..) => return None,
+                Inst::Bin(_, r, ..) => (r, None, None),
+                _ => return None,
+            };
+            now.insert(r, value);
+            match n {
+                Some(n) => own.insert(r, n),
+                None => own.remove(&r),
+            };
+        }
+    }
+    // Looking at the range costs as much as one check.
+    found.filter(|_| checks > 1)
 }
 
 // ---- Walking over instructions ----

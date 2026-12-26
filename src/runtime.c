@@ -1490,9 +1490,41 @@ static double kernel_cos(double x) {
     double h = 0.5 * z, w = 1.0 - h;
     return w + ((1.0 - w - h) + r);
 }
-// Brings x near zero by taking away quarter turns. Far from zero this loses digits, as
-// it does everywhere, but it loses the same ones on every machine.
+// For large angles, count quarter turns with enough bits to keep the fraction.
+// These are the first 1152 bits of 2/pi, least significant word first.
+static double large_angle(double x, int64_t *n) {
+    static const uint32_t digits[] = {
+        0x1f8d5d08, 0x6bfb5fb1, 0x8a5292ea, 0x3d0739f7, 0xebe5f17b, 0x7527bac7,
+        0x9e5fea2d, 0x4f463f66, 0x27cb09b7, 0x6d367ecf, 0x5a0a6d1f, 0xef2f118b,
+        0xde05980f, 0x1ff897ff, 0xbdf9283b, 0x9c845f8b, 0x835339f4, 0x3991d639,
+        0xb45f7e41, 0xe99c7026, 0x2ebb4484, 0xe88235f5, 0xb129a73e, 0xfe1deb1c,
+        0x09d1921c, 0x06492eea, 0x424dd2e0, 0xb7246e3a, 0xdebbc561, 0xfe5163ab,
+        0x3c439041, 0xdb629599, 0xf534ddc0, 0xfc2757d1, 0x4e441529, 0xa2f9836e,
+    };
+    uint64_t bits = from_float(__builtin_fabs(x));
+    int exponent = (int)(bits >> 52) - 1023;
+    uint64_t m = (bits & 0xfffffffffffff) | 0x10000000000000;
+    uint32_t product[38] = {0};
+    for (int j = 0; j < 2; j++, m >>= 32) {
+        uint64_t carry = 0;
+        for (int i = 0; i < 36; i++) {
+            carry += (uint64_t)digits[i] * (uint32_t)m + product[i + j];
+            product[i + j] = (uint32_t)carry;
+            carry >>= 32;
+        }
+        product[36 + j] = (uint32_t)carry;
+    }
+    // Keep two bits for the quadrant and 62 for the fraction. A whole turn wraps to zero.
+    int shift = 1152 + 52 - exponent - 62, i = shift / 32, at = shift % 32;
+    uint64_t turns = ((uint64_t)product[i + 1] << 32 | product[i]) >> at;
+    if (at) turns |= (uint64_t)product[i + 2] << (64 - at);
+    if (x < 0) turns = -turns;
+    *n = (turns + (INT64_C(1) << 61)) >> 62;
+    return (int64_t)(turns << 2) * 0x1.921fb54442d18p-64;
+}
+// Brings x near zero by taking away quarter turns.
 static double quarter_turns(double x, int64_t *n) {
+    if (__builtin_fabs(x) >= 0x1p19) return large_angle(x, n);
     double k = __builtin_floor(x * 6.36619772367581382433e-01 + 0.5);
     *n = rt_to_int(k);
     double r = x - k * 1.57079632673412561417e+00;
@@ -1502,6 +1534,7 @@ static double quarter_turns(double x, int64_t *n) {
     return y - w;
 }
 RT double rt_sin(double x) {
+    if (x == 0) return x;
     int64_t n;
     if (x - x != 0) return __builtin_nan("");
     double r = quarter_turns(x, &n);

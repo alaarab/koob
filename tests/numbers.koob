@@ -22,6 +22,14 @@ test("powers of zero and infinity", () => {
   expect(Math.pow(-0.0, -1026) == inf && 1 / Math.pow(-0.0, 1026) == inf)
 })
 
+test("sine and cosine of large angles", () => {
+  expect(Math.abs(Math.sin(1e20) + 0.6452512852657808) < 1e-15)
+  expect(Math.abs(Math.cos(-1e20) - 0.7639704044417283) < 1e-15)
+  expect(Math.abs(Math.sin(-1e300) - 0.8178819121159085) < 1e-15)
+  expect(Math.abs(Math.cos(1e300) + 0.5753861119575491) < 1e-15)
+  expect(1 / Math.sin(-0.0) == -1 / 0)
+})
+
 test("minimum and maximum with NaN", () => {
   const nan = 0 / 0
   expect(Number.isNaN(Math.min(1, nan)) && Number.isNaN(Math.min(nan, 1)))

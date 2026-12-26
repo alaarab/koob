@@ -1,0 +1,90 @@
+"""Compare arithmetic on literals and on input with Python, at both precisions.
+Usage: python3 tests/fuzz_numbers.py COMPILER SEED SECONDS"""
+import math, os, pathlib, random, struct, subprocess, sys, tempfile
+from enough import Enough
+
+compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+rnd = random.Random(seed)
+low, high = -(1 << 63), (1 << 63) - 1
+edges = [low, low + 1, -65, -64, -63, -1, 0, 1, 63, 64, 65, 1 << 24, 1 << 53, high]
+
+
+def literal(n):
+    return "(-9223372036854775807 - 1)" if n == low else str(n)
+
+
+def program(bits):
+    # x goes all the way from subnormal to near the largest finite number.
+    first, last = (-149, 127) if bits == 32 else (-1074, 1023)
+    source = [f"""const FLOAT_BITS = {bits}
+function show(a: int, b: int, x: number) uses Console {{
+  let v = [a, a]
+  v[0] <<= b
+  v[1] >>= b
+  console.log(v[0], v[1], remainder(a, b | 1), Math.floor(a / 64), a % 64)
+  console.log(Math.sin(x), Math.cos(x), Math.hypot(x, 0), parseFloat(String(x)) == x)
+}}
+function main() uses Console {{
+  const words = readInput().words()
+  for (let i = 0; i < words.length; i += 3) show(parseInt(words[i]), parseInt(words[i + 1]), parseFloat(words[i + 2]))"""]
+    lines, want = [], []
+    for i in range(64):
+        a = rnd.choice(edges) if i % 2 else rnd.randint(low, high)
+        b = rnd.choice(edges) if i % 3 else rnd.randint(low, high)
+        x = math.ldexp(rnd.uniform(-1.99, 1.99), rnd.randint(first, last))
+        if bits == 32:
+            x = struct.unpack("f", struct.pack("f", x))[0]
+        lines.append(f"{a} {b} {x}")
+        left = ((a << (b & 63)) - low) % (1 << 64) + low
+        right = a >> (b & 63)
+        rem = abs(a) % 64 * (-1 if a < 0 else 1)
+        want.append(f"{left} {right} {a % abs(b | 1)} {a // 64} {rem}")
+        want.append((math.sin(x), math.cos(x), abs(x)))
+    for n in rnd.sample(range(len(lines)), 6):
+        a, b, x = lines[n].split()
+        source.append(f"  show({literal(int(a))}, {literal(int(b))}, {x})")
+        want.extend(want[2 * n:2 * n + 2])
+    return "\n".join(source) + "\n}\n", "\n".join(lines), want
+
+
+def run(*cmd, data="", **env):
+    p = subprocess.run(cmd, input=data, text=True, capture_output=True, timeout=20, env={**os.environ, **env})
+    assert p.returncode == 0, (cmd, p.stdout, p.stderr)
+    return p.stdout.splitlines()
+
+
+def compare(got, want, bits):
+    assert len(got) == len(want), (len(got), len(want))
+    for i, (row, expected) in enumerate(zip(got, want)):
+        if isinstance(expected, str):
+            assert row == expected, (i, row, expected)
+            continue
+        a, b, c, d = row.split()
+        assert d == "true", (i, row)
+        tol = 1e-7 if bits == 32 else 1e-15
+        assert abs(float(a) - expected[0]) < tol and abs(float(b) - expected[1]) < tol, (i, row, expected)
+        length = struct.unpack("f", struct.pack("f", float(c)))[0] if bits == 32 else float(c)
+        assert length == expected[2], (i, row, expected)
+
+
+enough = Enough(seconds, programs=4, built=2)
+count = built = 0
+with tempfile.TemporaryDirectory() as d:
+    path = pathlib.Path(d) / ("numbers." + pathlib.Path(compiler).name)
+    exe = pathlib.Path(d) / "built"
+    while enough.more(programs=count, built=built):
+        bits = 32 if count % 2 else 64
+        source, data, want = program(bits)
+        path.write_text(source)
+        try:
+            compare(run(compiler, "run", path, data=data), want, bits)
+            compare(run(compiler, "run", path, data=data, SKIP_OPTIMIZER="1"), want, bits)
+            if count % 20 < 2:
+                run(compiler, "build", path, "-o", exe)
+                compare(run(exe, data=data), want, bits)
+                built += 1
+        except Exception:
+            print(seed, count, source, data, sep="\n")
+            raise
+        count += 1
+print(f"{count} programs, {built} built {enough}")

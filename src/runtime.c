@@ -1494,9 +1494,56 @@ static double kernel_cos(double x) {
     double h = 0.5 * z, w = 1.0 - h;
     return w + ((1.0 - w - h) + r);
 }
-// Brings x near zero by taking away quarter turns. Far from zero this loses digits, as
-// it does everywhere, but it loses the same ones on every machine.
+// For large angles, count quarter turns with enough bits to keep the fraction.
+// These are the first 1152 bits of 2/pi, least significant word first.
+static double large_angle(double x, int64_t *n) {
+    static const uint32_t digits[] = {
+        0x1f8d5d08, 0x6bfb5fb1, 0x8a5292ea, 0x3d0739f7, 0xebe5f17b, 0x7527bac7,
+        0x9e5fea2d, 0x4f463f66, 0x27cb09b7, 0x6d367ecf, 0x5a0a6d1f, 0xef2f118b,
+        0xde05980f, 0x1ff897ff, 0xbdf9283b, 0x9c845f8b, 0x835339f4, 0x3991d639,
+        0xb45f7e41, 0xe99c7026, 0x2ebb4484, 0xe88235f5, 0xb129a73e, 0xfe1deb1c,
+        0x09d1921c, 0x06492eea, 0x424dd2e0, 0xb7246e3a, 0xdebbc561, 0xfe5163ab,
+        0x3c439041, 0xdb629599, 0xf534ddc0, 0xfc2757d1, 0x4e441529, 0xa2f9836e,
+    };
+    uint64_t bits = from_float(__builtin_fabs(x));
+    int exponent = (int)(bits >> 52) - 1023;
+    uint64_t m = (bits & 0xfffffffffffff) | 0x10000000000000;
+    uint32_t product[38] = {0};
+    for (int j = 0; j < 2; j++, m >>= 32) {
+        uint64_t carry = 0;
+        for (int i = 0; i < 36; i++) {
+            carry += (uint64_t)digits[i] * (uint32_t)m + product[i + j];
+            product[i + j] = (uint32_t)carry;
+            carry >>= 32;
+        }
+        product[36 + j] = (uint32_t)carry;
+    }
+    // Keep two bits for the quadrant and 126 for the fraction. A whole turn wraps to zero.
+    int shift = 1152 + 52 - exponent - 126, i = shift / 32, at = shift % 32;
+    uint64_t word[2];
+    for (int j = 0; j < 2; j++, i += 2) {
+        word[j] = ((uint64_t)product[i + 1] << 32 | product[i]) >> at;
+        if (at && i + 2 < 38) word[j] |= (uint64_t)product[i + 2] << (64 - at);
+    }
+    uint64_t low = word[0], high = word[1];
+    if (x < 0) low = -low, high = ~high + !low;
+    *n = (high + ((uint64_t)1 << 61)) >> 62;
+    high = high << 2 | low >> 62, low <<= 2;
+    int down = high >> 63;
+    if (down) low = -low, high = ~high + !low;
+    // Near a multiple of a quarter turn the first bits are zeros. No double comes so near that all are.
+    int zeros = high ? __builtin_clzll(high) : low ? 64 + __builtin_clzll(low) : 0;
+    if (zeros >= 64) high = low << (zeros - 64);
+    else if (zeros) high = high << zeros | low >> (64 - zeros);
+    // Multiply by pi/2 in two parts, so that it is rounded only at the end.
+    double first = (double)(high >> 11), rest = (double)(high & 0x7ff) * 0x1p-11;
+    double r = first * 0x1.921fb54442d18p0 + (rest * 0x1.921fb54442d18p0 + first * 0x1.1a62633145c07p-54);
+    r *= as_float((int64_t)(1023 - 53 - zeros) << 52);
+    return down ? -r : r;
+}
+// Brings x near zero by taking away quarter turns. Up to 2^22, k times the first part is exact.
 static double quarter_turns(double x, int64_t *n) {
+    if (__builtin_fabs(x) >= 0x1p22) return large_angle(x, n);
     double k = __builtin_floor(x * 6.36619772367581382433e-01 + 0.5);
     *n = rt_to_int(k);
     double r = x - k * 1.57079632673412561417e+00;
@@ -1506,6 +1553,7 @@ static double quarter_turns(double x, int64_t *n) {
     return y - w;
 }
 RT double rt_sin(double x) {
+    if (x == 0) return x;
     int64_t n;
     if (x - x != 0) return __builtin_nan("");
     double r = quarter_turns(x, &n);
@@ -1588,15 +1636,17 @@ RT double rt_pow(double x, double y) {
         int64_t n = (int64_t)__builtin_fabs(y);
         double r = 1, b = x;
         for (; n; n >>= 1, b *= b) if (n & 1) r *= b;
+        // A negative power may still fit when the positive one overflows.
+        if (y < 0 && __builtin_isinf(r)) return rt_pow(1 / x, -y);
         return y < 0 ? 1 / r : r;
     }
-    if (x == 0) return y > 0 ? 0 : __builtin_inf();
-    if (x < 0 && __builtin_isfinite(y) && y == __builtin_floor(y)) {
-        double r = rt_exp(y * rt_ln(-x));
-        // From 2^53 on, every number is even.
-        return __builtin_fabs(y) < 0x1p53 && ((int64_t)y & 1) ? -r : r;
-    }
-    return rt_exp(y * rt_ln(x));
+    if (y != y) return y;
+    double a = __builtin_fabs(x);
+    // Only a finite negative base with a finite fractional exponent has no real root.
+    if (x < 0 && __builtin_isfinite(x) && __builtin_isfinite(y) && y != __builtin_floor(y)) return __builtin_nan("");
+    double r = rt_exp(y * rt_ln(a));
+    // From 2^53 on, every number is even.
+    return __builtin_signbit(x) && __builtin_fabs(y) < 0x1p53 && y == __builtin_floor(y) && ((int64_t)y & 1) ? -r : r;
 }
 // A number from 0 up to 1 that looks random, and is always the same for the same n.
 RT double rt_noise(int64_t n) { return ((uint64_t)rt_hash_int(0, n) >> 11) * 0x1p-53; }

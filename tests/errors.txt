@@ -554,3 +554,6 @@ three
   \z`
 }
 => 5: unknown escape `\z`
+---
+function f(): int[] { return [2, 1].sort((a, b) => { while (a > b) { return 7 } return a - b }) }
+=> 1: `return`, `break` and `continue` don't work inside of a loop in what `sort` compares with. Give that a function of its own

@@ -541,6 +541,43 @@ function scopePick(n: int): int {
 test("what an else declares ends with it", () => { expect(`${scopePick(1)} ${scopePick(2)} ${scopePick(3)}`).toBe("1 44 7") })
 function orderBump(ref i: int): int { i++; return i }
 type OrderP = { a: int, b: number }
+test("an item is taken from the place that was read", () => {
+  let rows = [[1, 5], [2, 6]]
+  const k = 0
+  let taken: int[] = []
+  if (true) {
+    const k = rows[k].pop()
+    taken.push(k)
+  }
+  if (true) {
+    const k = rows[k].shift()
+    taken.push(k)
+  }
+  expect(taken).toEqual([5, 1])
+  expect(rows).toEqual([[], [2, 6]])
+})
+test("a comparison with loops of its own", () => {
+  const xs = [3, 1, 2].sort((a, b) => {
+    let sum = 0
+    for (const q of [1, 2]) {
+      if (q == 2) break
+      sum += q
+    }
+    if (sum != 1) return 0
+    return a - b
+  })
+  expect(xs).toEqual([1, 2, 3])
+})
+test("a choice between lists in a splice keeps its place in the order", () => {
+  let i = 0
+  let xs: int[][] = []
+  xs.splice(0, 0, true ? [i] : [9], [orderBump(i)], i > 5 ? [] : [i, 7])
+  const after = i
+  expect(xs).toEqual([[0], [orderBump(i) - 1], [after, 7]])
+  let ns: number[][] = []
+  ns.splice(0, 0, true ? [0.5] : [2], [orderBump(i)])
+  expect(ns.length).toBe(2)
+})
 test("values of a splice come in order", () => {
   let i = 0
   let ps: OrderP[] = []

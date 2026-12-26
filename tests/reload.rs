@@ -44,6 +44,26 @@ fn saved_twice_at_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A folder that is a link counts as one from outside, and a change in it is seen too.
+#[test]
+#[cfg(unix)]
+fn through_a_link() {
+    let dir = std::env::temp_dir().join(format!("link-{}", std::process::id()));
+    let (app, lib) = (dir.join("app"), dir.join("lib"));
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    std::os::unix::fs::symlink(&lib, app.join("shared")).unwrap();
+    std::fs::write(app.join(format!("main.{NAME}")), "import { x } from \"./shared/x\"\nfunction f(): int { return x }\n").unwrap();
+    std::fs::write(lib.join(format!("x.{NAME}")), "export const x = 1\n").unwrap();
+    let mut s = Script::load(&app).unwrap();
+    assert!(!s.reload().unwrap());
+    std::fs::write(lib.join(format!("x.{NAME}")), "export const x = 25\n").unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(s.call("f", []).unwrap().int(), 25);
+    assert!(!s.reload().unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Copying a file can keep the time it had, so its time and size can stay the same.
 #[test]
 #[cfg(unix)]

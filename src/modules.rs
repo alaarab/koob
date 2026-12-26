@@ -28,7 +28,8 @@ pub fn normal(p: &Path) -> PathBuf {
             let (rest, here): (Vec<_>, Vec<_>) = (out.components().skip(up).collect(), here.components().collect());
             let above = &here[here.len().saturating_sub(up)..];
             let same = above.iter().zip(&rest).take_while(|(a, b)| a == b).count();
-            if same > 0 {
+            // `../app` on its own can still become `../app.koob`.
+            if same > 0 && same < rest.len() {
                 return std::iter::repeat_n(Component::ParentDir, up - same).chain(rest[same..].iter().copied()).collect();
             }
         }

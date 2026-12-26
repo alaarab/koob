@@ -44,6 +44,8 @@ pub struct Project {
     files: Vec<(PathBuf, Source)>,
     /// Whether the last `refresh` failed, so that nobody knows what it saw.
     missed: bool,
+    /// Those that only an import led to, and not the folder.
+    imported: HashSet<PathBuf>,
     /// What an editor holds and may not have saved, which goes before the files on disk.
     pub open: HashMap<PathBuf, String>,
     pub passed: HashSet<Hash>,
@@ -118,7 +120,7 @@ impl Project {
             let bytes = std::fs::read(cache_file(&dir)).unwrap_or_default();
             passed.extend(bytes.chunks_exact(32).map(|c| Hash::try_from(c).unwrap()));
         }
-        Project { dir, names, prelude, files: vec![], missed: false, open: HashMap::new(), passed }
+        Project { dir, names, prelude, files: vec![], missed: false, imported: HashSet::new(), open: HashMap::new(), passed }
     }
 
     /// Reads the files that changed since the last call, and those that they import. Returns whether
@@ -130,6 +132,7 @@ impl Project {
         let mut seen: HashSet<PathBuf> = paths.iter().map(|p| modules::normal(p)).collect();
         let mut old: HashMap<_, _> = self.files.drain(..).collect();
         let mut changed = false;
+        self.imported.clear();
         let mut paths = VecDeque::from(paths);
         while let Some(p) = paths.pop_front() {
             let before = old.remove(&p);
@@ -147,6 +150,7 @@ impl Project {
                 let to = modules::target(&p, &i.from);
                 if !seen.contains(&to) && to.is_file() {
                     seen.insert(to.clone());
+                    self.imported.insert(to.clone());
                     paths.push_back(to);
                 }
             }
@@ -250,9 +254,7 @@ impl Project {
     }
     /// The same, with the hash of what was read.
     pub fn outside_read(&self) -> Vec<(PathBuf, [u8; 32])> {
-        let dir = modules::normal(&self.dir);
-        let own = |p: &Path| modules::normal(p).strip_prefix(&dir).is_ok_and(|p| matches!(p.components().next(), None | Some(std::path::Component::Normal(_))));
-        self.files.iter().filter(|(p, s)| !s.added && !own(p)).map(|f| (f.0.clone(), *f.1.content.as_bytes())).collect()
+        self.files.iter().filter(|(p, s)| !s.added && self.imported.contains(p)).map(|f| (f.0.clone(), *f.1.content.as_bytes())).collect()
     }
     /// The name of a file as errors show it. The first one is the prelude.
     pub fn file_names(&self) -> Vec<String> {

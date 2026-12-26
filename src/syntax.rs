@@ -1374,7 +1374,7 @@ impl<'a> Parser<'a, '_> {
             let (tag, text): (u8, &[u8]) = match &t {
                 Tok::Ident(s) => {
                     names.extend(self.names.find(s));
-                    if let (true, Some(space)) = (k > start + 1 && self.toks[k - 1].0 == Tok::P("."), k.checked_sub(2).map(|k| self.toks[k].0)) {
+                    if let (true, Some(space)) = (k > start + 1 && self.toks[k - 1].0 == Tok::P("."), (start..k.saturating_sub(1)).rev().map(|k| self.toks[k].0).find(|t| *t != Tok::P(")"))) {
                         if let Tok::Ident(space) = space {
                             names.extend(self.names.find(&format!("{space}.{s}")));
                         }

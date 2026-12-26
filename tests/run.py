@@ -358,6 +358,10 @@ def imports():
         write("lib", 'import { E } from "./app/main"\nexport function get(): E { return E.A }\n')
         write("app/main", 'import { get } from "../lib"\nexport enum E { A }\ntest("x", () => { expect(get()).toBe(E.A) })\n')
         check("0 failed, 1 passed", ".", cwd=d / "app")
+        # A file next to the folder can have its name.
+        write("app", "export const x = 1\n")
+        write("app/main", 'import { x } from "../app"\ntest("x", () => { expect(x).toBe(1) })\n')
+        check("0 failed, 1 passed", ".", cwd=d / "app")
         write("lib", "export const b = 1\nconst FLOAT_BITS = 32\n")
         write("app/main", 'import { b } from "../lib"\nconst FLOAT_BITS = 32\ntest("x", () => { expect(16777217.0 == 16777216.0) })\n')
         check("0 failed, 1 passed", d / "app")

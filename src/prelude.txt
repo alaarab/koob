@@ -35,9 +35,12 @@ function Math.sign(x: number): number { return x > 0 ? 1 : x < 0 ? -1 : x }
 function Math.tan(x: number): number { return Math.sin(x) / Math.cos(x) }
 function Math.hypot(x: number, y: number): number {
   const square = x * x + y * y
-  // Neither too large nor so small that digits got lost.
+  return square > 1e-30 && square < 1.7976931348623157e308 ? Math.sqrt(square) : Math.scaled(x, y, square)
+}
+// The length where the square is too large, or so small that digits got lost.
+function Math.scaled(x: number, y: number, square: number): number {
   const single = 16777216.0 + 1 == 16777216
-  if (square > (single ? 1e-30 : 1e-280) && square < 1 / 0) return Math.sqrt(square)
+  if (!single && square > 1e-280 && square < 1 / 0) return Math.sqrt(square)
   const a = Math.abs(x)
   const b = Math.abs(y)
   if (a == 1 / 0 || b == 1 / 0) return 1 / 0

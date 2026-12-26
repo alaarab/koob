@@ -1523,7 +1523,7 @@ static double large_angle(double x, int64_t *n) {
     }
     uint64_t low = word[0], high = word[1];
     if (x < 0) low = -low, high = ~high + !low;
-    *n = (high + (UINT64_C(1) << 61)) >> 62;
+    *n = (high + ((uint64_t)1 << 61)) >> 62;
     high = high << 2 | low >> 62, low <<= 2;
     int down = high >> 63;
     if (down) low = -low, high = ~high + !low;
@@ -1537,9 +1537,9 @@ static double large_angle(double x, int64_t *n) {
     r *= as_float((int64_t)(1023 - 53 - zeros) << 52);
     return down ? -r : r;
 }
-// Brings x near zero by taking away quarter turns.
+// Brings x near zero by taking away quarter turns. Up to 2^22, k times the first part is exact.
 static double quarter_turns(double x, int64_t *n) {
-    if (__builtin_fabs(x) >= 0x1p19) return large_angle(x, n);
+    if (__builtin_fabs(x) >= 0x1p22) return large_angle(x, n);
     double k = __builtin_floor(x * 6.36619772367581382433e-01 + 0.5);
     *n = rt_to_int(k);
     double r = x - k * 1.57079632673412561417e+00;

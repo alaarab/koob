@@ -547,6 +547,9 @@ enum Def {
     Copy(R),
     Add(R, R),
     Sub(R, R),
+    /// Whether the first is less than the second, or less than or equal to it.
+    Less(R, R, bool),
+    Len,
     Unique(R),
     Load,
     Other,
@@ -1180,6 +1183,9 @@ impl<'p, 'a> Opt<'p, 'a> {
                 Inst::Copy(r, a) => (r, Def::Copy(a)),
                 Inst::Bin(Bin::Add | Bin::AddFast, r, a, b, _) => (r, Def::Add(a, b)),
                 Inst::Bin(Bin::Sub | Bin::SubFast, r, a, b, _) => (r, Def::Sub(a, b)),
+                Inst::Bin(Bin::Lt, r, a, b, _) | Inst::Bin(Bin::Gt, r, b, a, _) => (r, Def::Less(a, b, false)),
+                Inst::Bin(Bin::Le, r, a, b, _) | Inst::Bin(Bin::Ge, r, b, a, _) => (r, Def::Less(a, b, true)),
+                Inst::Len(r, _) => (r, Def::Len),
                 Inst::Load(r, ..) => (r, Def::Load),
                 Inst::Runtime(Some(r), "unique", ref v, _) => (r, Def::Unique(v[0])),
                 Inst::Store(_, s, _) => {
@@ -1232,7 +1238,8 @@ impl<'p, 'a> Opt<'p, 'a> {
             self.shares += 1;
         }
 
-        let ranges: Vec<Range> = watch.iter().map(|&r| if self.regs[r as usize] { ANY } else { self.bounds(r, &defs) }).collect();
+        let rounds = self.rounds(&code, &defs);
+        let ranges: Vec<Range> = watch.iter().map(|&r| if self.regs[r as usize] { ANY } else { self.bounds(r, &defs, &code, rounds) }).collect();
         for again in [false, true] {
             for &s in &spots {
                 self.write_spot(s);
@@ -1300,41 +1307,102 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
         shares
     }
-    /// The range of an Int in a loop that only ever adds to it, or takes away from it.
-    fn bounds(&self, r: R, defs: &Map<R, Vec<Def>>) -> Range {
-        let (low, high) = if self.get(r) == 0 { return ANY } else { self.range[self.get(r) as usize] };
+    /// What is added to `r` to get `a`, in a loop.
+    fn added(&self, a: R, r: R, defs: &Map<R, Vec<Def>>, depth: u32) -> Option<(i128, i128)> {
         // The smallest and the largest number that a register can add.
-        fn step(o: &Opt, r: R, defs: &Map<R, Vec<Def>>, depth: u32) -> Range {
-            match defs.get(&r).map(|d| &d[..]) {
+        fn step(o: &Opt, r: R, defs: &Map<R, Vec<Def>>, depth: u32) -> (i128, i128) {
+            let (low, high) = match defs.get(&r).map(|d| &d[..]) {
                 None => o.range[o.get(r) as usize],
                 Some(&[Def::Int(n)]) => (n, n),
-                Some(&[Def::Copy(a)]) if depth < 8 => step(o, a, defs, depth + 1),
+                Some(&[Def::Copy(a)]) if depth < 8 => return step(o, a, defs, depth + 1),
                 _ => ANY,
-            }
-        }
-        /// Whether `a` is the value of `r` plus something that isn't negative, or the opposite.
-        fn moves(o: &Opt, a: R, r: R, up: bool, defs: &Map<R, Vec<Def>>, depth: u32) -> bool {
-            if a == r {
-                return true;
-            }
-            let fine = |by: R, up: bool| {
-                let (l, h) = step(o, by, defs, 0);
-                if up { l >= 0 } else { h <= 0 }
             };
-            match defs.get(&a).map(|d| &d[..]) {
-                Some(&[Def::Copy(b)]) if depth < 8 => moves(o, b, r, up, defs, depth + 1),
-                Some(&[Def::Add(x, y)]) if depth < 8 => {
-                    moves(o, x, r, up, defs, depth + 1) && fine(y, up) || moves(o, y, r, up, defs, depth + 1) && fine(x, up)
+            (low as i128, high as i128)
+        }
+        if a == r {
+            return Some((0, 0));
+        }
+        if depth == 8 {
+            return None;
+        }
+        let more = |x: R, by: (i128, i128)| self.added(x, r, defs, depth + 1).map(|(l, h)| (l + by.0, h + by.1));
+        match defs.get(&a).map(|d| &d[..]) {
+            Some(&[Def::Copy(b)]) => more(b, (0, 0)),
+            Some(&[Def::Add(x, y)]) => more(x, step(self, y, defs, 0)).or_else(|| more(y, step(self, x, defs, 0))),
+            Some(&[Def::Sub(x, y)]) => {
+                let (l, h) = step(self, y, defs, 0);
+                more(x, (-h, -l))
+            }
+            _ => None,
+        }
+    }
+    /// How many rounds a loop can start at most: each one begins with `if (i < end)`, and each one that ends adds to `i`.
+    fn rounds(&self, code: &[Inst], defs: &Map<R, Vec<Def>>) -> Option<i128> {
+        let start = code.iter().position(|i| !matches!(i, Inst::Int(..) | Inst::Len(..) | Inst::Copy(..) | Inst::Bin(..)))?;
+        let Inst::If(c, yes, no) = &code[start] else { return None };
+        let Some(&[Def::Less(i, end, equal)]) = defs.get(c).map(|d| &d[..]) else { return None };
+        if !yes.is_empty() || !matches!(no[..], [Inst::Break]) || code[..start].iter().any(|x| matches!(x, Inst::Copy(r, _) if *r == i)) {
+            return None;
+        }
+        let end = match defs.get(&end).map(|d| &d[..]) {
+            None => self.range[self.get(end) as usize].1,
+            Some(&[Def::Int(n)]) => n,
+            Some(&[Def::Len]) => LONGEST,
+            _ => return None,
+        };
+        // Only one place changes `i`, or a second one could take back what the first added. It has to run in each round that ends.
+        if self.get(i) == 0 || in_loop(defs.get(&i)?).count() != 1 {
+            return None;
+        }
+        for x in &code[start + 1..] {
+            match x {
+                Inst::Copy(r, a) if *r == i && self.added(*a, i, defs, 0).is_some_and(|a| a.0 >= 1) => {
+                    let first = self.range[self.get(i) as usize].0;
+                    return Some((end as i128 + equal as i128 - first as i128).max(0));
                 }
-                Some(&[Def::Sub(x, y)]) if depth < 8 => moves(o, x, r, up, defs, depth + 1) && fine(y, !up),
-                _ => false,
+                x if continues(x) => return None,
+                _ => {}
             }
         }
-        let all = |up: bool| in_loop(&defs[&r]).all(|d| match *d {
-            Def::Copy(a) => moves(self, a, r, up, defs, 0),
-            _ => false,
-        });
-        (if all(true) { low } else { i64::MIN }, if all(false) { high } else { i64::MAX })
+        None
+    }
+    /// The range of an Int in a loop that only ever adds to it, or takes away from it.
+    fn bounds(&self, r: R, defs: &Map<R, Vec<Def>>, code: &[Inst], rounds: Option<i128>) -> Range {
+        let (low, high) = if self.get(r) == 0 { return ANY } else { self.range[self.get(r) as usize] };
+        let steps: Option<Vec<_>> = in_loop(&defs[&r]).map(|d| if let Def::Copy(a) = *d { self.added(a, r, defs, 0) } else { None }).collect();
+        let Some(steps) = steps else { return ANY };
+        let mut range = (if steps.iter().all(|s| s.0 >= 0) { low } else { i64::MIN }, if steps.iter().all(|s| s.1 <= 0) { high } else { i64::MAX });
+        // Each place that changes it runs once in a round, except in a loop inside of this one.
+        if let Some(rounds) = rounds.filter(|_| !code.iter().any(|i| changes_inside(i, r))) {
+            let down = steps.iter().map(|s| s.0.min(0)).sum::<i128>().saturating_mul(rounds);
+            let up = steps.iter().map(|s| s.1.max(0)).sum::<i128>().saturating_mul(rounds);
+            // Several cores each start from 0, so what is added has to fit by itself too.
+            let most = i64::MAX as i128 / 2;
+            if down >= -most && low as i128 + down > i64::MIN as i128 {
+                range.0 = range.0.max((low as i128 + down) as i64);
+            }
+            if up <= most && high as i128 + up < i64::MAX as i128 {
+                range.1 = range.1.min((high as i128 + up) as i64);
+            }
+        }
+        range
+    }
+}
+
+/// Whether the code can go to the next round of the loop that it is in.
+fn continues(i: &Inst) -> bool {
+    match i {
+        Inst::Continue => true,
+        Inst::If(_, x, y) => x.iter().chain(y).any(continues),
+        _ => false,
+    }
+}
+/// Whether a loop in this code writes a register.
+fn changes_inside(i: &Inst, r: R) -> bool {
+    match i {
+        Inst::Loop(x) => written(x).contains(&r),
+        Inst::If(_, x, y) => x.iter().chain(y).any(|i| changes_inside(i, r)),
+        _ => false,
     }
 }
 

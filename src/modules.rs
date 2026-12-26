@@ -111,8 +111,6 @@ pub fn link(files: &[&File], paths: &[Option<PathBuf>], names: &mut Names) -> Re
         }
     }
     let called = |n: Sym, i: usize, names: &mut Names| if keeps.get(&n) == Some(&i) { n } else { names.tagged(n, i) };
-    // The library's names, and those of files that the compiler added.
-    let everyone: Vec<Sym> = tops.iter().zip(paths).filter(|t| t.1.is_none()).flat_map(|t| t.0.own.keys().copied()).collect();
     let mut out = vec![];
     for (i, f) in files.iter().enumerate() {
         if paths[i].is_none() {
@@ -160,7 +158,7 @@ pub fn link(files: &[&File], paths: &[Option<PathBuf>], names: &mut Names) -> Re
         }
         // What only others have.
         let known: HashSet<Sym> = change.map.keys().copied().collect();
-        let sees = change.map.values().chain(&everyone).copied().collect();
+        let sees = change.map.values().copied().collect();
         for p in prints(f) {
             for &n in &p.names {
                 if !known.contains(&n) && !library.contains(&n) && homes.contains_key(&n) {

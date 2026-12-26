@@ -108,3 +108,13 @@ test("an int can still become a number, wherever the number is", () => {
   put(3, half)
   expect(half).toBe(3)
 })
+function minus<T extends int | number>(a: T, b: T[]): T { return a - b[0] }
+function count<T>(x: T, xs: T[], m: Record<string, T>): int { return xs.length + m.length }
+function chain<T, U, V, W>(x: T, h: (x: V) => W, g: (x: U) => V, f: (x: T) => U, y: T): W { return h(g(f(x))) }
+function exact(): number { return minus(9007199254740993, [9007199254740992]) }
+test("what else says that it is an int still counts", () => {
+  expect(exact()).toBe(0)
+  expect(count(1, none(), {})).toBe(0)
+  expect(chain(1, x => x, x => x, x => x, 2)).toBe(1)
+  expect(chain(1, x => x / 2, x => x * 2, x => x + 1, 2.5)).toBe(2)
+})

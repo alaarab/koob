@@ -1607,10 +1607,12 @@ impl<'p, 'a> Checker<'p, 'a> {
                 let f = p.names.get(*n);
                 if let Some(of) = of.filter(|&of| of != e.name) {
                     let (name, right) = (p.names.get(of), p.names.get(e.name));
+                    // Without the enum's name, a small letter starts a name for any value.
+                    let hint = if f.starts_with(|c: char| c.is_ascii_lowercase()) { String::new() } else { format!(". Write only `{f}`") };
                     return err(arm.line, match (p.same(of, e.name), p.by_name.contains_key(&of)) {
                         (true, false) => format!("there is no enum `{name}`"),
-                        (true, true) => format!("this value is the `{right}` of another file. Write only `{f}`"),
-                        _ => format!("this value is `{right}`, not `{name}`. Write `{right}.{f}`, or only `{f}`"),
+                        (true, true) => format!("this value is the `{right}` of another file{hint}"),
+                        _ => format!("this value is `{right}`, not `{name}`{hint}"),
                     });
                 }
                 let Some(c) = e.find(*n) else {
@@ -1946,29 +1948,31 @@ impl<'p, 'a> Checker<'p, 'a> {
     fn guess(&mut self, entries: &[Entry], line: u32) -> Res<u32> {
         let p = self.p;
         let fits = |s: &Struct| s.fields.len() == entries.len() && s.fields.iter().all(|f| entries.iter().any(|e| e.name == Some(f.0)));
-        let mut all: Vec<(Sym, Global)> = vec![];
-        for (i, (_, s)) in p.structs.iter().enumerate() {
+        // What comes from the compiler is in files that don't say what they see, and everyone sees it.
+        let sees = |file: usize, n: Sym| p.sees.get(&self.file).is_none_or(|s| s.contains(&n)) || !p.sees.contains_key(&file);
+        let mut all: Vec<(Sym, Global, bool)> = vec![];
+        for (i, (file, s)) in p.structs.iter().enumerate() {
             let i = i as u32;
             if matches!(s, Of::Read(_)) && fits(s) {
-                all.push((s.name, Global::Struct(i)));
+                all.push((s.name, Global::Struct(i), sees(*file, s.name)));
             }
         }
-        for (k, (_, g)) in p.generics.iter().enumerate() {
+        for (k, (file, g)) in p.generics.iter().enumerate() {
             match g {
-                Generic::Struct(s) if fits(s) => all.push((s.name, Global::Generic(k))),
+                Generic::Struct(s) if fits(s) => all.push((s.name, Global::Generic(k), sees(*file, s.name))),
                 _ => {}
             }
         }
         // Those that this file sees come first, whatever else there is in other files.
-        if let Some(sees) = p.sees.get(&self.file).filter(|s| all.iter().any(|x| s.contains(&x.0))) {
-            all.retain(|x| sees.contains(&x.0));
+        if all.iter().any(|x| x.2) {
+            all.retain(|x| x.2);
         }
         match all[..] {
-            [(_, Global::Struct(i))] => {
+            [(_, Global::Struct(i), _)] => {
                 self.depends_on(i);
                 Ok(i)
             }
-            [(name, Global::Generic(k))] => {
+            [(name, Global::Generic(k), _)] => {
                 let Generic::Struct(s) = p.generics[k].1 else { unreachable!() };
                 let given: Vec<_> = entries.iter().map(|e| (&s.fields.iter().find(|f| Some(f.0) == e.name).unwrap().1, &e.value, false)).collect();
                 let (types, _) = self.infer(k, &given, None, Ty::Unit, line, &mut vec![])?;
@@ -2067,6 +2071,15 @@ impl<'p, 'a> Checker<'p, 'a> {
             _ => self.empty(e),
         }
     }
+    /// Looks at one more value for a type parameter that is an int only because of a value before it.
+    fn widen(&mut self, (q, e, by_ref): &(&TypeExpr, &Expr, bool), t: &mut Option<Ty>, known: &mut [(Sym, Option<Ty>)], loose: &mut Vec<Sym>) -> Res<()> {
+        if t.is_none() && matches!(q, TypeExpr::Name(n) if loose.contains(n)) && !self.unsure(e) {
+            let own = if *by_ref { self.place(e)? } else { self.expr(e, Ty::Unit)? };
+            *t = Some(own);
+            self.learn(q, own, known, loose, !by_ref);
+        }
+        Ok(())
+    }
     /// Finds out what the type parameters of generic `k` are, from the values in the places of
     /// certain types, each with whether it is a variable that changes, and from what the whole is
     /// used as. Also returns the types of those values that it had to look at for that.
@@ -2083,18 +2096,16 @@ impl<'p, 'a> Checker<'p, 'a> {
         let mut known: Vec<(Sym, Option<Ty>)> = g.types().iter().map(|q| (q.name, None)).collect();
         let mut loose = vec![];
         // Those that say little themselves come last, when most is known.
-        // What a function gives back can say what another one gets. One that gets an `int` waits if a
-        // value after it can still make that a number.
-        let has = |q: &TypeExpr, n: Sym| Self::unknown(q, &[(n, None)]);
-        let waits = |i: usize, params: &[(bool, TypeExpr)], loose: &[Sym]| {
-            let after = |n: Sym| given[i + 1..].iter().any(|g| !matches!(g.0, TypeExpr::Func(..)) && has(g.0, n));
-            loose.iter().any(|&n| params.iter().any(|q| has(&q.1, n)) && after(n))
-        };
+        // What a function gives back can say what another one gets.
         for late in [false, true, true] {
-            for (i, ((q, e, by_ref), t)) in given.iter().zip(&mut types).enumerate() {
+            for (i, (q, e, by_ref)) in given.iter().enumerate() {
                 if let TypeExpr::Func(params, ret) = q {
-                    if t.is_some() || !Self::unknown(q, &known) || params.iter().any(|q| Self::unknown(&q.1, &known)) || !late && waits(i, params, &loose) {
+                    if types[i].is_some() || !Self::unknown(q, &known) || params.iter().any(|q| Self::unknown(&q.1, &known)) {
                         continue;
+                    }
+                    // A value after it can still make an int a number.
+                    for j in i + 1..given.len() {
+                        self.widen(&given[j], &mut types[j], &mut known, &mut loose)?;
                     }
                     let meaning: Vec<_> = known.iter().filter_map(|k| Some((k.0, k.1?))).collect();
                     let mut put = Put(&meaning);
@@ -2106,15 +2117,16 @@ impl<'p, 'a> Checker<'p, 'a> {
                         return err(e.line, format!("`{name}` needs a function that gives something back here"));
                     }
                     functions.push((i, f));
-                    *t = Some(gives);
+                    types[i] = Some(gives);
                     self.learn(ret.as_ref().unwrap(), gives, &mut known, &mut loose, true);
                     continue;
                 }
-                if t.is_some() || !Self::unknown(q, &known) && !loose.iter().any(|&n| has(q, n)) || self.unsure(e) && (!late || self.empty(e)) {
+                self.widen(&given[i], &mut types[i], &mut known, &mut loose)?;
+                if types[i].is_some() || !Self::unknown(q, &known) || self.unsure(e) && (!late || self.empty(e)) {
                     continue;
                 }
                 let own = if *by_ref { self.place(e)? } else { self.expr(e, Ty::Unit)? };
-                *t = Some(own);
+                types[i] = Some(own);
                 self.learn(q, own, &mut known, &mut loose, !by_ref);
             }
             if let Some(ret) = ret {

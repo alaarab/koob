@@ -265,12 +265,18 @@ function f(g: E<int, string, int>) {}
 ---
 enum State { Ready, Busy }
 function f(s: State): int { return match (s) { Unrelated.Ready => 1, Busy => 2 } }
-=> 2: this value is `State`, not `Unrelated`. Write `State.Ready`, or only `Ready`
+=> 2: this value is `State`, not `Unrelated`. Write only `Ready`
 ---
 enum State { Ready, Busy }
 enum Other { Ready, Busy }
 function f(s: State): int { return match (s) { State.Ready => 1, Other.Busy => 2 } }
-=> 3: this value is `State`, not `Other`. Write `State.Busy`, or only `Busy`
+=> 3: this value is `State`, not `Other`. Write only `Busy`
+---
+import { State as S } from "./b"
+function f(s: S): int { return match (s) { Other.ready => 1 } }
+--- b
+export enum State { ready }
+=> 2: this value is `State`, not `Other`
 ---
 import { make } from "./b"
 function f(): int { return match (make()) { Shape.Circle(r) => r, Dot => 0 } }

@@ -78,7 +78,8 @@ impl Project {
         for n in check::BUILTINS.iter().map(|b| b.0).chain(check::SPECIALS.map(|s| s.0)).chain(["length"]) {
             names.intern(n);
         }
-        let prelude = syntax::parse(PRELUDE, &mut names).unwrap_or_else(|e| panic!("prelude: {e:?}"));
+        let own = rewrite::builtins(&mut names);
+        let prelude = rewrite::renamed(&syntax::parse(PRELUDE, &mut names).unwrap_or_else(|e| panic!("prelude: {e:?}")), own);
         let dir = PathBuf::from(dir);
         let mut passed = HashSet::new();
         if cached {
@@ -233,7 +234,12 @@ impl Project {
                 *f = new.as_ref().unwrap_or(f);
             }
         }
+        let library;
         if errors.is_empty() {
+            if rewrite::replaces(&files) {
+                library = rewrite::renamed(files[0], rewrite::replaced(&files, names.to_mut()));
+                files[0] = &library;
+            }
             let given = files.iter().any(|f| f.funcs.iter().any(syntax::Func::takes_functions));
             let own = if given { rewrite::own_names(&files, names.to_mut()) } else { vec![] };
             for (f, new) in files.iter_mut().zip(&own) {

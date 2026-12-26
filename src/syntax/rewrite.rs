@@ -1,5 +1,6 @@
 //! Changes the types and names in a tree.
 use super::*;
+use std::collections::HashSet;
 
 pub trait Rewrite {
     fn ty(&mut self, _: &mut TypeExpr) {}
@@ -167,6 +168,39 @@ impl Put<'_> {
         self.ty(&mut t);
         t
     }
+}
+
+/// A part of the library with other names for some functions.
+pub fn renamed(f: &File, to: HashMap<Sym, Sym>) -> File {
+    struct Renamed(HashMap<Sym, Sym>);
+    impl Rewrite for Renamed {
+        fn name(&mut self, n: &mut Sym) {
+            *n = self.0.get(n).copied().unwrap_or(*n);
+        }
+    }
+    let (mut f, mut to) = (f.clone(), Renamed(to));
+    for f in &mut f.funcs {
+        to.func(f);
+        f.print.names.iter_mut().for_each(|n| to.name(n));
+    }
+    f
+}
+/// The names of the language's own functions, for a part of the library.
+pub fn builtins(names: &mut Names) -> HashMap<Sym, Sym> {
+    crate::check::replaceable().map(|(n, _)| (names.intern(n), names.builtin(n))).collect()
+}
+/// A program can have its own function in place of one in the library. These are the names that the
+/// library's own then get, so that the library still calls that one.
+pub fn replaced(files: &[&File], names: &mut Names) -> HashMap<Sym, Sym> {
+    let all: Vec<Sym> = in_place(files).collect();
+    all.into_iter().map(|n| (n, names.builtin(&names.get(n).to_string()))).collect()
+}
+pub fn replaces(files: &[&File]) -> bool {
+    in_place(files).next().is_some()
+}
+fn in_place<'a>(files: &'a [&File]) -> impl Iterator<Item = Sym> + 'a {
+    let library: HashSet<Sym> = files[0].funcs.iter().map(|f| f.name).collect();
+    files[1..].iter().flat_map(|f| &f.funcs).map(|f| f.name).filter(move |n| library.contains(n))
 }
 
 /// Gives each parameter that is a function a name that nothing else has. So a call of it can't be

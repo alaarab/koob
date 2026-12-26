@@ -201,6 +201,10 @@ impl Special {
     pub fn each(self) -> bool {
         matches!(self, Special::Map | Special::Filter | Special::Any | Special::All | Special::Position | Special::Sum | Special::SortBy)
     }
+    /// Whether a program can have its own function with this name.
+    fn replaceable(self) -> bool {
+        self.each() || self as u8 >= Special::Reduce as u8
+    }
     fn rounds(self) -> bool {
         matches!(self, Special::Floor | Special::Ceil | Special::Round | Special::Trunc)
     }
@@ -217,6 +221,11 @@ pub const SPECIALS: [(&str, Special); 29] = [
     ("includes", Special::Includes), ("indexOf", Special::IndexOf), ("slice", Special::Slice),
     ("reverse", Special::Reverse), ("charCodeAt", Special::CharCode), ("toString", Special::Text),
 ];
+
+/// Those that a program can have its own function in place of.
+pub fn replaceable() -> impl Iterator<Item = (&'static str, Special)> {
+    SPECIALS.into_iter().filter(|s| s.1.replaceable())
+}
 
 const T: Ty = Ty::Text;
 const I: Ty = Ty::Int;
@@ -996,19 +1005,23 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
     for (n, s) in SPECIALS {
         p.by_name.insert(names.find(n).unwrap(), Global::Special(s));
     }
-    // A program can have its own function in place of the library's, if the library itself
-    // doesn't need that one.
-    let own: HashSet<Sym> = files.iter().skip(1).filter(|f| f.file.is_none()).flat_map(|f| &f.funcs).map(|f| f.name).collect();
+    // What the compiler and the library call.
+    p.by_name.extend(replaceable().map(|(n, s)| (names.find_builtin(n).unwrap(), Global::Special(s))));
     let mut by_name = std::mem::take(&mut p.by_name);
+    let mut library: HashSet<Sym> = by_name.keys().copied().collect();
     for (fi, f) in files.iter().enumerate() {
+        let added = fi == 0 || f.file.is_some();
         let fi = f.file.unwrap_or(fi);
         let mut define = |name: Sym, line: u32, g: Global| {
             let builtin_type = matches!(names.get(name), "int" | "number" | "boolean" | "string");
-            let old = by_name.insert(name, g);
+            let (n, old) = (name, by_name.insert(name, g));
+            if added {
+                library.insert(n);
+            }
             // A program can have its own function with the name of a list function.
-            if old.is_some_and(|o| !matches!(o, Global::Special(s) if s.each() || s as u8 >= Special::Reduce as u8)) || builtin_type {
+            if old.is_some_and(|o| !matches!(o, Global::Special(s) if s.replaceable())) || builtin_type {
                 let name = names.get(name);
-                let msg = if name.starts_with(RULE) { "there are two rules with this name".into() } else { format!("`{name}` is already defined") };
+                let msg = if name.starts_with(RULE) { "there are two rules with this name".into() } else if library.contains(&n) && !added { format!("`{name}` belongs to the language, so this needs another name, such as `{name}_`") } else { format!("`{name}` is already defined") };
                 errors.push((fi, Error { line, msg }));
             }
         };
@@ -1033,9 +1046,6 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
             p.consts.push((fi, c));
         }
         for func in &f.funcs {
-            if fi == 0 && own.contains(&func.name) && !f.funcs.iter().any(|g| g.name != func.name && g.print.names.contains(&func.name)) {
-                continue;
-            }
             if func.types.is_empty() && !func.takes_functions() {
                 define(func.name, func.line, Global::Func(p.funcs.push((fi, Of::Read(func)))));
             } else {

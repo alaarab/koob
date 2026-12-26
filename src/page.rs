@@ -7,7 +7,7 @@
 //! function of its own, and the HTML only holds which one it is and the values that it needs. So
 //! `Html` is a value like any other: tests can compare it, and find and use what is in it.
 use crate::check::{self, Program};
-use crate::syntax::{Changing, effect_names, html, parse, Block, Error, File, Func, Handler, Names, Param, Print, Sym, TypeExpr};
+use crate::syntax::{Changing, effect_names, html, parse, rewrite, Block, Error, File, Func, Handler, Names, Param, Print, Sym, TypeExpr};
 use std::collections::{HashMap, HashSet};
 
 const PRELUDE: &str = include_str!("page.txt");
@@ -92,7 +92,6 @@ function Page.press(state: {ty}, what: string, key: string): {ty} {uses} {{
 pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Result<(), Vec<(usize, Error)>> {
     let mut names = names.clone();
     let own = files.len();
-    let library = |text: &str, names: &mut Names| parse(text, names).unwrap_or_else(|e| panic!("page: {e:?}"));
     let view = names.intern("view");
     let start = names.intern("start");
     let has = |n: Sym| files.iter().enumerate().find_map(|(i, f)| Some((i, f.funcs.iter().find(|g| g.name == n)?)));
@@ -108,6 +107,15 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
         let (i, f) = has(view).unwrap();
         return Err(vec![(i, Error { line: f.line, msg: format!("a page also needs `function start(): {}`", state.ty) })]);
     }
+    // The library calls its own functions, also where the program has some with the same names.
+    let mut to = rewrite::builtins(&mut names);
+    for f in &files[0].funcs {
+        if let Some(n) = names.find(&names.plain(f.name)) {
+            to.insert(n, f.name);
+        }
+    }
+    to.remove(&state.name);
+    let library = |text: &str, names: &mut Names| rewrite::renamed(&parse(text, names).unwrap_or_else(|e| panic!("page: {e:?}")), to.clone());
     let mut prelude = library(PRELUDE, &mut names);
     prelude.file = Some(own);
 

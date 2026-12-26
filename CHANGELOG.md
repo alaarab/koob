@@ -1,5 +1,11 @@
 # Changes
 
+## Next
+
+- **Fixed: wrong results without an error.** If a program had its own `charCodeAt`, `slice` or `indexOf` with the same parameters as the language's, `trim`, `words`, `split`, `toUpperCase`, `splice` and others called that one. With other parameters it
+  was an error inside of the library. Your own `split`, `join`, `repeat` and `padStart` work now too.
+- The message for a name that belongs to the language, such as `line`, says so.
+
 ## 0.1.1
 
 **Copies of the source that call themselves 0.1.0 can compute wrong results without an error, in two cases. Please update.** The first point below

@@ -54,9 +54,17 @@ impl Names {
     /// What comes between a name and the number of the file that it is in, if several files have
     /// one. No program can write this.
     pub const TAG: char = '\u{1}';
+    /// Far from the numbers of files.
+    const BUILTIN: usize = 999_999;
     /// The name `s` of file `file`.
     pub fn tagged(&mut self, s: Sym, file: usize) -> Sym {
         self.intern(&format!("{}{}{file}", self.get(s), Self::TAG))
+    }
+    /// The language's own `slice` and so on, which a program can have one of its own instead of. What
+    /// the compiler and the library call is still this one.
+    pub fn builtin(&mut self, n: &str) -> Sym {
+        let n = self.intern(n);
+        self.tagged(n, Self::BUILTIN)
     }
     /// The name as it is written in the program.
     pub fn plain(&self, s: Sym) -> String {
@@ -66,6 +74,9 @@ impl Names {
         let mut parts = s.split(Self::TAG);
         let first = parts.next().unwrap().to_string();
         parts.fold(first, |a, p| a + p.trim_start_matches(|c: char| c.is_ascii_digit()))
+    }
+    pub fn find_builtin(&self, n: &str) -> Option<Sym> {
+        self.find(&format!("{n}{}{}", Self::TAG, Self::BUILTIN))
     }
     pub fn find(&self, s: &str) -> Option<Sym> {
         self.map.get(s).copied()
@@ -1129,7 +1140,7 @@ impl<'a> Parser<'a, '_> {
     /// The list that `list.sort(...)`, or several of these in a row, are about.
     fn sorted<'e>(&self, e: &'e Kind) -> Option<&'e Expr> {
         let Kind::Method(f, args) = e else { return None };
-        if !matches!(self.names.get(*f), "sort" | "sortBy" | "reverse") {
+        if !matches!(&*self.names.plain(*f), "sort" | "sortBy" | "reverse") {
             return None;
         }
         if root(&args[0]).is_some() { Some(&args[0]) } else { self.sorted(&args[0].kind) }
@@ -1377,7 +1388,7 @@ impl<'a> Parser<'a, '_> {
         let new = |k| Expr::new(line, k);
         let act = items.iter().any(acts) || count.as_ref().is_some_and(acts);
         let (mut stmts, place) = self.pinned_for(place, act || acts(&i));
-        let (from, slice, max) = (self.made_up(), self.names.intern("slice"), self.names.intern("Math.max"));
+        let (from, slice, max) = (self.made_up(), self.names.builtin("slice"), self.names.intern("Math.max"));
         let at = || new(Kind::Var(from));
         stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
         let (mut count, mut items) = (count, items);
@@ -2409,7 +2420,7 @@ impl<'a> Parser<'a, '_> {
             return Ok(());
         }
         // Sorting keeps the order of equal items, so what counts most comes last.
-        let by = self.names.intern("sortBy");
+        let by = self.names.builtin("sortBy");
         let mut list = args[0].clone();
         for (x, _, desc) in keys.into_iter().rev() {
             let key = if desc {

@@ -187,7 +187,8 @@ function main() { const result = down(100000) }
 """
     want = ["FILE:2: integer overflow, or division by zero", *["  in down, called from FILE:3"] * 6, "  ... 99989 calls omitted ...",
             *["  in down, called from FILE:3"] * 5, "  in down, called from FILE:5"]
-    check("recursion", recursion, want)
+    # The optimizer knows that this always fails.
+    check("recursion", recursion, want, always=True)
     check("recursion unoptimized", recursion, want, always=True, SKIP_OPTIMIZER="1")
     check("one call too many", recursion.replace("100000", "12"), [*want[:7], "  ... 1 call omitted ...", *want[8:]], always=True, SKIP_OPTIMIZER="1")
     check("shared loop", """function pick(xs: int[], i: int): int { return xs[i] }

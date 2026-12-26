@@ -851,7 +851,14 @@ impl Gen<'_, '_, '_> {
                     return;
                 }
                 self.b.set_srcloc(SourceLoc::new(*site));
-                self.call(self.ids.runtime[name], &args, out.as_slice());
+                if *name == "fail" {
+                    // Arithmetic that always fails. It stops here as any other does, so that Windows can show the calls, too.
+                    // Not `trap`: Cranelift moves that to the branch before it, which has no location.
+                    let yes = self.b.ins().iconst(I64, 1);
+                    self.b.ins().trapnz(yes, TrapCode::INTEGER_OVERFLOW);
+                } else {
+                    self.call(self.ids.runtime[name], &args, out.as_slice());
+                }
                 self.b.set_srcloc(SourceLoc::default());
             }
             Inst::If(c, a, z) => {

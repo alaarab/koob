@@ -3,7 +3,7 @@ do the same with and without the optimizer, and also when clang compiles it.
 Usage: python3 tests/fuzz_opt.py COMPILER SEED SECONDS"""
 import os, pathlib, random, re, subprocess, sys, tempfile, time
 from enough import Enough
-from fuzz_output import without_calls
+from fuzz_output import same_text
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -370,7 +370,7 @@ with tempfile.TemporaryDirectory() as d:
             got["built"] = out + run(f"{d}/built")
         for how, text in got.items():
             clean = lambda s: s.replace("ran out of memory", "").strip()
-            if clean(text) != clean(without_calls(want) if how == "built" else want):
+            if not same_text(clean(want), clean(text), how == "built"):
                 keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_opt_{seed}_{count}.{pathlib.Path(compiler).name}"
                 keep.write_text(path.read_text())
                 sys.exit(f"{how} differs for {keep}\nwithout the optimizer:\n{want[-600:]}\n{how}:\n{text[-600:]}")

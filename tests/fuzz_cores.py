@@ -3,7 +3,7 @@
 usage: fuzz_cores.py COMPILER SEED SECONDS"""
 import os, pathlib, random, subprocess, sys, tempfile, time
 from enough import Enough
-from fuzz_output import same, without_calls
+from fuzz_output import same
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -193,8 +193,7 @@ function main() uses Console {{
             assert log.returncode == 0 and not log.stdout and not log.stderr, log
             got["built"] = run(f"{d}/built", **env)
         for how, result in got.items():
-            wanted = subprocess.CompletedProcess(want.args, want.returncode, want.stdout, without_calls(want.stderr)) if how == "built" else want
-            if not same(wanted, result):
+            if not same(want, result, how == "built"):
                 keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_cores_{seed}_{count}.{ext}"
                 keep.write_text(path.read_text())
                 sys.exit(f"{how} differs for {keep}\none core, no optimizer:\n{want}\n{how}:\n{result}")

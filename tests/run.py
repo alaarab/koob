@@ -628,10 +628,47 @@ def in_pieces():
         funcs[10] = "function more(n: int): int { return n * 5 % 77 }\n" + funcs[10].replace("return n > 0", "return more(n) > 200")
         write()
         assert 1 <= (changed := build()) <= 4, changed
-        # What the disk damaged is made again.
-        for f in d.glob("kept/*/objects/*.o"):
-            f.write_bytes(b"nothing")
+        # A type changes in one file, and others use it: the order of its fields, what they are, and how many.
+        shape = "type Shape = { a: int, b: number, name: string }\n"
+        funcs[1] = shape + funcs[1]
+        funcs[30] = "function made(n: int): Shape { return { a: n, b: n / 4, name: `s${n}` } }\nfunction area(s: Shape): number { return s.a * s.b + s.name.length }\n" + funcs[30].replace("return n > 0", "let list = xs.map(x => made(x)); list.push(made(n))\n  for (const s of list) all += int(area(s))\n  return n > 0")
+        write()
         build()
+        for new in ("{ name: string, b: number, a: int }", "{ name: string, b: number, a: number }", "{ a: int, b: number, name: string }"):
+            funcs[1] = funcs[1].replace(funcs[1].split("\n")[0], "type Shape = " + new)
+            write()
+            assert (changed := build()) > (0 if new not in shape else -1), (new, changed)
+        # What the disk damaged is made again, also if it could still be linked.
+        kept = list(d.glob("kept/*/objects/*.o"))
+        for k, f in enumerate(kept):
+            data = bytearray(f.read_bytes())
+            data[len(data) * (k % 7 + 1) // 9] ^= 1
+            f.write_bytes(bytes(data) if k % 3 else b"nothing" if k % 2 else data[:len(data) // 2])
+        assert build() >= first
+        assert build() == 0
+        # Another clang, one that adds flags of its own, or other settings: nothing of before is used.
+        if sys.platform != "win32":
+            env["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
+            assert build() >= first
+            clang = d / "clang"
+            for says, more in (("exec", ""), ("echo other; exec", ""), ("exec", "-DOTHER")):
+                clang.write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ {says} {os.environ.get("CLANG", "clang")} --version; exit; }}\nexec {os.environ.get("CLANG", "clang")} {more} "$@"\n')
+                clang.chmod(0o755)
+                env["CLANG"] = str(clang)
+                assert (changed := build()) >= first, (says, more, changed)
+                assert build() == 0
+        # Several builds at once, of two programs that differ in one function, with nothing kept at first.
+        shutil.rmtree(d / "kept")
+        shutil.copytree(code, d / "other")
+        path = d / "other" / f"a.{name}"
+        path.write_text(path.read_text().replace("let all = 1", "let all = 2"))
+        for _ in range(2):
+            at_once = [(folder, d / f"at-once-{k}", subprocess.Popen([compiler, "build", folder, "-o", d / f"at-once-{k}"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+                       for k, folder in enumerate([code, d / "other"] * 2)]
+            for folder, exe_, p in at_once:
+                said = p.communicate(timeout=300)[0]
+                assert p.returncode == 0, said
+                assert run(exe_, "5", "6", "7") == run(compiler, "run", folder, "5", "6", "7")
         # What changes while it runs is there only once. Without `static`, everything that a piece has of its own shows.
         if sys.platform != "win32":
             run(os.environ.get("CLANG", "clang"), "-std=gnu11", "-w", "-DPIECE", "-Dstatic=", "-D_Thread_local=", "-c", "src/runtime.c", "-o", d / "own.o")

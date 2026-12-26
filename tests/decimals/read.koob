@@ -25,5 +25,7 @@ function start(): number {
   expect(decimal(String(next)) == next)
   const small = 7.038531308148791e-26
   expect(decimal(String(small)) == small && decimal("7.038531e-26") < small)
+  // In the middle between two texts the even one is right, also in a browser and on Windows.
+  expect(String(decimal("16.0078125")) == "16.007812" && String(decimal("-17.2578125")) == "-17.257812")
   return next
 }

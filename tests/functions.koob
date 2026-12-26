@@ -113,3 +113,24 @@ test("a function that goes on to another one gives what that one wants", () => {
   expect(n).toBe(3)
   expect(chain(x => x + 0.5, x => x.length, x => `${x}!`, x => x * 2, 21)).toBe(3.5)
 })
+function askLater(f: () => int, y: int): int { return f() + y }
+function countOwn(xs: int[], ref n: int) {
+  let xs = xs
+  xs.push(1)
+  n = xs.length
+}
+test("a variable of the same name further in is another one", () => {
+  let x = 1
+  expect(askLater(() => x, match (0) { _ => { let x = 5
+    x++
+    x } })).toBe(7)
+  const xs = [4]
+  let n = 0
+  countOwn(xs, n)
+  expect(`${n} ${xs.length}`).toBe("2 1")
+  let rows = [[1], [2]]
+  for (const r of rows) { if (true) { let rows = rows
+      rows.push([9])
+      n += rows.length } }
+  expect(`${n} ${rows.length}`).toBe("8 2")
+})

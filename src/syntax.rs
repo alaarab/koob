@@ -855,6 +855,26 @@ impl Expr {
         }
     }
 }
+/// What to look for that happens to a variable.
+#[derive(Clone, Copy)]
+enum Touch<'a> {
+    /// It or a part of it changes.
+    Any,
+    /// Only a part of it does.
+    Part,
+    /// It goes to a function that changes it.
+    Given(&'a Changing, &'a Names),
+}
+impl Pattern {
+    /// Whether it gives something this name.
+    fn names(&self, n: Sym) -> bool {
+        match self {
+            Pattern::Any(name) => *name == Some(n),
+            Pattern::Case(_, names, _) => names.iter().flatten().any(|x| *x == Some(n)),
+            _ => false,
+        }
+    }
+}
 impl Block {
     pub fn each_mut(&mut self, f: &mut impl FnMut(&mut Expr)) {
         self.stmts.iter_mut().for_each(|s| s.each_mut(f));
@@ -863,14 +883,23 @@ impl Block {
     /// Whether anything in here changes a part of the variable `n`, other than by giving all of
     /// it a new value.
     pub fn changes_part(&self, n: Sym) -> bool {
-        self.touches(n, false)
+        self.touches(n, Touch::Part)
     }
     /// Whether anything in here changes the variable `n`, or a part of it.
     pub fn changes(&self, n: Sym) -> bool {
-        self.touches(n, true)
+        self.touches(n, Touch::Any)
     }
-    fn touches(&self, n: Sym, whole: bool) -> bool {
-        self.stmts.iter().any(|s| s.touches(n, whole)) || self.tail.as_ref().is_some_and(|e| e.touches(n, whole))
+    fn touches(&self, n: Sym, how: Touch) -> bool {
+        for s in &self.stmts {
+            if s.touches(n, how) {
+                return true;
+            }
+            // From here on, this name is another variable.
+            if matches!(s.kind, StmtKind::Let { name, .. } if name == n) {
+                return false;
+            }
+        }
+        self.tail.as_ref().is_some_and(|e| e.touches(n, how))
     }
 }
 impl Block {
@@ -894,20 +923,26 @@ impl Expr {
     }
     /// The same for an expression.
     pub fn changes(&self, n: Sym) -> bool {
-        self.touches(n, true)
+        self.touches(n, Touch::Any)
     }
-    fn touches(&self, n: Sym, whole: bool) -> bool {
+    fn touches(&self, n: Sym, how: Touch) -> bool {
+        if let Touch::Given(c, names) = how {
+            if c.args(names, &self.kind).is_some_and(|v| v.iter().any(|a| root(a) == Some(n))) {
+                return true;
+            }
+        }
         match &self.kind {
             Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) => false,
-            Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter().any(|e| e.touches(n, whole)),
-            Kind::Component(_, v) => v.iter().any(|e| e.1.touches(n, whole)),
-            Kind::Handler(_) => false,
-            Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.touches(n, whole)) || v.iter().any(|e| e.key.touches(n, whole) || e.value.touches(n, whole)),
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.touches(n, whole),
-            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.touches(n, whole) || b.touches(n, whole),
-            Kind::If(c, a, b) => c.touches(n, whole) || a.touches(n, whole) || b.as_ref().is_some_and(|b| b.touches(n, whole)),
-            Kind::Block(b) => b.touches(n, whole),
-            Kind::Match(x, arms) => x.touches(n, whole) || arms.iter().any(|a| a.body.touches(n, whole)),
+            Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter().any(|e| e.touches(n, how)),
+            Kind::Component(_, v) => v.iter().any(|e| e.1.touches(n, how)),
+            Kind::Handler(h) => h.captures.iter().any(|c| c.1.touches(n, how)),
+            Kind::Each(names, _) if names.contains(&n) => false,
+            Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.touches(n, how)) || v.iter().any(|e| e.key.touches(n, how) || e.value.touches(n, how)),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.touches(n, how),
+            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.touches(n, how) || b.touches(n, how),
+            Kind::If(c, a, b) => c.touches(n, how) || a.touches(n, how) || b.as_ref().is_some_and(|b| b.touches(n, how)),
+            Kind::Block(b) => b.touches(n, how),
+            Kind::Match(x, arms) => x.touches(n, how) || arms.iter().any(|a| !a.patterns.iter().any(|p| p.names(n)) && a.body.touches(n, how)),
         }
     }
 }
@@ -952,13 +987,13 @@ impl Stmt {
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
         }
     }
-    fn touches(&self, n: Sym, whole: bool) -> bool {
+    fn touches(&self, n: Sym, how: Touch) -> bool {
         match &self.kind {
-            StmtKind::Assign(p, _, e) => root(p) == Some(n) && (whole || !matches!(p.kind, Kind::Var(_))) || p.touches(n, whole) || e.touches(n, whole),
-            StmtKind::Mutate(p, _, e) => root(p) == Some(n) || p.touches(n, whole) || e.as_ref().is_some_and(|e| e.touches(n, whole)),
-            StmtKind::While(c, b, step) => c.touches(n, whole) || b.touches(n, whole) || step.as_ref().is_some_and(|s| s.touches(n, whole)),
-            StmtKind::For(_, list, b) => list.touches(n, whole) || b.touches(n, whole),
-            StmtKind::Let { value: e, .. } | StmtKind::Return(Some(e)) | StmtKind::Expect(e) | StmtKind::Expr(e) => e.touches(n, whole),
+            StmtKind::Assign(p, _, e) => !matches!(how, Touch::Given(..)) && root(p) == Some(n) && (matches!(how, Touch::Any) || !matches!(p.kind, Kind::Var(_))) || p.touches(n, how) || e.touches(n, how),
+            StmtKind::Mutate(p, _, e) => !matches!(how, Touch::Given(..)) && root(p) == Some(n) || p.touches(n, how) || e.as_ref().is_some_and(|e| e.touches(n, how)),
+            StmtKind::While(c, b, step) => c.touches(n, how) || b.touches(n, how) || step.as_ref().is_some_and(|s| s.touches(n, how)),
+            StmtKind::For(item, list, b) => list.touches(n, how) || *item != n && b.touches(n, how),
+            StmtKind::Let { value: e, .. } | StmtKind::Return(Some(e)) | StmtKind::Expect(e) | StmtKind::Expr(e) => e.touches(n, how),
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
         }
     }
@@ -1177,19 +1212,11 @@ impl Changing {
     }
     /// Whether anything in `b` gives the variable `n`, or a part of it, to a function that changes it.
     pub fn passes(&self, names: &Names, b: &Block, n: Sym) -> bool {
-        let mut found = false;
-        if !self.0.is_empty() {
-            walk_block(b, &mut |k| found |= self.args(names, k).is_some_and(|v| v.iter().any(|a| root(a) == Some(n))));
-        }
-        found
+        !self.0.is_empty() && b.touches(n, Touch::Given(self, names))
     }
     /// The same for an expression.
     pub fn passes_in(&self, names: &Names, e: &Expr, n: Sym) -> bool {
-        let mut found = false;
-        if !self.0.is_empty() {
-            walk(e, &mut |k| found |= self.args(names, k).is_some_and(|v| v.iter().any(|a| root(a) == Some(n))));
-        }
-        found
+        !self.0.is_empty() && e.touches(n, Touch::Given(self, names))
     }
     /// The files in which a loop gives its item to such a function, with loops that go through
     /// the list itself. The parser can't know this, because the function can be in another file.

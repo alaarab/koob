@@ -2272,7 +2272,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             return err(e.line, format!("two arguments of `{name}` use `{n}` here, and one of them changes it. Give the other one a copy, as in `const old = {n}`"));
         }
         // A function takes along what its variables hold when it is made, so nothing after it may change them.
-        let later = |k: usize, n: Sym| args.iter().skip_while(|a| a.0 != k).skip(1).any(|a| !is_function(a.0) && !refs.contains(&a.0) && (a.1.changes(n) || p.changing.passes_in(p.names, a.1, n)));
+        let later = |k: usize, n: Sym| args.iter().skip_while(|a| a.0 != k).skip(1).any(|a| !is_function(a.0) && (a.1.changes(n) || p.changing.passes_in(p.names, a.1, n)));
         if let Some((_, n)) = used.iter().find(|u| is_function(u.0) && later(u.0, u.1)) {
             let n = p.names.get(*n);
             return err(e.line, format!("a function for `{name}` uses `{n}`, and an argument after it changes that. Give that one a line of its own first"));

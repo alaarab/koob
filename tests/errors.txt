@@ -539,3 +539,8 @@ function bump(ref x: int): int { x++; return x }
 function read(f: () => int, other: int): int { return f() }
 function f(): int { let x = 0; return read(() => x, bump(x)) }
 => 3: a function for `read` uses `x`, and an argument after it changes that. Give that one a line of its own first
+---
+function bump(ref x: int): int { x++; return 0 }
+function read(f: () => int, ref y: int): int { return f() }
+function f(): int { let x = 0; let ys = [0]; return read(() => x, ys[bump(x)]) }
+=> 3: a function for `read` uses `x`, and an argument after it changes that. Give that one a line of its own first

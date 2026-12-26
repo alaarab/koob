@@ -125,3 +125,11 @@ test("a generic call as an argument still becomes what it is used as", () => {
   expect(later(0, 1, later(0))).toBe(0)
   expect(lessTwice()).toBe(0)
 })
+enum Perhaps<T> { Nothing, Just(T) }
+test("values become what the whole is used as", () => {
+  const v: Perhaps<number[]> = Perhaps.Just([1])
+  expect(match (v) { Just(xs) => xs[0] / 2, Nothing => 0 }).toBe(0.5)
+  expect("" + (true ? 9007199254740993 : 0.5) + match (1) { 1 => 9007199254740993, _ => 0.5 }).toBe("90071992547409929007199254740992")
+  const c = false
+  expect([...match (0) { _ => [] }, ...(c ? [] : []), 1]).toBe([1])
+})

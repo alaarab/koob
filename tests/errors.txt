@@ -531,3 +531,16 @@ function f(): int { while (true) { const x = match (true) { true => { break }, f
 enum Outcome { win, lose }
 function f(o: Outcome): int { return match (o) { win => 10 } }
 => 2: `win` names any value here, but it is also a case of `Outcome`. Write `Outcome.win` for the case, or use another name
+---
+function append(xs: int[], ref n: int) { xs.push(1); n++ }
+=> 1: `append` changes its own copy of `xs`, and the caller never sees that. Write `ref xs: ...` to change the caller's variable, or `let own = xs` first if you want a copy
+---
+function bump(ref x: int): int { x++; return x }
+function read(f: () => int, other: int): int { return f() }
+function f(): int { let x = 0; return read(() => x, bump(x)) }
+=> 3: a function for `read` uses `x`, and an argument after it changes that. Give that one a line of its own first
+---
+function bump(ref x: int): int { x++; return 0 }
+function read(f: () => int, ref y: int): int { return f() }
+function f(): int { let x = 0; let ys = [0]; return read(() => x, ys[bump(x)]) }
+=> 3: a function for `read` uses `x`, and an argument after it changes that. Give that one a line of its own first

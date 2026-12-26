@@ -565,3 +565,26 @@ const FLOAT_BITS = 32
 export const b = 1
 const FLOAT_BITS = 64
 => 2: FLOAT_BITS is something else in another file, and it counts for the whole program
+---
+function f(): int {
+  return 10
+    - 2
+}
+=> 3: this is a line of its own, and nothing after `return` runs. For a subtraction, write the `-` at the end of the line before
+---
+function f(): number { return 0.5 - 9223372036854775808 }
+=> 1: `9223372036854775808` is not a 64-bit integer
+---
+function f() { [1].forEach(x => { for (; true; match (x) { _ => { return } }) {} }) }
+=> 1: `return`, `break` and `continue` don't work between the parentheses of `for`. Put this into the loop
+---
+function f() { for (; false; match (0) { _ => { continue } }) {} }
+=> 1: `return`, `break` and `continue` don't work between the parentheses of `for`. Put this into the loop
+---
+function f(): string {
+  return `one
+two ${1}
+three
+  \z`
+}
+=> 5: unknown escape `\z`

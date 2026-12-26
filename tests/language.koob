@@ -528,3 +528,99 @@ test("a loop's first round sees what was there before", () => {
   expect((sum < 0 ? "below" : "not below") == "below")
   expect(kept([1, 2], 1) == "3" && kept([1, 6], 1) == "3" && kept([6], 2) == "start" && lowest(3) == "below" && lowest(9) == "not below")
 })
+function scopePick(n: int): int {
+  const ys = [n].map(x => {
+    if (x == 1) return 1
+    else { const k = x * 2
+      if (k == 4) return 44 }
+    const k = 7
+    return k
+  })
+  return ys[0]
+}
+test("what an else declares ends with it", () => { expect(`${scopePick(1)} ${scopePick(2)} ${scopePick(3)}`).toBe("1 44 7") })
+function orderBump(ref i: int): int { i++; return i }
+type OrderP = { a: int, b: number }
+test("values of a splice come in order", () => {
+  let i = 0
+  let ps: OrderP[] = []
+  ps.splice(0, 0, { a: i, b: 1 }, { a: orderBump(i), b: i }, { a: i, b: 0.5 })
+  expect(ps).toBe([{ a: 0, b: 1 }, { a: 1, b: 1 }, { a: 1, b: 0.5 }])
+  let ms: Record<string, int>[] = []
+  ms.splice(0, 0, { "x": i, [`k${orderBump(i)}`]: i }, {})
+  expect(ms).toBe([{ "x": 1, k2: 2 }, {}])
+  let q = [[1.5]]
+  q.splice(0, 1, [i], [], [orderBump(i)])
+  expect(q).toBe([[2], [], [3]])
+})
+function orderFirst(m: Record<int, int>, ref i: int): boolean { let out = 0
+  for (const k of [1, 2, 3]) { if (i in m) out++ ; i++ }
+  return out == 1 && !(orderBump(i) in m) }
+test("the key of in comes first", () => { let i = 1
+  expect(orderFirst({ 2: 5 }, i))
+  while (orderBump(i) in { 5: 1, 6: 1, 7: 1 }) {}
+  expect(i).toBe(8)
+})
+test("return in the condition of a loop in forEach", () => {
+  let seen: int[] = []
+  const go = 3
+  ;[1, 2].forEach(x => {
+    for (let k = 0; match (x) { 1 => { if (k == 2) return
+          k < go }, _ => k < go }; k++) { if (k == 1) continue
+      seen.push(x * 10 + k) }
+    seen.push(x)
+  })
+  expect(seen).toBe([10, 20, 22, 2])
+  seen.filter(x => x > 20).forEach(x => seen.push(x))
+  expect(seen).toBe([10, 20, 22, 2, 22])
+})
+const smallestInt = -9_223_372_036_854_775_808
+test("the smallest int", () => { expect(match (smallestInt) { -9223372036854775808 => 1, _ => 0 }).toBe(1)
+  expect(`${smallestInt}`).toBe("-9223372036854775808") })
+function orderNext(ref i: int): int { const n = i
+  i++
+  return n }
+test("an index that calls something leaves those before it alone", () => {
+  let a = [[[10]], [[20]]]
+  let i = 0
+  const x = a[i][orderNext(i)].pop()
+  expect(x == 10)
+  expect(a == [[[]], [[20]]])
+})
+test("a sort goes back to where its list was", () => {
+  let rows = [[2, 1], [9]]
+  let i = 0
+  rows[i].sortBy(x => {
+    i = 1
+    return x
+  })
+  expect(rows == [[1, 2], [9]])
+  i = 0
+  rows[i].sort((a, b) => { i = 1
+    return b - a })
+  expect(rows).toBe([[2, 1], [9]])
+})
+test("a comparison can use any name", () => {
+  const sortCompare = 0
+  const ys = [2, 1].sort((a, b) =>
+    a - b + sortCompare)
+  expect(ys == [1, 2])
+})
+function scopeSame(): int { return 1 }
+test("a variable of the same name as what it comes from", () => {
+  let xs = [[1, 2], [3, 4]]
+  if (true) {
+    let xs = xs.pop()
+    expect(xs).toBe([3, 4])
+  }
+  expect(xs).toBe([[1, 2]])
+  expect([0].map(x => {
+    if (x == 1) return 0
+    else { const scopeSame = 2
+      if (scopeSame() == 1) return scopeSame + 1 }
+    return 4
+  })).toBe([3])
+  let deep: int[][][] = []
+  deep.splice(0, xs.pop().length - 2, [xs.length == 0 ? [] : [7]])
+  expect(deep).toBe([[[]]])
+})

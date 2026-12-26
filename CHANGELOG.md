@@ -22,6 +22,11 @@
   `const FLOAT_BITS = 32` in two files that import from each other did nothing. If two files want something else there, it is an error now. A pattern that is also a case of the enum was no error if an import had that name.
 - Fixed: `koob watch .` and `reload` with the folder `.` didn't notice a change in an import from outside of the folder, a file saved with its old time and size wasn't read again, and a file that went away in the middle of a save could hide another change.
 - Fixed: `Vec as v` in an import crashed the compiler at `v.length()`, and a file that was imported through the parent folder counted as another one.
+- **Fixed: wrong results without an error, in the order of things.** `a[i][next(i)].pop()`, `rows[i].sortBy(...)` where the function changes `i`, `list.splice(0, 0, [i], next(i))` and `i in maps[next(i)]` used an `i` that something later had changed.
+- **Fixed: wrong results without an error.** In `x => { if (a) return 1 else { const n = 2 } return n }` the last `n` was the one from the `else`, and a `return` in the condition of a loop inside of `forEach` ended the whole function.
+- **Fixed: wrong results without an error.** `const xs = xs.pop()`, with an outer list of the same name, took the item from the new variable instead of the outer list.
+- **Now an error:** `- 2` on a line of its own after `return 10`. It was ignored. And `return`, `break` or `continue` inside of the last part of `for (...; ...; ...)`.
+- Your own `localeCompare` counts in `sort` too, `list.filter(...).forEach(...)` works, and so does the smallest int, `-9223372036854775808`. A variable called `sortCompare` in a comparison hung the compiler.
 - **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
 - **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.
 - **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and

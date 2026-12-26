@@ -33,7 +33,17 @@ function Input.bit(bits: int, i: int): boolean {
 const Math.PI = 3.141592653589793
 function Math.sign(x: number): number { return x > 0 ? 1 : x < 0 ? -1 : x }
 function Math.tan(x: number): number { return Math.sin(x) / Math.cos(x) }
-function Math.hypot(x: number, y: number): number { return Math.sqrt(x * x + y * y) }
+function Math.hypot(x: number, y: number): number {
+  const a = Math.abs(x)
+  const b = Math.abs(y)
+  if (a == 1 / 0 || b == 1 / 0) return 1 / 0
+  const large = Math.max(a, b)
+  const small = Math.min(a, b)
+  if (small == 0) return large
+  // The squares can overflow or underflow even when the length fits.
+  const ratio = small / large
+  return large * Math.sqrt(1 + ratio * ratio)
+}
 // The lowest 32 bits of a product, as a 32-bit number with a sign.
 function Math.imul(a: int, b: int): int {
   const signed = ((a & 0xffffffff) ^ 0x80000000) - 0x80000000

@@ -1,4 +1,13 @@
 // Extreme values, also checked in optimized and built programs.
+test("the length fits even when its square doesn't", () => {
+  expect(Math.hypot(1e200, 0) == 1e200)
+  expect(Math.hypot(0, -1e-200) == 1e-200)
+  expect(Math.abs(Math.hypot(3e200, 4e200) / 1e200 - 5) < 1e-14)
+  expect(Math.abs(Math.hypot(-3e-200, 4e-200) / 1e-200 - 5) < 1e-14)
+  expect(Math.hypot(0, 0) == 0 && Math.hypot(3, 4) == 5)
+  expect(Math.hypot(0 / 0, 1 / 0) == 1 / 0 && Number.isNaN(Math.hypot(0 / 0, 1)))
+})
+
 test("minimum and maximum with NaN", () => {
   const nan = 0 / 0
   expect(Number.isNaN(Math.min(1, nan)) && Number.isNaN(Math.min(nan, 1)))

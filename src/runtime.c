@@ -1106,6 +1106,7 @@ static void show_value(Show *s, const char *type, const int64_t *slots) {
     }
     char kind = *p++;
     if (kind == 'S') {
+        if (*p == '\n') return show_bytes(s, "{}", 2);
         const char *between = "{ ";
         while (*p != '\n') {
             int64_t n = shape_int(&p);

@@ -5,3 +5,10 @@ test("a line break in a string case leaves the next field alone", () => {
   const x: Marked = { mark: "\nLi", flags: [true] }
   expect(String(x)).toBe('{ mark: "\\nLi", flags: [true] }')
 })
+
+type Empty = {}
+
+test("an empty object has both braces", () => {
+  const x: Empty = {}
+  expect(String(x)).toBe("{}")
+})

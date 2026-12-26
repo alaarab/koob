@@ -127,12 +127,17 @@ def only_text():
                 n = f"{len(data)}\n"
                 assert call("input", data=data) == (0, n) and call("file", f) == (0, n), (f, call("input", data=data))
                 assert call("is", f) == (0, "true false false\n"), f
-            assert call("echo", "é") == (0, "é\n"), call("echo", "é")
+            for s in ("é", "漢 🍐"):
+                assert call("echo", s) == (0, s + "\n"), call("echo", s)
+            assert call("input", data=b"a\x1a\xff")[0] == 1 and call("input", data=b"a\x1ab") == (0, "3\n")
+            if sys.platform != "win32":
+                p = subprocess.run([*program, "echo", b"ab\xff"], cwd=d, capture_output=True)
+                assert p.returncode and b"argument 2 isn't text: byte 3" in p.stderr, p
         if sys.platform == "linux":
             (d / "names").mkdir()
             open(os.fsencode(d) + b"/names/a\xff", "w").close()
             code.write_text('function main() uses Console, Files { console.log(listFiles("names").length) }\n')
-            assert "a name in names isn't text, because it isn't UTF-8" in subprocess.run([compiler, "run", code], cwd=d, capture_output=True, text=True).stderr
+            assert "a name in names isn't text: byte 2 isn't UTF-8" in subprocess.run([compiler, "run", code], cwd=d, capture_output=True, text=True).stderr
     return "files, input and arguments"
 
 

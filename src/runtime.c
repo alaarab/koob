@@ -28,6 +28,10 @@ typedef unsigned long uintptr_t;
 #define NOMINMAX
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <shellapi.h>
+#if defined(_MSC_VER) && !defined(JIT) && !defined(HOSTED)
+#pragma comment(lib, "shell32")
+#endif
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>
@@ -2375,6 +2379,9 @@ RT void rt_write_file(int64_t p, int64_t s, int64_t loc) { (void)p, (void)s; rt_
 RT int64_t rt_file_exists(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
 RT int64_t rt_text_file(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
 RT int64_t rt_read_input(int64_t loc) { (void)loc; return VAL(&rt_empty); }
+#if defined(_WIN32) && !defined(JIT) && !defined(HOSTED)
+#define WIDE_ARGS
+#endif
 RT int64_t rt_args(int64_t loc, int64_t d) { (void)loc, (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
 RT void rt_print_error(int64_t s) { rt_print(s); }
@@ -2519,33 +2526,53 @@ static int64_t read_all(FILE *f) {
 RT int64_t rt_read_input(int64_t loc) {
     if (FAKED(3)) return VAL(&rt_empty);
     go_away();
+#ifdef _WIN32
+    // Otherwise byte 26 is the end.
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
     int64_t s = read_all(stdin);
     come_back();
     check_text("the input", BYTES(OBJ(s)), OBJ(s)->len, loc);
+#ifdef _WIN32
+    // Lines end the same way on every computer.
+    char *b = BYTES(OBJ(s));
+    int64_t n = 0, len = OBJ(s)->len;
+    for (int64_t i = 0; i < len; i++)
+        if (b[i] != '\r' || i + 1 == len || b[i + 1] != '\n') b[n++] = b[i];
+    OBJ(s)->len = n;
+#endif
     return s;
 }
 RT int64_t rt_args(int64_t loc, int64_t d) {
     if (FAKED(3)) return VAL(&rt_empty);
-    int64_t l = rt_list(d, arg_count);
-    for (int i = 0; i < arg_count; i++) {
-        const char *s = arg_list[i];
-#if defined(_WIN32) && !defined(JIT)
-        // Windows gives them in the characters of the computer's language.
-        wchar_t *w = malloc((strlen(s) + 1) * 2);
-        int n = MultiByteToWideChar(CP_ACP, 0, s, -1, w, strlen(s) + 1), size = WideCharToMultiByte(CP_UTF8, 0, w, n, NULL, 0, NULL, NULL);
-        char *b = malloc(size);
-        WideCharToMultiByte(CP_UTF8, 0, w, n, b, size, NULL, NULL);
-        free(w);
-        s = b;
+    int count = arg_count;
+#ifdef WIDE_ARGS
+    // What `main` gets there has only the characters of the computer's language.
+    wchar_t **wides = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!wides) rt_fail(MEMORY, loc);
+    count--;
 #endif
+    int64_t l = rt_list(d, count);
+    for (int i = 0; i < count; i++) {
         char what[40];
         put_int(put_text(what, "argument "), i + 1);
+#ifdef WIDE_ARGS
+        // It fails for half of a pair, which is no character.
+        int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wides[i + 1], -1, NULL, 0, NULL, NULL);
+        if (!size) put_text(put_text(not_text, what), " isn't text"), rt_fail(NOT_TEXT, loc);
+        char *s = malloc(size);
+        WideCharToMultiByte(CP_UTF8, 0, wides[i + 1], -1, s, size, NULL, NULL);
+        SLOTS(OBJ(l))[i] = text_from(s, size - 1);
+        free(s);
+#else
+        const char *s = arg_list[i];
         check_text(what, s, strlen(s), loc);
         SLOTS(OBJ(l))[i] = text_from(s, strlen(s));
-#if defined(_WIN32) && !defined(JIT)
-        free((char *)s);
 #endif
     }
+#ifdef WIDE_ARGS
+    LocalFree(wides);
+#endif
     return l;
 }
 // A zero byte would end the path early in the system call. Refuse it in fake files too.
@@ -2672,7 +2699,12 @@ RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
     if (f == INVALID_HANDLE_VALUE) rt_fail(IO, loc);
     do {
         if (!wcscmp(e.cFileName, L".") || !wcscmp(e.cFileName, L"..")) continue;
-        if (!WideCharToMultiByte(CP_UTF8, 0, e.cFileName, -1, name, sizeof name - 1, NULL, NULL)) continue;
+        // There is room for the longest name, so it only fails for half of a pair, which is no character.
+        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, e.cFileName, -1, name, sizeof name - 1, NULL, NULL)) {
+            put_text(put_text(put_text(not_text, "a name in "), path_of(p, loc)), " isn't text");
+            FindClose(f);
+            rt_fail(NOT_TEXT, loc);
+        }
         if (e.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) strcat(name, "/");
         out = add_text(out, d, text_from(name, strlen(name)));
     } while (FindNextFileW(f, &e));
@@ -2685,8 +2717,9 @@ RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         struct stat info;
         // The name isn't in a place where the message could show it.
-        if (wrong_byte(e->d_name, strlen(e->d_name)) >= 0) {
-            put_text(put_text(put_text(not_text, "a name in "), path_of(p, loc)), " isn't text, because it isn't UTF-8");
+        int64_t wrong = wrong_byte(e->d_name, strlen(e->d_name));
+        if (wrong >= 0) {
+            put_text(put_int(put_text(put_text(put_text(not_text, "a name in "), path_of(p, loc)), " isn't text: byte "), wrong + 1), " isn't UTF-8");
             closedir(f);
             rt_fail(NOT_TEXT, loc);
         }

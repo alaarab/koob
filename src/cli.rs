@@ -355,11 +355,17 @@ pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut the
 
 pub fn main() {
     let start = Instant::now();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let fail = |msg: &str| -> ! {
         eprintln!("{msg}");
         std::process::exit(2)
     };
+    let args = std::env::args_os().skip(1).enumerate().map(|(i, a)| a.into_string().unwrap_or_else(|a| {
+        let at = std::str::from_utf8(a.as_encoded_bytes()).map_or_else(|e| e.valid_up_to(), |s| s.len()) + 1;
+        // The first two are the command and the program.
+        let which = if i < 2 { format!("`{}`", a.to_string_lossy()) } else { format!("argument {}", i - 1) };
+        fail(&format!("{which} isn't text: byte {at} isn't UTF-8"))
+    }));
+    let args: Vec<String> = args.collect();
     if args == ["editor"] {
         return editor::serve();
     }

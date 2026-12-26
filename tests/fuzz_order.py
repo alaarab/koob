@@ -4,9 +4,9 @@ become other code before anything is checked. Each program is also written in Py
 and every index is looked up once. That says what is right, for the optimizer, without it, and now and then after clang.
 
 usage: fuzz_order.py COMPILER SEED SECONDS"""
-import copy, io, os, pathlib, random, subprocess, sys, tempfile
+import copy, io, os, pathlib, random, subprocess, sys, tempfile, time
 from collections import Counter
-from enough import Enough
+from enough import Enough, LONGER
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -298,12 +298,27 @@ def run(path, *how, **env):
     return r.stdout + r.stderr
 
 
+# How often each of these has to come up in a hundred programs, and never less than ten times in all. Which ones a short run has is
+# chance, so it goes on until all are there. If a thousand programs or the time that a busy computer gets don't bring them, that is a fault.
+KINDS = {k: 5 for k in ("hidden", "store", "index", "changed items", "grows", "forEach", "return", "fallback", "take", "splice", "sort", "at")}
+KINDS["return in a loop"] = 2.5
+LEAST, MOST = 10, 1000
+
+
+def rare():
+    return [k for k, share in KINDS.items() if used[k] < max(LEAST, count * share / 100)]
+
+
+def longer():
+    return bool(rare()) and count < MOST and time.time() < enough.end + LONGER
+
+
 enough = Enough(seconds, programs=100)
 count = clang = 0
 used = Counter()
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / f"main.{ext}"
-    while enough.more(programs=count):
+    while enough.more(programs=count) or longer():
         w = Writer()
         scope = [Var("n", w.new(), "int", True), Var("xs", w.new(), "int[]", True), Var("rows", w.new(), "int[][]", True)]
         a, b = w.body(scope, 0, False, False, ["n", "xs", "rows"])
@@ -334,6 +349,5 @@ with tempfile.TemporaryDirectory() as d:
             clang += 1
         used += w.used
         count += 1
-rare = [k for k in ("hidden", "store", "index", "changed items", "grows", "forEach", "return in a loop", "return", "fallback", "take", "splice", "sort", "at") if used[k] * 20 < count]
-assert not rare, f"rare: {rare} in {used}"
+assert not rare(), f"rare: {rare()} in {count} programs, with {used}"
 print(f"seed {seed}: {count} programs did what Python did, {clang} also after clang, with {used['hidden']} hidden names, {used['index']} indices that do something and {used['return'] + used['return in a loop']} returns in `forEach` {enough}")

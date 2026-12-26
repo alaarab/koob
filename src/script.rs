@@ -20,6 +20,7 @@ use crate::built::{of_enum, within, About, Built, Wanted};
 #[doc(hidden)]
 pub use crate::built::Name;
 use crate::layout::{layout, Cell, Slot, Ty};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::fmt;
@@ -36,7 +37,7 @@ use {
 };
 
 mod flat;
-pub use flat::{names_of_cases, names_within, Args, Big, Engine, Gives, Flat, Part, Quick, Rows, Sink, Source, Takes, UncheckedCase};
+pub use flat::{names_of_cases, names_within, Args, Big, Bigs, Engine, Gives, Flat, Part, Quick, Rows, Sink, Source, Takes, UncheckedCase};
 #[cfg(any(target_family = "wasm", windows))]
 mod host;
 
@@ -118,7 +119,7 @@ static HEAPS: Mutex<Vec<Weak<Heap>>> = Mutex::new(vec![]);
 /// The runtime uses this heap on this thread until the end.
 struct Locked<'a> {
     before: *mut Run,
-    _lock: MutexGuard<'a, ()>,
+    _lock: Option<MutexGuard<'a, ()>>,
 }
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
@@ -147,7 +148,15 @@ impl Heap {
         Ok(heap)
     }
     fn lock(&self) -> Locked<'_> {
-        let _lock = locked(&self.lock);
+        // After a panic in the middle of a call, the values that are dropped on the way out belong to a heap that this thread has locked.
+        if std::thread::panicking() {
+            let before = unsafe { jit_enter(self.run) };
+            if before == self.run {
+                return Locked { before, _lock: None };
+            }
+            unsafe { jit_enter(before) };
+        }
+        let _lock = Some(locked(&self.lock));
         Locked { before: unsafe { jit_enter(self.run) }, _lock }
     }
 }
@@ -354,18 +363,18 @@ impl Version {
     fn code(&self) -> &Code {
         self.code.as_ref().unwrap()
     }
-    fn slots(&self, t: Ty) -> Vec<Slot> {
-        match t {
-            Ty::Int => vec![Slot::Int],
-            Ty::Bool => vec![Slot::Byte],
-            Ty::Enum(e) => self.enums[e as usize].slots.clone(),
-            Ty::Float => vec![Slot::Float],
-            Ty::Text => vec![Slot::Text],
-            Ty::List(l) => vec![Slot::List(l)],
-            Ty::Map(m) => self.maps[m as usize].1.map(Slot::List).to_vec(),
-            Ty::Struct(s) => self.structs[s as usize].slots.clone(),
-            Ty::Unit | Ty::Never | Ty::Empty => vec![],
-        }
+    fn slots(&self, t: Ty) -> Cow<'_, [Slot]> {
+        Cow::Borrowed(match t {
+            Ty::Int => &[Slot::Int],
+            Ty::Bool => &[Slot::Byte],
+            Ty::Enum(e) => &self.enums[e as usize].slots,
+            Ty::Float => &[Slot::Float],
+            Ty::Text => &[Slot::Text],
+            Ty::List(l) => return vec![Slot::List(l)].into(),
+            Ty::Map(m) => return self.maps[m as usize].1.map(Slot::List).to_vec().into(),
+            Ty::Struct(s) => &self.structs[s as usize].slots,
+            Ty::Unit | Ty::Never | Ty::Empty => &[],
+        })
     }
     /// What each slot of a type is called.
     fn paths(&self, t: Ty) -> Vec<Name> {
@@ -649,14 +658,9 @@ impl Object {
         Object { version: version.clone(), ty, slots }
     }
     /// Gives the slots away, and leaves nothing to drop.
-    unsafe fn into_slots(self) -> Vec<i64> {
-        let kinds = self.version.slots(self.ty);
-        self.into_these(&kinds)
-    }
-    /// The same if it is known what the slots are.
-    unsafe fn into_these(mut self, kinds: &[Slot]) -> Vec<i64> {
+    unsafe fn into_slots(mut self) -> Vec<i64> {
         let slots = std::mem::take(&mut self.slots);
-        let_go(kinds, &slots);
+        let_go(&self.version.slots(self.ty), &slots);
         slots
     }
     /// Lets `f` change the slots, which only count once in the meantime. What nothing else refers
@@ -1266,7 +1270,7 @@ impl Script {
             }
         }
         if let Some(e) = wrong {
-            let kinds = f.params.iter().flat_map(|p| v.slots(p.0)).collect::<Vec<_>>();
+            let kinds = f.params.iter().flat_map(|p| v.slots(p.0).into_owned()).collect::<Vec<_>>();
             unsafe { release(&kinds, &slots) };
             return Err(e);
         }

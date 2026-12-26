@@ -1,7 +1,8 @@
 //! What a game with Koob rules inside it can run into: several matches at once, rules that fail, an
 //! hour of play, and loops over a lot of items.
 //!
-//!     cargo run --release --manifest-path bench/host/Cargo.toml -- matches|fail|long|cores|call|panic
+//!     cargo run --release --manifest-path bench/host/Cargo.toml -- matches|fail|long|cores|call|state|panic
+mod state;
 use koob::{built, Engine, Script, Value};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -106,15 +107,19 @@ fn gravity(all: &[[f32; 6]]) -> Vec<[f32; 6]> {
     };
     all.iter().map(pulled).collect()
 }
-fn cores() {
+/// The rules, in each way that this program can have them.
+fn ways() -> Vec<(&'static str, Script)> {
     let mut all = vec![("built in", rules())];
     if Script::LIVE {
         let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/rules");
         all.push(("loaded live", Script::load_with(folder, engine()).unwrap()));
     }
+    all
+}
+fn cores() {
     let mut rust = rules().call("stars", [UNITS.into()]).unwrap().read::<[f32; 6]>("stars", "").unwrap();
     println!("Rust, one core: {:.1} ms a step", best(|| rust = gravity(&rust)));
-    for (how, r) in all {
+    for (how, r) in ways() {
         let mut sky = r.call("stars", [UNITS.into()]).unwrap();
         println!("Koob, {how}: {:.1} ms a step", best(|| sky = r.call("gravity", [std::mem::replace(&mut sky, Value::Unit)]).unwrap()));
         assert!(sky.read::<[f32; 6]>("stars", "").unwrap() == rust, "the results differ");
@@ -148,7 +153,8 @@ fn main() {
         Some("long") => long(),
         Some("cores") => cores(),
         Some("call") => call(),
+        Some("state") => state::race(&ways()),
         Some("panic") => panic(),
-        _ => println!("matches, fail, long, cores, call or panic"),
+        _ => println!("matches, fail, long, cores, call, state or panic"),
     }
 }

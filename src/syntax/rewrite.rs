@@ -1,5 +1,6 @@
 //! Changes the types and names in a tree.
 use super::*;
+use std::collections::HashSet;
 
 pub trait Rewrite {
     fn ty(&mut self, _: &mut TypeExpr) {}
@@ -9,6 +10,9 @@ pub trait Rewrite {
     fn is_part(&self, _: &Expr, _: Sym) -> bool {
         false
     }
+
+    /// Comes before what else happens to an expression.
+    fn whole(&mut self, _: &mut Expr) {}
 
     fn func(&mut self, f: &mut Func) {
         self.name(&mut f.name);
@@ -65,6 +69,7 @@ pub trait Rewrite {
         }
     }
     fn expr(&mut self, e: &mut Expr) {
+        self.whole(e);
         match &mut e.kind {
             Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) => {}
             Kind::Var(n) => self.name(n),
@@ -125,7 +130,7 @@ pub trait Rewrite {
                     for p in &mut a.patterns {
                         match p {
                             Pattern::Any(Some(n)) => self.name(n),
-                            Pattern::Case(_, Some(names)) => names.iter_mut().flatten().for_each(|n| self.name(n)),
+                            Pattern::Case(_, names, of) => names.iter_mut().flatten().flatten().chain(of).for_each(|n| self.name(n)),
                             _ => {}
                         }
                     }
@@ -167,6 +172,96 @@ impl Put<'_> {
         self.ty(&mut t);
         t
     }
+}
+
+/// A part of the library with other names for some functions and types.
+pub fn renamed(f: &File, to: &HashMap<Sym, Sym>, types: &HashMap<Sym, Sym>, names: &Names) -> File {
+    struct Renamed<'a> {
+        to: &'a HashMap<Sym, Sym>,
+        types: &'a HashMap<Sym, Sym>,
+        /// `Text` and `space` for `Text.space`.
+        parts: HashMap<(Sym, Sym), Sym>,
+    }
+    impl Rewrite for Renamed<'_> {
+        fn name(&mut self, n: &mut Sym) {
+            *n = self.to.get(n).copied().unwrap_or(*n);
+        }
+        fn ty(&mut self, t: &mut TypeExpr) {
+            match t {
+                TypeExpr::Name(n) => self.type_name(n),
+                TypeExpr::With(n, v) => {
+                    self.type_name(n);
+                    v.iter_mut().for_each(|t| self.ty(t));
+                }
+                TypeExpr::List(t) => self.ty(t),
+                TypeExpr::Map(k, v) => {
+                    self.ty(k);
+                    self.ty(v);
+                }
+                TypeExpr::Func(v, ret) => {
+                    v.iter_mut().for_each(|t| self.ty(&mut t.1));
+                    ret.iter_mut().for_each(|t| self.ty(t));
+                }
+                TypeExpr::Known(_) => {}
+            }
+        }
+        fn whole(&mut self, e: &mut Expr) {
+            if let Kind::Method(n, args) = &mut e.kind {
+                if let Some(&new) = if let Kind::Var(x) = args[0].kind { self.parts.get(&(x, *n)) } else { None } {
+                    e.kind = Kind::Call(new, args.drain(1..).collect());
+                }
+            }
+        }
+    }
+    impl Renamed<'_> {
+        fn type_name(&self, n: &mut Sym) {
+            *n = self.types.get(n).copied().unwrap_or(*n);
+        }
+        fn print(&mut self, p: &mut Print) {
+            p.names.iter_mut().for_each(|n| {
+                self.name(n);
+                self.type_name(n);
+            });
+        }
+    }
+    let part = |(n, new): (&Sym, &Sym)| {
+        let (x, n) = names.get(*n).split_once('.')?;
+        Some(((names.find(x)?, names.find(n)?), *new))
+    };
+    let mut to = Renamed { to, types, parts: to.iter().filter_map(part).collect() };
+    let mut f = f.clone();
+    for f in &mut f.funcs {
+        to.func(f);
+        to.print(&mut f.print);
+    }
+    for s in &mut f.structs {
+        to.type_name(&mut s.name);
+        s.fields.iter_mut().for_each(|f| to.ty(&mut f.1));
+        to.print(&mut s.print);
+    }
+    for e in &mut f.enums {
+        to.type_name(&mut e.name);
+        e.cases.iter_mut().flat_map(|c| &mut c.1).for_each(|t| to.ty(t));
+        to.print(&mut e.print);
+    }
+    f
+}
+/// The names of the language's own functions, for a part of the library.
+pub fn builtins(names: &mut Names) -> HashMap<Sym, Sym> {
+    crate::check::replaceable().map(|(n, _)| (names.intern(n), names.builtin(n))).collect()
+}
+/// A program can have its own function in place of one in the library. These are the names that the
+/// library's own then get, so that the library still calls that one.
+pub fn replaced(files: &[&File], names: &mut Names) -> HashMap<Sym, Sym> {
+    let all: Vec<Sym> = in_place(files).collect();
+    all.into_iter().map(|n| (n, names.builtin(&names.get(n).to_string()))).collect()
+}
+pub fn replaces(files: &[&File]) -> bool {
+    in_place(files).next().is_some()
+}
+fn in_place<'a>(files: &'a [&File]) -> impl Iterator<Item = Sym> + 'a {
+    let library: HashSet<Sym> = files[0].funcs.iter().map(|f| f.name).collect();
+    files[1..].iter().flat_map(|f| &f.funcs).map(|f| f.name).filter(move |n| library.contains(n))
 }
 
 /// Gives each parameter that is a function a name that nothing else has. So a call of it can't be

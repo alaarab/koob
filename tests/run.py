@@ -15,6 +15,9 @@ seed = time.time_ns() // 10**9 % 10**6
 # How many seconds a check may take. One that hangs says where, and the others go on.
 LIMIT = float(os.environ.get("LIMIT", 600))
 check = threading.local()
+# A fault that a sanitizer finds ends the program with an exit code. On a Mac it would also make a report of a crash each time.
+for checks in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "TSAN_OPTIONS"):
+    os.environ.setdefault(checks, "abort_on_error=0")
 
 
 def start(cmd, **more):
@@ -411,6 +414,25 @@ def optimized(file):
     return f"{count} tests"
 
 
+def out_of_stack():
+    """Endless calls end with a reason, in a built program too. What was printed before is not lost, even if it runs out while printing."""
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / f"main.{name}").write_text("""
+function ever(n: int): int { return ever(n + 1) + 1 }
+function print(n: int): int uses Console { console.log("before"); return print(n + 1) + 1 }
+function main() uses Console {
+  console.log("before")
+  console.log(args().length > 0 ? print(0) : ever(0))
+}
+""")
+        run(compiler, "build", d, "-o", f"{d}/native")
+        for cmd in ([compiler, "run", d], [f"{d}/native"], [compiler, "run", d, "print"], [f"{d}/native", "print"]):
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            assert r.returncode == 1 and r.stdout.startswith("before\n") and "ran out of stack" in r.stderr, (r.returncode, r.stdout[-200:], r.stderr[-500:])
+            assert len(cmd) > 3 or cmd[-1] == "print" or r.stdout == "before\n", r.stdout[-200:]
+    return "says so in 4 ways"
+
+
 def conditions():
     """A short program with exponentially many paths through its conditions."""
     with tempfile.TemporaryDirectory() as d:
@@ -514,7 +536,7 @@ class Jobs(dict):
         super().__setitem__(name, job)
 
 
-jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
+jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", "tests/own/language", "tests/own/imports", "tests/own/page", "tests/own/game", "tests/seen", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
 jobs["failure messages"] = fails
 jobs["zero bytes in file paths"] = file_paths
 jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
@@ -535,6 +557,7 @@ jobs["copy coverage limits"] = copy_coverage
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()
+jobs["own functions with the library's names"] = lambda: run(sys.executable, "tests/own_names.py", compiler).strip()
 jobs[f"programs split into files {seed}"] = lambda: run(sys.executable, "tests/fuzz_modules.py", compiler, seed, seconds).strip()
 jobs[f"watch {seed}"] = lambda: run(sys.executable, "tests/fuzz_watch.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
@@ -543,6 +566,8 @@ jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()
     jobs[f"the same as in Python {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_reference.py", compiler, s, seconds).splitlines()[0]
+for kind in ("deep", "large", "long", "wrong"):
+    jobs[f"at the edge: {kind} {seed}"] = lambda kind=kind: run(sys.executable, "tests/stress.py", compiler, seed, seconds, kind).splitlines()[0]
 jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
 jobs["overlapping key presses"] = keys
@@ -569,6 +594,7 @@ for f in ("trees", "change", "generics", "functions"):
 jobs["the guide"] = guide
 jobs["what errors say"] = errors
 jobs["shared conditions"] = conditions
+jobs["a program that runs out of stack"] = out_of_stack
 def new():
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "new", f"{d}/app")
@@ -590,7 +616,7 @@ if shutil.which("node"):
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
 
 
 def timed(name, job):

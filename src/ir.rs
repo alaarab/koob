@@ -610,7 +610,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             if let Pattern::Any(name @ Some(_)) = arm.patterns[0] {
                 self.live.push(Live { name, ty: v.ty, regs: v.regs.clone(), owned: false });
             }
-            if let (Ty::Enum(e), Pattern::Case(n, Some(names))) = (v.ty, &arm.patterns[0]) {
+            if let (Ty::Enum(e), Pattern::Case(n, Some(names), _)) = (v.ty, &arm.patterns[0]) {
                 let e = &self.p.types.enums[e as usize];
                 let case = &e.cases[e.find(*n).unwrap()];
                 for (k, (name, &(ty, at))) in names.iter().zip(&case.fields).enumerate() {
@@ -667,7 +667,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                         (Pattern::Int(n), _) => *n,
                         (Pattern::Bool(b), _) => *b as i64,
                         (Pattern::Text(s), Ty::Enum(e)) => self.text_case(e, s),
-                        (Pattern::Case(n, _), Ty::Enum(e)) => self.p.types.enums[e as usize].find(*n).unwrap() as i64,
+                        (Pattern::Case(n, ..), Ty::Enum(e)) => self.p.types.enums[e as usize].find(*n).unwrap() as i64,
                         _ => unreachable!(),
                     };
                     let n = self.int(n);
@@ -683,7 +683,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     /// The number of the case that a string stands for.
     fn text_case(&self, e: u32, s: &str) -> i64 {
-        self.p.types.enums[e as usize].find(self.p.names.find(s).unwrap()).unwrap() as i64
+        self.p.types.enums[e as usize].find(self.p.names.find_text(s).unwrap()).unwrap() as i64
     }
     /// A case with its values. The slots that it doesn't use are always the same.
     fn case(&mut self, i: u32, case: Sym, args: &'p [Expr]) -> Val {
@@ -1383,7 +1383,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             Kind::Text(s) => {
                 if let Ty::Enum(i) = source {
                     // Other cases of it can hold values.
-                    return self.case_of(i, self.p.names.find(s).unwrap(), vec![]);
+                    return self.case_of(i, self.p.names.find_text(s).unwrap(), vec![]);
                 }
                 let r = self.reg(false);
                 self.emit(Inst::Text(r, s.clone()));

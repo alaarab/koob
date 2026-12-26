@@ -1,5 +1,5 @@
 import { Enemy, update as updateEnemy, hurt } from "./enemies"
-import { Vec, type Shape, area } from "./sub/geo"
+import { Vec, type Shape, area, best, twice } from "./sub/geo"
 import { clamp, first } from "../shared/util.koob";
 type World = { enemies: Enemy[], at: Vec, title: string }
 function start(): World { return { enemies: [{ hp: 10, at: { x: 1, y: 2 } }], at: Vec.add({ x: 1, y: 1 }, { x: 2, y: 3 }), title: "w" } }
@@ -19,4 +19,14 @@ test("main", () => {
   let w = start()
   update(w)
   expect(w.enemies[0].hp).toBe(8)
+})
+type Local = { score: int, by: string }
+type Pair<T> = { left: T, right: T }
+test("other files' own types don't matter", () => {
+  const l = { score: 1, by: "main" }
+  const p = { left: l.score, right: best() }
+  expect(`${l} ${p.left + p.right}`).toBe("{ score: 1, by: \"main\" } 7")
+  expect(twice(2, x => { const l = { score: x, by: "" }; return l.score })).toBe(4)
+  const s = Shape.Circle(2)
+  expect(match (s) { Shape.Circle(r) => r, Shape.Dot => 0, Box(w, h) => w * h }).toBe(2)
 })

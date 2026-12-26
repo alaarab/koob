@@ -1,5 +1,25 @@
 # Changes
 
+## Next
+
+- **Fixed: wrong results without an error.** If a program had its own `charCodeAt`, `slice` or `indexOf` with the same parameters as the language's, `trim`, `words`, `split`, `toUpperCase`, `splice` and others called that one. With other parameters it
+  was an error inside of the library. Your own `split`, `join`, `repeat` and `padStart` work now too. The same goes for pages, and for what plays a game by itself.
+- **Fixed: wrong results without an error.** `key in map` and `map[key] ?? other` called the program's own `has` or `get`, if a function got one as a parameter with that name. With imports, own ones crashed the compiler.
+- **Fixed: wrong results without an error.** Your own `push`, `pop`, `shift`, `splice` or `at` takes the place of the language's, as the guide says. `xs.push(1)` still did what the language's does, and so did `xs.pop()` in most places.
+  Your own `sortBy`, `reverse` and `forEach` were an error as a statement, and so was `Stack.push(s, 1)`.
+  This only matters to a program with a function of its own called `push`, `pop`, `shift`, `splice` or `at`. Look for `function push(` and so on: `xs.push(1)` calls that one from now on. If you meant the language's, give yours another name.
+- Fixed: `enum Text` was an error inside of the library, and `enum Never` broke a game's rules.
+- The message for a name that belongs to the language, such as `line`, says so.
+- Fixed: `choose(1, 2.5)` was an error where `choose(2.5, 1)` was none. An `int` for a type parameter now becomes a `number` if another argument is one.
+- Fixed: with imports, `const p = { score: 1 }` could be an error because of a type that only another file sees. The types that a file sees now come first.
+- **Now an error:** more types than a type has parameters, as in `Box<int, string>` for `Box<T>`, and the name of another enum in a `match`, as in `Other.Ready => ...`. Both were ignored.
+- **Changed, as in TypeScript:** `"abc".replaceAll("", "-")` gives `-a-b-c-`. Before, it gave `abc`, although `replace("", "-")` always gave `-abc`.
+- **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
+- **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.
+- **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and
+  with 1,000 units 2.9 instead of 6.9. Changed in place, a tick with one to three events takes 120 ns instead of 131. Any `quick` call has less work around it.
+  `bench/host` measures all of this with `state`.
+
 ## 0.1.1
 
 **Copies of the source that call themselves 0.1.0 can compute wrong results without an error, in two cases. Please update.** The first point below

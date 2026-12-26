@@ -95,6 +95,7 @@ fn script() {
     deep_code_in_a_small_thread();
     imports();
     shared_tree();
+    odd_cases();
     cases();
     assert_eq!(Script::live(), 0);
     let dir = folder("a", RULES);
@@ -388,5 +389,17 @@ fn shared_tree() {
     assert_eq!(adopted.hash(), tree.hash());
     adopted.set("kids.0.kids.0.n", 100).unwrap();
     assert_eq!(adopted.get("kids.1.kids.0.n").unwrap().int(), 9);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A case can be any text, also one that looks like a name that the compiler marked.
+fn odd_cases() {
+    let dir = folder("odd-cases", r#"
+        type Odd = "a\u00011" | "a"
+        function odd(first: boolean): Odd { return first ? "a\u00011" : "a" }
+    "#);
+    let mut script = Script::load(&dir).unwrap();
+    assert_eq!(script.call("odd", [true.into()]).unwrap().object().case(), "a\u{1}1");
+    assert_eq!(script.call("odd", [false.into()]).unwrap().object().case(), "a");
     std::fs::remove_dir_all(dir).unwrap();
 }

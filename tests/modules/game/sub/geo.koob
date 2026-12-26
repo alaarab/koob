@@ -7,3 +7,7 @@ function Box(): int { return 3 }
 function helper(e: Enemy): int { return Box() }
 function clamp(x: number): number { return x + 100 }
 test("geo", () => { expect(clamp(1)).toBe(101) })
+type Hidden = { score: int, by: string }
+type HiddenPair<T> = { left: T, right: T }
+export function best(): int { const h: Hidden = { score: 4, by: "geo" }; const p: HiddenPair<int> = { left: 1, right: 2 }; return h.score + p.right }
+export function twice<T>(x: T, f: (x: T) => int): int { return f(x) + f(x) }

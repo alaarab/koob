@@ -1,0 +1,11 @@
+import { M as Math, one } from "./other"
+function has(m: Record<string, int>, k: string): boolean { return true }
+function get(m: Record<string, int>, k: string, o: int): int { return 7 }
+function power(Math: int): number { return 2 ** 3 }
+test("operators keep their meaning in files with imports", () => {
+  let m: Record<string, int> = {}
+  expect(`${"x" in m} ${m["x"] ?? 0} ${has(m, "x")} ${get(m, "x", 0)} ${power(1)}`).toBe("false 0 true 7 8")
+  let xs = [one(), 2, 3]
+  xs.splice(1, 1)
+  expect(xs).toBe([1, 3])
+})

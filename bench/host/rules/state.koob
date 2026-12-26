@@ -1,0 +1,51 @@
+// A state with lists inside of lists, which a few events change in each tick.
+type Shield = { from: int, left: int, until: int }
+type Mark = { from: int, size: int }
+type Member = { alive: boolean, shields: Shield[], marks: Mark[] }
+type Field = { units: Member[], now: int }
+enum Kind { Shield, Mark, Hit, Turn, Share, Fall, Rise, Break }
+type Event = { kind: Kind, unit: int, other: int, a: int }
+type Out = { from: int, amount: int }
+
+function begin(count: int): Field {
+  let w: Field = { units: [], now: 0 }
+  for (let i = 0; i < count; i++) w.units.push({ alive: true, shields: [], marks: [] })
+  return w
+}
+function step(ref w: Field, events: Event[]): Out[] {
+  let outs: Out[] = []
+  w.now++
+  for (const e of events) {
+    match (e.kind) {
+      Shield => w.units[e.unit].shields.push({ from: e.other, left: e.a, until: w.now + e.a % 4 })
+      Mark => w.units[e.unit].marks.push({ from: e.other, size: e.a })
+      Hit => {
+        let left = e.a
+        for (const s of w.units[e.unit].shields) {
+          const used = Math.min(s.left, left)
+          s.left -= used
+          left -= used
+        }
+        outs.push({ from: e.unit, amount: left })
+      }
+      Turn => {
+        let k = 0
+        while (k < w.units[e.unit].shields.length) {
+          const s = w.units[e.unit].shields[k]
+          if (w.now < s.until) { k++ } else {
+            w.units[e.unit].shields.splice(k, 1)
+            outs.push({ from: s.from, amount: s.left })
+          }
+        }
+      }
+      Share => {
+        const marks = w.units[e.unit].marks
+        for (const m of marks) if (!w.units[e.other].marks.includes(m)) w.units[e.other].marks.push(m)
+      }
+      Fall => { w.units[e.unit].alive = false; w.units[e.unit].shields = [] }
+      Rise => { w.units[e.unit].alive = true; w.units[e.unit].marks = [] }
+      Break => outs.push({ from: 0, amount: [1, 2][e.a + 2] })
+    }
+  }
+  return outs
+}

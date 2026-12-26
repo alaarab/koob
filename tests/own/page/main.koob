@@ -1,0 +1,11 @@
+// The page's own code uses `slice`, `includes` and `trim`, and the state is called like one of them.
+function slice(): int { return 0 }
+function includes(q: boolean): int { return 1 }
+function trim(q: boolean): int { return 1 }
+function start(): int { return slice() }
+function view(slice: int): Html { return <div class="a b"><p>Hello {slice}</p><button onClick={() => slice++}>+</button></div> }
+test("a page", () => {
+  const a = Page.click(start(), "+")
+  expect(a).toBe(1)
+  expect(Page.html(view(a))).toBe("<div class=\"a b\"><p>Hello 1</p><button>+</button></div>")
+})

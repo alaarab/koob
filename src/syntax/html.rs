@@ -512,7 +512,7 @@ fn free_expr(e: &mut Expr, bound: &mut Vec<Sym>, f: &mut impl FnMut(&mut Expr)) 
                 for p in &a.patterns {
                     match p {
                         Pattern::Any(n) => bound.extend(n),
-                        Pattern::Case(_, Some(names)) => bound.extend(names.iter().flatten()),
+                        Pattern::Case(_, Some(names), _) => bound.extend(names.iter().flatten()),
                         _ => {}
                     }
                 }

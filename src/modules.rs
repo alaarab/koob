@@ -158,6 +158,7 @@ pub fn link(files: &[&File], paths: &[Option<PathBuf>], names: &mut Names) -> Re
         }
         // What only others have.
         let known: HashSet<Sym> = change.map.keys().copied().collect();
+        let sees = change.map.values().copied().collect();
         for p in prints(f) {
             for &n in &p.names {
                 if !known.contains(&n) && !library.contains(&n) && homes.contains_key(&n) {
@@ -166,13 +167,12 @@ pub fn link(files: &[&File], paths: &[Option<PathBuf>], names: &mut Names) -> Re
             }
         }
         change.map.retain(|a, b| a != b);
-        if change.map.is_empty() || !prints(f).any(|p| p.names.iter().any(|n| change.map.contains_key(n))) {
-            out.push(None);
-            continue;
-        }
-        change.names = names;
         let mut f = File::clone(f);
-        change.file(&mut f);
+        f.sees = Some(sees);
+        if prints(&f).any(|p| p.names.iter().any(|n| change.map.contains_key(n))) {
+            change.names = names;
+            change.file(&mut f);
+        }
         out.push(Some(f));
     }
     if !errors.is_empty() {

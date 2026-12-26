@@ -1,0 +1,2 @@
+export function zero(): int { return 0 }
+type Private = { node: int, at: int }

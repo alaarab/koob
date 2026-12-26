@@ -53,6 +53,7 @@ typedef unsigned long uintptr_t;
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -104,6 +105,17 @@ enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, G
 static inline void keep(Obj *o) { if (COUNTS(o)) o->count++; }
 // Whether that was the last reference.
 static inline int let_go(Obj *o) { return COUNTS(o) && --o->count == 0; }
+// The same two for many in a row. Some of them are empty lists, which are literals, and no processor can guess which. So this doesn't
+// branch: what would go into the count of a literal goes to `nowhere`.
+static inline void keep_one_of_many(Obj *o) {
+    int64_t nowhere, n = o->count + 1, *to = COUNTS(o) ? &o->count : &nowhere;
+    *to = n;
+}
+static inline int let_go_one_of_many(Obj *o) {
+    int64_t nowhere, n = o->count - 1, *to = COUNTS(o) ? &o->count : &nowhere;
+    *to = n;
+    return n == 0;
+}
 
 // What compiled code inside a program in Rust uses of its heap.
 typedef struct {
@@ -521,15 +533,18 @@ RT COLD void rt_free(int64_t x) {
         todo = OBJ(o->count);
         const Desc *d = o->desc;
         if (d && d->refs)
-            for (int64_t i = 0; i < o->len; i++)
-                for (int64_t k = 0; k < d->slots; k++)
-                    if (IS_REF(d->kinds[k].kind)) {
-                        Obj *c = OBJ(REF(ITEM(o, d, i), d->kinds[k]));
-                        if (let_go(c)) {
+            for (int64_t k = 0; k < d->slots; k++)
+                if (IS_REF(d->kinds[k].kind)) {
+                    int64_t size = d->size;
+                    char *first = BYTES(o) + d->kinds[k].at;
+                    for (int64_t i = 0; i < o->len; i++) {
+                        Obj *c = OBJ(*(int64_t *)(first + i * size));
+                        if (__builtin_expect(let_go_one_of_many(c), 0)) {
                             c->count = VAL(todo);
                             todo = c;
                         }
                     }
+                }
         put(h, o);
     }
 }
@@ -604,6 +619,15 @@ RT int64_t rt_list(int64_t d, int64_t len) {
     o->len = len;
     return VAL(o);
 }
+// The items were copied, so what is inside of them is held once more.
+static inline void keep_items(const char *items, const Desc *d, int64_t len) {
+    int64_t size = d->size;
+    for (int64_t k = 0; k < d->slots; k++)
+        if (IS_REF(d->kinds[k].kind)) {
+            const char *first = items + d->kinds[k].at;
+            for (int64_t i = 0; i < len; i++) keep_one_of_many(OBJ(*(const int64_t *)(first + i * size)));
+        }
+}
 static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
     int64_t unit = d->size;
     Obj *n = list_alloc(d, o->len + room);
@@ -613,10 +637,7 @@ static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
         rt_put(o);
         return n;
     }
-    if (d->refs)
-        for (int64_t i = 0; i < o->len; i++)
-            for (int64_t k = 0; k < d->slots; k++)
-                if (IS_REF(d->kinds[k].kind)) keep(OBJ(REF(ITEM(n, d, i), d->kinds[k])));
+    if (d->refs) keep_items(BYTES(n), d, o->len);
     let_go(o);
     return n;
 }
@@ -687,10 +708,7 @@ static void copy_items(Obj *to, const Obj *from, const Desc *d, int64_t at, int6
     char *start = ITEM(to, d, to->len);
     memcpy(start, ITEM(from, d, at), n * d->size);
     to->len += n;
-    if (d->refs)
-        for (int64_t i = 0; i < n; i++)
-            for (int64_t k = 0; k < d->slots; k++)
-                if (IS_REF(d->kinds[k].kind)) keep(OBJ(REF(start + i * d->size, d->kinds[k])));
+    if (d->refs) keep_items(start, d, n);
 }
 // Adds the items of y to x, and uses up x.
 RT int64_t rt_append(int64_t x, int64_t desc, int64_t y) {
@@ -1677,7 +1695,6 @@ static void unlock(Lock *l) { pthread_mutex_unlock(l); }
 static void wait_for(Bell *b, Lock *l) { pthread_cond_wait(b, l); }
 static void ring(Bell *b) { pthread_cond_broadcast(b); }
 #endif
-#ifdef JIT
 #ifdef _WIN32
 // Leaves room for what handles running out of stack.
 static void add_alt_stack(void) {
@@ -1694,6 +1711,61 @@ static void add_alt_stack(void) {
     if (sigaltstack(NULL, &old) == 0 && !(old.ss_flags & SS_DISABLE)) return;
     new.ss_sp = malloc(new.ss_size);
     sigaltstack(&new, NULL);
+}
+#endif
+#ifndef JIT
+// A program that was built says that it ran out of stack, as `run` does. Without this the system would end it without a word. Only the
+// first thread can run out: functions that call themselves never go to other cores.
+static volatile int printing;
+#define PRINTING(yes) (printing = (yes))
+static COLD void stack_is_over(void) {
+    // It can't have been in the middle of printing if it gets here, so the lines before this one aren't lost.
+    if (!printing) fflush(stdout);
+    const char *why = "ran out of stack, which often means that a function calls itself forever\n";
+#ifdef _WIN32
+    _write(2, why, (unsigned)strlen(why));
+#else
+    if (write(2, why, strlen(why)) < 0) _exit(1);
+#endif
+    _exit(1);
+}
+#ifdef _WIN32
+static LONG WINAPI on_fault(EXCEPTION_POINTERS *e) {
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) stack_is_over();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void watch_stack(void) {
+    add_alt_stack();
+    SetUnhandledExceptionFilter(on_fault);
+}
+#else
+// Where the stack begins, from where it grows down, and how far it can.
+static uintptr_t stack_top;
+static uint64_t stack_size = (uint64_t)8 << 20;
+static void on_fault(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    uint64_t depth = stack_top - (uintptr_t)info->si_addr, near = 1 << 20;
+    // This has to be about where the stack ends. Anything else is a mistake of ours, and the system should say so.
+    if ((uintptr_t)info->si_addr < stack_top && depth > stack_size - stack_size / 4 && depth < stack_size + near) stack_is_over();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+static void watch_stack(void) {
+// The address sanitizer has its own way.
+#ifndef CHECK_MEMORY
+    stack_top = (uintptr_t)__builtin_frame_address(0);
+    struct rlimit most;
+    // A stack without a limit ends where something else is, and nobody knows where that will be.
+    if (getrlimit(RLIMIT_STACK, &most) || most.rlim_cur == RLIM_INFINITY) return;
+    stack_size = most.rlim_cur;
+    add_alt_stack();
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+#endif
 }
 #endif
 #endif
@@ -2296,6 +2368,9 @@ RT int64_t rt_args(int64_t d) { (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
 RT void rt_print_error(int64_t s) { rt_print(s); }
 #else
+#ifndef PRINTING
+#define PRINTING(yes) ((void)0)
+#endif
 static int arg_count;
 static char **arg_list;
 static LOCAL uint64_t seed;
@@ -2371,16 +2446,20 @@ RT int64_t rt_random(int64_t n) {
 RT void rt_print(int64_t s) {
     if (FAKED(3)) return;
     go_away();
+    PRINTING(1);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
     putchar('\n');
+    PRINTING(0);
     come_back();
 }
 RT void rt_print_error(int64_t s) {
     if (FAKED(3)) return;
     go_away();
+    PRINTING(1);
     fflush(stdout);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stderr);
     fputc('\n', stderr);
+    PRINTING(0);
     come_back();
 }
 static int64_t read_all(FILE *f) {

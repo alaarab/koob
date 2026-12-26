@@ -253,6 +253,7 @@ bench/host/target/release/host matches     # several matches at once
 bench/host/target/release/host fail        # 600 ticks that fail
 bench/host/target/release/host long        # an hour of play, and the slowest tick
 bench/host/target/release/host cores       # a heavy loop against Rust, with the same results
+bench/host/target/release/host state       # a state with lists inside of lists against Rust, in place and with the older state kept
 ```
 
 **3. The compiler, for a night.** Each takes a seed and a number of seconds, and stops at the first difference. Use other

@@ -144,7 +144,8 @@ const INTERNAL: [(&str, &str, &str); 43] = [
     ("expect_values", "iii", ""),
 ];
 /// Describes a type to `rt_show`. A plain type is one letter. Another one is `r` and the number
-/// of a line, and the first line is for the type itself.
+/// of a description, starting at zero. A string case can contain a newline, so each
+/// description starts with its size in bytes.
 fn shape_of(p: &Program, t: Ty) -> String {
     fn part(p: &Program, t: Ty, seen: &mut Vec<Ty>) -> String {
         match t {
@@ -166,12 +167,12 @@ fn shape_of(p: &Program, t: Ty) -> String {
         let n = p.names.plain(n);
         format!("{}:{n}", n.len())
     };
-    let mut seen = vec![];
-    let mut out = format!("{}\n", part(p, t, &mut seen));
+    let mut seen = vec![t];
+    let mut out = String::new();
     let mut k = 0;
     while let Some(&t) = seen.get(k) {
         k += 1;
-        out += &match t {
+        let description = match t {
             Ty::Struct(s) => {
                 let one = |f: &(Sym, Ty, usize)| format!("{}{} {},", name(f.0), f.2, part(p, f.1, &mut seen));
                 format!("S{}", p.types.structs[s as usize].fields.iter().map(one).collect::<String>())
@@ -196,7 +197,7 @@ fn shape_of(p: &Program, t: Ty) -> String {
             }
             _ => unreachable!(),
         };
-        out.push('\n');
+        out += &format!("{}:{description}\n", description.len());
     }
     out
 }

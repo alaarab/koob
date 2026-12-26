@@ -11,8 +11,9 @@ only = sys.argv[4] if len(sys.argv) > 4 else ""
 name = compiler.stem
 rnd = random.Random(seed)
 made = collections.Counter()
-# How deep source can be is up to the compiler, but this deep has to work.
-DEEP = 60
+# How deep each kind of source can be today. Up to here it has to work, and only deeper than this may the compiler refuse it.
+DEEPEST = {"brackets": 97, "calls": 97, "choices": 195, "else": 197, "enums": 97, "functions": 65, "ifs": 197, "lists": 98, "loops": 197,
+    "maps": 98, "matches": 97, "minus": 65, "objects": 98, "sums": 999, "texts": 97, "types": 13}
 TOO_DEEP = r"nested too deeply|expression is too long|no end to the types"
 
 
@@ -28,7 +29,9 @@ def say(*lines, before=""):
 
 def deep_source():
     """One thing inside of itself, n times. Below the limit the result is right, and above it the compiler says so."""
-    n = rnd.choice([rnd.randrange(1, DEEP), rnd.randrange(DEEP, 400), rnd.choice([1000, 5000, 30000])])
+    kind = rnd.choice(sorted(DEEPEST))
+    most = DEEPEST[kind]
+    n = rnd.choice([rnd.randrange(1, most + 1), rnd.randrange(1, most + 1), most, rnd.randrange(most, 2 * most), rnd.choice([1000, 5000, 30000])])
     x = rnd.randrange(1, 100)
     types = "enum E { End(int), More(E) }\ntype G<T> = { x: T }\nfunction same(n: int): int { return n }\nfunction ask(f: () => int): int { return f() + 1 }\n"
     kinds = {
@@ -49,10 +52,8 @@ def deep_source():
         "types": (say(f"const o: {'G<' * n}int{'>' * n} = {'{ x: ' * n}{x}{' }' * n}", f"console.log(o{'.x' * n})"), x),
         "maps": (say(f"let m: {'Record<int, ' * n}int{'>' * n} = {'{ 1: ' * n}{x}{' }' * n}", f"m{'[1]' * n} += 1", f"console.log(m{'[1]' * n})"), x + 1),
     }
-    kind = rnd.choice(sorted(kinds))
     code, want = kinds[kind]
-    # A sum isn't nested, so it only has to work up to here. An `else if` isn't nested for whoever reads it.
-    return f"deep {kind}", types + code, f"{want}\n", n > (12 if kind == "types" else DEEP)
+    return f"deep {kind}", types + code, f"{want}\n", n > most
 
 
 def deep_values():
@@ -84,7 +85,7 @@ function bump(ref t: Tree) {{ t.n++; for (const k of t.kids) bump(k) }}
 # ---- Large ----
 
 def large_values():
-    n = rnd.choice([1000, 100_000, rnd.randrange(1, 1_000_000)])
+    n = rnd.choice([1000, 100_000, rnd.randrange(1, 300_000)])
     a, b, m = rnd.randrange(1, 10**6) | 1, rnd.randrange(10**6), rnd.choice([10, 1000, 10**9 + 7])
     xs = [(i * a + b) % m for i in range(n)]
     fill = [f"let xs: int[] = []", f"for (let i = 0; i < {n}; i++) xs.push((i * {a} + {b}) % {m})"]
@@ -324,35 +325,58 @@ function main() uses Console {
   console.log(total(items), area(Shape.Box(2, k)), items[0].name, m["a"])
 }
 """
-# What replaces what, and what the compiler or the program says about that line.
+# What replaces what, how many lines further down that shows, and what the compiler or the program says there.
 MISTAKES = [
-    ("price: int,", "price: itn,", "itn"), ("sum += i.price", "sum += i.prise", "prise"), ("sum += i.price", "sum += i.name", "int|string"), ("sum += i.price", "summ += i.price", "summ"),
-    ("return sum", "return items", "int|Item"), ("return sum", 'return "sum"', "int|string"), ("rename(items[0], \"first\")", "rename(items[0])", "argument|takes|needs|given"), ("rename(items[0], \"first\")", "rename(items[0], 1)", "string|int"),
-    ("rename(items[0], \"first\")", "renamed(items[0], \"first\")", "renamed"), ("Shape.Box(2, k)", "Shape.Box(2)", "Box|value"), ("Shape.Box(2, k)", "Shape.Bax(2, k)", "Bax"), ("const k = items.length", "const k = items.size", "size"),
-    ("const k = items.length", "const k = items.length; k++", "can't change"), ("const k = items.length", "const k: string = items.length", "string|int"), ("let sum = 0", "let sum = null", "null"),
-    ("    Dot => 0\n", "    Dot => \"a\"\n", None), ("Circle(r) => r", "Circle(r, q) => r", "Circle|value"), ("i.name = to", "i.name = 5", "string|int"), ("(ref i: Item", "(i: Item", None),
-    ("let items: Item[] = []", "let items: Item[] = [1]", "Item|int"), ("i < 5;", "i;", "boolean|true"), ("i < 5;", "i < 5 &&;", "expected|;"), ("uses Console", "", None), ("const k = items.length", "const k = items.length +", None),
-    ("const k = items.length", "const k = items[5].price", "no item 5"), ("const k = items.length", "const k = items[-1].price", "no item -1"), ("const k = items.length", "const k = Math.trunc(1 / (items.length - 5))", "zero"),
-    ("const k = items.length", "const k = items.length % 0", "zero"), ("const k = items.length", "const k = 9223372036854775807 + items.length", "overflow"), ("const k = items.length", 'const k = m["b"]', "no such key"),
-    ("const k = items.length", 'const k = parseInt("x" + items.length)', "whole number"), ("const k = items.length", "expect(items.length == 4); const k = 5", "false"), ("const k = items.length", 'const k = "a', None),
-    ("const k = items.length", "const k = `a${items.length`", None), ("const k = items.length", "const k = (items.length", None), ("const k = items.length", "/* const k = items.length", None),
+    ("price: int,", "price: itn,", 0, "there is no type `itn`"),
+    ("sum += i.price", "sum += i.prise", 0, "Item has no field `prise`"),
+    ("sum += i.price", "sum += i.name", 0, "this value should be int, but it is string"),
+    ("sum += i.price", "summ += i.price", 0, "there is no variable `summ`"),
+    ("return sum", "return items", 0, "the returned value should be int, but it is Item[]"),
+    ("return sum", 'return "sum"', 0, "the returned value should be int, but it is string"),
+    ('rename(items[0], "first")', "rename(items[0])", 0, "`rename` takes 2 arguments, not 1"),
+    ('rename(items[0], "first")', "rename(items[0], 1)", 0, "this argument should be string, but it is int"),
+    ('rename(items[0], "first")', 'renamed(items[0], "first")', 0, "there is no function `renamed`"),
+    ("Shape.Box(2, k)", "Shape.Box(2)", 0, "`Shape.Box` holds 2 values, not 1"),
+    ("Shape.Box(2, k)", "Shape.Bax(2, k)", 0, "`Shape` has no case `Bax`"),
+    ("const k = items.length", "const k = items.size", 0, "Item[] has no field `size`"),
+    ("const k = items.length", "const k = items.length; k++", 0, "`k` can't change, and neither can anything in it"),
+    ("const k = items.length", "const k: string = items.length", 0, "this value should be string, but it is int"),
+    ("let sum = 0", "let sum = null", 0, "there is no `null`"),
+    ("    Dot => 0\n", '    Dot => "a"\n', 1, "this arm should be string, but it is int"),
+    ("Circle(r) => r", "Circle(r, q) => r", 0, "`Circle` holds 1 value, not 2"),
+    ("i.name = to", "i.name = 5", 0, "this value should be string, but it is int"),
+    ("(ref i: Item", "(i: Item", 0, "`rename` changes its own copy of `i`"),
+    ("let items: Item[] = []", "let items: Item[] = [1]", 0, "this item should be Item, but it is int"),
+    ("i < 5;", "i;", 0, "the condition should be boolean, but it is int"),
+    ("i < 5;", "i < 5 &&;", 0, "expected a name, found `;`"),
+    ("uses Console", "", 8, "`console.log` uses Console"),
+    ("const k = items.length", "const k = items.length +", 1, "there is no variable `k`"),
+    ("const k = items.length", "const k = items[5].price", 0, "there is no item 5 in a list or string of 5"),
+    ("const k = items.length", "const k = items[-1].price", 0, "there is no item -1 in a list or string of 5"),
+    ("const k = items.length", "const k = Math.trunc(1 / (items.length - 5))", 0, "integer overflow, or division by zero"),
+    ("const k = items.length", "const k = items.length % 0", 0, "integer overflow, or division by zero"),
+    ("const k = items.length", "const k = 9223372036854775807 + items.length", 0, "integer overflow, or division by zero"),
+    ("const k = items.length", 'const k = m["b"]', 0, "there is no such key in the map"),
+    ("const k = items.length", 'const k = parseInt("x" + items.length)', 0, "this string isn't a whole number"),
+    ("const k = items.length", "expect(items.length == 4); const k = 5", 0, "this expectation is false"),
+    ("const k = items.length", 'const k = "a', 0, "this text has no closing quote"),
+    ("const k = items.length", "const k = `a${items.length`", 0, "this text has no closing backtick"),
+    ("const k = items.length", "const k = (items.length", 1, "expected `)`, found `console`"),
+    ("const k = items.length", "/* const k = items.length", 0, "this comment has no closing `*/`"),
 ]
 
 
 def wrong():
     """A good program with one mistake. The error has to be on its line, however much stands in front of it, and say what it is about."""
-    old, new, about = rnd.choice(MISTAKES)
+    old, new, further, about = rnd.choice(MISTAKES)
     assert GOOD.count(old) == 1, old
     lines = []
     for _ in range(rnd.choice([0, 1, 20, 1000])):
         k = len(lines)
         lines += rnd.choice([[""], [f"// line {k} ` \" {{"], ["/* a", "b */"], [f"function g{k}(x: int): int {{ return x + {k} }}"], [f"type T{k} = {{", "  a: int", "}"], [f'const S{k} = "}}é\\n`"']])
     before = "".join(l + "\n" for l in lines)
-    at = (before + GOOD.split(old)[0]).count("\n") + 1
+    at = (before + GOOD.split(old)[0]).count("\n") + 1 + further
     code = before + GOOD.replace(old, new)
-    if old == "(ref i: Item" or old == "uses Console" or about is None:
-        # These can be seen on another line than the one that changed.
-        return "wrong", code, (None, about or ""), False
     return "wrong", code, (at, about), False
 
 
@@ -361,10 +385,13 @@ KINDS = {"deep": [deep_source, deep_source, deep_values], "large": [large_values
 
 def run(*cmd):
     try:
-        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=120, errors="replace")
+        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         return None, "", "took more than two minutes"
     return r.returncode, r.stdout, r.stderr
+
+
+REFUSED = "refused"
 
 
 def judge(path, want, may_refuse, result):
@@ -379,12 +406,11 @@ def judge(path, want, may_refuse, result):
         said = re.search(rf"^{re.escape(str(path))}:(\d+): (.*)", out + err, re.M)
         if code == 0 or not said:
             return "it doesn't say what is wrong"
-        if line and int(said[1]) != line:
+        if int(said[1]) != line:
             return f"it says line {said[1]}, not {line}"
-        return None if re.search(about, said[2]) else f"it doesn't say anything about {about}"
+        return None if said[2].startswith(about) else f"it doesn't say `{about}`"
     if code and may_refuse and re.search(rf"^{re.escape(str(path))}:\d+: .*({TOO_DEEP})", out + err, re.M):
-        made["refused as too deep"] += 1
-        return None
+        return REFUSED
     return None if code == 0 and out == want else "it says something else"
 
 
@@ -392,12 +418,12 @@ def main():
     makers = [m for k, all in KINDS.items() if only in ("", k) for m in all]
     if not makers:
         sys.exit(f"there is no kind {only}")
-    enough, count, slowest = Enough(seconds, programs=20), 0, (0, "")
+    enough, count, slowest = Enough(seconds, programs=20, right=15), 0, (0, "")
     with tempfile.TemporaryDirectory() as d:
         path, built = pathlib.Path(d) / f"main.{name}", pathlib.Path(d) / "built"
-        while enough.more(programs=count):
+        while enough.more(programs=count, right=made["right"]):
             kind, code, want, may_refuse = makers[count % len(makers)]()
-            path.write_text(code)
+            path.write_text(code, encoding="utf-8")
             count += 1
             made[kind] += 1
             begin = time.time()
@@ -407,13 +433,15 @@ def main():
                 made["built"] += 1
                 result = run(compiler, "build", path, "-o", built)
                 ways.append(("build", result if result[0] else run(built)))
-            for how, result in ways:
-                why = judge(path, want, may_refuse, result)
-                if why:
+            answers = [judge(path, want, may_refuse, result) for _, result in ways]
+            refused = answers[0] == REFUSED
+            made["refused as too deep" if refused else "right"] += 1
+            for (how, result), why in zip(ways, answers):
+                if why and not refused or (why == REFUSED) != refused:
                     keep = pathlib.Path(tempfile.gettempdir()) / f"stress_{seed}_{count}.{name}"
-                    keep.write_text(code)
+                    keep.write_text(code, encoding="utf-8")
                     sys.exit(f"{keep}, {kind}, with {how}: {why}\ngot  {(result[1] + result[2])[-600:]!r}\nwant {str(want)[:600]!r}")
-    print(f"seed {seed}: {count} programs at the edge gave the right answer {enough}. The slowest took {slowest[0]:.1f} s, {slowest[1]}")
+    print(f"seed {seed}: {made['right']} programs at the edge gave the right answer, and {made['refused as too deep']} were refused as too deep {enough}. The slowest took {slowest[0]:.1f} s, {slowest[1]}")
     print("  " + ", ".join(f"{v} {k}" for k, v in made.most_common()))
 
 

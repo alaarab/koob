@@ -536,9 +536,9 @@ RT COLD void rt_free(int64_t x) {
             for (int64_t k = 0; k < d->slots; k++)
                 if (IS_REF(d->kinds[k].kind)) {
                     int64_t size = d->size;
-                    char *at = BYTES(o) + d->kinds[k].at;
-                    for (int64_t i = o->len; i > 0; i--, at += size) {
-                        Obj *c = OBJ(*(int64_t *)at);
+                    char *first = BYTES(o) + d->kinds[k].at;
+                    for (int64_t i = 0; i < o->len; i++) {
+                        Obj *c = OBJ(*(int64_t *)(first + i * size));
                         if (__builtin_expect(let_go_one_of_many(c), 0)) {
                             c->count = VAL(todo);
                             todo = c;
@@ -624,8 +624,8 @@ static inline void keep_items(const char *items, const Desc *d, int64_t len) {
     int64_t size = d->size;
     for (int64_t k = 0; k < d->slots; k++)
         if (IS_REF(d->kinds[k].kind)) {
-            const char *at = items + d->kinds[k].at;
-            for (int64_t i = len; i > 0; i--, at += size) keep_one_of_many(OBJ(*(const int64_t *)at));
+            const char *first = items + d->kinds[k].at;
+            for (int64_t i = 0; i < len; i++) keep_one_of_many(OBJ(*(const int64_t *)(first + i * size)));
         }
 }
 static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
@@ -1714,10 +1714,19 @@ static void add_alt_stack(void) {
 }
 #endif
 #ifndef JIT
-// A program that was built says that it ran out of stack, as `run` does. Without this the system would end it without a word.
+// A program that was built says that it ran out of stack, as `run` does. Without this the system would end it without a word. Only the
+// first thread can run out: functions that call themselves never go to other cores.
+static volatile int printing;
+#define PRINTING(yes) (printing = (yes))
 static COLD void stack_is_over(void) {
-    fflush(stdout);
-    fprintf(stderr, "%s\n", rt_reason(STACK));
+    // It can't have been in the middle of printing if it gets here, so the lines before this one aren't lost.
+    if (!printing) fflush(stdout);
+    const char *why = "ran out of stack, which often means that a function calls itself forever\n";
+#ifdef _WIN32
+    _write(2, why, (unsigned)strlen(why));
+#else
+    if (write(2, why, strlen(why)) < 0) _exit(1);
+#endif
     _exit(1);
 }
 #ifdef _WIN32
@@ -1730,38 +1739,35 @@ static void watch_stack(void) {
     SetUnhandledExceptionFilter(on_fault);
 }
 #else
-// Where this thread's stack begins. It grows down from there.
-static LOCAL uintptr_t stack_top;
-static size_t stack_size = (size_t)8 << 20;
+// Where the stack begins, from where it grows down, and how far it can.
+static uintptr_t stack_top;
+static uint64_t stack_size = (uint64_t)8 << 20;
 static void on_fault(int sig, siginfo_t *info, void *context) {
     (void)context;
-    uintptr_t at = (uintptr_t)info->si_addr;
-    // What it needs next can be a little below its end. Anything else is a mistake of ours, and the system should say so.
-    if (at < stack_top && stack_top - at < stack_size + (1 << 20)) stack_is_over();
+    uint64_t depth = stack_top - (uintptr_t)info->si_addr, near = 1 << 20;
+    // This has to be about where the stack ends. Anything else is a mistake of ours, and the system should say so.
+    if ((uintptr_t)info->si_addr < stack_top && depth > stack_size - stack_size / 4 && depth < stack_size + near) stack_is_over();
     signal(sig, SIG_DFL);
+    raise(sig);
 }
 static void watch_stack(void) {
+// The address sanitizer has its own way.
+#ifndef CHECK_MEMORY
     stack_top = (uintptr_t)__builtin_frame_address(0);
-    add_alt_stack();
-}
-#endif
-// This is for the whole program, and `watch_stack` for each thread.
-static void watch_faults(void) {
-#ifndef _WIN32
     struct rlimit most;
-    if (getrlimit(RLIMIT_STACK, &most) == 0 && most.rlim_cur > stack_size) stack_size = most.rlim_cur < ((size_t)1 << 40) ? most.rlim_cur : (size_t)1 << 40;
+    // A stack without a limit ends where something else is, and nobody knows where that will be.
+    if (getrlimit(RLIMIT_STACK, &most) || most.rlim_cur == RLIM_INFINITY) return;
+    stack_size = most.rlim_cur;
+    add_alt_stack();
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_fault;
     sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
-// The address sanitizer has its own way.
-#ifndef CHECK_MEMORY
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
 #endif
-#endif
-    watch_stack();
 }
+#endif
 #endif
 typedef union { int64_t i; double f; } Slot;
 static LOCAL volatile int sharing = 0;
@@ -1892,8 +1898,6 @@ static void share_job(void) {
 static void *helper(void *unused) {
 #ifdef JIT
     add_alt_stack();
-#else
-    watch_stack();
 #endif
     for (uint32_t seen = 0;;) {
         for (int k = 0; k < SPIN && (job.turn == seen || !(job.turn & 1)); k++) pause_core();
@@ -2364,6 +2368,9 @@ RT int64_t rt_args(int64_t d) { (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
 RT void rt_print_error(int64_t s) { rt_print(s); }
 #else
+#ifndef PRINTING
+#define PRINTING(yes) ((void)0)
+#endif
 static int arg_count;
 static char **arg_list;
 static LOCAL uint64_t seed;
@@ -2439,16 +2446,20 @@ RT int64_t rt_random(int64_t n) {
 RT void rt_print(int64_t s) {
     if (FAKED(3)) return;
     go_away();
+    PRINTING(1);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
     putchar('\n');
+    PRINTING(0);
     come_back();
 }
 RT void rt_print_error(int64_t s) {
     if (FAKED(3)) return;
     go_away();
+    PRINTING(1);
     fflush(stdout);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stderr);
     fputc('\n', stderr);
+    PRINTING(0);
     come_back();
 }
 static int64_t read_all(FILE *f) {

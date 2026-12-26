@@ -415,21 +415,21 @@ def optimized(file):
 
 
 def out_of_stack():
-    """Endless calls end with a reason, in a built program too, on the first core and on others. What was printed before is not lost."""
+    """Endless calls end with a reason, in a built program too. What was printed before is not lost, even if it runs out while printing."""
     with tempfile.TemporaryDirectory() as d:
         (pathlib.Path(d) / f"main.{name}").write_text("""
 function ever(n: int): int { return ever(n + 1) + 1 }
+function print(n: int): int uses Console { console.log("before"); return print(n + 1) + 1 }
 function main() uses Console {
   console.log("before")
-  let xs: int[] = []
-  for (let i = 0; i < 1000; i++) xs.push(i)
-  console.log(args().length > 0 ? xs.map(x => ever(x)).sum(x => x) : ever(0))
+  console.log(args().length > 0 ? print(0) : ever(0))
 }
 """)
         run(compiler, "build", d, "-o", f"{d}/native")
-        for cmd in ([compiler, "run", d], [f"{d}/native"], [compiler, "run", d, "all"], [f"{d}/native", "all"]):
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "SHARE_ALL": "1"})
-            assert (r.returncode, r.stdout) == (1, "before\n") and "ran out of stack" in r.stderr, r
+        for cmd in ([compiler, "run", d], [f"{d}/native"], [compiler, "run", d, "print"], [f"{d}/native", "print"]):
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            assert r.returncode == 1 and r.stdout.startswith("before\n") and "ran out of stack" in r.stderr, (r.returncode, r.stdout[-200:], r.stderr[-500:])
+            assert len(cmd) > 3 or cmd[-1] == "print" or r.stdout == "before\n", r.stdout[-200:]
     return "says so in 4 ways"
 
 
@@ -615,7 +615,7 @@ if shutil.which("node"):
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
 
 
 def timed(name, job):

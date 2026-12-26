@@ -119,7 +119,7 @@ static HEAPS: Mutex<Vec<Weak<Heap>>> = Mutex::new(vec![]);
 /// The runtime uses this heap on this thread until the end.
 struct Locked<'a> {
     before: *mut Run,
-    _lock: MutexGuard<'a, ()>,
+    _lock: Option<MutexGuard<'a, ()>>,
 }
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
@@ -148,7 +148,15 @@ impl Heap {
         Ok(heap)
     }
     fn lock(&self) -> Locked<'_> {
-        let _lock = locked(&self.lock);
+        // After a panic in the middle of a call, the values that are dropped on the way out belong to a heap that this thread has locked.
+        if std::thread::panicking() {
+            let before = unsafe { jit_enter(self.run) };
+            if before == self.run {
+                return Locked { before, _lock: None };
+            }
+            unsafe { jit_enter(before) };
+        }
+        let _lock = Some(locked(&self.lock));
         Locked { before: unsafe { jit_enter(self.run) }, _lock }
     }
 }

@@ -1,0 +1,32 @@
+//! A panic while Rust reads what a call gives back must not leave the rules locked.
+use koob::{Script, UncheckedCase, Value, NAME};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+koob::cases! {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Kind { A, B }
+}
+const CODE: &str = "enum Kind { A, B }
+function begin(): int[] { return [1] }
+function echo(ref k: Kind, xs: int[]): int[] { return xs }
+";
+
+#[test]
+fn panic() {
+    let dir = std::env::temp_dir().join(format!("{NAME}-panic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("rules.{NAME}")), CODE).unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    let folder = dir.clone();
+    std::thread::spawn(move || {
+        let s = Script::load(&folder).unwrap();
+        let echo = s.quick::<(UncheckedCase, Value), (Value, Kind)>("echo").unwrap();
+        let call = |case| echo.call((UncheckedCase(case), s.call("begin", []).unwrap())).unwrap();
+        // There is no such case, so after the list Rust can't go on, and has to let go of the list again.
+        assert!(catch_unwind(AssertUnwindSafe(|| call(255))).is_err());
+        assert_eq!(call(1).1, Kind::B);
+        done.send(()).unwrap();
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(60)).expect("the rules stay locked");
+    std::fs::remove_dir_all(dir).unwrap();
+}

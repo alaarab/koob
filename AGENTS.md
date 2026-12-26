@@ -49,7 +49,7 @@ Rust. Both also run where memory that was given back can't be used any more. A n
 ## At the edge
 
 `tests/stress.py` makes programs that are nested deeply, large, long, or have one mistake in them, and works out in Python what each has to print or
-which line is wrong. A new kind of nesting goes into `deep_source`, a new limit into `large_source`, and a new mistake into `MISTAKES`. It stops at the
+which line is wrong. A new kind of nesting goes into `deep_source`, with how deep it can be in `DEEPEST`, a new limit into `large_source`, and a new mistake into `MISTAKES`. It stops at the
 first program that goes wrong. Each fault that it finds gets a small test of its own that always runs.
 
 ## Names

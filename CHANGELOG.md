@@ -1,5 +1,12 @@
 # Changes
 
+## Next
+
+- **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
+- **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.42 µs instead of 0.65, and
+  with 1,000 units 2.9 instead of 6.9. Changed in place, a tick with one to three events takes 117 ns instead of 131. Any `quick` call has less work around it.
+  `bench/host` measures all of this with `state`.
+
 ## 0.1.1
 
 **Copies of the source that call themselves 0.1.0 can compute wrong results without an error, in two cases. Please update.** The first point below

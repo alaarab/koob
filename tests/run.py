@@ -15,6 +15,9 @@ seed = time.time_ns() // 10**9 % 10**6
 # How many seconds a check may take. One that hangs says where, and the others go on.
 LIMIT = float(os.environ.get("LIMIT", 600))
 check = threading.local()
+# A fault that a sanitizer finds ends the program with an exit code. On a Mac it would also make a report of a crash each time.
+for checks in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "TSAN_OPTIONS"):
+    os.environ.setdefault(checks, "abort_on_error=0")
 
 
 def start(cmd, **more):
@@ -411,6 +414,25 @@ def optimized(file):
     return f"{count} tests"
 
 
+def out_of_stack():
+    """Endless calls end with a reason, in a built program too, on the first core and on others. What was printed before is not lost."""
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / f"main.{name}").write_text("""
+function ever(n: int): int { return ever(n + 1) + 1 }
+function main() uses Console {
+  console.log("before")
+  let xs: int[] = []
+  for (let i = 0; i < 1000; i++) xs.push(i)
+  console.log(args().length > 0 ? xs.map(x => ever(x)).sum(x => x) : ever(0))
+}
+""")
+        run(compiler, "build", d, "-o", f"{d}/native")
+        for cmd in ([compiler, "run", d], [f"{d}/native"], [compiler, "run", d, "all"], [f"{d}/native", "all"]):
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "SHARE_ALL": "1"})
+            assert (r.returncode, r.stdout) == (1, "before\n") and "ran out of stack" in r.stderr, r
+    return "says so in 4 ways"
+
+
 def conditions():
     """A short program with exponentially many paths through its conditions."""
     with tempfile.TemporaryDirectory() as d:
@@ -543,6 +565,8 @@ jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()
     jobs[f"the same as in Python {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_reference.py", compiler, s, seconds).splitlines()[0]
+for kind in ("deep", "large", "long", "wrong"):
+    jobs[f"at the edge: {kind} {seed}"] = lambda kind=kind: run(sys.executable, "tests/stress.py", compiler, seed, seconds, kind).splitlines()[0]
 jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
 jobs["overlapping key presses"] = keys
@@ -569,6 +593,7 @@ for f in ("trees", "change", "generics", "functions"):
 jobs["the guide"] = guide
 jobs["what errors say"] = errors
 jobs["shared conditions"] = conditions
+jobs["a program that runs out of stack"] = out_of_stack
 def new():
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "new", f"{d}/app")

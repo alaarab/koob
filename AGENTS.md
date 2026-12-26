@@ -46,6 +46,12 @@ functions that get functions. In Rust: `clone`, `get`, `items`, `set`, `write`, 
 `tests/fuzz_copies.py` tries all of the language's ways with every kind of change, three deep and more, and `tests/built/src/copies.rs` those in
 Rust. Both also run where memory that was given back can't be used any more. A new way to share or to change something goes into them.
 
+## At the edge
+
+`tests/stress.py` makes programs that are nested deeply, large, long, or have one mistake in them, and works out in Python what each has to print or
+which line is wrong. A new kind of nesting goes into `deep_source`, a new limit into `large_source`, and a new mistake into `MISTAKES`. It stops at the
+first program that goes wrong. Each fault that it finds gets a small test of its own that always runs.
+
 ## Names
 
 The language's name comes from Cargo.toml. `rename.sh` changes it everywhere.

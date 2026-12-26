@@ -7,6 +7,7 @@ use crate::check::Program;
 use crate::jit::{self, Outcome};
 use crate::picture::{Canvas, Draw};
 use crate::project::{entry, reachable, Project};
+use crate::syntax::Names;
 use crate::{hash, page, web, NAME};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_char;
@@ -274,7 +275,7 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
     let mut w = Writer { update: game.update(), held: game.held().into(), input: game.input.clone(), draws: game.draws, ..Writer::default() };
     w.now = Some(0);
     if game.keys {
-        w.main += "let input = noInput()\n";
+        w.main += &format!("let input = {}()\n", Names::written("noInput"));
         w.has_input = true;
     }
     let world = &game.world;
@@ -320,7 +321,7 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
         w.command(line, text, world).map_err(|e| Error(line, e))?;
     }
     let main = format!(
-        "{}{}function Play.time(step: int): string {{ return `${{(step / {STEPS}).toFixed(2)}} s ` }}
+        "{}{}function Play.time(step: int): string {{ return `${{(step / {STEPS}).{}(2)}} s ` }}
 function Play.main(): int uses Console, Canvas, Clock, Random {{
 Play.game({seed})
 let world = start()
@@ -331,6 +332,7 @@ let step = 0
 {}return 0\n}}\n",
         if game.keys { game.helpers() } else { String::new() },
         game.checks(),
+        Names::written("toFixed"),
         w.main
     );
     Ok([w.lines[1..].join("\n") + "\n", main])

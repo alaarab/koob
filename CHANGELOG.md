@@ -3,7 +3,7 @@
 ## Next
 
 - **Fixed: wrong results without an error.** If a program had its own `charCodeAt`, `slice` or `indexOf` with the same parameters as the language's, `trim`, `words`, `split`, `toUpperCase`, `splice` and others called that one. With other parameters it
-  was an error inside of the library. Your own `split`, `join`, `repeat` and `padStart` work now too.
+  was an error inside of the library. Your own `split`, `join`, `repeat` and `padStart` work now too. The same goes for pages, and for what plays a game by itself.
 - The message for a name that belongs to the language, such as `line`, says so.
 
 ## 0.1.1

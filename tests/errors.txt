@@ -262,6 +262,13 @@ function f() {}
 function f() {}
 => 2: `f` is already defined
 ---
+function slice() {}
+function slice() {}
+=> 2: `slice` is already defined
+---
+function slice999999(): int { return 0 }
+=> 1: unexpected character `\u{1}`
+---
 import { hurt } from "./b"
 function f() {}
 --- b

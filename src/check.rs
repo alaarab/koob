@@ -1015,15 +1015,13 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         let mut define = |name: Sym, line: u32, g: Global| {
             let builtin_type = matches!(names.get(name), "int" | "number" | "boolean" | "string");
             let (n, old) = (name, by_name.insert(name, g));
-            if added {
-                library.insert(n);
-            }
             // A program can have its own function with the name of a list function.
             if old.is_some_and(|o| !matches!(o, Global::Special(s) if s.replaceable())) || builtin_type {
                 let name = names.get(name);
                 let msg = if name.starts_with(RULE) { "there are two rules with this name".into() } else if library.contains(&n) && !added { format!("`{name}` belongs to the language, so this needs another name, such as `{name}_`") } else { format!("`{name}` is already defined") };
                 errors.push((fi, Error { line, msg }));
             }
+            if added { library.insert(n) } else { library.remove(&n) };
         };
         for s in &f.structs {
             if s.types.is_empty() {
@@ -1057,6 +1055,12 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
                     p.calls_given.extend(func.params.iter().filter(|q| matches!(q.ty, TypeExpr::Func(..))).map(|q| q.name));
                 }
             }
+        }
+        if fi == 0 {
+            // Code that the compiler writes has these names for the library's functions.
+            let same = |f: &Func| Some((names.find_builtin(names.get(f.name))?, by_name[&f.name]));
+            let all: Vec<_> = f.funcs.iter().filter_map(same).collect();
+            by_name.extend(all);
         }
         p.tests.extend(f.tests.iter().map(|t| (fi, t)));
         p.rules.extend(f.rules.iter().map(|r| (fi, r)));

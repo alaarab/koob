@@ -29,8 +29,8 @@ and in folders inside it, is one program without imports (or [with them](#generi
 - **Lists, objects and maps are values.** `let b = a` is a copy (cheap: memory is shared until one changes). So undo is a list of old states:
   `history.push(state)`. To return two things, return an object.
 - **A function that changes what it is given says `ref`**, in its definition only: `function next(ref p: Parser): string { p.at++; return ... }`, and the call
-  is just `next(p)` or `p.next()`. The argument is a `let` variable, a `ref` parameter, or a part of one: `hurt(w.enemies[i], 5)`. Without `ref`, a function has its own copy, and changing
-  that is an error, because the caller never sees it. To work on a copy, write `let own = p` first.
+  is just `next(p)` or `p.next()`. The argument is a `let` variable, a `ref` parameter, or a part of one: `hurt(w.enemies[i], 5)`. Without `ref`, a function has its own copy. Changing
+  a part of that is an error if the function doesn't give it back, because the caller would never see it. To work on a copy, write `let own = p` first.
 - `===` and `==` are the same, and compare contents. A NaN is unequal to itself, even inside a list. `const` freezes everything inside, so use `let` for what changes.
 - `for (const x of xs) x.n += 1` changes the items in the list, and so does `for (const x of xs) hurt(x)`. `for (const c of text)` goes over the characters of a string. Outside of such a head, `of` is a name like any other. So are `type` and `test`, but `match` is reserved.
 - **`int` and `number`** are two types. `let x = 0` is an int with 64 bits. `/` always gives a number, so divide ints with `Math.trunc(a / b)`
@@ -166,7 +166,7 @@ test("find", () => {
 
 ## Library
 
-Everything there is. A name from JavaScript that isn't here doesn't exist. Your own function can have the name of most of these, and then takes its place in your code. Taken are `sort`, `hash`, `has`, `get`, `int`, `isInt`, `parseInt`, `isNumber`, `parseFloat`, `noise`, `toString`, and all that need an effect, such as `line`, `rect`, `label`, `clear`, `args` and `sleep`, also in a program that doesn't draw.
+Everything there is. A name from JavaScript that isn't here doesn't exist. Your own function can have the name of most of these, and then takes its place in your code. Taken are `String`, `Number`, `sort`, `hash`, `has`, `get`, `int`, `isInt`, `parseInt`, `isNumber`, `parseFloat`, `noise`, `toString`, and all that need an effect, such as `line`, `rect`, `label`, `clear`, `args` and `sleep`, also in a program that doesn't draw. In a program with imports, a file can have any name.
 
 - **Lists**: `length`, `push(x)`, `pop()`, `shift()`, `splice(i, count, ...items)` (a statement; `splice(i, 0, x)` inserts, and past the end nothing is left to remove), `slice(from, to)`, `at(-1)` (the last item), `map`, `filter`, `some`, `every`,
   `findIndex(x => ...)` (or -1), `indexOf(x)`, `includes(x)`, `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
@@ -176,7 +176,7 @@ Everything there is. A name from JavaScript that isn't here doesn't exist. Your 
   In `splice`, `slice` and `at`, a negative place counts from the end, as in TypeScript, also if it is in a variable.
 - **Maps**, `Record<string, T>` or `Record<int, T>`: `m[k]`, `m[k] = v`, `m[k] ?? other`, `k in m`, `delete m[k]`, `m.length`, `Object.keys(m)` and
   `Object.values(m)`, both ordered by key from low to high.
-- **Strings**: `length`, `slice(from, to)`, `substring`, `charAt(i)`, `indexOf(part, from)`, `includes`, `startsWith`, `endsWith`, `split(by)`, `lines()`, `words()` (split at spaces, tabs and line ends),
+- **Strings**: `length`, `slice(from, to)`, `substring`, `charAt(i)`, `indexOf(part, from)`, `includes`, `startsWith`, `endsWith`, `split(by)`, `lines()`, `words()` (split at white space: the space and the characters 9 to 13),
   `trim()`, `replace` (the first), `replaceAll`, `repeat(n)`, `padStart(n, " ")`, `padEnd`, `toLowerCase`, `toUpperCase` (both for a to z only), `charCodeAt(i)`,
   `String.fromCodePoint(n)`, and for one character `isDigit(c)`, `isLetter(c)` (a to z), `isSpace(c)`.
 - **Numbers**: `isInt(s)` and `isNumber(s)` say if a string is one, then `parseInt(s)` and `parseFloat(s)` read it.

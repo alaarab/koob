@@ -11,6 +11,9 @@ pub trait Rewrite {
         false
     }
 
+    /// Comes before what else happens to an expression.
+    fn whole(&mut self, _: &mut Expr) {}
+
     fn func(&mut self, f: &mut Func) {
         self.name(&mut f.name);
         for q in &mut f.params {
@@ -66,6 +69,7 @@ pub trait Rewrite {
         }
     }
     fn expr(&mut self, e: &mut Expr) {
+        self.whole(e);
         match &mut e.kind {
             Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) => {}
             Kind::Var(n) => self.name(n),
@@ -170,15 +174,41 @@ impl Put<'_> {
     }
 }
 
-/// A part of the library with other names for some functions.
-pub fn renamed(f: &File, to: HashMap<Sym, Sym>) -> File {
-    struct Renamed(HashMap<Sym, Sym>);
-    impl Rewrite for Renamed {
+/// A part of the library with other names for some functions. `keep` is a variable that stays as it is.
+pub fn renamed(f: &File, to: &HashMap<Sym, Sym>, keep: Option<Sym>, names: &Names) -> File {
+    struct Renamed<'a> {
+        to: &'a HashMap<Sym, Sym>,
+        /// `Text` and `space` for `Text.space`.
+        parts: HashMap<(Sym, Sym), Sym>,
+        keep: Option<Sym>,
+    }
+    impl Rewrite for Renamed<'_> {
         fn name(&mut self, n: &mut Sym) {
-            *n = self.0.get(n).copied().unwrap_or(*n);
+            if self.keep != Some(*n) {
+                *n = self.to.get(n).copied().unwrap_or(*n);
+            }
+        }
+        fn whole(&mut self, e: &mut Expr) {
+            match &mut e.kind {
+                Kind::Method(n, args) => {
+                    let new = if let Kind::Var(x) = args[0].kind { self.parts.get(&(x, *n)) } else { None };
+                    if let Some(&new) = new {
+                        e.kind = Kind::Call(new, args.drain(1..).collect());
+                    } else {
+                        *n = self.to.get(n).copied().unwrap_or(*n);
+                    }
+                }
+                Kind::Call(n, _) => *n = self.to.get(n).copied().unwrap_or(*n),
+                _ => {}
+            }
         }
     }
-    let (mut f, mut to) = (f.clone(), Renamed(to));
+    let part = |(n, new): (&Sym, &Sym)| {
+        let (x, n) = names.get(*n).split_once('.')?;
+        Some(((names.find(x)?, names.find(n)?), *new))
+    };
+    let mut to = Renamed { to, parts: to.iter().filter_map(part).collect(), keep };
+    let mut f = f.clone();
     for f in &mut f.funcs {
         to.func(f);
         f.print.names.iter_mut().for_each(|n| to.name(n));

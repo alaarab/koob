@@ -7,6 +7,7 @@ use crate::drive;
 use crate::hash::{self, Hash};
 use crate::project::{entry, Project};
 use crate::script::{Script, Value};
+use crate::syntax::Names;
 use crate::{web, NAME};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -174,7 +175,8 @@ impl Game {
         };
         let params = if self.keys { format!("world: {world}, input: {input}, step: int, game: int") } else { format!("world: {world}, step: int, game: int") };
         let call = if self.keys { "Play.next(world, input, step, game)" } else { "Play.next(world, step, game)" };
-        let first = if self.keys { "let input = noInput()\n" } else { "" };
+        let [no_input, slice] = ["noInput", "slice"].map(Names::written);
+        let first = if self.keys { format!("let input = {no_input}()\n") } else { String::new() };
         let turn = if self.keys { format!("input = {call}") } else { format!("const input = {call}") };
         let end = if self.draws { "draw(world)" } else { "" };
         let uses = if self.draws { " uses Console, Canvas, Clock, Random" } else { "" };
@@ -187,10 +189,10 @@ impl Game {
         }
         let shown = if self.keys {
             let fields: String = self.fields.iter().map(|f| format!("  if (input.{f} != none.{f}) out += `, {f}: ${{input.{f}}}`\n")).collect();
-            format!("  const none = noInput()\n  let out = \"\"\n{fields}  return out == \"\" ? \"noInput()\" : `{{ ...noInput()${{out}} }}`")
+            format!("  const none = {no_input}()\n  let out = \"\"\n{fields}  return out == \"\" ? \"noInput()\" : `{{ ...noInput()${{out}} }}`")
         } else {
             // A list shows its items the way that they are written in code.
-            "  const text = `${[input]}`\n  return text.slice(1, text.length - 1)".into()
+            format!("  const text = `${{[input]}}`\n  return text.{slice}(1, text.length - 1)")
         };
         format!("\
 {helpers}{checks}
@@ -231,8 +233,8 @@ function Play.again(inputs: {input}[]): int{uses} {{
   return 0
 }}
 function Play.held(input: {input}): {input} {{ {held}return input }}
-function Play.first(inputs: {input}[], count: int): {input}[] {{ return inputs.slice(0, count) }}
-function Play.without(inputs: {input}[], from: int, to: int): {input}[] {{ return [...inputs.slice(0, from), ...inputs.slice(to)] }}
+function Play.first(inputs: {input}[], count: int): {input}[] {{ return inputs.{slice}(0, count) }}
+function Play.without(inputs: {input}[], from: int, to: int): {input}[] {{ return [...inputs.{slice}(0, from), ...inputs.{slice}(to)] }}
 function Play.same(inputs: {input}[], from: int, to: int): {input}[] {{
   const input = Play.held(inputs[from - 1])
   for (let i = from; i < to; i++) inputs[i] = input
@@ -297,6 +299,7 @@ impl Game {
 /// Random input, as from someone who tries everything.
 pub fn helpers(&self) -> String {
     let (width, height) = self.size;
+    let [clamp, key_down] = ["clamp", "keyDown"].map(Names::written);
     format!("\
 function Play.chance(game: int, step: int, k: int): number {{ return noise(game * 1000003 + step * 64 + k) }}
 function Play.finger(f: Finger, game: int, step: int, k: int): Finger {{
@@ -305,7 +308,7 @@ function Play.finger(f: Finger, game: int, step: int, k: int): Finger {{
     return {{ x: Play.chance(game, step, k + 2) * {width:?}, y: Play.chance(game, step, k + 3) * {height:?}, touching: down, tapped: down }}
   }}
   const [dx, dy] = [Play.chance(game, step, k + 4) - 0.5, Play.chance(game, step, k + 5) - 0.5]
-  return {{ ...f, x: clamp(f.x + dx * 20, 0, {width:?}), y: clamp(f.y + dy * 20, 0, {height:?}), tapped: false }}
+  return {{ ...f, x: {clamp}(f.x + dx * 20, 0, {width:?}), y: {clamp}(f.y + dy * 20, 0, {height:?}), tapped: false }}
 }}
 function Play.random(input: Input, step: int, game: int): Input {{
   const first = Play.finger({{ x: input.x, y: input.y, touching: input.touching, tapped: false }}, game, step, 20)
@@ -327,10 +330,10 @@ function Play.random(input: Input, step: int, game: int): Input {{
     input.letters = Play.chance(game, step, 6) < 0.3 ? Math.trunc(2 ** Math.floor(Play.chance(game, step, 7) * 26)) : 0
     input.digits = Play.chance(game, step, 8) < 0.2 ? Math.trunc(2 ** Math.floor(Play.chance(game, step, 9) * 10)) : 0
     // W, A, S and D also steer.
-    if (input.keyDown(\"W\")) input.up = true
-    if (input.keyDown(\"A\")) input.left = true
-    if (input.keyDown(\"S\")) input.down = true
-    if (input.keyDown(\"D\")) input.right = true
+    if (input.{key_down}(\"W\")) input.up = true
+    if (input.{key_down}(\"A\")) input.left = true
+    if (input.{key_down}(\"S\")) input.down = true
+    if (input.{key_down}(\"D\")) input.right = true
   }}
   return input
 }}

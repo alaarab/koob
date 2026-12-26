@@ -8,7 +8,10 @@ function split(s: string, by: string): string[] { return ["?"] }
 function join(xs: string[], by: string): string { return "?" }
 function trim(s: string): string { return "?" }
 function sortBy(ps: P[], n: int): P[] { return [] }
+function Text.space(c: int): boolean { return false }
 test("the library calls its own", () => {
+  expect(" a ".padEnd(4, " ").words()).toBe(["a"])
+  expect(isSpace(" ") && !isSpace("a")).toBe(true)
   expect("a b".words()).toBe(["a", "b"])
   expect("a\nb".lines()).toBe(["a", "b"])
   expect("abc".toUpperCase()).toBe("ABC")

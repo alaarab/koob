@@ -75,8 +75,12 @@ impl Names {
         let first = parts.next().unwrap().to_string();
         parts.fold(first, |a, p| a + p.trim_start_matches(|c: char| c.is_ascii_digit()))
     }
+    /// The same name in code that the compiler writes.
+    pub fn written(n: &str) -> String {
+        format!("{n}{}{}", Self::TAG, Self::BUILTIN)
+    }
     pub fn find_builtin(&self, n: &str) -> Option<Sym> {
-        self.find(&format!("{n}{}{}", Self::TAG, Self::BUILTIN))
+        self.find(&Self::written(n))
     }
     pub fn find(&self, s: &str) -> Option<Sym> {
         self.map.get(s).copied()
@@ -520,10 +524,19 @@ const CHANGES: [&str; 5] = ["push", "pop", "shift", "splice", "forEach"];
 pub const MADE_UP: [&str; 8] = ["#0", "#1", "#2", "#3", "#4", "#5", "#6", "#7"];
 
 pub fn parse(src: &str, names: &mut Names) -> Res<File> {
+    parse_tokens(lex(src)?, names, false)
+}
+/// The same for what the compiler wrote, which can have names that no program can.
+pub fn parse_own(src: &str, names: &mut Names) -> Res<File> {
+    parse_tokens(lex(src)?, names, true)
+}
+fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: bool) -> Res<File> {
+    if let Some(t) = toks.iter().find(|t| !own && matches!(t.0, Tok::Ident(n) if n.contains(Names::TAG))) {
+        return Err(Error { line: t.1, msg: format!("unexpected character `{}`", Names::TAG.escape_default()) });
+    }
     for n in MADE_UP.into_iter().chain(["function"]) {
         names.intern(n);
     }
-    let toks = lex(src)?;
     let own_pop = toks.windows(2).any(|w| matches!((w[0].0, w[1].0), (Tok::Ident("function"), Tok::Ident("pop" | "shift"))));
     let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own_pop };
     let mut file = File::default();

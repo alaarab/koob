@@ -79,7 +79,8 @@ impl Project {
             names.intern(n);
         }
         let own = rewrite::builtins(&mut names);
-        let prelude = rewrite::renamed(&syntax::parse(PRELUDE, &mut names).unwrap_or_else(|e| panic!("prelude: {e:?}")), own);
+        let prelude = syntax::parse_own(PRELUDE, &mut names).unwrap_or_else(|e| panic!("prelude: {e:?}"));
+        let prelude = rewrite::renamed(&prelude, &own, None, &names);
         let dir = PathBuf::from(dir);
         let mut passed = HashSet::new();
         if cached {
@@ -147,7 +148,7 @@ impl Project {
 
     /// Adds a source file that isn't on disk, until the next `refresh`.
     pub fn add(&mut self, name: &str, text: &str) {
-        let parsed = syntax::parse(text, &mut self.names);
+        let parsed = syntax::parse_own(text, &mut self.names);
         self.files.push((name.into(), Source { stamp: None, content: blake3::hash(text.as_bytes()), parsed, added: true }));
     }
 
@@ -237,7 +238,8 @@ impl Project {
         let library;
         if errors.is_empty() {
             if rewrite::replaces(&files) {
-                library = rewrite::renamed(files[0], rewrite::replaced(&files, names.to_mut()));
+                let to = rewrite::replaced(&files, names.to_mut());
+                library = rewrite::renamed(files[0], &to, None, &names);
                 files[0] = &library;
             }
             let given = files.iter().any(|f| f.funcs.iter().any(syntax::Func::takes_functions));

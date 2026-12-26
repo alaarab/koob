@@ -7,7 +7,7 @@
 //! function of its own, and the HTML only holds which one it is and the values that it needs. So
 //! `Html` is a value like any other: tests can compare it, and find and use what is in it.
 use crate::check::{self, Program};
-use crate::syntax::{Changing, effect_names, html, parse, rewrite, Block, Error, File, Func, Handler, Names, Param, Print, Sym, TypeExpr};
+use crate::syntax::{Changing, effect_names, html, parse_own, rewrite, Block, Error, File, Func, Handler, Names, Param, Print, Sym, TypeExpr};
 use std::collections::{HashMap, HashSet};
 
 const PRELUDE: &str = include_str!("page.txt");
@@ -114,8 +114,10 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
             to.insert(n, f.name);
         }
     }
-    to.remove(&state.name);
-    let library = |text: &str, names: &mut Names| rewrite::renamed(&parse(text, names).unwrap_or_else(|e| panic!("page: {e:?}")), to.clone());
+    let library = |text: &str, names: &mut Names| {
+        let file = parse_own(text, names).unwrap_or_else(|e| panic!("page: {e:?}"));
+        rewrite::renamed(&file, &to, Some(state.name), names)
+    };
     let mut prelude = library(PRELUDE, &mut names);
     prelude.file = Some(own);
 

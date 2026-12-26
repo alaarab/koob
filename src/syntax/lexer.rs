@@ -9,7 +9,7 @@ use super::*;
 pub(super) enum Tok<'a> {
     Ident(&'a str),
     Int(i64),
-    Float(f64),
+    Float((f64, f32)),
     /// Still escaped.
     Str(&'a str),
     /// The backtick at the start of a text. After it come `Piece`s, and values between `{` and `}`.
@@ -249,7 +249,13 @@ impl<'a> Lexer<'a> {
         let tok = if hex {
             i64::from_str_radix(&text[2..], 16).ok().map(Tok::Int)
         } else if float {
-            text.parse().ok().map(Tok::Float)
+            // FLOAT_BITS can be in another file. Only a middle between two f32 values
+            // can round twice, and it has at most 25 significant bits.
+            text.parse::<f64>().ok().and_then(|n| {
+                let f = n as f32;
+                let single = if n.to_bits() & ((1 << 28) - 1) == 0 && n != f as f64 { text.parse().ok()? } else { f };
+                Some(Tok::Float((n, single)))
+            })
         } else {
             // The smallest int has a minus in front, and no other int is as large without it.
             let minus = self.out.last().is_some_and(|t| t.0 == Tok::P("-"));

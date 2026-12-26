@@ -137,7 +137,7 @@ fn constant(p: &Program, name: &str) -> Option<String> {
     let c = p.consts.iter().find(|c| p.names.get(c.1.name) == name)?;
     match &c.1.value.kind {
         Kind::Int(n) => Some(n.to_string()),
-        Kind::Float(n) => Some(n.to_string()),
+        Kind::Float((n, f)) => Some(if p.single { *f as f64 } else { *n }.to_string()),
         Kind::Text(s) => Some(s.to_string()),
         _ => None,
     }

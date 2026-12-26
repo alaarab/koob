@@ -26,6 +26,10 @@ fn main() {
     let mut runtime = c::compiler();
     if live {
         runtime.flag_if_supported("-fno-omit-frame-pointer");
+        // Some systems let the C compiler sign return addresses. `callers` in src/trace.h reads them as they are.
+        if var("CARGO_CFG_TARGET_ARCH") == "aarch64" {
+            runtime.flag_if_supported("-mbranch-protection=none");
+        }
     }
     runtime.file("src/runtime.c").define(if live { "JIT" } else { "HOSTED" }, None).compile("runtime");
 }

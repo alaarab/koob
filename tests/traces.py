@@ -234,6 +234,18 @@ function main() { const result = fill(2, 7) }
         check("shared loop on one core", program, want, MAX_CORES="1")
         check("the first rounds of a shared loop", program, want)
     check("shared loop that is not shared", program, want, SKIP_OPTIMIZER="1")
+    # A loop that cores share notices by itself that the time is over, and knew its calls then.
+    late = """function work(i: int): int { return i * 7 % 11 }
+function sum(n: int): int {
+  if (n > 0) return sum(n - 1)
+  let t = 0
+  for (let i = 0; i < 100000000000; i++) t += work(i)
+  return t
+}
+test("calls", () => { const t = sum(2) })
+"""
+    for env in [{}, {"SHARE_ALL": "1", "MAX_CORES": "4"}, {"MAX_CORES": "1"}, {"SKIP_OPTIMIZER": "1"}]:
+        check("out of time " + " ".join(env), late, ["FILE:8: took too long"], "test", **env)
     check("changing an argument", """function damage(ref n: int) { n = [1][n] }
 function update(ref i: int) { damage(i) }
 function main() { let i = 5; update(i) }

@@ -557,7 +557,9 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn ret(&mut self, e: &'p Expr) {
         let old = std::mem::take(&mut self.movable);
-        for i in 0..self.live.len() {
+        // After a `break` or `continue` in `e`, the function goes on, and needs its variables.
+        let goes_on = e.leaves(false);
+        for i in 0..if goes_on { 0 } else { self.live.len() } {
             let v = &self.live[i];
             let Some(n) = v.name else { continue };
             // Another variable of the same name could hide this one.
@@ -1172,12 +1174,14 @@ impl<'p, 'a> Lower<'p, 'a> {
                 return self.assign_key(x, i, m, e);
             }
         }
-        // In `x = f(x)` the old value can move into `f`, since nothing else will read it.
+        // In `x = f(x)` the old value can move into `f`, since nothing else will read it. But if something
+        // leaves `f(x)` before there is a new one, the old one stays: after `break` and `continue` the code
+        // behind the loop reads it, and after `return` the caller does, if `x` is a `ref`.
         let old_movable = std::mem::take(&mut self.movable);
         let saved = self.moved.len();
         let target = self.fixed_place(place);
         if let Some((n, range)) = target {
-            if mentions(e, n) == 1 && self.live[range.0].owned {
+            if mentions(e, n) == 1 && self.live[range.0].owned && !e.leaves(self.refs.contains(&range.0)) {
                 self.movable.push(range);
             }
         }

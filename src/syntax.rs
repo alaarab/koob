@@ -907,10 +907,11 @@ impl Block {
         self.tail.as_ref().is_some_and(|e| e.touches(n, how))
     }
 }
-/// What a statement can end: only the loop around it, as `break` does, also a round of it or the function, or only the function.
+/// What a statement can end: only the loop around it, as `break` does, also a round of it, also the function, or only the function.
 #[derive(Clone, Copy, PartialEq)]
 enum Ends {
     Loop,
+    LoopOrRound,
     Round,
     Function,
 }
@@ -932,6 +933,10 @@ impl Expr {
             Kind::Block(b) => b.ends(what),
             Kind::Match(x, arms) => x.ends(what) || arms.iter().any(|a| a.body.ends(what)),
         }
+    }
+    /// Whether a `break` or `continue` in here, or also a `return`, can go on elsewhere before this has a value.
+    pub fn leaves(&self, returns: bool) -> bool {
+        self.ends(if returns { Ends::Round } else { Ends::LoopOrRound })
     }
     /// The same for an expression.
     pub fn changes(&self, n: Sym) -> bool {
@@ -963,10 +968,10 @@ impl Stmt {
     fn ends(&self, what: Ends) -> bool {
         match &self.kind {
             StmtKind::Break => what != Ends::Function,
-            StmtKind::Continue => what == Ends::Round,
-            StmtKind::Return(_) if what != Ends::Loop => true,
+            StmtKind::Continue => matches!(what, Ends::LoopOrRound | Ends::Round),
+            StmtKind::Return(_) if matches!(what, Ends::Round | Ends::Function) => true,
             // Of what is in their bodies, only a `return` ends more than these.
-            StmtKind::While(_, b, _) | StmtKind::For(_, _, b) if what != Ends::Loop && b.ends(Ends::Function) => true,
+            StmtKind::While(_, b, _) | StmtKind::For(_, _, b) if matches!(what, Ends::Round | Ends::Function) && b.ends(Ends::Function) => true,
             StmtKind::While(c, _, step) => c.ends(what) || step.as_ref().is_some_and(|s| s.ends(what)),
             StmtKind::For(_, list, _) => list.ends(what),
             StmtKind::Let { value: e, .. } | StmtKind::Return(Some(e)) | StmtKind::Expect(e) | StmtKind::Expr(e) => e.ends(what),

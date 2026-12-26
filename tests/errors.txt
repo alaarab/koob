@@ -531,3 +531,8 @@ function f(): int { while (true) { const x = match (true) { true => { break }, f
 enum Outcome { win, lose }
 function f(o: Outcome): int { return match (o) { win => 10 } }
 => 2: `win` names any value here, but it is also a case of `Outcome`. Write `Outcome.win` for the case, or use another name
+---
+function start(): int { return 0 }
+function Box(n: int, children: Html): Html { return <div>{n}{children}</div> }
+function view(app: int): Html { return <Box children={<b>A</b>} n={1}>B</Box> }
+=> 3: `children` is given twice: as an attribute, and between the tags

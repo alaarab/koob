@@ -129,6 +129,8 @@ function hitIn(all: HtmlNode[], i: int, what: string, event: string, key: string
   }
   const hit = upward(all, i, event)
   if (hit.at >= 0) return hit
+  // These two keys click on a button.
+  if (event == "keydown" && all[i].tag == "button" && (key == "Enter" || key == " ")) return hitIn(all, i, what, "click", "")
   if (event == "click") {
     const box = checkbox(all, i)
     if (box.at >= 0) return box

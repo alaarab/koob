@@ -284,7 +284,7 @@ struct Round<'p> {
     /// Where the step says that it left the loop around this one, see `Head`.
     left: R,
 }
-/// The condition or the step of a loop. What leaves a round in there belongs to the loop around it, but the
+/// The condition of a loop (or its step, where only `continue` puts it). What leaves a round in there belongs to the loop around it, but the
 /// instructions are inside of this one. So they say in `left` what it was, end this one, and what comes after it does the rest.
 #[derive(Clone, Copy)]
 struct Head {

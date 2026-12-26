@@ -311,19 +311,6 @@ impl Drop for Version {
     }
 }
 
-/// The file that a type is from, and those of the types it was made for.
-pub(crate) fn home(p: &Program, files: &[String], t: Ty) -> String {
-    let (file, g) = match t {
-        Ty::Struct(s) => (p.structs[s as usize].0, crate::check::Global::Struct(s)),
-        Ty::Enum(e) => (p.enums[e as usize].0, crate::check::Global::Enum(e)),
-        Ty::List(l) => return home(p, files, p.types.item(l)),
-        Ty::Map(m) => return format!("{} {}", home(p, files, p.types.map(m).0), home(p, files, p.types.map(m).1)),
-        _ => return String::new(),
-    };
-    let made = p.made_for(g).unwrap_or_default().into_iter().map(|t| home(p, files, t)).collect::<Vec<_>>().join(" ");
-    format!("{} {made}", files.get(file).map_or("", |f| f))
-}
-
 impl Version {
     fn built(b: Built, engine: &Engine) -> Result<(Version, Vec<String>), String> {
         let a: About = b.about();
@@ -365,13 +352,13 @@ impl Version {
             given: vec![],
             structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
                 name: p.shown(s.name, crate::check::Global::Struct(i)),
-                home: files.map(|f| home(p, f, Ty::Struct(i))),
+                home: files.map(|f| crate::build::home(p, f, Ty::Struct(i))),
                 fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
                 slots: s.slots.to_vec(),
             }).collect(),
             enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
                 name: p.shown(e.name, crate::check::Global::Enum(i)),
-                home: files.map(|f| home(p, f, Ty::Enum(i))),
+                home: files.map(|f| crate::build::home(p, f, Ty::Enum(i))),
                 cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
                 slots: e.slots.to_vec(),
             }).collect(),

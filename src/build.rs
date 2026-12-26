@@ -20,13 +20,25 @@ use crate::check::{Global, Program, Ty};
 use crate::ir::{self, Locs};
 use crate::modules::relative;
 use crate::project::{roomy, Project};
-use crate::script::home;
 use crate::syntax::{Names, Sym};
 use crate::{cgen, NAME};
 use std::path::{Path, PathBuf};
 
 #[path = "c.rs"]
 mod c;
+
+/// The file that a type is from, and those of the types it was made for.
+pub(crate) fn home(p: &Program, files: &[String], t: Ty) -> String {
+    let (file, g) = match t {
+        Ty::Struct(s) => (p.structs[s as usize].0, Global::Struct(s)),
+        Ty::Enum(e) => (p.enums[e as usize].0, Global::Enum(e)),
+        Ty::List(l) => return home(p, files, p.types.item(l)),
+        Ty::Map(m) => return format!("{} {}", home(p, files, p.types.map(m).0), home(p, files, p.types.map(m).1)),
+        _ => return String::new(),
+    };
+    let made = p.made_for(g).unwrap_or_default().into_iter().map(|t| home(p, files, t)).collect::<Vec<_>>().join(" ");
+    format!("{} {made}", files.get(file).map_or("", |f| f))
+}
 
 /// Compiles a source file, or a folder of them, for `built!(name)`. Only build scripts can call
 /// this. An error says what is wrong in the code, and where.

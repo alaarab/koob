@@ -275,6 +275,23 @@ struct Live {
     owned: bool,
 }
 
+/// What `break` and `continue` in a loop's body need to know about the loop.
+struct Round<'p> {
+    /// How much of `live` was there when the body began.
+    live: usize,
+    /// What the loop does after each round.
+    step: Option<&'p Stmt>,
+    /// Where the step says that it left the loop around this one, see `Head`.
+    left: R,
+}
+/// The condition or the step of a loop. What leaves a round in there belongs to the loop around it, but the
+/// instructions are inside of this one. So they say in `left` what it was, end this one, and what comes after it does the rest.
+#[derive(Clone, Copy)]
+struct Head {
+    left: R,
+    live: usize,
+}
+
 /// Where a changeable value is.
 enum Home {
     Regs(Vec<R>),
@@ -289,8 +306,11 @@ pub struct Lower<'p, 'a> {
     regs: Vec<bool>,
     code: Vec<Inst>,
     live: Vec<Live>,
-    /// How much of `live` was there when each loop began.
-    loops: Vec<usize>,
+    /// The loops whose body this is in.
+    loops: Vec<Round<'p>>,
+    head: Option<Head>,
+    /// The registers of a `Head` that something in it uses.
+    left: Vec<R>,
     /// Variables whose value may move out on their next read: position in `live`, and slots.
     movable: Vec<(usize, usize, usize)>,
     moved: Vec<(usize, usize, usize)>,
@@ -299,8 +319,6 @@ pub struct Lower<'p, 'a> {
     ret: Ty,
     /// The parameters that go back to the caller, which come first in `live`.
     refs: &'p [usize],
-    /// What the innermost loop does after each round.
-    step: Option<&'p Stmt>,
 }
 
 #[cfg(test)]
@@ -346,7 +364,7 @@ fn literal_operands_are_checked_once() {
 impl<'p, 'a> Lower<'p, 'a> {
     fn new(p: &'p Program<'a>, locs: &'p mut Locs, file: usize, ret: Ty) -> Self {
         Lower {
-            p, locs, file, ret, refs: &[], regs: vec![], code: vec![], live: vec![], loops: vec![], movable: vec![], moved: vec![], lent: vec![], step: None,
+            p, locs, file, ret, refs: &[], regs: vec![], code: vec![], live: vec![], loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
         }
     }
     pub fn func(p: &'p Program<'a>, locs: &'p mut Locs, i: usize) -> Body {
@@ -741,10 +759,42 @@ impl<'p, 'a> Lower<'p, 'a> {
         })).collect();
         Val { ty: Ty::Enum(i), regs, owned: true }
     }
-    fn body(&mut self, b: &'p Block) {
-        self.loops.push(self.live.len());
+    fn body(&mut self, b: &'p Block, step: Option<&'p Stmt>, left: R) {
+        let head = self.head.take();
+        self.loops.push(Round { live: self.live.len(), step, left });
         self.block(b, Ty::Unit);
         self.loops.pop();
+        self.head = head;
+    }
+    /// Runs `f` for the condition or the step of a loop that began with `live` values.
+    fn in_head<T>(&mut self, left: R, live: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let old = self.head.replace(Head { left, live });
+        let t = f(self);
+        self.head = old;
+        t
+    }
+    /// `break` or `continue`.
+    fn jump(&mut self, ends: bool) {
+        if let Some(h) = self.head {
+            self.release_from(h.live);
+            self.left.push(h.left);
+            self.emit(Inst::Int(h.left, 1 + ends as i64));
+            return self.emit(Inst::Break);
+        }
+        self.release_from(self.loops.last().unwrap().live);
+        if !ends {
+            // Every variable of the loop's body is gone by now, and so is what an assignment in it has moved.
+            let round = self.loops.pop().unwrap();
+            if let Some(step) = round.step {
+                let live = self.live.split_off(round.live);
+                let moved = std::mem::take(&mut self.moved);
+                self.in_head(round.left, round.live, |l| l.stmt(step));
+                self.moved = moved;
+                self.live.extend(live);
+            }
+            self.loops.push(round);
+        }
+        self.emit(if ends { Inst::Break } else { Inst::Continue });
     }
     fn stmt(&mut self, s: &'p Stmt) {
         match &s.kind {
@@ -795,38 +845,37 @@ impl<'p, 'a> Lower<'p, 'a> {
                 }
             }
             StmtKind::While(c, b, step) => {
-                let old = std::mem::replace(&mut self.step, step.as_deref());
+                let (left, live) = (self.reg(false), self.live.len());
                 let (code, _) = self.inside(|l| {
-                    let c = l.expr(c, Ty::Bool).regs[0];
+                    let c = l.in_head(left, live, |l| l.expr(c, Ty::Bool).regs[0]);
                     l.emit(Inst::If(c, vec![], vec![Inst::Break]));
-                    l.body(b);
+                    l.body(b, step.as_deref(), left);
                     if let (Some(s), false) = (step, ends(b)) {
-                        l.stmt(s);
+                        l.in_head(left, live, |l| l.stmt(s));
                     }
                 });
-                self.step = old;
+                if !self.left.contains(&left) {
+                    return self.emit(Inst::Loop(code));
+                }
+                self.emit(Inst::Int(left, 0));
                 self.emit(Inst::Loop(code));
+                for ends in [false, true] {
+                    let n = self.int(1 + ends as i64);
+                    let hit = self.bin(Bin::Eq, left, n, 0);
+                    let (code, _) = self.inside(|l| l.jump(ends));
+                    self.emit(Inst::If(hit, code, vec![]));
+                }
             }
             StmtKind::For(name, from, b) => {
-                let old = self.step.take();
                 self.for_loop(*name, from, b, s.line);
-                self.step = old;
             }
             StmtKind::Return(Some(e)) => self.ret(e),
             StmtKind::Return(None) => {
                 self.release_from(0);
                 self.leave(vec![]);
             }
-            StmtKind::Break | StmtKind::Continue => {
-                self.release_from(*self.loops.last().unwrap());
-                if let (StmtKind::Continue, Some(step)) = (&s.kind, self.step) {
-                    // Every variable of the loop's body is gone by now.
-                    let live = self.live.split_off(*self.loops.last().unwrap());
-                    self.stmt(step);
-                    self.live.extend(live);
-                }
-                self.emit(if matches!(s.kind, StmtKind::Break) { Inst::Break } else { Inst::Continue });
-            }
+            StmtKind::Break => self.jump(true),
+            StmtKind::Continue => self.jump(false),
             StmtKind::Expect(e) => self.expect(e),
             StmtKind::Expr(e) => {
                 let v = self.expr(e, Ty::Unit);
@@ -873,16 +922,18 @@ impl<'p, 'a> Lower<'p, 'a> {
                 l.emit(Inst::Len(len, regs[0]));
                 let some = l.bin(Bin::Lt, start, len, loc);
                 l.emit(Inst::If(some, vec![], vec![Inst::Continue]));
-                l.loops.push(l.live.len());
+                let head = l.head.take();
+                l.loops.push(Round { live: l.live.len(), step: None, left: i });
                 l.live.push(Live { name: Some(name), ty: item, regs, owned: true });
                 l.block(b, Ty::Unit);
                 l.loops.pop();
+                l.head = head;
                 l.release_from(l.live.len() - 1);
                 l.live.pop();
                 return;
             }
             l.live.push(Live { name: Some(name), ty: item, regs, owned: false });
-            l.body(b);
+            l.body(b, None, i);
             l.live.pop();
         });
         self.emit(Inst::Loop(code));

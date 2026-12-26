@@ -63,6 +63,8 @@
 - **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and
   with 1,000 units 2.9 instead of 6.9. Changed in place, a tick with one to three events takes 120 ns instead of 131. Any `quick` call has less work around it.
   `bench/host` measures all of this with `state`.
+- **Fixed: wrong results without an error.** `break` and `continue` in the condition of a loop that is inside of another loop, or `continue` in the list after `of`, belong to the loop around that one.
+  In 0.1.1 such a program could go on after the inner loop with values that were given back already, stand still, or make the compiler crash.
 
 ## 0.1.1
 

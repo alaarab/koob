@@ -557,3 +557,10 @@ test("a value that changes the place", () => {
   words[0] += wipe(words[0])
   expect(words == ["x!", "y"])
 })
+
+function addTo(ref x: int, by: int) { x += by }
+test("a ref counts from the end before the next argument grows the list", () => {
+  let xs = [1]
+  xs.at(-1).addTo(enlarge(xs, 2))
+  expect(xs).toBe([3, 2])
+})

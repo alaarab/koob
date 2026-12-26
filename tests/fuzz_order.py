@@ -4,9 +4,9 @@ become other code before anything is checked. Each program is also written in Py
 and every index is looked up once. That says what is right, for the optimizer, without it, and now and then after clang.
 
 usage: fuzz_order.py COMPILER SEED SECONDS"""
-import copy, io, os, pathlib, random, subprocess, sys, tempfile
+import copy, io, os, pathlib, random, subprocess, sys, tempfile, time
 from collections import Counter
-from enough import Enough
+from enough import Enough, LONGER
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -298,14 +298,19 @@ def run(path, *how, **env):
     return r.stdout + r.stderr
 
 
-# Each of these has to come up ten times. Which ones a short run has is chance, so it goes on until all are there. If the first
-# thousand programs don't have them, the generator hardly makes them any more, and that is a fault of this test.
-KINDS = ("hidden", "store", "index", "changed items", "grows", "forEach", "return in a loop", "return", "fallback", "take", "splice", "sort", "at")
+# How often each of these has to come up in a hundred programs, and never less than ten times in all. Which ones a short run has is
+# chance, so it goes on until all are there. If a thousand programs or the time that a busy computer gets don't bring them, that is a fault.
+KINDS = {k: 5 for k in ("hidden", "store", "index", "changed items", "grows", "forEach", "return", "fallback", "take", "splice", "sort", "at")}
+KINDS["return in a loop"] = 2.5
 LEAST, MOST = 10, 1000
 
 
 def rare():
-    return [k for k in KINDS if used[k] < LEAST]
+    return [k for k, share in KINDS.items() if used[k] < max(LEAST, count * share / 100)]
+
+
+def longer():
+    return bool(rare()) and count < MOST and time.time() < enough.end + LONGER
 
 
 enough = Enough(seconds, programs=100)
@@ -313,7 +318,7 @@ count = clang = 0
 used = Counter()
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / f"main.{ext}"
-    while enough.more(programs=count) or rare() and count < MOST:
+    while enough.more(programs=count) or longer():
         w = Writer()
         scope = [Var("n", w.new(), "int", True), Var("xs", w.new(), "int[]", True), Var("rows", w.new(), "int[][]", True)]
         a, b = w.body(scope, 0, False, False, ["n", "xs", "rows"])

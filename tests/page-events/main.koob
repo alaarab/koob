@@ -40,8 +40,11 @@ function view(app: App): Html {
       <input placeholder="Mail" value="x" />
       <textarea placeholder="Words"></textarea>
       <button>Send</button>
+      <span onClick={() => app.log += "cancel "}><button type="button">Cancel</button></span>
+      <input type="submit" title="Post" />
     </form>
     <label><span>Flag</span><input type="checkbox" checked={app.flag} onChange={e => app.flag = e.checked} /></label>
+    <input type="checkbox" title="Box" checked={!app.flag} onKeyDown={e => app.log += `${e.checked} ${e.key} `} />
     <button onClick={() => app.on = !app.on} aria-pressed={app.on} aria-busy={false} aria-live>Swap</button>
     <Pair b={next(i)} a={next(i)} />
     <Sign xs={[app.on ? -0.0 : 0.0]} />
@@ -61,6 +64,14 @@ function view(app: App): Html {
   </main>
 }
 
+test("only some buttons send a form", () => {
+  let app = Page.click(start(), "Cancel")
+  app = Page.press(app, "Cancel", "Enter")
+  expect(app.log).toBe("cancel cancel ")
+  expect(Page.click(start(), "Post").log).toBe("sent ")
+  expect(Page.press(start(), "Box", "a").log).toBe("true a ")
+  expect(Page.press({ ...start(), flag: true }, "Box", "a").log).toBe("false a ")
+})
 test("the innermost element gets a click, with what it holds", () => {
   let app = Page.click(start(), "Go")
   expect(app.log).toBe("inner false ")

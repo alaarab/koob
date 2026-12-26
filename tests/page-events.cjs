@@ -45,6 +45,12 @@ const assert = require("node:assert");
     await page.getByPlaceholder(name).press(key);
     await is(log, before + more);
   }
+  for (const [act, more] of [[() => button("Cancel").click(), "cancel "], [() => button("Cancel").press("Enter"), "cancel "],
+    [() => page.getByTitle("Post").click(), "sent "], [() => page.getByTitle("Box").press("a"), "false a "]]) {
+    const before = await page.evaluate(log);
+    await act();
+    await is(log, before + more);
+  }
   await browser.close();
   console.log("a browser does the same as the tests");
 })().catch(e => { console.error(e); process.exit(1); });

@@ -135,7 +135,7 @@ function hitIn(all: HtmlNode[], i: int, what: string, event: string, key: string
     const box = checkbox(all, i)
     if (box.at >= 0) return box
   }
-  if (event == "click" && all[i].tag == "button" || event == "keydown") {
+  if (event == "click" && sends(all[i]) || event == "keydown") {
     const form = upward(all, i, "submit")
     // The event is the form's own then. Of the keys only Enter sends a form, and not where it starts a new line.
     if (form.at >= 0) return { node: form.node, at: event == "click" || key == "Enter" && all[i].tag != "textarea" ? form.at : -1, from: form.node }
@@ -156,6 +156,11 @@ function findHit(all: HtmlNode[], what: string, event: string, key: string): Hit
   // Nothing has that name, so this fails and shows what there is.
   expect(what).toBe(known.join(" or "))
   return { node: 0, at: -1, from: 0 }
+}
+// Whether a click on it sends the form around it.
+function sends(n: HtmlNode): boolean {
+  const type = nodeValue(n, "type").toLowerCase()
+  return n.tag == "button" ? type != "button" && type != "reset" : n.tag == "input" && (type == "submit" || type == "image")
 }
 // What a click makes of `checked`. Only a box can lose it again.
 function checkedNow(n: HtmlNode): boolean {

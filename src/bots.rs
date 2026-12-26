@@ -293,7 +293,7 @@ function {MADE}.number(x: number): string {{
   if (x != 0 && x / 2 == x) return x > 0 ? \"(1.0 / 0.0)\" : \"(-1.0 / 0.0)\"
   // Without a point it would be an integer, and maybe too large for one.
   const text = `${{x}}`
-  return Math.abs(x) > 1e15 && Math.abs(x) < 1e21 && !text.includes(\".\") ? text + \".0\" : text
+  return Math.abs(x) > 1e15 && Math.abs(x) < 1e21 && Math.trunc(x) == x ? text + \".0\" : text
 }}
 // A list shows its items the way that they are written in code.
 function {MADE}.item<T>(x: T): string {{

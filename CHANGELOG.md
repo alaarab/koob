@@ -64,6 +64,7 @@
 ## Unreleased
 - In 0.1.1, `Math.min` and `Math.max` could ignore a NaN or return the wrong sign for zero. This also affected `clamp`.
 - In 0.1.1, `Math.hypot` could give infinity or zero even when the length fit.
+- In 0.1.1, `Math.pow` could lose small results of negative powers and mishandle NaN, signed zero and infinity.
 
 ## 0.1.1
 

@@ -1584,15 +1584,17 @@ RT double rt_pow(double x, double y) {
         int64_t n = (int64_t)__builtin_fabs(y);
         double r = 1, b = x;
         for (; n; n >>= 1, b *= b) if (n & 1) r *= b;
+        // A negative power may still fit when the positive one overflows.
+        if (y < 0 && __builtin_isinf(r)) return rt_pow(1 / x, -y);
         return y < 0 ? 1 / r : r;
     }
-    if (x == 0) return y > 0 ? 0 : __builtin_inf();
-    if (x < 0 && __builtin_isfinite(y) && y == __builtin_floor(y)) {
-        double r = rt_exp(y * rt_ln(-x));
-        // From 2^53 on, every number is even.
-        return __builtin_fabs(y) < 0x1p53 && ((int64_t)y & 1) ? -r : r;
-    }
-    return rt_exp(y * rt_ln(x));
+    if (y != y) return y;
+    double a = __builtin_fabs(x);
+    // Only a finite negative base with a finite fractional exponent has no real root.
+    if (x < 0 && __builtin_isfinite(x) && __builtin_isfinite(y) && y != __builtin_floor(y)) return __builtin_nan("");
+    double r = rt_exp(y * rt_ln(a));
+    // From 2^53 on, every number is even.
+    return __builtin_signbit(x) && __builtin_fabs(y) < 0x1p53 && y == __builtin_floor(y) && ((int64_t)y & 1) ? -r : r;
 }
 // A number from 0 up to 1 that looks random, and is always the same for the same n.
 RT double rt_noise(int64_t n) { return ((uint64_t)rt_hash_int(0, n) >> 11) * 0x1p-53; }

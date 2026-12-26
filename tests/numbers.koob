@@ -8,6 +8,20 @@ test("the length fits even when its square doesn't", () => {
   expect(Math.hypot(0 / 0, 1 / 0) == 1 / 0 && Number.isNaN(Math.hypot(0 / 0, 1)))
 })
 
+test("a negative power can fit even when its reciprocal doesn't", () => {
+  expect(Math.pow(2, -1024) == 5.562684646268003e-309)
+  expect(Math.pow(-1e155, -2) == 1e-310)
+})
+
+test("powers of zero and infinity", () => {
+  const inf = 1 / 0
+  expect(Number.isNaN(Math.pow(0, 0 / 0)))
+  expect(Math.pow(-2, inf) == inf && Math.pow(-2, -inf) == 0)
+  expect(Math.pow(-inf, 0.5) == inf && Math.pow(-inf, -0.5) == 0)
+  expect(Math.pow(-0.0, -1025) == -inf && 1 / Math.pow(-0.0, 1025) == -inf)
+  expect(Math.pow(-0.0, -1026) == inf && 1 / Math.pow(-0.0, 1026) == inf)
+})
+
 test("minimum and maximum with NaN", () => {
   const nan = 0 / 0
   expect(Number.isNaN(Math.min(1, nan)) && Number.isNaN(Math.min(nan, 1)))

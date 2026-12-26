@@ -508,6 +508,8 @@ struct Parser<'a, 'n> {
     alone: bool,
     /// The program's own functions with the name of one in `OPERATIONS`, as `pop` or `Stack.pop`, that this file sees.
     own: Operations,
+    /// The parameters of the function that this is in, and whether each is a function.
+    given: Vec<(Sym, bool)>,
 }
 
 /// Words that can't be names. `of` isn't one, because it only means something in the head of a loop,
@@ -549,16 +551,25 @@ const CHANGES: [&str; 5] = ["push", "pop", "shift", "splice", "forEach"];
 const OPERATIONS: [&str; 9] = ["push", "pop", "shift", "splice", "forEach", "at", "sort", "sortBy", "reverse"];
 pub type Operations = BTreeSet<String>;
 
-/// What other files need to know about a file to read theirs, and the other way round.
+/// What a file and those around it need to know about each other before they can be read. It comes
+/// from the tokens, because a file may only be right once this is known.
 #[derive(Default)]
 pub struct Shared {
-    /// Its functions with the name of one in `OPERATIONS`, as `pop` or `Stack.pop`.
-    pub own: Operations,
-    /// What it imports, and what it calls that.
-    pub imports: Vec<(String, String)>,
+    /// The functions in it, as `pop` or `Stack.pop`.
+    pub functions: Operations,
+    pub imports: Vec<Brought>,
+}
+/// `import { name as new } from "./file"`.
+#[derive(Default)]
+pub struct Brought {
+    pub from: String,
+    pub names: Vec<(String, String)>,
+}
+/// Those of these functions that take the place of one in `OPERATIONS`.
+pub fn operations<'a>(functions: impl IntoIterator<Item = &'a String>) -> Operations {
+    functions.into_iter().filter(|n| OPERATIONS.contains(&n.rsplit('.').next().unwrap())).cloned().collect()
 }
 impl Shared {
-    /// Gets it from the tokens, because the file may only be right once this is known.
     fn new(toks: &[(Tok<'_>, u32)]) -> Shared {
         let mut out = Shared::default();
         let at = |i: usize| toks.get(i).map_or(Tok::End, |t| t.0);
@@ -567,21 +578,36 @@ impl Shared {
             match (at(i), at(i + 1)) {
                 (Tok::Ident("import"), next) => {
                     braces = next == Tok::P("{") || next == Tok::Ident("type") && at(i + 2) == Tok::P("{");
+                    if braces {
+                        out.imports.push(Brought::default());
+                    }
                 }
-                (Tok::P("}"), _) => braces = false,
-                (Tok::Ident(n), next) if braces && matches!(at(i - 1), Tok::P("{" | ",") | Tok::Ident("type")) => {
-                    let new = if let (Tok::Ident("as"), Tok::Ident(new)) = (next, at(i + 2)) { new } else { n };
-                    out.imports.push((n.into(), new.into()));
+                (Tok::P("}"), next) if braces => {
+                    braces = false;
+                    if let (Tok::Ident("from"), Tok::Str(from)) = (next, at(i + 2)) {
+                        out.imports.last_mut().unwrap().from = unescape(from, 0).map_or(String::new(), |s| s.to_string());
+                    }
+                }
+                (Tok::Ident(n), next) if braces => {
+                    // Not the `type` in `type Enemy`, nor what comes after `as`.
+                    let first = match at(i - 1) {
+                        Tok::P("{" | ",") => n != "type" || !matches!(next, Tok::Ident(n) if n != "as"),
+                        Tok::Ident("type") => n != "as" && matches!(at(i - 2), Tok::P("{" | ",")),
+                        _ => false,
+                    };
+                    if first {
+                        let new = if let (Tok::Ident("as"), Tok::Ident(new)) = (next, at(i + 2)) { new } else { n };
+                        out.imports.last_mut().unwrap().names.push((n.into(), new.into()));
+                    }
                 }
                 (Tok::Ident(word @ ("function" | "const")), Tok::Ident(n)) => {
-                    let (name, last, then) = match (at(i + 2), at(i + 3)) {
-                        (Tok::P("."), Tok::Ident(part)) => (format!("{n}.{part}"), part, i + 4),
-                        _ => (n.to_string(), n, i + 2),
+                    let (name, then) = match (at(i + 2), at(i + 3)) {
+                        (Tok::P("."), Tok::Ident(part)) => (format!("{n}.{part}"), i + 4),
+                        _ => (n.to_string(), i + 2),
                     };
                     // `const pop = (xs: int[]) => ...`, but not `const pop = (1 + 2)`.
-                    let function = word == "function" || (at(then), at(then + 1)) == (Tok::P("="), Tok::P("(")) && (at(then + 2) == Tok::P(")") || at(then + 3) == Tok::P(":"));
-                    if function && OPERATIONS.contains(&last) {
-                        out.own.insert(name);
+                    if word == "function" || (at(then), at(then + 1)) == (Tok::P("="), Tok::P("(")) && (at(then + 2) == Tok::P(")") || at(then + 3) == Tok::P(":")) {
+                        out.functions.insert(name);
                     }
                 }
                 _ => {}
@@ -589,19 +615,16 @@ impl Shared {
         }
         out
     }
-    /// What a file sees of what others have, if all of them together have `all`.
-    pub fn seen(&self, all: &Operations, modules: bool) -> Operations {
-        if !modules {
-            return all.difference(&self.own).cloned().collect();
-        }
+}
+impl Brought {
+    /// What this makes of the functions in the file that it is from.
+    pub fn operations(&self, functions: &Operations) -> Operations {
         let mut out = Operations::new();
-        for (n, new) in &self.imports {
-            if OPERATIONS.contains(&&**new) {
-                out.insert(new.clone());
-            }
-            out.extend(all.iter().filter_map(|x| x.strip_prefix(&**n)?.strip_prefix('.')).map(|part| format!("{new}.{part}")));
+        for (n, new) in &self.names {
+            out.extend(functions.contains(n).then(|| new.clone()));
+            out.extend(functions.iter().filter_map(|x| x.strip_prefix(&**n)?.strip_prefix('.')).map(|part| format!("{new}.{part}")));
         }
-        out
+        operations(&out)
     }
 }
 
@@ -618,7 +641,7 @@ pub fn parse(src: &str, names: &mut Names, others: &Operations) -> (Shared, Res<
     if let Some(t) = toks.iter().find(|t| matches!(t.0, Tok::Ident(n) if n.contains(Names::TAG))) {
         return (shared, Err(Error { line: t.1, msg: format!("unexpected character `{}`", Names::TAG.escape_default()) }));
     }
-    let file = parse_tokens(toks, names, shared.own.union(others).cloned().collect());
+    let file = parse_tokens(toks, names, operations(shared.functions.union(others)));
     (shared, file)
 }
 /// The same for what the compiler wrote, which can have names that no program can.
@@ -629,11 +652,12 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
     for n in MADE_UP.into_iter().chain(["function"]) {
         names.intern(n);
     }
-    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own };
+    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own, given: vec![] };
     let mut file = File::default();
     loop {
         let line = p.line();
         let start = p.pos;
+        p.given.clear();
         if p.peek() == Tok::End {
             file.page = p.page;
             return Ok(file);
@@ -1243,11 +1267,16 @@ impl<'a> Parser<'a, '_> {
     }
     /// Whether the program has its own function that `args[0].f(...)` calls.
     fn is_own(&self, f: Sym, args: &[Expr]) -> bool {
+        if self.given.contains(&(f, true)) {
+            return true;
+        }
         if self.own.is_empty() {
             return false;
         }
         let name = self.names.get(f);
-        self.own.contains(name) || matches!(args[0].kind, Kind::Var(v) if self.own.contains(&format!("{}.{name}", self.names.get(v))))
+        // A variable can have the name of a space.
+        let space = |v: Sym| self.given.iter().all(|g| g.0 != v) && self.own.contains(&format!("{}.{name}", self.names.get(v)));
+        self.own.contains(name) || matches!(args[0].kind, Kind::Var(v) if space(v))
     }
     /// The list that `list.sort(...)`, or several of these in a row, are about.
     fn sorted<'e>(&self, e: &'e Kind) -> Option<&'e Expr> {
@@ -1789,6 +1818,7 @@ impl<'a> Parser<'a, '_> {
         if arrow {
             self.need("=>")?;
         }
+        self.given = params.iter().map(|q| (q.name, matches!(q.ty, TypeExpr::Func(..)))).collect();
         let mut body = if arrow && !self.at("{") {
             let e = self.expr()?;
             if ret.is_none() {
@@ -1802,6 +1832,7 @@ impl<'a> Parser<'a, '_> {
             body = self.discard(body);
         }
         self.take_out(&mut body);
+        self.given.clear();
         for p in &mut params {
             p.mutable = p.by_ref || body.changes(p.name);
         }
@@ -1892,6 +1923,9 @@ impl<'a> Parser<'a, '_> {
             self.need("=")?;
             let value = self.expr()?;
             self.end()?;
+            if !self.own.is_empty() {
+                self.given.push((name, false));
+            }
             let (before, value, then) = self.taken(value);
             b.stmts.extend(before);
             b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } });

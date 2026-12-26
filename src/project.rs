@@ -121,7 +121,7 @@ impl Project {
         while let Some(p) = paths.pop_front() {
             let (s, new) = self.read(&p, old.remove(&p))?;
             changed |= new;
-            for i in s.parsed.iter().flat_map(|f| &f.imports) {
+            for i in &s.shared.imports {
                 let to = modules::target(&p, &i.from);
                 if !seen.contains(&to) && to.is_file() {
                     seen.insert(to.clone());
@@ -135,14 +135,20 @@ impl Project {
     }
     /// The functions of lists that the program has its own of, and whether it has imports.
     fn operations(&self) -> (Operations, bool) {
-        let own = self.files.iter().filter(|f| !f.1.added);
-        (own.clone().flat_map(|f| f.1.shared.own.iter().cloned()).collect(), own.clone().any(|f| !f.1.shared.imports.is_empty()))
+        let own = self.files.iter().filter(|f| !f.1.added).map(|f| &f.1.shared);
+        (syntax::operations(own.clone().flat_map(|s| &s.functions)), own.clone().any(|s| !s.imports.is_empty()))
     }
     /// Reads those files again that other files have something for that changes how they are read.
     fn share(&mut self) {
         let (all, modules) = self.operations();
-        for (_, s) in &mut self.files {
-            let others = s.shared.seen(&all, modules);
+        let shared: HashMap<_, _> = self.files.iter().filter(|_| modules).map(|(p, s)| (modules::normal(p), &s.shared)).collect();
+        let others: Vec<Operations> = self.files.iter().map(|(p, s)| {
+            if !modules {
+                return all.difference(&s.shared.functions).cloned().collect();
+            }
+            s.shared.imports.iter().filter_map(|i| Some(i.operations(&shared.get(&modules::target(p, &i.from))?.functions))).flatten().collect()
+        }).collect();
+        for ((_, s), others) in self.files.iter_mut().zip(others) {
             if others != s.others {
                 *s = Source::new(s.stamp, std::mem::take(&mut s.text), others, &mut self.names);
             }

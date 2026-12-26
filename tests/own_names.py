@@ -116,6 +116,26 @@ with tempfile.TemporaryDirectory() as d:
 code, out = outcome(KINDS["page"].replace("n: int", "s: slice").replace("n++", "s.n++").replace("n +=", "s.n +=").replace("{n}", "{s.n}").replace("(): int { return 0 }", "(): slice { return { n: 0 } }").replace("toBe(11)", "toBe({ n: 11 })"), "type slice = { n: int }\n")
 assert code == 0, out
 
+# What only looks like an own function in the file that uses the language's, and the other way round.
+FILES = [
+    {"app/main": 'import { Stack } from "../stack"\ntest("x", () => { let xs = [1]\n  Stack.push(xs)\n  expect(xs).toBe([5]) })', "stack": "export function Stack.push(ref xs: int[]) { xs = [5] }"},
+    {"app/main": 'import { at } from "../other"\ntest("x", () => { expect([1].at(0) + at).toBe(8) })', "other": "export const at = 7"},
+    {"app/main": 'import {} from "../other"\ntest("x", () => { expect([1].at(0)).toBe(1) })', "other": "function at(): int { return 7 }"},
+    {"app/main": 'import { type at, xs } from "../other"\ntest("x", () => { let ys: at = xs()\n  ys.list.push(3)\n  expect(ys.list.at(-1)).toBe(3) })', "other": "export type at = { list: int[] }\nexport function xs(): at { return { list: [1] } }"},
+    {"app/main": 'function Stack.at(): int { return 7 }\nfunction f(Stack: int[]): int { return Stack.at(0) + Stack.at(-1) }\ntest("x", () => { expect(f([1, 2]) + Stack.at()).toBe(10) })'},
+    {"app/main": 'function Stack.at(): int { return 7 }\ntest("x", () => { const Stack = [1, 2]\n  expect(Stack.at(-1)).toBe(2) })\ntest("y", () => { expect(Stack.at()).toBe(7) })'},
+    {"app/main": 'function f(at: (xs: int[], i: int) => int): int { return [1].at(0) }\ntest("x", () => { expect(f((xs, i) => 7) + [1].at(0)).toBe(8) })'},
+    {"app/main": 'function f(pop: (ref xs: int[]) => int): string { let xs = [1, 2]\n  const a = xs.pop()\n  return `${a} ${xs}` }\nfunction g(ref xs: int[]): int { xs = []\n  return 7 }\ntest("x", () => { expect(f(g)).toBe("7 []") })'},
+]
+for files in FILES:
+    with tempfile.TemporaryDirectory() as d:
+        for file, text in files.items():
+            path = pathlib.Path(d) / f"{file}.{ext}"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text)
+        r = subprocess.run([compiler, "test", f"{d}/app", "--no-cache"], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and "0 failed" in r.stdout, f"{files}\n{r.stdout}{r.stderr}"
+
 for kind in KINDS:
     code, out = outcome(KINDS[kind], "")
     assert code == 0, out

@@ -23,5 +23,9 @@ fn main() {
     }
     h.update(var("TARGET").as_bytes());
     println!("cargo:rustc-env=BUILD_ID={}", h.finalize().to_hex());
-    c::compiler().file("src/runtime.c").define(if live { "JIT" } else { "HOSTED" }, None).compile("runtime");
+    let mut runtime = c::compiler();
+    if live {
+        runtime.flag_if_supported("-fno-omit-frame-pointer");
+    }
+    runtime.file("src/runtime.c").define(if live { "JIT" } else { "HOSTED" }, None).compile("runtime");
 }

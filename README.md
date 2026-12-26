@@ -124,7 +124,9 @@ These are different, and most of them on purpose:
 - **The same bits everywhere.** Decimals, `Math.sin` and the rest give identical results inside the
   compiler, in an executable and in WebAssembly, so replays and lockstep netcode agree.
 - **Mistakes stop the program.** Integer overflow and a wrong index are errors with a file and
-  a line, never a wrong number.
+  a line, never a wrong number. In `run` and `test`, the next lines show which calls led to the
+  mistake. For a long chain of calls, you see the first six and last six, and how many are in between.
+  Out of time or stack shows no calls. On Windows only integer overflow and division by zero can show them, and not always.
 - **An optimizer that knows more.** Values and declared effects tell it what can't change, so it
   takes out checks, copies and calls that a JavaScript engine has to keep.
 - **All cores without asking.** When the rounds of a loop, a `map` or a sum of ints don't depend on

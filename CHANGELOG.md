@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+- When a program or a test fails, the message also shows the calls that led there, each with its file and line. This works with `run` and `test`, but not in executables. A program that runs out of time or stack shows no calls. On Windows only integer overflow and division by zero can show them, and not always.
+- Small functions that call themselves more than once, as for trees, are faster in `run`, `test` and executables.
+- `match` on a parameter that the function doesn't change is faster, because it no longer counts who holds the value.
+- Loops that call a function with a `match` on its parameter can now run on several cores.
+
 ## 0.1.3
 
 **0.1.1 can compute wrong results without an error, in rare kinds of programs. Please update.** The points marked **Fixed** say which. 0.1.2 was never published.

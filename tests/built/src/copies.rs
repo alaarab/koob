@@ -202,10 +202,45 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
     out
 }
 
+/// A `match` on a parameter doesn't count what it looks into, so what Rust gives has to stay for the whole call.
+fn trees(s: &Script) {
+    let graft = s.quick::<(Value, i64), Value>("graft").unwrap();
+    let swap = s.quick::<(Value, Value), (Value, Value)>("swap").unwrap();
+    for n in 0..6 {
+        let tree = s.call("grow", [n.into()]).unwrap();
+        let (kept, had) = (tree.clone(), format!("{tree:?}"));
+        let new = s.call("graft", [tree.clone(), n.into()]).unwrap();
+        let grafted = format!("{new:?}");
+        assert!(grafted != had && grafted.contains("new"), "{grafted}");
+        assert_eq!(format!("{:?}", graft.call((tree.clone(), n)).unwrap()), grafted);
+        // One value is both arguments, and one of them changes.
+        let (first, changed) = swap.call((tree.clone(), tree.clone())).unwrap();
+        let now = [&first, &changed].map(|w| format!("{w:?}"));
+        assert!(had.contains(&now[0]) && now[1].contains("new"), "{now:?}");
+        // New values would take the memory of anything that was given back too early.
+        let more: Vec<Value> = (0..20).map(|k| s.call("grow", [(k % 5).into()]).unwrap()).collect();
+        assert_eq!([&tree, &kept].map(|w| format!("{w:?}")), [had.clone(), had.clone()]);
+        assert_eq!([&first, &changed].map(|w| format!("{w:?}")), now);
+        assert_eq!(format!("{new:?}"), grafted);
+        // Way 4 fails in the middle of its loops, and the others leave them early. Nothing of that may stay.
+        for how in 0..6 {
+            let (a, b) = (s.call("wander", [tree.clone(), how.into(), 0.into()]), s.call("wander", [tree.clone(), how.into(), 0.into()]));
+            assert_eq!(a.is_err(), how == 4, "{a:?}");
+            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+            assert_eq!(format!("{tree:?}"), had);
+        }
+        // This moves the last one that Rust has into the call.
+        drop((kept, more, first, changed));
+        assert_eq!(format!("{:?}", s.call("graft", [tree, n.into()]).unwrap()), grafted);
+    }
+    assert_eq!(Script::live(), 0, "something is left in memory");
+}
+
 fn main() {
     let number = |i: usize, or: u64| std::env::args().nth(i).map_or(or, |a| a.parse().unwrap());
     let (seed, rounds) = (number(1, 1), number(2, 3000) as usize);
     let parts = || Script::built(built!("copies"), Engine::default()).unwrap();
+    trees(&parts());
     let result = play(parts(), parts(), seed, rounds, |s| *s = parts());
     println!("built in: {rounds} changes, and no other value moved. {result}");
     if Script::LIVE {
@@ -214,6 +249,7 @@ fn main() {
         let file = folder.join(format!("rules.{NAME}"));
         std::fs::write(&file, CODE).unwrap();
         let load = || Script::load(&folder).unwrap();
+        trees(&load());
         let mut version = 0;
         let live = play(load(), load(), seed, rounds, |s| {
             version += 1;

@@ -1,6 +1,6 @@
 //! Compiles functions straight into memory with Cranelift, so there is no linking step.
 use crate::check::{Cell, Program, Slot};
-use crate::ir::{self, given_body, kind, Body, Inst, Locs, Lower, R};
+use crate::ir::{self, given_body, kind, Body, Calls, Inst, Locs, Lower, Site, NO_CALL, R};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     types::{F32, F64, I64},
@@ -23,7 +23,8 @@ pub type Entry = extern "C" fn() -> i64;
 
 extern "C" {
     fn jit_init(argc: i32, argv: *const *const c_char, timers: i32);
-    fn jit_run(f: Entry, fakes: *const i64, timeout_ms: i64, memory: i64, out: *mut Report) -> i32;
+    fn jit_run(f: Entry, fakes: *const i64, timeout_ms: i64, memory: i64, out: *mut Report, lines: *const c_void,
+        record: unsafe extern "C" fn(*const c_void, &mut Trace, usize) -> i32, trace: &mut Trace) -> i32;
     /// What compiled code uses of the heap that `jit_run` has.
     fn jit_first() -> *mut Run;
     fn jit_symbol(i: i64, address: *mut *const u8) -> *const c_char;
@@ -71,13 +72,118 @@ struct DescData {
 /// The runtime's `SlotKind`: what it is, how far into the item, and a list's description.
 type Kind = [i64; 3];
 
+/// Keep the first and last six calls, including the ones copied into a caller.
+/// A trace on a worker may have more calls added on the main thread.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Trace {
+    count: u32,
+    sites: [u32; 12],
+}
+
+impl Trace {
+    fn push(&mut self, site: u32) {
+        let i = self.count as usize;
+        if i >= 12 {
+            self.sites.copy_within(7..12, 6);
+        }
+        self.sites[i.min(11)] = site;
+        self.count = self.count.saturating_add(1);
+    }
+
+    fn append(&mut self, other: &Trace) {
+        for (i, &site) in other.sites.iter().take(other.count as usize).enumerate() {
+            if i == 6 {
+                self.count = self.count.saturating_add(other.count.saturating_sub(12));
+            }
+            self.push(site);
+        }
+    }
+}
+
+impl Calls {
+    /// The calls that a location was copied through, and the one that it is. The outermost comes first.
+    /// The optimizer makes sure that the call around a copy is never a copy. Each step goes to an earlier location, or it would never end.
+    fn around(&self, mut id: u32) -> impl Iterator<Item = u32> + '_ {
+        std::iter::from_fn(move || loop {
+            // There is no such place as NO_CALL. A panic in here would end the process.
+            let at = match *self.sites.get(id as usize)? {
+                Site::Inside(inner, call) if inner < id => {
+                    id = inner;
+                    call
+                }
+                _ => std::mem::replace(&mut id, NO_CALL),
+            };
+            if matches!(self.sites.get(at as usize), Some(Site::Call(_))) {
+                return Some(at);
+            }
+        })
+    }
+    fn trace(&self, id: u32) -> Trace {
+        let count = self.around(id).count();
+        let mut t = Trace { count: count as u32, ..Trace::default() };
+        for (k, at) in self.around(id).enumerate() {
+            let k = count - 1 - k;
+            if k < 6 || k + 6 >= count {
+                t.sites[if k < 6 { k } else { k + 12 - count.max(12) }] = at;
+            }
+        }
+        t
+    }
+}
+
+#[test]
+fn any_numbers_give_a_trace() {
+    // Simple random numbers, also ones that no compiler makes: places after the own one, and no places at all.
+    let mut r = 1u64;
+    let mut below = |n: u32| {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (r >> 33) as u32 % n
+    };
+    for _ in 0..200 {
+        let any = |k: u32| if k < 50 { k } else { NO_CALL - (k - 50) };
+        let sites = (0..40).map(|_| match below(4) {
+            0 => Site::Line,
+            1 => Site::Call(any(below(60))),
+            _ => Site::Inside(any(below(60)), any(below(60))),
+        }).collect();
+        let calls = Calls { sites, ..Calls::default() };
+        let mut all = Trace::default();
+        for id in (0..60).map(any) {
+            let one = calls.trace(id);
+            assert!(one.count <= 40);
+            all.append(&one);
+        }
+        assert!(all.sites.iter().take(all.count as usize).all(|&s| matches!(calls.sites[s as usize], Site::Call(_))));
+        all.count = u32::MAX;
+        all.append(&all.clone());
+        assert_eq!(all.count, u32::MAX);
+    }
+    // The first six and the last six of a long way.
+    let sites = (0..40).map(|k| if k < 20 { Site::Call(0) } else { Site::Inside(k - 1, k - 20) }).collect();
+    let calls = Calls { sites, ..Calls::default() };
+    let t = calls.trace(39);
+    assert_eq!((t.count, t.sites), (21, [19, 0, 1, 2, 3, 4, 14, 15, 16, 17, 18, 19]));
+}
+
+// Called before the runtime jumps out of generated code. No allocation, locks
+// or formatting here, as an arithmetic trap can be handled on another stack.
+// Returns whether the address is in generated code.
+unsafe extern "C" fn record(code: *const c_void, trace: &mut Trace, pc: usize) -> i32 {
+    let code = &*code.cast::<Code>();
+    let (Some(calls), Some(id)) = (&code.locs.1, code.source(pc)) else { return 0 };
+    trace.append(&calls.trace(id));
+    1
+}
+
 pub struct Code {
     module: JITModule,
     funcs: HashMap<usize, FuncId>,
     tests: Vec<FuncId>,
     calls: Vec<FuncId>,
-    /// For each function, where its instructions came from.
-    sources: Vec<(FuncId, u32, Vec<(u32, u32, u32)>)>,
+    /// Where the instructions between two addresses came from. In order, and nothing changes it.
+    spans: Vec<(usize, usize, u32)>,
+    names: HashMap<usize, String>,
     locs: Locs,
     // The code refers to these by address.
     _texts: Vec<Box<[u64]>>,
@@ -153,29 +259,44 @@ impl Code {
         unsafe { self.module.free_memory() }
     }
     pub fn run(&self, f: Entry, fakes: &[(u8, i64)], timeout_ms: i64, memory: i64) -> Outcome {
+        self.run_with_files(f, fakes, timeout_ms, memory, &[])
+    }
+    pub fn run_with_files(&self, f: Entry, fakes: &[(u8, i64)], timeout_ms: i64, memory: i64, files: &[String]) -> Outcome {
         let mut state = [0i64; 16];
         for &(e, start) in fakes {
             state[2 * e as usize] = 1;
             state[2 * e as usize + 1] = start;
         }
         let mut r = Report::empty();
-        let code = unsafe { jit_run(f, state.as_ptr(), timeout_ms, memory, &mut r) };
+        let mut trace = Trace::default();
+        let code = unsafe { jit_run(f, state.as_ptr(), timeout_ms, memory, &mut r, (&raw const *self).cast(), record, &mut trace) };
         if code == 0 {
             return Outcome::Done(r.value, r.leaked);
         }
-        Outcome::Failed(r.why(), self.place(&r))
+        let mut why = r.why();
+        if let Some(calls) = &self.locs.1 {
+            for (k, &site) in trace.sites.iter().take(trace.count as usize).enumerate() {
+                let (file, line) = self.locs.0[site as usize];
+                let Some(path) = files.get(file) else { continue };
+                if k == 6 && trace.count > 12 {
+                    let more = trace.count - 12;
+                    why += &format!("\n  ... {more} call{} omitted ...", if more == 1 { "" } else { "s" });
+                }
+                let Site::Call(f) = calls.sites[site as usize] else { unreachable!() };
+                let name = &self.names[&(f as usize)];
+                why += &format!("\n  in {name}, called from {path}:{line}");
+            }
+        }
+        Outcome::Failed(why, self.place(&r))
+    }
+    fn source(&self, pc: usize) -> Option<u32> {
+        let i = self.spans.partition_point(|s| s.1 <= pc);
+        self.spans.get(i).filter(|s| s.0 <= pc).map(|s| s.2)
     }
     /// The file and line where a call failed.
     pub(crate) fn place(&self, r: &Report) -> Option<(usize, u32)> {
-        let loc = if r.trap != 0 { self.source(r.trap)? } else { r.loc };
+        let loc = if r.trap != 0 { self.source(r.trap as usize)? as i64 } else { r.loc };
         self.locs.0.get(loc as usize).copied()
-    }
-    fn source(&self, address: u64) -> Option<i64> {
-        self.sources.iter().find_map(|(id, size, spans)| {
-            let start = self.module.get_finalized_function(*id) as u64;
-            let at = address.checked_sub(start).filter(|&a| a < *size as u64)? as u32;
-            spans.iter().find(|s| s.0 <= at && at < s.1).map(|s| s.2 as i64)
-        })
     }
 }
 
@@ -218,6 +339,9 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
     set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" });
     set("is_pic", "false");
     set("use_colocated_libcalls", "false");
+    if !callable && cfg!(target_arch = "aarch64") {
+        set("preserve_frame_pointers", "true");
+    }
     set("enable_probestack", "true");
     set("probestack_strategy", "inline");
     set("enable_multi_ret_implicit_sret", "true");
@@ -253,12 +377,31 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
         ids.runtime.insert(name, id);
     }
     let mut locs = Locs::default();
+    if !callable {
+        locs.1 = Some(Default::default());
+    }
     let bodies: Vec<Body> = funcs.iter().map(|&i| match given.get(&i) {
         Some(&at) => given_body(p, i, at),
         None => Lower::func(p, &mut locs, i),
     }).collect();
     let mut test_bodies: Vec<Body> = tests.iter().map(|&i| Lower::test(p, &mut locs, i)).collect();
-    let (bodies, kept) = opt::program(p, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable);
+    // Show a named argument where the parameter is called. Leave out only
+    // the call that forwards to it, before the optimizer copies any code.
+    if let Some(calls) = &mut locs.1 {
+        for (&i, body) in funcs.iter().zip(&bodies) {
+            let Some(&name) = calls.wrappers.get(&i) else { continue };
+            for inst in &body.code {
+                if let Inst::Call(_, f, _, site) = inst {
+                    if p.funcs[*f].1.name == name {
+                        calls.sites[*site as usize] = Site::Line;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let called = funcs;
+    let (bodies, kept) = opt::program(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable);
     let funcs = &kept[..];
     // Only code that runs inside another program counts its steps. Windows can't stop a loop
     // from outside, so there the others look whether their time is up.
@@ -299,7 +442,8 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
     let compile_one = |id: FuncId, mut cx: Context, give_back: &Sender<Context>| {
         cx.compile(&*isa, &mut Default::default()).unwrap();
         let buffer = &cx.compiled_code().unwrap().buffer;
-        let spans: Vec<_> = buffer.get_srclocs_sorted().iter().map(|s| (s.start, s.end, s.loc.as_abs().bits())).collect();
+        let placed = buffer.get_srclocs_sorted().iter().filter(|s| !s.loc.as_abs().is_default());
+        let spans: Vec<_> = placed.map(|s| (s.start, s.end, s.loc.as_abs().bits())).collect();
         let relocs: Vec<_> = buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &cx.func, id)).collect();
         let result = (id, buffer.min_alignment as u64, buffer.data().to_vec(), relocs, spans);
         cx.clear();
@@ -379,19 +523,34 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
         threads.into_iter().for_each(|t| done.extend(t.join().unwrap()));
         done
     });
-    let mut sources = vec![];
-    for (id, alignment, bytes, relocs, spans) in compiled {
-        module.define_function_bytes(id, alignment, &bytes, &relocs).unwrap();
-        sources.push((id, bytes.len() as u32, spans));
+    for (id, alignment, bytes, relocs, _) in &compiled {
+        module.define_function_bytes(*id, *alignment, bytes, relocs).unwrap();
     }
     module.finalize_definitions().unwrap();
+    let mut placed: Vec<_> = compiled.into_iter().map(|c| (module.get_finalized_function(c.0) as usize, c.4)).collect();
+    placed.sort_unstable_by_key(|f| f.0);
+    let mut spans = Vec::with_capacity(placed.iter().map(|f| f.1.len()).sum());
+    for (base, part) in placed {
+        spans.extend(part.into_iter().map(|(lo, hi, loc)| (base + lo as usize, base + hi as usize, loc)));
+    }
+    let mut names = HashMap::new();
+    if let Some(calls) = &locs.1 {
+        names.extend(called.iter().map(|&f| {
+            let n = *calls.wrappers.get(&f).unwrap_or(&p.funcs[f].1.name);
+            // What the compiler wrote for a page: the handlers, and `handle`, which chooses one.
+            let made = p.names.get(n).strip_prefix(crate::syntax::MADE);
+            let name = made.map_or_else(|| p.names.plain(n), |rest| format!("Page{rest}"));
+            // Nobody wrote these two names.
+            (f, if name == "function" || made.is_some_and(|rest| rest.starts_with(".On")) { "callback".into() } else { name })
+        }));
+    }
     if callable {
         for l in 0..p.types.list_count() {
             data.desc(p, l);
         }
     }
     let _texts = data.texts.into_values().collect();
-    Code { module, funcs: ids.funcs, tests: test_ids, calls, sources, locs, _texts, _kinds: data.kinds, descs: data.descs }
+    Code { module, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, _texts, _kinds: data.kinds, descs: data.descs }
 }
 
 struct Ids {
@@ -650,8 +809,10 @@ impl Gen<'_, '_, '_> {
                 self.b.set_cold_block(bad);
                 self.b.ins().brif(ok, after, &[], bad, &[]);
                 self.b.switch_to_block(bad);
+                self.b.set_srcloc(SourceLoc::new(*loc));
                 let loc = self.b.ins().iconst(I64, *loc as i64);
                 self.call(self.ids.runtime["fail_index"], &[i, len, loc], &[]);
+                self.b.set_srcloc(SourceLoc::default());
                 self.b.ins().trap(TrapCode::unwrap_user(1));
                 self.b.switch_to_block(after);
                 let v = self.item(list, i, *slots);
@@ -662,11 +823,13 @@ impl Gen<'_, '_, '_> {
                 let v = self.item(list, i, *slots);
                 self.set(*r, v);
             }
-            Inst::Call(outs, f, args) => {
+            Inst::Call(outs, f, args, site) => {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
+                self.b.set_srcloc(SourceLoc::new(*site));
                 self.call(self.ids.funcs[f], &args, outs);
+                self.b.set_srcloc(SourceLoc::default());
             }
-            Inst::Runtime(out, name, args) => {
+            Inst::Runtime(out, name, args, site) => {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
                 if *name == "retain" {
                     let n = self.b.ins().load(I64, flags, args[0], 0);
@@ -687,7 +850,9 @@ impl Gen<'_, '_, '_> {
                     }
                     return;
                 }
+                self.b.set_srcloc(SourceLoc::new(*site));
                 self.call(self.ids.runtime[name], &args, out.as_slice());
+                self.b.set_srcloc(SourceLoc::default());
             }
             Inst::If(c, a, z) => {
                 let c = self.get(*c);

@@ -277,6 +277,9 @@ static LOCAL struct {
 #endif
 ;
 #define HEAP (thread.heap)
+#ifdef JIT
+#include "trace.h"
+#endif
 #else
 #define HEAP (&first)
 #endif
@@ -294,6 +297,14 @@ COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 #else
 COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
     fail_loc = loc;
+#ifdef JIT
+#ifdef _WIN32
+    // Compiled C has no chain of frames there, and no calls are better than wrong ones.
+    trace.count = 0;
+#else
+    callers((uintptr_t)__builtin_frame_address(0), 0);
+#endif
+#endif
 #if defined(JIT) && !defined(_WIN32)
     away = late = 0;
 #endif
@@ -1926,6 +1937,9 @@ static struct {
     int code;
     int64_t loc, a, b;
     uintptr_t trap;
+#ifdef JIT
+    Trace trace;
+#endif
     // Changes with each job. It is odd while helpers may still join.
     _Atomic(uint32_t) turn;
     _Atomic(int) busy;
@@ -1967,6 +1981,8 @@ static void after_overflow(void) {
 static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
 #ifdef JIT
     thread.trap_address = 0;
+    rounds_frame = (uintptr_t)__builtin_frame_address(0);
+    trace.count = 0;
 #endif
     int code = JUMP_HERE(rounds_env);
     if (code == 0) {
@@ -1981,6 +1997,7 @@ static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
 static void replay(Slot *out, int64_t m) {
 #ifdef JIT
     thread.trap_address = 0;
+    trace.count = 0;
 #endif
     for (int64_t k = 0; k < m; k += 2) out[k].i = 0, out[k + 1].f = HUGE_VAL;
 }
@@ -2018,6 +2035,7 @@ static void share_job(void) {
                 job.code = code, job.loc = fail_loc, job.a = fail_a, job.b = fail_b;
 #ifdef JIT
                 job.trap = thread.trap_address;
+                job.trace = trace;
 #endif
             }
             unlock(&job_lock);
@@ -2151,6 +2169,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
             fail_a = job.a, fail_b = job.b;
 #ifdef JIT
             thread.trap_address = job.trap;
+            trace = job.trace;
 #endif
             rt_fail(job.code, job.loc);
         }
@@ -2947,6 +2966,11 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *e) {
     case EXCEPTION_ILLEGAL_INSTRUCTION: case EXCEPTION_INT_DIVIDE_BY_ZERO: case EXCEPTION_INT_OVERFLOW:
         trap_code = ARITHMETIC;
         thread.trap_address = (uintptr_t)e->ExceptionRecord->ExceptionAddress;
+#ifdef __x86_64__
+        arithmetic(e->ContextRecord->Rbp);
+#else
+        arithmetic(e->ContextRecord->Fp);
+#endif
         break;
     case EXCEPTION_STACK_OVERFLOW: case EXCEPTION_ACCESS_VIOLATION: trap_code = STACK; break;
     default: return EXCEPTION_CONTINUE_SEARCH;
@@ -3025,6 +3049,15 @@ static void on_signal(int sig, siginfo_t *info, void *context) {
         if (sig != SIGSEGV && sig != SIGBUS) {
             // For these two, the address is that of the instruction.
             thread.trap_address = (uintptr_t)info->si_addr;
+#if defined(__APPLE__) && defined(__aarch64__)
+            arithmetic(((ucontext_t *)context)->uc_mcontext->__ss.__fp);
+#elif defined(__APPLE__)
+            arithmetic(((ucontext_t *)context)->uc_mcontext->__ss.__rbp);
+#elif defined(__linux__) && defined(__x86_64__)
+            arithmetic(((ucontext_t *)context)->uc_mcontext.gregs[REG_RBP]);
+#elif defined(__linux__) && defined(__aarch64__)
+            arithmetic(((ucontext_t *)context)->uc_mcontext.regs[29]);
+#endif
             code = ARITHMETIC;
         }
         end_with(code, context);
@@ -3183,7 +3216,11 @@ static void empty_heap(void) {
 }
 Run *jit_first(void) { return &first.run; }
 // Runs f from a clean start. `fakes` holds a flag and a starting value for each effect.
-int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out) {
+int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out, const void *map, Record visit, Trace *calls) {
+    lines = map;
+    record = visit;
+    run_frame = (uintptr_t)__builtin_frame_address(0);
+    trace.count = 0;
     for (int i = 0; i < 8; i++) fake[i] = fakes[2 * i], fake_state[i] = fakes[2 * i + 1];
     fake_file_count = 0;
     seeded = fake[1];
@@ -3205,6 +3242,8 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
     thread.active = 0;
     if (timeout_ms) set_timer(0);
     if (code == STACK) after_overflow();
+    run_frame = 0;
+    if (code) *calls = trace;
     report(code, out);
     if (code == 0) {
         for (int i = 0; i < 2 * fake_file_count; i++) rt_release(fake_files[i]);

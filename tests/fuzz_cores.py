@@ -3,7 +3,7 @@
 usage: fuzz_cores.py COMPILER SEED SECONDS"""
 import os, pathlib, random, subprocess, sys, tempfile, time
 from enough import Enough
-from fuzz_output import same
+from fuzz_output import same, without_calls
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -18,6 +18,8 @@ function pick(v: int[][], i: int): int { return v[i % v.length][0] }
 function pull(p: P, all: P[]): P { let x = 0.0; for (const q of all) x += (q.x - p.x) * 0.01; return { ...p, x: p.x + x, n: (p.n + all.length) % 1000 } }
 function mass(v: int[], k: int): int { return v.reduce((s, x) => (s * 3 + x * k) % 1009, k) + v.sum() % 100 }
 function rows(v: int[][], k: int): int { let t = 0; for (const row of v) { for (const x of row) { if (x % 7 == k) break; t += x } }; return t % 1000 }
+enum Tile { Bare, Rock(int), Ore(int[], number), Heap(Tile[]) }
+function look(t: Tile, i: int): int { return match (t) { Bare => i, Rock(n) => (n + i) % 1000, Ore(v, x) => v[i % v.length] + (x > 1 ? 1 : 0), Heap(all) => all.length + i % 7 } }
 function first(v: int[], k: int): int { for (const x of v) { if (x % 11 == k % 11) return x }; return v.some(x => x > k) ? 1 : v.findIndex(x => x == k) }
 """
 
@@ -76,10 +78,11 @@ def loop(out):
             f"xs = xs.map(x => mass({rnd.choice(['xs', 'ys'])}, x % 50))",
             f"ys = xs.map(x => (first({rnd.choice(['xs', 'ys'])}, x) + {whole(['x', 'k'], ['f'], 1)}) % 1000)",
             "xs = ys.map(x => rows(grid, x % 7))",
+            "xs = ys.map(x => look(tiles[x % 4], x))",
             "grid = grid.map(row => row.map(x => (x + rows(grid, x % 7) + mass(row, 3)) % 1000))",
         ]))
     elif kind == 10:
-        call = rnd.choice(["mass(xs, i)", "rows(grid, i % 7)", "first(ys, i)", "mass(grid[i % 8], i)", "total(xs) % 100"])
+        call = rnd.choice(["mass(xs, i)", "rows(grid, i % 7)", "first(ys, i)", "mass(grid[i % 8], i)", "total(xs) % 100", "look(tiles[i % 4], i)", "look(tiles[k % 4], xs[i % 64])"])
         out.append(f"for (let i = {start}; i < {n}; i++) {{ {skip}\n t += {call} }}")
     elif kind == 11:
         # A list that changes while a loop goes through it. The loop sees it as it was.
@@ -135,6 +138,18 @@ function main() uses Console {
                          env={**os.environ, "MAX_CORES": "2", "SHARE_ALL": "1", "SHOW_CODE": "1"})
     assert got.returncode == 0 and got.stdout.strip() == "20 0" and "Cores {" in got.stderr, got
 
+    # A `match` on a parameter counts nothing, so a loop that calls one can be shared.
+    path.write_text(HEAD + """function main() uses Console {
+  const tiles = [Tile.Rock(5), Tile.Ore([4, 8, 15], 1.5)]
+  let sum = 0
+  for (let i = 0; i < 100; i++) sum += look(tiles[i % 2], i)
+  console.log(sum)
+}
+""")
+    got = run(compiler, "run", path, MAX_CORES="2", SHARE_ALL="1", SHOW_CODE="1")
+    want = sum((5 + i) % 1000 if i % 2 == 0 else [4, 8, 15][i % 3] + 1 for i in range(100))
+    assert got.returncode == 0 and got.stdout.strip() == str(want) and "Cores {" in got.stderr, got
+
     while enough.more(programs=count, built=built):
         out = []
         for _ in range(rnd.randrange(1, 7)):
@@ -150,6 +165,7 @@ function main() uses Console {{
   const f = 0.25
   let k = {rnd.randrange(9)}
   let [t, u, t2] = [0, 0, 0]
+  const tiles = [Tile.Bare, Tile.Rock(5), Tile.Ore([4, 8, 15], 1.5), Tile.Heap([Tile.Rock(1), Tile.Bare])]
   for (let i = 0; i < 64; i++) {{ xs.push(i * 7 % 64); ys.push(i); ps.push({{ x: i * 0.5, y: 2, n: i, on: i % 2 == 0 }}) }}
   for (let i = 0; i < 8; i++) {{ let row: int[] = []; for (let j = 0; j < 60; j++) row.push(i * j); grid.push(row) }}
   for (let round = 0; round < 3; round++) {{
@@ -177,7 +193,8 @@ function main() uses Console {{
             assert log.returncode == 0 and not log.stdout and not log.stderr, log
             got["built"] = run(f"{d}/built", **env)
         for how, result in got.items():
-            if not same(want, result):
+            wanted = subprocess.CompletedProcess(want.args, want.returncode, want.stdout, without_calls(want.stderr)) if how == "built" else want
+            if not same(wanted, result):
                 keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_cores_{seed}_{count}.{ext}"
                 keep.write_text(path.read_text())
                 sys.exit(f"{how} differs for {keep}\none core, no optimizer:\n{want}\n{how}:\n{result}")

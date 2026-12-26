@@ -703,6 +703,7 @@ class Jobs(dict):
 
 jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", "tests/own/language", "tests/own/imports", "tests/own/names", "tests/own/compare", "tests/own/page", "tests/own/game", "tests/seen", "tests/texts." + name, *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
 jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/control." + name, "tests/components." + name, "tests/modules", "tests/own/language", "tests/own/imports", "tests/own/names", "tests/own/compare", "tests/own/page", "tests/own/game", "tests/seen", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
+jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", "tests/own/language", "tests/own/imports", "tests/own/names", "tests/own/compare", "tests/own/page", "tests/own/game", "tests/seen", "tests/numbers." + name, *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
 jobs["failure messages"] = fails
 jobs["zero bytes in file paths"] = file_paths
 jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
@@ -722,6 +723,7 @@ for s in (seed, seed + 1):
 jobs[f"random maps {seed}"] = lambda: run(sys.executable, "tests/fuzz_maps.py", compiler, seed, seconds).strip()
 jobs[f"random texts {seed}"] = lambda: run(sys.executable, "tests/fuzz_texts.py", compiler, seed, seconds).strip()
 jobs[f"stable sorts and nested lists {seed}"] = lambda: run(sys.executable, "tests/fuzz_collections.py", compiler, seed, seconds).strip()
+jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/fuzz_numbers.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
 jobs["copy coverage limits"] = copy_coverage
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
@@ -765,7 +767,7 @@ jobs["a page that changes"] = lambda: page("tests/page")
 jobs["tests in tests/page-events"] = lambda: tests("tests/page-events")
 jobs["events of a page"] = lambda: page("tests/page-events", "page-events.cjs")
 jobs["the example page"] = lambda: page("examples/todo")
-for f in ("trees", "change", "generics", "functions"):
+for f in ("trees", "change", "generics", "functions", "numbers"):
     jobs[f"optimized {f}"] = lambda f=f: optimized(f)
 jobs["the guide"] = guide
 jobs["what errors say"] = errors

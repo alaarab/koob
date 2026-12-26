@@ -25,6 +25,9 @@ const ARITHMETIC: i64 = 2;
 
 /// How many instructions a function may have to be copied into its callers.
 const SMALL: usize = 60;
+/// Functions of the library for what hardly ever happens. A copy of them would only make
+/// their callers too large to be copied themselves.
+const RARE: [&str; 1] = ["Math.scaled"];
 /// How many instructions or registers a function may grow to by that.
 const LARGE: usize = 6000;
 
@@ -46,6 +49,7 @@ pub fn program(p: &Program, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Bod
     if std::env::var_os("SKIP_OPTIMIZER").is_some() {
         return (bodies, funcs.to_vec());
     }
+    let rare = |f: usize| RARE.contains(&&*p.names.get(p.funcs[f].1.name));
     let at: HashMap<usize, usize> = funcs.iter().enumerate().map(|(k, &i)| (i, k)).collect();
     let mut bodies: Vec<Option<Body>> = bodies.into_iter().map(Some).collect();
     let mut done: Vec<Option<Body>> = bodies.iter().map(|_| None).collect();
@@ -56,7 +60,7 @@ pub fn program(p: &Program, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Bod
         while let Some((k, ready)) = todo.pop() {
             if ready {
                 let mut b = bodies[k].take().unwrap();
-                inline(&mut b, &|f| at.get(&f).and_then(|&k| done[k].as_ref()));
+                inline(&mut b, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
                 body(p, &mut b);
                 done[k] = Some(b);
                 in_order.push(k);
@@ -69,7 +73,7 @@ pub fn program(p: &Program, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Bod
     let mut keep = HashSet::new();
     let mut todo: Vec<usize> = funcs.iter().copied().filter(|&i| needed(i)).collect();
     for t in tests.iter_mut() {
-        inline(t, &|f| at.get(&f).and_then(|&k| done[k].as_ref()));
+        inline(t, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
         body(p, t);
         calls(&t.code, &mut |f| todo.push(f));
     }

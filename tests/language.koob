@@ -606,3 +606,21 @@ test("a comparison can use any name", () => {
     a - b + sortCompare)
   expect(ys == [1, 2])
 })
+function scopeSame(): int { return 1 }
+test("a variable of the same name as what it comes from", () => {
+  let xs = [[1, 2], [3, 4]]
+  if (true) {
+    let xs = xs.pop()
+    expect(xs).toBe([3, 4])
+  }
+  expect(xs).toBe([[1, 2]])
+  expect([0].map(x => {
+    if (x == 1) return 0
+    else { const scopeSame = 2
+      if (scopeSame() == 1) return scopeSame + 1 }
+    return 4
+  })).toBe([3])
+  let deep: int[][][] = []
+  deep.splice(0, xs.pop().length - 2, [xs.length == 0 ? [] : [7]])
+  expect(deep).toBe([[[]]])
+})

@@ -540,3 +540,9 @@ function f(): int {
 ---
 function f(): number { return 0.5 - 9223372036854775808 }
 => 1: `9223372036854775808` is not a 64-bit integer
+---
+function f() { [1].forEach(x => { for (; true; match (x) { _ => { return } }) {} }) }
+=> 1: `return`, `break` and `continue` don't work between the parentheses of `for`. Put this into the loop
+---
+function f() { for (; false; match (0) { _ => { continue } }) {} }
+=> 1: `return`, `break` and `continue` don't work between the parentheses of `for`. Put this into the loop

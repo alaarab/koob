@@ -983,6 +983,12 @@ fn set_apart(b: &mut Block, names: &mut Names) {
         *name = one.1;
         b.stmts[k + 1..].iter_mut().for_each(|s| rewrite::Rewrite::stmt(&mut one, s));
         b.tail.iter_mut().for_each(|e| rewrite::Rewrite::expr(&mut one, e));
+        // What is called is a function.
+        b.each_mut(&mut |e| if let Kind::Call(n, _) | Kind::Component(n, _) = &mut e.kind {
+            if *n == one.1 {
+                *n = one.0;
+            }
+        });
     }
 }
 /// The body of an `x => { ... }`, with the values that it returns as values of the block. What
@@ -1072,6 +1078,28 @@ fn acts(e: &Expr) -> bool {
 fn acts_inside(e: &Kind) -> bool {
     let Kind::Method(_, args) = e else { return false };
     acts_inside(&args[0].kind) || args[1..].iter().any(acts)
+}
+/// Whether any of these can end more than themselves. `inner` says that they are in a loop of their own.
+fn leaves_loop(stmts: &[Stmt], inner: bool) -> bool {
+    let block = |b: &Block, inner| leaves_loop(&b.stmts, inner) || b.tail.as_ref().is_some_and(|e| leaves_expr(e, inner));
+    fn leaves_expr(e: &Expr, inner: bool) -> bool {
+        let mut found = false;
+        // This also gets to the blocks further in, which only matters for a `break` in a loop there.
+        walk(e, &mut |k| found |= match k {
+            Kind::Block(b) => leaves_loop(&b.stmts, inner),
+            Kind::If(_, a, b) => leaves_loop(&a.stmts, inner) || b.as_ref().is_some_and(|b| leaves_loop(&b.stmts, inner)),
+            Kind::Match(_, arms) => arms.iter().any(|a| leaves_loop(&a.body.stmts, inner)),
+            _ => false,
+        });
+        found
+    }
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::Break | StmtKind::Continue => !inner,
+        StmtKind::While(_, b, _) | StmtKind::For(_, _, b) => block(b, true),
+        StmtKind::Let { value: e, .. } | StmtKind::Expect(e) | StmtKind::Expr(e) | StmtKind::Assign(_, _, e) | StmtKind::Mutate(_, _, Some(e)) => leaves_expr(e, inner),
+        StmtKind::Mutate(_, _, None) => false,
+    })
 }
 fn has_statements(e: &Expr) -> bool {
     let mut found = false;
@@ -1592,6 +1620,8 @@ impl<'a> Parser<'a, '_> {
                             first(p, &mut e.value, stmts);
                         }
                     }
+                    // What is in these gets its type from the list.
+                    Kind::If(c, a, b) if [Some(&*a), b.as_ref()].iter().flatten().any(|b| b.stmts.is_empty() && matches!(b.tail.as_deref(), Some(Expr { kind: Kind::List(_) | Kind::Object(..), .. }))) => first(p, c, stmts),
                     _ => {
                         let (line, name) = (e.line, p.made_up());
                         let value = std::mem::replace(e, Expr::new(line, Kind::Var(name)));
@@ -1990,6 +2020,15 @@ impl<'a> Parser<'a, '_> {
             }
             let (before, value, then) = self.taken(value);
             b.stmts.extend(before);
+            if matches!(&then, Some(Stmt { kind: StmtKind::Mutate(place, ..), .. }) if root(place) == Some(name)) {
+                // `const xs = xs.pop()` takes the item out of the old one.
+                let item = self.made_up();
+                b.stmts.push(Stmt { line, kind: StmtKind::Let { name: item, mutable: false, ty: None, value } });
+                b.stmts.extend(then);
+                let value = Expr::new(line, Kind::Var(item));
+                b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } });
+                return Ok(());
+            }
             b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } });
             b.stmts.extend(then);
             return Ok(());
@@ -2277,6 +2316,9 @@ impl<'a> Parser<'a, '_> {
         let cond = if self.at(";") { Expr::new(line, Kind::Bool(true)) } else { self.expr()? };
         self.need(";")?;
         let step = if self.at(")") { None } else { Some(Box::new(Stmt { line, kind: self.simple(line)?.0 })) };
+        if step.as_ref().is_some_and(|s| leaves_loop(std::slice::from_ref(s), false)) {
+            return Err(Error { line, msg: "`return`, `break` and `continue` don't work between the parentheses of `for`. Put this into the loop".into() });
+        }
         self.need(")")?;
         let body = self.action()?;
         Ok(Stmt { line, kind: StmtKind::While(cond, body, step) })

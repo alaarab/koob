@@ -431,6 +431,54 @@ fn adopt_knows_the_file_of_a_type_and_what_a_case_holds() {
     assert_eq!(s.adopt(&olds[1]).unwrap().get("coins").unwrap().int(), 3);
 }
 
+/// `main` has a list of the `Enemy` in one file, and other files have one that only they see.
+#[test]
+fn adopt_finds_a_type_whose_file_moved_beside_others_of_its_name() {
+    let main = |from: &str, more: &str| format!("import {{ Enemy }} from \"./{from}\"\nimport {{ other }} from \"./{more}\"
+        type World = {{ enemies: Enemy[] }}
+        function start(): World {{ return {{ enemies: [{{ hp: 7 }}] }} }}
+        function hidden(): int {{ return other() }}\n");
+    let enemy = "export type Enemy = { hp: int }\n";
+    let hidden = "type Enemy = { hp: int, near: int }\nfunction made(): Enemy { return { hp: 3, near: 4 } }\nexport function other(): int { return made().near }\n";
+    let rules = Rules::new("moved", &main("enemies", "ai"));
+    let path = |name: &str| rules.0.join(format!("{name}.{NAME}"));
+    let write = |name: &str, text: &str| std::fs::write(path(name), text).unwrap();
+    std::fs::create_dir_all(rules.0.join("parts")).unwrap();
+    write("enemies", enemy);
+    write("ai", hidden);
+    let mut s = rules.load();
+    let world = s.call("start", []).unwrap();
+    let there = |s: &Script| s.adopt(&world).unwrap().read::<i64>("enemies", "hp").unwrap();
+
+    // One of the two moves.
+    std::fs::remove_file(path("enemies")).unwrap();
+    write("parts/enemies", enemy);
+    rules.write(&main("parts/enemies", "ai"));
+    assert!(s.reload().unwrap());
+    assert_eq!(there(&s), [7]);
+    // It moves while the other one is gone, too.
+    let alone = "export function other(): int { return 4 }\n";
+    write("ai", alone);
+    assert!(s.reload().unwrap());
+    assert!(there(&s).is_empty());
+    write("ai", hidden);
+    assert!(s.reload().unwrap());
+    assert_eq!(there(&s), [7]);
+    // Both moved, so nothing says which is which.
+    std::fs::remove_file(path("ai")).unwrap();
+    write("parts/ai", hidden);
+    rules.write(&main("parts/enemies", "parts/ai"));
+    assert!(s.reload().unwrap());
+    assert!(there(&s).is_empty());
+    // Files that stay go first: here only the other one moved.
+    let world = s.call("start", []).unwrap();
+    std::fs::remove_file(path("parts/ai")).unwrap();
+    write("ai", hidden);
+    rules.write(&main("parts/enemies", "ai"));
+    assert!(s.reload().unwrap());
+    assert_eq!(s.adopt(&world).unwrap().read::<i64>("enemies", "hp").unwrap(), [7]);
+}
+
 #[test]
 fn adopt_knows_a_file_from_another_folder() {
     let rules = Rules::new("roots", "type State = { coins: int }\nexport function other(): State { return { coins: 3 } }\nimport { two } from \"./sub/main\"\nfunction both(): int { return two() }\n");

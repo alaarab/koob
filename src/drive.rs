@@ -33,6 +33,7 @@ A script has one command on each line, and can start a line with the time in sec
        set world.score = 100           changes the game
   0    input { x: 1 }        all of the input at once, for games with a type of their own for it
        random 7              random input from here on, always the same for the same number
+       chance 7              the same for what the game itself does with chance. This comes first
 
 `world` is the game's state. A line without a time happens right after the one before it.
 A game takes 60 steps in each second.";
@@ -64,6 +65,8 @@ struct Writer {
     pressed: BTreeMap<String, usize>,
     random: bool,
     game: i64,
+    /// The line of the first command.
+    first: usize,
     /// The code for a step, the code that ends a tap after it, and the input's type.
     update: String,
     held: String,
@@ -249,6 +252,13 @@ impl Writer {
                 self.pressed.clear();
                 self.random = true;
             }
+            "chance" => {
+                // `translate` has already used it.
+                rest.parse::<i64>().map_err(|_| "this is `chance NUMBER`, and with each number the game does something else")?;
+                if line != self.first {
+                    return Err("`chance` has to be the first command".into());
+                }
+            }
             _ => return Err(format!("there is no command `{word}`. `{NAME} drive` lists them")),
         }
         Ok(())
@@ -287,9 +297,10 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
     let world = &game.world;
     w.lines.push(String::new());
     // Random input from the start also changes what the game itself does with chance.
-    let first = script.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
+    let (at, first) = script.lines().map(str::trim).enumerate().find(|(_, l)| !l.is_empty() && !l.starts_with('#')).unwrap_or((0, ""));
+    w.first = at + 1;
     let first = first.trim_start_matches(['0', '.', ' ', '\t']);
-    let seed = first.strip_prefix("random ").and_then(|n| n.trim().parse::<i64>().ok()).unwrap_or(0);
+    let seed = first.strip_prefix("random ").or(first.strip_prefix("chance ")).and_then(|n| n.trim().parse::<i64>().ok()).unwrap_or(0);
     for (i, text) in script.lines().enumerate() {
         let line = i + 1;
         w.lines.push(String::new());
@@ -332,7 +343,7 @@ function {MADE}.main(): int uses Console, Canvas, Clock, Random {{
 Play.game({seed})
 let world = start()
 let before = world
-let broken = {MADE}.rules(before, world)
+let broken = {MADE}.begins(world)
 if (broken > 0) return broken
 let step = 0
 {}return 0\n}}\n",

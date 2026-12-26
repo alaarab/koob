@@ -270,6 +270,39 @@ def bots():
             assert why is None or why in call("test", d, code=1)
         code.write_text(COUNTER.replace("LINE", "").replace("RULE", far).replace("function bot", "function other"))
         assert "`function bot(state: State, seed: int): Push`" in call("test", d, code=1)
+    # A replay says all of the input exactly, and what isn't found again is no replay.
+    game = "function start(): {0} {{ return {1} }}\nfunction update(w: {0}, i: {2}): {0} {{ {3} }}\n{4}\n"
+    simple = "function bot(w: int, seed: int): int { return 1 }\n"
+    for file, source, line in [
+        ("negative", game.format("boolean", "false", "number", "return 1 / i < 0", "function bot(w: boolean, seed: int): number { return -0.0 }\nnever(\"negative\", (w: boolean) => w)"), "input -0.0"),
+        ("large", game.format("number", "0.0", "number", "return i", "function bot(w: number, seed: int): number { return 1.0 / 0.0 }\nnever(\"large\", (w: number) => w > 1e300)"), "input (1.0 / 0.0)"),
+        ("large", game.format("number", "0.0", "number", "return i", "function bot(w: number, seed: int): number { return 2.0 ** 63.0 }\nnever(\"large\", (w: number) => w > 1e18)"), "input 9223372036854776000.0"),
+        ("inside", "interface Push { a: number, b: string }\n" + game.format("number", "0.0", "Push", "return i.a", "function bot(w: number, seed: int): Push { return { a: 0.0 / 0.0, b: \"x\\n\" } }\nnever(\"inside\", (w: number) => w != w)"), 'input { a: (0.0 / 0.0), b: "x\\n" }'),
+        ("the-bots-stopped-the-game", game.format("int", "0", "int", "return i", simple + 'function draw(w: int) uses Canvas, Random { expect(randomInt(6) != 5) }\nnever("other", (w: int) => false)'), "chance "),
+        ("moving", game.format("int", "0", "Input", 'return i.keyDown("W") ? 1 : 0', 'never("moving", (w: int) => w == 1)'), "up: true, letters: 4194304"),
+        ("rule", game.format("int", "0", "int", "return i", simple + 'never("!", (w: int) => w == 1)'), "input 1"),
+    ]:
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            (d / f"main.{name}").write_text(source)
+            call("test", d, code=1)
+            replay = d / f"replays/{file}.play"
+            assert line in replay.read_text(), replay.read_text()
+            broken(replay, "after ")
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        # Nothing comes before the first step, so there is nothing to compare.
+        (d / f"main.{name}").write_text(game.format("int", "0", "int", "return w + 1", simple + 'never("still", (a: int, b: int) => a == b)'))
+        fixed(1)
+        out = call("drive", d, "--random", "1", "--seconds", "4.1", "--always", "world < 246", code=1)
+        assert "after 246 steps" in out, out
+        # Replays also run in a game without rules.
+        (d / f"main.{name}").write_text(game.format("int", "0", "int", "return w + 1", ""))
+        (d / "replays").mkdir()
+        (d / "replays/check.play").write_text("0 input 1\n1 expect world == 60\n")
+        fixed(1)
+        (d / "replays/check.play").write_text("0 input 1\n1 expect world == 0\n")
+        broken(d / "replays/check.play", "this expectation is false")
     # Only the generated bot reads the dimensions.
     for dimension in ("WIDTH", "HEIGHT"):
         with tempfile.TemporaryDirectory() as d:

@@ -14,6 +14,12 @@
 - Fixed: with imports, `const p = { score: 1 }` could be an error because of a type that only another file sees. The types that a file sees now come first.
 - **Now an error:** more types than a type has parameters, as in `Box<int, string>` for `Box<T>`, and the name of another enum in a `match`, as in `Other.Ready => ...`. Both were ignored.
 - **Changed, as in TypeScript:** `"abc".replaceAll("", "-")` gives `-a-b-c-`. Before, it gave `abc`, although `replace("", "-")` always gave `-abc`.
+- **Fixed: replays that passed although the game was wrong.** `koob test` didn't play the files in `replays` if the game had no `never`. A replay that the bots wrote lost the sign of `-0.0`, wrote an infinite number or `NaN` as a name, and
+  played a failure that only comes by chance while drawing with other chance. It could also hold W without going up, which no player can do. A new replay is only saved now if it shows the failure again.
+- Fixed for rules: one with the state before and after a step was also asked before the first step, with the same state twice. `koob drive --seconds 4.1` played one step too few. The bots searched for many seconds after an input with `NaN`.
+  A rule without a letter in its name got a replay that was never found again.
+- Fixed in the page of `koob play`: "Copy script" left out the step that failed, and a finger or Space that went down during a pause.
+- New in scripts for games: `chance 7` as the first command decides what the game itself does with chance.
 - **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
 - **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.
 - **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and

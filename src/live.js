@@ -117,7 +117,9 @@ function again() {
 function script() {
   const out = [], held = new Set();
   const spots = [{ x: 0, y: 0, down: 0 }, { x: 0, y: 0, down: 0 }];
-  for (let step = 0; step < now; step++) {
+  // With the step that failed, if one did.
+  const end = now + (broken ? 1 : 0);
+  for (let step = 0; step < end; step++) {
     const i = log[step], say = text => out.push(`${(step / 60).toFixed(3)} ${text}`);
     const keys = [];
     for (let k = 0; k < 26; k++) if (i[14] >> k & 1) keys.push(String.fromCharCode(65 + k));
@@ -143,7 +145,7 @@ function script() {
       Object.assign(spot, { x, y, down: touching });
     }
   }
-  return out.concat(`${(now / 60).toFixed(3)} show world`, "").join("\n");
+  return out.concat(`${(end / 60).toFixed(3)} show world`, "").join("\n");
 }
 const seek = to => { playing = false; attempt(() => go(Math.min(Math.max(to, 0), log.length))); };
 $("toggle").onclick = e => { toggle(); e.target.blur(); };
@@ -165,7 +167,13 @@ addEventListener("keydown", e => {
   if (e.code === "BracketRight") seek(now + 1);
 });
 
-step = () => { log.push(input()); advance(); };
+step = () => {
+  const i = input(), old = log[now - 1] ?? [];
+  // What went down while the game stood still goes down now. A script can't say it in another way.
+  for (const [down, just] of [[8, 9], [2, 3], [12, 13]]) if (i[down] && !old[down]) i[just] = 1;
+  log.push(i);
+  advance();
+};
 frame = t => {
   owed = Math.min(owed + (t - last) / 1000, 0.1);
   last = t;

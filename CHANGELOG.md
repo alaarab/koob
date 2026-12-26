@@ -61,12 +61,8 @@
 - **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and
   with 1,000 units 2.9 instead of 6.9. Changed in place, a tick with one to three events takes 120 ns instead of 131. Any `quick` call has less work around it.
   `bench/host` measures all of this with `state`.
-## Unreleased
-- In 0.1.1, `Math.min` and `Math.max` could ignore a NaN or return the wrong sign for zero. This also affected `clamp`.
-- In 0.1.1, `Math.hypot` could give infinity or zero even when the length fit.
-- In 0.1.1, `Math.pow` could lose small results of negative powers and mishandle NaN, signed zero and infinity.
-- In 0.1.1, `Math.sin` and `Math.cos` could give values outside the range from −1 to 1 for large angles. `Math.sin` also lost the sign of zero.
-- In 0.1.1, `toFixed(0)` rounded the number just below 0.5 up to 1.
+- **Fixed: wrong results without an error, with numbers at the edges.** In 0.1.1 `Math.min`, `Math.max` and `clamp` could ignore a `NaN` or give the wrong sign for zero, `Math.hypot` gave infinity or 0 for very large and very small sides,
+  `Math.pow` gave 0 for small results such as `Math.pow(2, -1024)` and was wrong for some powers of `NaN`, `-0.0` and infinity, `Math.sin` and `Math.cos` of large angles gave numbers beyond 1, and `toFixed(0)` made 1 of the number just below 0.5.
 
 ## 0.1.1
 

@@ -8,6 +8,14 @@ test("the length fits even when its square doesn't", () => {
   expect(Math.hypot(0 / 0, 1 / 0) == 1 / 0 && Number.isNaN(Math.hypot(0 / 0, 1)))
 })
 
+test("ordinary lengths keep every bit", () => {
+  for (let i = 0; i < 1000; i++) {
+    const x = i * 37.7 - 11111
+    const y = i * i / 7
+    expect(Math.hypot(x, y) == Math.sqrt(x * x + y * y))
+  }
+})
+
 test("a negative power can fit even when its reciprocal doesn't", () => {
   expect(Math.pow(2, -1024) == 5.562684646268003e-309)
   expect(Math.pow(-1e155, -2) == 1e-310)

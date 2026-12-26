@@ -2,6 +2,7 @@
 //! the same as expected.txt, which comes from a program that loaded the code live.
 use koob::{built, Built, Engine, Script, Value};
 use std::fmt::Write;
+mod decimals;
 
 koob::fields! {
     struct Vec3 { x: f32, y: f32, z: f32 }
@@ -138,6 +139,7 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
 }
 
 fn all(load: impl Fn(&str, Built, &str) -> Result<Script, String>) -> Result<String, String> {
+    decimals::check(load("decimals", built!("decimals"), "../decimals")?)?;
     let mut out = String::new();
     play(&mut out, "rocks", &mut load("rocks", built!("rocks"), "../../examples/rocks")?)?;
     play(&mut out, "swarm", &mut load("swarm", built!("swarm"), "../../examples/swarm")?)?;

@@ -925,6 +925,65 @@ RT int64_t rt_parse_int(int64_t x, int64_t loc) {
     return n;
 }
 
+static inline double as_float(int64_t x) { double d; __builtin_memcpy(&d, &x, 8); return d; }
+static inline int64_t from_float(double d) { int64_t x; __builtin_memcpy(&x, &d, 8); return x; }
+
+// Compare the digits with the exact middle m * 2^power. For a negative power
+// multiply by 5 instead of 2 and move the decimal point left. At most 25 bits
+// times 5^150 gives 113 digits. Work from the units up, twelve powers at a time.
+static int compare_middle(const char *s, int len, unsigned m, int power) {
+    char digits[114];
+    int n = 0;
+    do digits[n++] = m % 10; while (m /= 10);
+    for (int left = power < 0 ? -power : power; left > 0; left -= 12) {
+        unsigned factor = 1, carry = 0;
+        for (int j = 0; j < 12 && j < left; j++) factor *= power < 0 ? 5 : 2;
+        for (int j = 0; j < n; j++) {
+            carry += digits[j] * factor;
+            digits[j] = carry % 10;
+            carry /= 10;
+        }
+        while (carry) digits[n++] = carry % 10, carry /= 10;
+    }
+    int middle = n + (power < 0 ? power : 0);
+
+    // Compare the positions of the points first, then the significant digits.
+    int i = s[0] == '-' || s[0] == '+', point = 0, dot = 0, leading = 1, diff = 0;
+    for (; i < len && s[i] != 'e' && s[i] != 'E'; i++) {
+        if (s[i] == '.') { dot = 1; continue; }
+        if (!dot) point++;
+        if (leading && s[i] == '0') { point--; continue; }
+        leading = 0;
+        if (!diff) diff = s[i] - '0' - (n ? digits[--n] : 0);
+    }
+    if (i < len) {
+        i++;
+        int neg = s[i] == '-', exp = 0;
+        if (neg || s[i] == '+') i++;
+        for (; i < len && exp < 1000; i++) exp = exp * 10 + s[i] - '0';
+        point += neg ? -exp : exp;
+    }
+    if (point != middle) return point - middle;
+    while (!diff && n) diff = -digits[--n];
+    return diff;
+}
+
+// Rounding twice can only go wrong when the double is exactly halfway.
+// In units of half a step it must be an odd integer, even at zero and overflow.
+static double for_single(const char *s, int len, double x) {
+    double a = __builtin_fabs(x);
+    int e = (from_float(a) >> 52) - 1023;
+    if (e < -150 || e > 127) return x;
+    int power = e < -126 ? -150 : e - 24;
+    double step = as_float((int64_t)(power + 1023) << 52);
+    double units = a / step;
+    unsigned m = (unsigned)units;
+    if (m != units || !(m & 1)) return x;
+    int diff = compare_middle(s, len, m, power);
+    if (!diff) return x;
+    return __builtin_copysign((diff < 0 ? m - 1 : m + 1) * step, x);
+}
+
 #if defined(HOSTED) && (defined(__wasm__) || defined(_WIN32))
 // Rust has these everywhere.
 int host_float_text(double x, char *out, int single);
@@ -937,6 +996,10 @@ __attribute__((import_module("env"), import_name("parse_float"))) double host_pa
 static int float_text(double x, char *out, int single) { return host_float_text(x, out, single); }
 static double float_parse(const char *s, int64_t len) { return host_parse_float(s, len); }
 #else
+static int reads_back(const char *s, int single, double x) {
+    double y = strtod(s, NULL);
+    return (single ? (float)for_single(s, strlen(s), y) : y) == x;
+}
 // Adds one to the last digit, unless that would change the digit before it.
 static int next_up(char *e) {
     char *c = strchr(e, 'e') - 1;
@@ -958,13 +1021,13 @@ static int float_text(double x, char *out, int single) {
     // nearest digits can read back as the number below, while the next ones up still work.
     int unused, from = 0, to = 16, power = frexp(fabs(x), &unused) == 0.5;
     if (power) to = 0;
-#define READS_BACK(p) (snprintf(e, sizeof e, "%.*e", p, x), (single ? strtof(e, NULL) : strtod(e, NULL)) == x)
+#define READS_BACK(p) (snprintf(e, sizeof e, "%.*e", p, x), reads_back(e, single, x))
     while (from < to) {
         int mid = (from + to) / 2;
         if (READS_BACK(mid)) to = mid;
         else from = mid + 1;
     }
-    for (p = from; !READS_BACK(p) && !(power && next_up(e) && (single ? strtof(e, NULL) : strtod(e, NULL)) == x) && p < 16;) p++;
+    for (p = from; !READS_BACK(p) && !(power && next_up(e) && reads_back(e, single, x)) && p < 16;) p++;
     int n = 0, exp = atoi(strchr(e, 'e') + 1);
     char digits[24];
     int nd = 0;
@@ -1024,11 +1087,19 @@ static int64_t text_of_float(double x, int single) {
 RT int64_t rt_float_text(double x) { return text_of_float(x, 0); }
 RT int64_t rt_single_text(double x) { return text_of_float(x, 1); }
 RT int64_t rt_is_float(int64_t x) { return float_ok(OBJ(x)); }
-RT double rt_parse_float(int64_t x) {
+static double read_float(int64_t x, int single) {
     if (!float_ok(OBJ(x))) return __builtin_nan("");
     go_away();
     double y = float_parse(BYTES(OBJ(x)), OBJ(x)->len);
+    if (single) y = for_single(BYTES(OBJ(x)), OBJ(x)->len, y);
     come_back();
+    return y;
+}
+RT double rt_parse_float(int64_t x) { return read_float(x, 0); }
+RT double rt_parse_single(int64_t x) { return read_float(x, 1); }
+RT double rt_checked_single(int64_t x, int64_t loc) {
+    double y = rt_parse_single(x);
+    if (y != y) rt_fail(BAD_FLOAT, loc);
     return y;
 }
 RT double rt_checked_float(int64_t x, int64_t loc) {
@@ -1078,7 +1149,6 @@ static int64_t shape_int(const char **p) {
     return n;
 }
 static inline int64_t cell_get(const char *at, int64_t kind);
-static inline double as_float(int64_t x);
 // `type` is where the description names the type.
 static void show_value(Show *s, const char *type, const int64_t *slots) {
     switch (*type) {
@@ -1200,8 +1270,6 @@ static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
 
 // ---- Comparing and hashing whole values ----
 
-static inline double as_float(int64_t x) { double d; __builtin_memcpy(&d, &x, 8); return d; }
-static inline int64_t from_float(double d) { int64_t x; __builtin_memcpy(&x, &d, 8); return x; }
 // A slot in a list, as it is in a variable.
 static inline int64_t cell_get(const char *at, int64_t kind) {
     return kind == 4 ? *(const uint8_t *)at : kind == 5 ? from_float(*(const float *)at) : *(const int64_t *)at;
@@ -3154,7 +3222,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(given), F(unique), F(push), F(remove), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
-    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(list_eq), F(hash_int), F(hash_float),
+    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),
     F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_record), F(play_picture), F(expect), F(expect_values),

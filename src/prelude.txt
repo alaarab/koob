@@ -220,7 +220,7 @@ function toFixed(x: number, digits: int = 0): string {
   // fits, scale just the fraction so the whole part keeps all its digits.
   const single = 16777216.0 + 1 == 16777216
   if (magnitude * scale < (single ? 4194304.0 : 4503599627370496.0)) {
-    const n = Math.floor(magnitude * scale + 0.5)
+    const n = Math.round(magnitude * scale)
     whole = Math.trunc(n / scale)
     fraction = n % scale
   } else {

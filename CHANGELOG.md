@@ -66,6 +66,7 @@
 - In 0.1.1, `Math.hypot` could give infinity or zero even when the length fit.
 - In 0.1.1, `Math.pow` could lose small results of negative powers and mishandle NaN, signed zero and infinity.
 - In 0.1.1, `Math.sin` and `Math.cos` could give values outside the range from −1 to 1 for large angles. `Math.sin` also lost the sign of zero.
+- In 0.1.1, `toFixed(0)` rounded the number just below 0.5 up to 1.
 
 ## 0.1.1
 

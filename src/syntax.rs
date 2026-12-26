@@ -1281,12 +1281,17 @@ impl<'a> Parser<'a, '_> {
         self.own.contains(name) || matches!(args[0].kind, Kind::Var(v) if space(v))
     }
     /// The list that `list.sort(...)`, or several of these in a row, are about.
-    fn sorted<'e>(&self, e: &'e Kind) -> Option<&'e Expr> {
-        let Kind::Method(f, args) = e else { return None };
-        if !matches!(&*self.names.plain(*f), "sort" | "sortBy" | "reverse") || self.is_own(*f, args) {
-            return None;
-        }
-        if root(&args[0]).is_some() { Some(&args[0]) } else { self.sorted(&args[0].kind) }
+    fn sorted<'e>(&self, e: &'e mut Kind) -> Option<&'e mut Expr> {
+        let list = match e {
+            Kind::Method(f, args) if matches!(&*self.names.plain(*f), "sort" | "sortBy" | "reverse") && !self.is_own(*f, args) => &mut args[0],
+            // What `merge` makes starts with `let from = list`.
+            Kind::Block(b) if matches!(b.tail.as_deref(), Some(Expr { kind: Kind::Var(n), .. }) if self.merged.contains(n)) => {
+                let StmtKind::Let { value, .. } = &mut b.stmts[0].kind else { unreachable!() };
+                value
+            }
+            _ => return None,
+        };
+        if root(list).is_some() { Some(list) } else { self.sorted(&mut list.kind) }
     }
     /// The list that `list.pop()` or `list.shift()` takes an item out of, and whether it's the first.
     fn taking<'e>(&self, e: &'e Kind) -> Option<(&'e Expr, bool)> {
@@ -1316,43 +1321,24 @@ impl<'a> Parser<'a, '_> {
         });
     }
     fn discard_expr(&mut self, mut e: Expr) -> StmtKind {
+        if let Some(list) = self.sorted(&mut e.kind) {
+            let (mut stmts, place) = self.pinned(list.clone());
+            *list = place.clone();
+            let line = e.line;
+            let kind = StmtKind::Assign(place, None, e);
+            if stmts.is_empty() {
+                return kind;
+            }
+            stmts.push(Stmt { line, kind });
+            return StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None })));
+        }
         e.kind = match e.kind {
             Kind::If(c, a, b) => Kind::If(c, self.discard(a), b.map(|b| self.discard(b))),
-            // The same for a list that `merge` sorts. It starts with `let from = list`.
-            Kind::Block(mut b) if matches!(b.tail.as_deref(), Some(Expr { kind: Kind::Var(n), .. }) if self.merged.contains(n)) => {
-                let StmtKind::Let { value, .. } = &mut b.stmts[0].kind else { unreachable!() };
-                if root(value).is_none() {
-                    return StmtKind::Expr(Expr { kind: Kind::Block(b), ..e });
-                }
-                let line = e.line;
-                let (mut stmts, place) = self.pinned(value.clone());
-                *value = place.clone();
-                stmts.push(Stmt { line, kind: StmtKind::Assign(place, None, Expr { kind: Kind::Block(b), ..e }) });
-                return StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None })));
-            }
+            Kind::Block(b) if matches!(b.tail.as_deref(), Some(Expr { kind: Kind::Var(n), .. }) if self.merged.contains(n)) => Kind::Block(b),
             Kind::Block(b) => Kind::Block(self.discard(b)),
             Kind::Match(x, arms) => Kind::Match(x, arms.into_iter().map(|a| Arm { body: self.discard(a.body), ..a }).collect()),
             Kind::Method(f, args) => {
-                let mut kind = Kind::Method(f, args);
-                if let Some(place) = self.sorted(&kind) {
-                    let place = place.clone();
-                    let (mut stmts, place) = self.pinned(place);
-                    if stmts.is_empty() {
-                        return StmtKind::Assign(place, None, Expr { kind, ..e });
-                    }
-                    // The list is the first argument of the innermost call.
-                    let mut at = &mut kind;
-                    while let Kind::Method(_, args) = at {
-                        if root(&args[0]).is_some() {
-                            args[0] = place.clone();
-                            break;
-                        }
-                        at = &mut args[0].kind;
-                    }
-                    let line = e.line;
-                    stmts.push(Stmt { line, kind: StmtKind::Assign(place, None, Expr { kind, ..e }) });
-                    return StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None })));
-                }
+                let kind = Kind::Method(f, args);
                 if let Some((place, first)) = self.taking(&kind) {
                     let zero = first.then(|| Expr::new(e.line, Kind::Int(0)));
                     return StmtKind::Mutate(place.clone(), if first { Method::Remove } else { Method::Pop }, zero);

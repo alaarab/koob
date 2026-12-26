@@ -8,6 +8,7 @@
 - **Fixed: wrong results without an error.** Your own `push`, `pop`, `shift`, `splice` or `at` takes the place of the language's, as the guide says. `xs.push(1)` still did what the language's does, and so did `xs.pop()` in most places.
   Your own `sortBy`, `reverse` and `forEach` were an error as a statement, and so was `Stack.push(s, 1)`.
   This only matters to a program with a function of its own called `push`, `pop`, `shift`, `splice` or `at`. Look for `function push(` and so on: `xs.push(1)` calls that one from now on. If you meant the language's, give yours another name.
+- `xs.sort(...)` with any comparison works on its own line, also in a row with others, as in `xs.reverse().sort((a, b) => (a - b) * 2)`. It was an error.
 - Fixed: `enum Text` was an error inside of the library, and `enum Never` broke a game's rules.
 - The message for a name that belongs to the language, such as `line`, says so.
 - Fixed: `choose(1, 2.5)` was an error where `choose(2.5, 1)` was none. An `int` for a type parameter now becomes a `number` if another argument is one.

@@ -35,7 +35,10 @@ def finish(p, timeout=None):
             print(f"HANGS {check.name}: {' '.join(p.args)}\n{stacks(p.pid)}", flush=True)
         finally:
             try:
-                os.killpg(p.pid, signal.SIGKILL)
+                if sys.platform == "win32":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, timeout=30)
+                else:
+                    os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             out, err = p.communicate(timeout=30)
@@ -44,6 +47,8 @@ def finish(p, timeout=None):
 
 def stacks(group):
     """The processes of a group, and the stacks of all their threads. All of this together may take two minutes."""
+    if sys.platform == "win32":
+        return "Windows has nothing here that shows them"
     end = time.time() + 120
     ask = lambda *cmd: subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=max(1, end - time.time())).stdout
     out = ""
@@ -76,7 +81,7 @@ def fails():
     without_times = lambda s: re.sub(r"\. \d.*", "", s)
     got = without_times(run(compiler, "test", "tests/fails", "--no-cache", code=1))
     want = without_times((root / "tests/fails/expected.txt").read_text())
-    assert got == want, f"got:\n{got}"
+    assert got.replace("\\", "/") == want, f"got:\n{got}"
     return "every failure is reported where it should be"
 
 
@@ -111,10 +116,10 @@ def only_text():
   if (all[0] == "echo") console.log(all[1])
 }
 """)
-        run(compiler, "build", code, "-o", d / "built")
+        run(compiler, "build", code, "-o", d / "built.exe")
         for f, data in [*((f, data) for f, (data, *_) in bad.items()), *good.items()]:
             (d / f).write_bytes(data)
-        for program in ([compiler, "run", code], [d / "built"]):
+        for program in ([compiler, "run", code], [d / "built.exe"]):
             def call(*args, data=b""):
                 p = subprocess.run([*program, *args], cwd=d, input=data, capture_output=True, timeout=30)
                 return p.returncode, (p.stdout + p.stderr).decode().replace("\r\n", "\n")
@@ -143,6 +148,8 @@ def only_text():
 
 def rename():
     """A name already used by another source file must leave the whole tree alone."""
+    if sys.platform == "win32":
+        return "skipped: rename.sh is a shell script"
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
         shutil.copy(root / "rename.sh", d)
@@ -651,8 +658,8 @@ def guide():
 
 def runtime_work():
     with tempfile.TemporaryDirectory() as d:
-        program = pathlib.Path(d) / "runtime"
-        subprocess.run(["clang", "-O2", "tests/runtime.c", "-pthread", "-lm", "-o", program], cwd=root, check=True, timeout=60)
+        program = pathlib.Path(d) / "runtime.exe"
+        subprocess.run(["clang", "-O2", "tests/runtime.c", *([] if sys.platform == "win32" else ["-pthread", "-lm"]), "-o", program], cwd=root, check=True, timeout=60)
         return subprocess.check_output([program], text=True, timeout=15).strip()
 
 

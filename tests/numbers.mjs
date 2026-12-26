@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const page = readFileSync(new URL("../src/host.js", import.meta.url), "utf8");
+const page = readFileSync(new URL("../src/host.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const shorten = new Function(page.match(/function shorten[^]*?\n}\n/)[0] + "return shorten")();
 for (const x of [NaN, Infinity, -Infinity]) {
   if (String(shorten(x)) !== String(x)) throw new Error(`32 bits: expected ${x}`);

@@ -72,7 +72,9 @@ def run(*cmd, data=b"", plain=False):
     env = dict(os.environ)
     if plain:
         env["SKIP_OPTIMIZER"] = "1"
-    return subprocess.run(cmd, input=data, stdout=subprocess.PIPE, timeout=20, check=True, env=env).stdout
+    out = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, timeout=20, check=True, env=env).stdout
+    # What a program prints there has the line ends of Windows.
+    return out.replace(b"\r\n", b"\n") if sys.platform == "win32" else out
 
 
 enough = Enough(seconds, cases=600, built=1)

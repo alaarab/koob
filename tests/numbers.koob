@@ -35,6 +35,10 @@ test("sine and cosine of large angles", () => {
   expect(Math.abs(Math.cos(-1e20) - 0.7639704044417283) < 1e-15)
   expect(Math.abs(Math.sin(-1e300) - 0.8178819121159085) < 1e-15)
   expect(Math.abs(Math.cos(1e300) + 0.5753861119575491) < 1e-15)
+  // Next to a multiple of PI, all the digits come from far behind the point.
+  expect(Math.abs(Math.sin(524290.9731796398) / 4.143074816496259e-11 - 1) < 1e-15)
+  expect(Math.abs(Math.sin(-3141592653.589793) / 3.3201412914529495e-08 - 1) < 1e-15)
+  expect(Math.abs(Math.cos(31415928.10669426) / 4.300380371949761e-10 - 1) < 1e-15)
   expect(1 / Math.sin(-0.0) == -1 / 0)
 })
 

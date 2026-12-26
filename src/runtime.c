@@ -1514,13 +1514,28 @@ static double large_angle(double x, int64_t *n) {
         }
         product[36 + j] = (uint32_t)carry;
     }
-    // Keep two bits for the quadrant and 62 for the fraction. A whole turn wraps to zero.
-    int shift = 1152 + 52 - exponent - 62, i = shift / 32, at = shift % 32;
-    uint64_t turns = ((uint64_t)product[i + 1] << 32 | product[i]) >> at;
-    if (at) turns |= (uint64_t)product[i + 2] << (64 - at);
-    if (x < 0) turns = -turns;
-    *n = (turns + (INT64_C(1) << 61)) >> 62;
-    return (int64_t)(turns << 2) * 0x1.921fb54442d18p-64;
+    // Keep two bits for the quadrant and 126 for the fraction. A whole turn wraps to zero.
+    int shift = 1152 + 52 - exponent - 126, i = shift / 32, at = shift % 32;
+    uint64_t word[2];
+    for (int j = 0; j < 2; j++, i += 2) {
+        word[j] = ((uint64_t)product[i + 1] << 32 | product[i]) >> at;
+        if (at && i + 2 < 38) word[j] |= (uint64_t)product[i + 2] << (64 - at);
+    }
+    uint64_t low = word[0], high = word[1];
+    if (x < 0) low = -low, high = ~high + !low;
+    *n = (high + (UINT64_C(1) << 61)) >> 62;
+    high = high << 2 | low >> 62, low <<= 2;
+    int down = high >> 63;
+    if (down) low = -low, high = ~high + !low;
+    // Near a multiple of a quarter turn the first bits are zeros. No double comes so near that all are.
+    int zeros = high ? __builtin_clzll(high) : low ? 64 + __builtin_clzll(low) : 0;
+    if (zeros >= 64) high = low << (zeros - 64);
+    else if (zeros) high = high << zeros | low >> (64 - zeros);
+    // Multiply by pi/2 in two parts, so that it is rounded only at the end.
+    double first = (double)(high >> 11), rest = (double)(high & 0x7ff) * 0x1p-11;
+    double r = first * 0x1.921fb54442d18p0 + (rest * 0x1.921fb54442d18p0 + first * 0x1.1a62633145c07p-54);
+    r *= as_float((int64_t)(1023 - 53 - zeros) << 52);
+    return down ? -r : r;
 }
 // Brings x near zero by taking away quarter turns.
 static double quarter_turns(double x, int64_t *n) {

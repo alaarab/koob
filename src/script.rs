@@ -1388,7 +1388,9 @@ impl Version {
             _ => t == u,
         }
     }
-    /// Whether two structs or two enums are the same one. Files can have types of the same name, and then it has to be from the same file.
+    /// Whether two structs or two enums are the same one. If files have types of the same name, those from the same file are.
+    /// One on each side that is left over then counts as moved to another file. So a new type can also take the place of an
+    /// old one that is gone and had its name.
     fn same(&self, t: Ty, other: &Version, u: Ty) -> bool {
         fn of(v: &Version, t: Ty) -> (&str, &[String; 2]) {
             match t {
@@ -1413,10 +1415,15 @@ impl Version {
         }
         // Two folders can hold the same file, and then its place says more than what it is called from there.
         let known = |all: &[[String; 2]], home: &str| !home.is_empty() && all.iter().any(|h| h[1] == home);
-        if known(&here, &other_home[1]) || known(&there, &home[1]) {
-            return home[1] == other_home[1];
-        }
-        home[0] == other_home[0]
+        let fits = |a: &[String; 2], b: &[String; 2]| {
+            let i = (known(&here, &b[1]) || known(&there, &a[1])) as usize;
+            a[i] == b[i]
+        };
+        let moved = |a: &[String; 2], b: &[String; 2]| {
+            let (mut new, mut old) = (here.iter().filter(|h| !there.iter().any(|t| fits(h, t))), there.iter().filter(|t| !here.iter().any(|h| fits(h, t))));
+            new.next() == Some(a) && old.next() == Some(b) && new.next().is_none() && old.next().is_none()
+        };
+        fits(home, other_home) || moved(home, other_home)
     }
     /// This version's type with the same name and kind as another version's.
     fn like(&self, other: &Version, t: Ty) -> Option<Ty> {

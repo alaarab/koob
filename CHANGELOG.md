@@ -2,6 +2,14 @@
 
 ## 0.1.4
 
+**Every version until 0.1.3 can compute a wrong result without an error, in one rare kind of program. Please update if you have it:** a `while` inside of
+`forEach` whose condition itself contains `break` or `continue`, as in `while (match (x) { 0 => { break }, _ => more })`. Programs without that aren't touched.
+
+- **Fixed: a wrong result without an error.** That `break` and `continue` belong to the loop around the `while`, as everywhere else. Inside of `forEach`, `break` only
+  ended the `while`, and `continue` could go on forever. A random test found it that runs for some seconds with each change. From now on all of them
+  run for minutes, on four machines, before a version goes out.
+- **Fixed: values lost without an error.** `adopt` left out values whose type had moved to another file, if yet another file has a type of the same name.
+  It now finds the type if it is the only one of that name that moved.
 - **Changed on Windows:** `console.log` and `console.error` end a line with `\n`, as on every other system, and a `\n` inside of a text stays one byte.
   Until 0.1.3 both became `\r\n`.
 - **Known on Windows, and measured:** while `koob watch` reads a file, Windows can refuse to let another program put a new one in its place. With saves

@@ -120,7 +120,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
         Target::Part(given) if given.contains(&i) => given_body(p, i, given.iter().position(|&g| g == i).unwrap() as i64),
         _ => Lower::func(p, &mut locs, i),
     }).collect();
-    let (bodies, funcs) = opt::program(p, funcs, bodies, &mut [], |i| target.needs(i), matches!(target, Target::Native(_)));
+    let (bodies, funcs) = opt::program(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), matches!(target, Target::Native(_)));
     let funcs = &funcs;
     let mut o = Out {
         code: String::new(),
@@ -479,12 +479,12 @@ impl Out {
                 "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)OBJ(r{l})->len, 0)) rt_fail_index(r{i}, OBJ(r{l})->len, {loc}); r{r} = {}(BYTES(OBJ(r{l})) + r{i} * {n});", self.value(*r)
             ),
             Inst::KnownItem(r, l, i, n) => format!("r{r} = {}(BYTES(OBJ(r{l})) + r{i} * {n});", self.value(*r)),
-            Inst::Call(_, f, args) if self.memo.contains(f) => {
+            Inst::Call(_, f, args, _) if self.memo.contains(f) => {
                 let Inst::Call(outs, ..) = i else { unreachable!() };
                 let sets: String = outs.iter().enumerate().map(|(i, r)| format!(" r{r} = x.v{i};")).collect();
                 format!("{{ struct ret_iii x = m{f}({});{sets} }}", list(args))
             }
-            Inst::Call(outs, f, args) => match &outs[..] {
+            Inst::Call(outs, f, args, _) => match &outs[..] {
                 [] => format!("f{f}({});", pass(args)),
                 [r] => format!("r{r} = f{f}({});", pass(args)),
                 _ => {
@@ -493,7 +493,7 @@ impl Out {
                     format!("{{ {} x = f{f}({});{sets} }}", ret_type(&kinds), pass(args))
                 }
             },
-            Inst::Runtime(out, name, args) => {
+            Inst::Runtime(out, name, args, _) => {
                 let set = out.map_or(String::new(), |r| format!("r{r} = "));
                 let how = if self.part && ["retain", "release", "unique"].contains(name) { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))

@@ -3,6 +3,7 @@ do the same with and without the optimizer, and also when clang compiles it.
 Usage: python3 tests/fuzz_opt.py COMPILER SEED SECONDS"""
 import os, pathlib, random, re, subprocess, sys, tempfile, time
 from enough import Enough
+from fuzz_output import without_calls
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -10,6 +11,15 @@ TYPES = ["int", "number", "boolean", "string", "int[]", "int[][]", "S", "S[]", "
 HEAD = """type S = { a: int, on: boolean, x: number, name: string, xs: int[], kind: Kind }
 type Kind = "one" | "two" | "three"
 enum E { None, Num(int), Pair(number, boolean), Many(int[]) }
+function contents(e: E): int[] { return match (e) { Many(xs) => xs, _ => [] } }
+function takeContents(ref e: E): int[] {
+  return match (e) { Many(xs) => { e = E.None; xs }, _ => [] }
+}
+function paths(n: int, x: int, ref seen: int): int {
+  seen++
+  if (n < 2) return x
+  return paths(n - 1, x, seen) + paths(n - 2, x, seen)
+}
 function value(e: E): int { return match (e) { None => 0, Num(n) => n, Pair(x, b) => b ? 1 : Math.trunc(x), Many(l) => l.length } }
 """
 MAP = TYPES[-1]
@@ -302,6 +312,14 @@ class Gen:
         f = "main" if main else self.name("f")
         text = ", ".join(f"{'ref ' if ref else ''}{n}: {t}" for (n, t, _), ref in zip(params, refs))
         self.put(0, f"function {f}({text}) uses Console {{" if main else f"function {f}({text}): {self.ret} {{")
+        if main:
+            self.put(1, "let seen = 0")
+            self.put(1, f"console.log(paths({rnd.randrange(2, 9)}, {self.expr('int', 0)}, seen), seen)")
+            # A match can give back a list that outlives the call, even if an arm replaces the enum.
+            self.put(1, f"let box = E.Many({self.ints(1)})")
+            self.put(1, "let copy = contents(box)")
+            self.put(1, f"copy.push({rnd.randrange(100)})")
+            self.put(1, "console.log(copy, takeContents(box), box)")
         # A function that changes a parameter has to return it, or change a copy.
         for k, (n, t, m) in enumerate(params):
             if m and not refs[k] and t != self.ret:
@@ -352,7 +370,7 @@ with tempfile.TemporaryDirectory() as d:
             got["built"] = out + run(f"{d}/built")
         for how, text in got.items():
             clean = lambda s: s.replace("ran out of memory", "").strip()
-            if clean(text) != clean(want):
+            if clean(text) != clean(without_calls(want) if how == "built" else want):
                 keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_opt_{seed}_{count}.{pathlib.Path(compiler).name}"
                 keep.write_text(path.read_text())
                 sys.exit(f"{how} differs for {keep}\nwithout the optimizer:\n{want[-600:]}\n{how}:\n{text[-600:]}")

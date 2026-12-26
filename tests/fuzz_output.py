@@ -1,5 +1,11 @@
 """Compare a generated program with the same program run another way."""
+import re
 from subprocess import CompletedProcess
+
+
+def without_calls(text):
+    """What an executable says about a failure. Only `run` and `test` also show the calls that led to it."""
+    return re.sub(r"\n  (in \S+, called from .+:\d+|\.\.\. \d+ calls? omitted \.\.\.)(?=\n|$)", "", text)
 
 
 def same(want, got):
@@ -28,4 +34,6 @@ def check():
     assert same(failure, result("", 1, "game:2: overflow"))
     assert not same(failure, result("", 1, "game:3: overflow"))
     assert not same(failure, result("", 0, failure.stderr))
+    calls = "game:2: overflow\n  in f, called from game:5\n  ... 1 call omitted ...\n  in g.h, called from a b:7"
+    assert without_calls(calls + "\n") == "game:2: overflow\n" and without_calls("x\n  in f, called by\n") == "x\n  in f, called by\n"
     return "checked all rows, diagnostics and exit codes"

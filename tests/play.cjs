@@ -113,6 +113,38 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
   writeFileSync(folder + "/script.txt", tap);
   execFileSync(koob, ["drive", folder, folder + "/script.txt"], { timeout: 15000 });
 
+  // What goes down while the game stands still, and is still down when it goes on.
+  const kept = await page.evaluate(() => {
+    again();
+    toggle();
+    dispatchEvent(new KeyboardEvent("keydown", { code: "Space" }));
+    for (const f of [first, second]) Object.assign(f, { x: 30, y: 40, touching: true, tapped: true, id: 1 });
+    toggle();
+    step();
+    step();
+    dispatchEvent(new KeyboardEvent("keyup", { code: "Space" }));
+    for (const f of [first, second]) Object.assign(f, { touching: false, id: null });
+    return script() + `expect hash(world) == ${wasm.state_hash()}\n`;
+  });
+  assert(kept.includes("hold Space") && kept.includes(" touch 30 40") && kept.includes("second touch 30 40"), kept);
+  writeFileSync(folder + "/script.txt", kept);
+  execFileSync(koob, ["drive", folder, folder + "/script.txt"], { timeout: 15000 });
+
+  // A script of a game that failed has the step that failed.
+  await edit(head, head + "\n  expect(!input.down)", () => !problem);
+  const failing = await page.evaluate(() => {
+    again();
+    playing = false;
+    step();
+    dispatchEvent(new KeyboardEvent("keydown", { code: "ArrowDown" }));
+    attempt(step);
+    dispatchEvent(new KeyboardEvent("keyup", { code: "ArrowDown" }));
+    return script();
+  });
+  writeFileSync(folder + "/script.txt", failing);
+  assert.throws(() => execFileSync(koob, ["drive", folder, folder + "/script.txt"], { timeout: 15000, stdio: "pipe" }), e => /this expectation is false/.test(e.stdout));
+  await edit(head, head, () => !problem && !failure);
+
   // Changing only a replay updates the tests on the page.
   mkdirSync(folder + "/replays", { recursive: true });
   const replay = folder + "/replays/check.play";

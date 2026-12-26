@@ -51,12 +51,18 @@ pub struct Game {
     at: (usize, u32),
     pub size: (f32, f32),
     pub draws: bool,
+    /// Whether drawing uses chance.
+    chance: bool,
     /// Whether there is a `bot`, and whether it takes a number for chance.
     bot: Option<bool>,
     /// Parts of the input that are numbers or truth values, and which of these it is.
     parts: Vec<(String, Ty)>,
-    /// The first fields of the input.
-    fields: Vec<String>,
+    /// The first fields of the input, and what writes each as code.
+    fields: Vec<(String, String)>,
+    /// What writes all of an input as code.
+    whole: String,
+    /// The functions for that.
+    coders: String,
     pub rules: Vec<Rule>,
     own_no_input: bool,
     /// Covers all that the rules and the bots can reach.
@@ -97,8 +103,12 @@ impl Game {
         };
         let mut parts = vec![];
         parts_of(p, input, "", &mut parts);
+        let mut coder = Coder { p, made: vec![] };
         let fields = match input {
-            Ty::Struct(s) => p.types.structs[s as usize].fields.iter().map(|f| p.names.get(f.0).to_string()).collect(),
+            Ty::Struct(s) => p.types.structs[s as usize].fields.iter().map(|f| {
+                let name = p.names.get(f.0).to_string();
+                (name.clone(), coder.code(f.1, &format!("input.{name}")))
+            }).collect(),
             _ => vec![],
         };
         let h = hash::hash(p);
@@ -135,6 +145,9 @@ impl Game {
             bot,
             parts,
             fields,
+            whole: coder.code(input, "input"),
+            coders: coder.made.iter().map(|m| &*m.1).collect(),
+            chance: entry(p, "draw").is_some_and(|f| p.funcs[f].1.uses & RANDOM != 0),
             rules,
             own_no_input: !matches!(p.names.find("noInput").and_then(|n| p.by_name.get(&n)), Some(&Global::Func(i)) if p.funcs[i].0 == 0),
             hash: *all.finalize().as_bytes(),
@@ -158,6 +171,11 @@ impl Game {
         for (i, r) in self.rules.iter().enumerate() {
             writeln!(out, "  if ({}({}world)) return {}", r.func, if r.before { "before, " } else { "" }, i + 1).unwrap();
         }
+        // At the start there was no step before.
+        write!(out, "  return 0\n}}\nfunction {MADE}.begins(world: {}): int {{\n", self.world).unwrap();
+        for (i, r) in self.rules.iter().enumerate().filter(|r| !r.1.before) {
+            writeln!(out, "  if ({}(world)) return {}", r.func, i + 1).unwrap();
+        }
         out + "  return 0\n}\n"
     }
 
@@ -177,25 +195,28 @@ impl Game {
         };
         let params = if self.keys { format!("world: {world}, input: {input}, step: int, game: int") } else { format!("world: {world}, step: int, game: int") };
         let call = format!("{MADE}.next(world, {}step, game)", if self.keys { "input, " } else { "" });
-        let [no_input, slice] = ["noInput", "slice"].map(Names::written);
+        let [no_input, slice, hash] = ["noInput", "slice", "hash"].map(Names::written);
         let first = if self.keys { format!("let input = {no_input}()\n") } else { String::new() };
         let turn = if self.keys { format!("input = {call}") } else { format!("const input = {call}") };
         let end = if self.draws { "draw(world)" } else { "" };
         let uses = if self.draws { " uses Console, Canvas, Clock, Random" } else { "" };
         let mut simpler = String::new();
         let mut zeros = String::new();
+        let mut zeros_alike = String::new();
         for (i, (path, ty)) in self.parts.iter().enumerate() {
             let zero = if *ty == Ty::Bool { "false" } else { "0" };
             writeln!(simpler, "      if (part == {i}) input{path} = {}", if *ty == Ty::Float { format!("round ? Math.round(input{path}) : 0") } else { zero.into() }).unwrap();
+            if *ty == Ty::Float {
+                write!(zeros_alike, " && (a{path} != 0 || 1 / a{path} == 1 / b{path})").unwrap();
+            }
             writeln!(zeros, "    if (part == {i} && input{path} == {zero}) return true").unwrap();
         }
         // A replay is code of the program, where `noInput` can be another function.
         let shown = if self.keys && !self.own_no_input {
-            let fields: String = self.fields.iter().map(|f| format!("  if (input.{f} != none.{f}) out += `, {f}: ${{input.{f}}}`\n")).collect();
+            let fields: String = self.fields.iter().map(|(f, code)| format!("  if (`{code}` != `{}`) out += `, {f}: {code}`\n", code.replace("(input.", "(none."))).collect();
             format!("  const none = {no_input}()\n  let out = \"\"\n{fields}  return out == \"\" ? \"noInput()\" : `{{ ...noInput()${{out}} }}`")
         } else {
-            // A list shows its items the way that they are written in code.
-            format!("  const text = `${{[input]}}`\n  return text.{slice}(1, text.length - 1)")
+            format!("  return `{}`", self.whole)
         };
         format!("\
 {helpers}{checks}
@@ -205,7 +226,7 @@ function {MADE}.next({params}): {input} {{
 function {MADE}.run(game: int, steps: int): int{uses} {{
   Play.game(game)
   let world = start()
-  const first = {MADE}.rules(world, world)
+  const first = {MADE}.begins(world)
   if (first > 0) return first
   {first}for (let step = 0; step < steps; step++) {{
     {turn}
@@ -224,10 +245,10 @@ function {MADE}.inputs(game: int, steps: int): {input}[] {{
   }}
   return all
 }}
-function {MADE}.again(inputs: {input}[]): int{uses} {{
-  Play.game(1)
+function {MADE}.again(inputs: {input}[], game: int): int{uses} {{
+  Play.game(game)
   let world = start()
-  const first = {MADE}.rules(world, world)
+  const first = {MADE}.begins(world)
   if (first > 0) return first
   for (const input of inputs) {{
     {step}
@@ -246,7 +267,7 @@ function {MADE}.same(inputs: {input}[], from: int, to: int): {input}[] {{
 function {MADE}.simpler(inputs: {input}[], from: int, to: int, part: int, round: boolean): {input}[] {{
   for (let i = from; i < to; i++) {{
       let input = inputs[i]
-{simpler}      inputs[i] = input
+{simpler}{steer}      inputs[i] = input
   }}
   return inputs
 }}
@@ -255,14 +276,29 @@ function {MADE}.zero(inputs: {input}[], part: int): boolean {{
 {zeros}  }}
   return false
 }}
-function {MADE}.equal(a: {input}[], b: {input}[]): boolean {{ return a == b }}
+function {MADE}.equal(a: {input}[], b: {input}[]): boolean {{ return {hash}(a) == {hash}(b) }}
+// A NaN is the same as another one here, and the two zeros aren't.
+function {MADE}.alike(a: {input}, b: {input}): boolean {{ return {hash}(a) == {hash}(b){zeros_alike} }}
 // Where the player does something new.
 function {MADE}.turns(inputs: {input}[]): int[] {{
   let out: int[] = []
   for (let i = 0; i < inputs.length; i++) {{
-    if (i == 0 || inputs[i] != {MADE}.held(inputs[i - 1])) out.push(i)
+    if (i == 0 || !{MADE}.alike(inputs[i], {MADE}.held(inputs[i - 1]))) out.push(i)
   }}
   return out
+}}
+function {MADE}.number(x: number): string {{
+  if (x != x) return \"(0.0 / 0.0)\"
+  if (x == 0 && 1 / x < 0) return \"-0.0\"
+  if (x != 0 && x / 2 == x) return x > 0 ? \"(1.0 / 0.0)\" : \"(-1.0 / 0.0)\"
+  // Without a point it would be an integer, and maybe too large for one.
+  const text = `${{x}}`
+  return Math.abs(x) > 1e15 && Math.abs(x) < 1e21 && !text.includes(\".\") ? text + \".0\" : text
+}}
+// A list shows its items the way that they are written in code.
+function {MADE}.item<T>(x: T): string {{
+  const text = `${{[x]}}`
+  return text.{slice}(1, text.length - 1)
 }}
 function {MADE}.show(inputs: {input}[], i: int): string {{
   const input = inputs[i]
@@ -278,14 +314,94 @@ function {MADE}.states(inputs: {input}[]): string[] {{
   return [`${{before}}`, `${{world}}`]
 }}
 ",
-            helpers = if self.keys { self.helpers() } else { String::new() },
+            helpers = if self.keys { self.helpers() } else { String::new() } + &self.coders,
             checks = self.checks(),
+            // Nobody can press W without going up.
+            steer = if self.keys { steer() } else { String::new() },
             update = self.update(),
             held = if self.keys { self.held() } else { "" },
         )
     }
 }
 
+/// Of `EFFECTS`.
+const RANDOM: crate::syntax::Effects = 1 << 1;
+/// W, A, S and D also steer.
+fn steer() -> String {
+    let down = Names::written("keyDown");
+    [("W", "up"), ("A", "left"), ("S", "down"), ("D", "right")].map(|(key, way)| format!("    if (input.{down}(\"{key}\")) input.{way} = true\n")).concat()
+}
+/// Writes values as code. A text of a list or a case does that too, but not for each number.
+struct Coder<'a, 'b> {
+    p: &'a Program<'b>,
+    /// Lists and enums with numbers inside, and a function for each.
+    made: Vec<(Ty, String)>,
+}
+impl Coder<'_, '_> {
+    /// The inside of a text that shows `place` as code. A number that has no way to write it is a calculation.
+    fn code(&mut self, t: Ty, place: &str) -> String {
+        let types = &self.p.types;
+        match t {
+            Ty::Float => format!("${{{MADE}.number({place})}}"),
+            Ty::Struct(s) if !types.structs[s as usize].fields.is_empty() => {
+                let fields: Vec<_> = types.structs[s as usize].fields.iter().map(|f| {
+                    let name = self.p.names.get(f.0);
+                    format!("{name}: {}", self.code(f.1, &format!("{place}.{name}")))
+                }).collect();
+                format!("{{ {} }}", fields.join(", "))
+            }
+            Ty::List(_) | Ty::Enum(_) if self.numbers(t, &mut vec![]) => {
+                let k = self.made.iter().position(|m| m.0 == t).unwrap_or_else(|| {
+                    let k = self.made.len();
+                    self.made.push((t, String::new()));
+                    let body = self.each(t);
+                    self.made[k].1 = format!("function {MADE}.code{k}(x: {}): string {{\n{body}}}\n", self.p.show(t));
+                    k
+                });
+                format!("${{{MADE}.code{k}({place})}}")
+            }
+            _ => format!("${{{MADE}.item({place})}}"),
+        }
+    }
+    fn each(&mut self, t: Ty) -> String {
+        let types = &self.p.types;
+        match t {
+            Ty::List(l) => format!("  let out = \"\"\n  for (const a of x) out += (out == \"\" ? \"\" : \", \") + `{}`\n  return \"[\" + out + \"]\"\n", self.code(types.item(l), "a")),
+            Ty::Enum(e) => {
+                let shown = self.p.show(t);
+                let name = shown.split('<').next().unwrap();
+                let mut out = String::from("  let out = \"\"\n  match (x) {\n");
+                for c in &types.enums[e as usize].cases {
+                    let case = self.p.names.get(c.name);
+                    let (names, codes): (Vec<_>, Vec<_>) = c.fields.iter().zip(&c.boxed).enumerate().map(|(i, (f, &boxed))| {
+                        // What holds itself is in a list of one in memory, and nowhere else.
+                        let t = if let (Ty::List(l), true) = (f.0, boxed) { types.item(l) } else { f.0 };
+                        (format!("a{i}"), self.code(t, &format!("a{i}")))
+                    }).unzip();
+                    let [names, codes] = [names, codes].map(|v| if v.is_empty() { String::new() } else { format!("({})", v.join(", ")) });
+                    writeln!(out, "    {case}{names} => {{ out = `{name}.{case}{codes}` }}").unwrap();
+                }
+                out + "  }\n  return out\n"
+            }
+            _ => unreachable!(),
+        }
+    }
+    /// Whether there are numbers in a value that aren't an `int`.
+    fn numbers(&self, t: Ty, seen: &mut Vec<Ty>) -> bool {
+        if seen.contains(&t) {
+            return false;
+        }
+        seen.push(t);
+        let types = &self.p.types;
+        match t {
+            Ty::Float => true,
+            Ty::List(l) => self.numbers(types.item(l), seen),
+            Ty::Struct(s) => types.structs[s as usize].fields.iter().any(|f| self.numbers(f.1, seen)),
+            Ty::Enum(e) => types.enums[e as usize].cases.iter().flat_map(|c| &c.fields).any(|f| self.numbers(f.0, seen)),
+            _ => false,
+        }
+    }
+}
 fn parts_of(p: &Program, t: Ty, path: &str, out: &mut Vec<(String, Ty)>) {
     match t {
         Ty::Int | Ty::Float | Ty::Bool => out.push((path.into(), t)),
@@ -302,7 +418,7 @@ impl Game {
 /// Random input, as from someone who tries everything.
 pub fn helpers(&self) -> String {
     let (width, height) = self.size;
-    let [clamp, key_down] = ["clamp", "keyDown"].map(Names::written);
+    let (clamp, steer) = (Names::written("clamp"), steer());
     format!("\
 function {MADE}.chance(game: int, step: int, k: int): number {{ return noise(game * 1000003 + step * 64 + k) }}
 function {MADE}.finger(f: Finger, game: int, step: int, k: int): Finger {{
@@ -332,12 +448,7 @@ function {MADE}.random(input: Input, step: int, game: int): Input {{
     input.fire = fire
     input.letters = {MADE}.chance(game, step, 6) < 0.3 ? Math.trunc(2 ** Math.floor({MADE}.chance(game, step, 7) * 26)) : 0
     input.digits = {MADE}.chance(game, step, 8) < 0.2 ? Math.trunc(2 ** Math.floor({MADE}.chance(game, step, 9) * 10)) : 0
-    // W, A, S and D also steer.
-    if (input.{key_down}(\"W\")) input.up = true
-    if (input.{key_down}(\"A\")) input.left = true
-    if (input.{key_down}(\"S\")) input.down = true
-    if (input.{key_down}(\"D\")) input.right = true
-  }}
+{steer}  }}
   return input
 }}
 ")
@@ -385,7 +496,8 @@ impl Player<'_> {
         self.call(name, args).unwrap_or_else(|e| panic!("{name}: {e}"))
     }
     /// Plays, and returns what went wrong, and after how many steps.
-    fn play<const N: usize>(&mut self, name: &str, args: [Value; N]) -> Option<(Fault, i64)> {
+    /// If the code failed inside of a step, that one counts too. After all `steps`, it was the drawing.
+    fn play<const N: usize>(&mut self, name: &str, args: [Value; N], steps: i64) -> Option<(Fault, i64)> {
         let r = self.call(name, args);
         let done = drive::played().step;
         match r {
@@ -395,18 +507,18 @@ impl Player<'_> {
                 let (at, why) = e.split_once(": ").unwrap_or(("", &e));
                 // A place in the code around the game says nothing.
                 let at = if at.starts_with("the bots:") { "" } else { at };
-                Some((Fault::Crash(at.into(), why.into()), done + 1))
+                Some((Fault::Crash(at.into(), why.into()), done + (done < steps) as i64))
             }
         }
     }
 
     /// Looks for a shorter and simpler input with the same fault.
-    fn simplify(&mut self, fault: &Fault, mut inputs: Value) -> Value {
+    fn simplify(&mut self, fault: &Fault, mut inputs: Value, number: i64) -> Value {
         self.left = SIMPLER;
         let size = |v: &Value| v.clone().object().len() as i64;
         // Takes over a change if the fault stays, and drops what comes after it.
         let attempt = |p: &mut Self, inputs: &mut Value, new: Value| -> bool {
-            match p.play("again", [new.clone()]) {
+            match p.play("again", [new.clone(), number.into()], size(&new)) {
                 Some((f, steps)) if f.like(fault) => {
                     *inputs = p.get("first", [new, steps.into()]);
                     true
@@ -465,8 +577,12 @@ impl Player<'_> {
         }
     }
 
-    fn script(&mut self, fault: &Fault, inputs: &Value) -> String {
+    fn script(&mut self, fault: &Fault, inputs: &Value, number: i64) -> String {
         let mut out = String::new();
+        let draws = matches!(fault, Fault::Crash(..)) && self.game.draws;
+        if draws && self.game.chance {
+            writeln!(out, "chance {number}").unwrap();
+        }
         let time = |step: i64| format!("{:.2}", step as f64 / STEPS);
         for i in self.get("turns", [inputs.clone()]).object().items() {
             let i = i.int();
@@ -474,7 +590,7 @@ impl Player<'_> {
         }
         let steps = inputs.clone().object().len() as i64;
         writeln!(out, "{}", time(steps)).unwrap();
-        if matches!(fault, Fault::Crash(..)) && self.game.draws {
+        if draws {
             out += "draw\n";
         }
         out
@@ -488,6 +604,8 @@ pub struct Found {
     pub text: String,
     /// A failing bot may stop before it can supply the input for a script.
     pub script: Option<String>,
+    /// Whether a step never ended, so that playing it again takes as long.
+    late: bool,
 }
 pub struct Searched {
     pub games: i64,
@@ -504,11 +622,11 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
     let code = game.code();
     let script = p.with(more, &[("the bots", &*code)], |p| Script::part(p, MADE))?;
     let mut player = Player { game, script, left: work, short: None };
-    let steps = (seconds * STEPS) as i64;
+    let steps = (seconds * STEPS).round() as i64;
     let mut out = Searched { games: 0, seconds: 0.0, found: None };
     while out.games < games && player.left > 0 {
         out.games += 1;
-        let broken = player.play("run", [out.games.into(), steps.into()]);
+        let broken = player.play("run", [out.games.into(), steps.into()], steps);
         let Some((fault, count)) = broken else {
             out.seconds += seconds;
             continue;
@@ -526,6 +644,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
                 title: "the bots stopped the game".into(),
                 text: format!("{why}, after {}", after(count)),
                 script,
+                late,
             }
         };
         // A failure while drawing comes after the last step.
@@ -547,9 +666,9 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
             // Otherwise each attempt to simplify the input would take as long as this did.
             player.short = Some(before + LONGEST / 50);
         }
-        let mut simple = player.simplify(&fault, inputs.clone());
+        let mut simple = player.simplify(&fault, inputs.clone(), out.games);
         player.short = None;
-        let (fault, count) = match player.play("again", [simple.clone()]) {
+        let (fault, count) = match player.play("again", [simple.clone(), out.games.into()], simple.clone().object().len() as i64) {
             Some(r) if r.0.like(&fault) => r,
             _ => {
                 simple = inputs;
@@ -557,7 +676,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
             }
         };
         let inputs = simple;
-        let script = Some(player.script(&fault, &inputs));
+        let script = Some(player.script(&fault, &inputs, out.games));
         out.found = Some(match &fault {
             Fault::Rule(r) => {
                 let r = &game.rules[*r];
@@ -568,7 +687,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
                         text += &format!("\n    before: {}\n    after:  {}", states[0], states[1]);
                     }
                 }
-                Found { at: Some((r.file, r.line)), title: format!("never \"{}\"", r.title), text, script }
+                Found { at: Some((r.file, r.line)), title: format!("never \"{}\"", r.title), text, script, late }
             }
             Fault::Crash(at, why) => crash(at, why, count, script),
         });
@@ -615,14 +734,21 @@ impl Project {
         let mut out = Tried::default();
         let mut game = None;
         let mut first = None;
+        let replays = self.replay_paths();
         self.checked(|p| {
             first = p.rules.first().map(|r| (r.0, r.1.line, r.1.title.clone()));
-            if first.is_some() {
+            // What is saved is played also after the last rule is gone.
+            if first.is_some() || !replays.is_empty() {
                 game = Some(Game::of(p));
             }
         })?;
-        let Some((file, line, title)) = first else { return Ok(out) };
-        let wrong = |e: String| (Some((file, line)), format!("never \"{title}\""), e);
+        if game.is_none() {
+            return Ok(out);
+        }
+        let wrong = |e: String| match &first {
+            Some((file, line, title)) => (Some((*file, *line)), format!("never \"{title}\""), e),
+            None => (None, replays[0].display().to_string(), e),
+        };
         let game = match game.unwrap() {
             Ok(g) => g,
             Err(e) => {
@@ -631,9 +757,9 @@ impl Project {
             }
         };
         let mut new = vec![];
-        for path in self.replay_paths() {
+        for path in &replays {
             let name = path.display().to_string();
-            let text = match std::fs::read_to_string(&path) {
+            let text = match std::fs::read_to_string(path) {
                 Ok(t) => t,
                 Err(e) => {
                     out.failed.push((None, name, e.to_string()));
@@ -658,6 +784,9 @@ impl Project {
                 Err((at, e)) => out.failed.push((at, name, e)),
             }
         }
+        if game.rules.is_empty() {
+            return Ok(self.keep(out, new, cached, save));
+        }
         let mut key = blake3::Hasher::new();
         let key = *key.update(&game.hash).update(&work.to_le_bytes()).finalize().as_bytes();
         if cached && self.passed.contains(&key) {
@@ -674,7 +803,13 @@ impl Project {
                         }
                         Some(f) => {
                             let mut text = f.text;
-                            if let Some(script) = f.script.as_ref().filter(|_| save) {
+                            // Nobody should trust a replay that shows something else.
+                            let shows = |script: &String| f.late || drive::shows(self, &game, script);
+                            let script = f.script.clone().filter(shows);
+                            if f.script.is_some() && script.is_none() {
+                                text += "\n  Playing the same moves again doesn't show it, so there is no replay";
+                            }
+                            if let Some(script) = script.as_ref().filter(|_| save) {
                                 let path = self.free_name(&f.title);
                                 let script = format!("# {}\n# `{NAME} test` found this, and plays it again each time.\n{}", f.title, script);
                                 let made = std::fs::create_dir_all(self.replays()).and_then(|_| std::fs::write(&path, script));
@@ -683,7 +818,7 @@ impl Project {
                                     Err(e) => format!("\n  {}: {e}", path.display()),
                                 };
                             }
-                            if let Some(script) = &f.script {
+                            if let Some(script) = &script {
                                 text += &format!("\n{}", short(script));
                             }
                             out.failed.push((f.at, f.title, text));
@@ -692,13 +827,17 @@ impl Project {
                 }
             }
         }
+        Ok(self.keep(out, new, cached, save))
+    }
+    /// Remembers what passed.
+    fn keep(&mut self, out: Tried, new: Vec<Hash>, cached: bool, save: bool) -> Tried {
         if cached && !new.is_empty() {
             self.passed.extend(new);
             if save {
                 self.save_cache();
             }
         }
-        Ok(out)
+        out
     }
 
     fn free_name(&self, title: &str) -> PathBuf {
@@ -710,7 +849,10 @@ impl Project {
                 _ => name.push('-'),
             }
         }
-        let name: String = name.trim_end_matches('-').chars().take(60).collect();
+        let mut name: String = name.trim_end_matches('-').chars().take(60).collect();
+        if name.is_empty() {
+            name = "rule".into();
+        }
         let path = |n: String| self.replays().join(format!("{n}.{END}"));
         std::iter::once(path(name.clone())).chain((2..).map(|i| path(format!("{name}-{i}")))).find(|p| !p.exists()).unwrap()
     }

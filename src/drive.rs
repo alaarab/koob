@@ -33,6 +33,7 @@ A script has one command on each line, and can start a line with the time in sec
        set world.score = 100           changes the game
   0    input { x: 1 }        all of the input at once, for games with a type of their own for it
        random 7              random input from here on, always the same for the same number
+       chance 7              the same for what the game itself does with chance. This comes first
 
 `world` is the game's state. A line without a time happens right after the one before it.
 A game takes 60 steps in each second.";
@@ -64,6 +65,8 @@ struct Writer {
     pressed: BTreeMap<String, usize>,
     random: bool,
     game: i64,
+    /// The line of the first command.
+    first: usize,
     /// The code for a step, the code that ends a tap after it, and the input's type.
     update: String,
     held: String,
@@ -249,6 +252,13 @@ impl Writer {
                 self.pressed.clear();
                 self.random = true;
             }
+            "chance" => {
+                // `translate` has already used it.
+                rest.parse::<i64>().map_err(|_| "this is `chance NUMBER`, and with each number the game does something else")?;
+                if line != self.first {
+                    return Err("`chance` has to be the first command".into());
+                }
+            }
             _ => return Err(format!("there is no command `{word}`. `{NAME} drive` lists them")),
         }
         Ok(())
@@ -287,9 +297,17 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
     let world = &game.world;
     w.lines.push(String::new());
     // Random input from the start also changes what the game itself does with chance.
-    let first = script.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
-    let first = first.trim_start_matches(['0', '.', ' ', '\t']);
-    let seed = first.strip_prefix("random ").and_then(|n| n.trim().parse::<i64>().ok()).unwrap_or(0);
+    // `always` may stand in front of `chance`, because it does nothing yet.
+    let commands = script.lines().enumerate().map(|(i, l)| {
+        let l = l.trim();
+        let (word, rest) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+        (i + 1, if seconds(word) == Some(0.0) { rest.trim() } else { l })
+    }).filter(|(_, l)| !l.is_empty() && !l.starts_with('#'));
+    let number = |l: &str, word: &str| l.strip_prefix(word).filter(|n| n.starts_with(char::is_whitespace)).and_then(|n| n.trim().parse::<i64>().ok());
+    let first = commands.clone().next().and_then(|(_, l)| number(l, "random"));
+    let chance = commands.clone().find(|(_, l)| l.split_whitespace().next() != Some("always"));
+    w.first = chance.map_or(0, |c| c.0);
+    let seed = first.or(chance.and_then(|(_, l)| number(l, "chance"))).unwrap_or(0);
     for (i, text) in script.lines().enumerate() {
         let line = i + 1;
         w.lines.push(String::new());
@@ -332,7 +350,7 @@ function {MADE}.main(): int uses Console, Canvas, Clock, Random {{
 Play.game({seed})
 let world = start()
 let before = world
-let broken = {MADE}.rules(before, world)
+let broken = {MADE}.begins(world)
 if (broken > 0) return broken
 let step = 0
 {}return 0\n}}\n",
@@ -403,6 +421,12 @@ fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) ->
         Outcome::Failed(why, Some((f, line))) if f == p.file_names().len() - page::FILES.len() => Err((None, format!("{name}:{line}: {why}{after}"))),
         Outcome::Failed(why, at) => Err((at.filter(|a| a.0 < p.file_names().len()), why + &after)),
     }
+}
+
+/// Whether a script that nobody has seen yet runs, and something goes wrong in it.
+pub fn shows(p: &mut Project, game: &Game, text: &str) -> bool {
+    let Ok([functions, main]) = translate(text, game) else { return false };
+    !matches!(play(p, ("the replay", &functions), &main, crate::cli::TIMEOUT_MS), Err(_) | Ok(Outcome::Done(0, _)))
 }
 
 /// Plays a saved script again.

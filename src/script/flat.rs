@@ -476,7 +476,8 @@ pub struct Engine(Vec<Arc<Given>>);
 impl Engine {
     /// Parameters come as one value, or as a tuple. What this returns goes by its order, as
     /// `Flat` says. The function must not use the `Script` that calls it, or a `Value` from
-    /// there, because that isn't done with them. Scripts on several threads can call it at the same time.
+    /// there, because that isn't done with them. Scripts on several threads can call it at the same time. One that uses
+    /// a `Value` of another script waits for that one, so two that do this with each other's can wait forever.
     pub fn give<A: Flat, R: Flat>(&mut self, name: &str, f: impl Fn(A) -> R + Send + Sync + 'static) {
         let run: Run = Box::new(move |args, out| f(A::take(&mut Source(args.iter()))).give(&mut Sink(out.iter_mut())));
         self.0.retain(|g| g.name != name);
@@ -815,6 +816,8 @@ pub struct Quick<A, R> {
     bigs: [Vec<Big>; 2],
     /// Which results are texts and lists that only get copied.
     ret: Vec<usize>,
+    /// Which results are texts and lists that a `Value` takes over.
+    whole: Vec<usize>,
     limit: i64,
     stamps: Vec<Stamp>,
     types: std::marker::PhantomData<fn(A) -> R>,
@@ -857,16 +860,16 @@ impl Script {
         A::takes(&mut a);
         R::gives(&mut r);
         let params: Vec<_> = f.params.iter().map(|p| p.0).collect();
-        let (takes, _) = v.matching(&params, a).map_err(|why| format!("`{name}` takes {why}"))?;
-        let (gives, ret) = v.matching(&f.gives, r).map_err(|why| format!("`{name}` returns {why}"))?;
+        let (takes, _, _) = v.matching(&params, a).map_err(|why| format!("`{name}` takes {why}"))?;
+        let (gives, ret, whole) = v.matching(&f.gives, r).map_err(|why| format!("`{name}` returns {why}"))?;
         let [params, all] = [&params, &f.gives].map(|types| types.iter().map(|&t| v.count(t)).sum());
-        Ok(Quick { version: v.clone(), call: f.call, held, singles, params, gives: all, bigs: [takes, gives], ret, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
+        Ok(Quick { version: v.clone(), call: f.call, held, singles, params, gives: all, bigs: [takes, gives], ret, whole, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
     }
 }
 impl Version {
     /// Compares what the code has with what Rust has. Gives the lists and whole values among it, and which of the slots are
     /// texts and lists outside of whole values.
-    fn matching(self: &Arc<Self>, types: &[Ty], rust: Takes) -> Result<(Vec<Big>, Vec<usize>), String> {
+    fn matching(self: &Arc<Self>, types: &[Ty], rust: Takes) -> Result<(Vec<Big>, Vec<usize>, Vec<usize>), String> {
         let kinds: Vec<Slot> = types.iter().flat_map(|&t| self.slots(t).into_owned()).collect();
         let code: Vec<Part> = kinds.iter().map(|&s| part(s)).collect();
         let here: Vec<Name> = types.iter().flat_map(|&t| self.paths(t)).collect();
@@ -910,7 +913,8 @@ impl Version {
             Err(ty) => Big(Kind::Value(self.clone(), ty, self.slots(ty).into_owned())),
             Ok(fitting) => Big(Kind::List(fitting(self, items[at].ok_or("a map, not a list")?).map_err(|why| format!("a list: {why}"))?)),
         })).collect::<Result<_, String>>()?;
-        Ok((bigs, (0..kinds.len()).filter(|k| kinds[*k].is_ref() && !whole.contains(k)).collect()))
+        let (whole, ret) = (0..kinds.len()).filter(|&k| kinds[k].is_ref()).partition(|k| whole.contains(k));
+        Ok((bigs, ret, whole))
     }
 }
 fn zeros(room: &mut [MaybeUninit<i64>]) -> &mut [i64] {
@@ -940,14 +944,15 @@ impl<A: Args, R: Gives> Quick<A, R> {
         }
         self.held.iter().for_each(|&k| unsafe { rt_release(from[k]) });
         bigs.next = self.bigs[1].iter();
-        // Also if reading the result panics.
-        struct Done<'a>(&'a [usize], &'a [i64]);
+        // Also if reading the result panics. Then no `Value` has what comes after that place.
+        struct Done<'a>(&'a [usize], &'a [usize], &'a [i64], Source<'a>);
         impl Drop for Done<'_> {
             fn drop(&mut self) {
-                self.0.iter().for_each(|&k| unsafe { rt_release(self.1[k]) });
+                let read = self.2.len() - self.3.0.len();
+                self.0.iter().chain(self.1.iter().filter(|&&k| k >= read)).for_each(|&k| unsafe { rt_release(self.2[k]) });
             }
         }
-        let done = Done(&self.ret, to);
-        Ok(R::get(&mut Source(done.1.iter()), &mut bigs))
+        let mut done = Done(&self.ret, &self.whole, to, Source(to.iter()));
+        Ok(R::get(&mut done.3, &mut bigs))
     }
 }

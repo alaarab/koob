@@ -311,8 +311,7 @@ impl Drop for Version {
 }
 
 /// The file that a type is from, and those of the types it was made for.
-#[cfg(live)]
-fn home(p: &Program, files: &[String], t: Ty) -> String {
+pub(crate) fn home(p: &Program, files: &[String], t: Ty) -> String {
     let (file, g) = match t {
         Ty::Struct(s) => (p.structs[s as usize].0, crate::check::Global::Struct(s)),
         Ty::Enum(e) => (p.enums[e as usize].0, crate::check::Global::Enum(e)),
@@ -1124,7 +1123,7 @@ fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Ver
     roomy(|| {
         let mut p = Project::open(&path.to_string_lossy(), false);
         p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
-        let files = p.file_names();
+        let files = p.inside();
         let mut version = None;
         p.checked(|program| {
             // Include private functions, unused generic definitions and imported files.
@@ -1333,13 +1332,20 @@ impl Script {
     pub fn adopt(&self, old: &Value) -> Result<Value, String> {
         self.adopt_into(old, None)
     }
-    /// The same, but a new field starts as what `base` has there, such as a fresh state.
+    /// The same, but a new field starts as what `base` has there, such as a fresh state. This doesn't reach into
+    /// lists, where nobody knows which item of `base` is meant.
     pub fn adopt_into(&self, old: &Value, base: Option<Value>) -> Result<Value, String> {
         let all = |items: &[Value]| items.iter().map(|x| self.adopt(x)).collect::<Result<Vec<_>, _>>();
         let o = match old {
             Value::Object(o) => o,
             Value::List(items) => return Ok(Value::List(all(items)?)),
-            Value::Case(name, items) => return Ok(Value::Case(name.clone(), all(items)?)),
+            Value::Case(name, items) => {
+                let mut bases = match base {
+                    Some(Value::Case(other, bases)) if other == *name => bases,
+                    _ => vec![],
+                }.into_iter();
+                return Ok(Value::Case(name.clone(), items.iter().map(|x| self.adopt_into(x, bases.next())).collect::<Result<_, _>>()?));
+            }
             _ => return Ok(old.clone()),
         };
         if Arc::ptr_eq(&o.version, &self.version) {
@@ -1418,12 +1424,12 @@ impl Version {
 
 /// Fills in what it can at `to`. The first copy of a list or text stays owned by its
 /// destination for the rest of adoption. Later occurrences only need another reference.
-unsafe fn carry(copied: &mut HashMap<(i64, Ty), i64>, a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
+unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
     if !a.compatible(ta, b, tb) {
         return true;
     }
     if matches!(tb, Ty::List(_) | Ty::Text) {
-        if let Some(&new) = copied.get(&(from.get(0), tb)) {
+        if let Some(&new) = copied.get(&(from.get(0), tb, 0)) {
             rt_retain(new);
             rt_release(to.get(0));
             to.set(0, new);
@@ -1451,7 +1457,7 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty), i64>, a: &Version, ta: Ty, from:
             }
             rt_release(to.get(0));
             to.set(0, new);
-            copied.insert((from.get(0), tb), new);
+            copied.insert((from.get(0), tb, 0), new);
         }
         // An enum whose cases moved would leave its keys out of order, so such a map starts empty.
         (Ty::Map(x), Ty::Map(y)) => {
@@ -1482,13 +1488,35 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty), i64>, a: &Version, ta: Ty, from:
                             complete &= carry(copied, a, x, a.items(from.get(f.1), x)(0), b, t.0, to.part(t.1));
                         }
                     }
-                    (_, Ty::List(y)) if t.2 && !f.2 => {
+                    (_, Ty::List(y)) if t.2 && (!f.2 || len_of(from.get(f.1)) == 1 && len_of(to.get(t.1)) == 1) => {
                         let item = b.lists[y as usize];
+                        let (old, old_at) = match f.0 {
+                            Ty::List(x) if f.2 => (a.lists[x as usize], a.items(from.get(f.1), a.lists[x as usize])(0)),
+                            _ => (f.0, from.part(f.1)),
+                        };
+                        // What is shared stays shared if it has the same base.
+                        let key = (from.get(f.1), t.0, to.get(t.1));
+                        if let Some(&new) = copied.get(&key).filter(|_| f.2) {
+                            rt_retain(new);
+                            rt_release(to.get(t.1));
+                            to.set(t.1, new);
+                            continue;
+                        }
                         let new = rt_list(b.code().desc(y), 1);
                         let at = b.items(new, item)(0);
-                        at.set_all(&b.empty(item));
-                        complete &= carry(copied, a, f.0, from.part(f.1), b, item, at.clone());
+                        if len_of(to.get(t.1)) == 1 {
+                            let (kinds, base) = (b.slots(item), b.items(to.get(t.1), item)(0));
+                            let base = base.all(kinds.len());
+                            retain(&kinds, &base);
+                            at.set_all(&base);
+                        } else {
+                            at.set_all(&b.empty(item));
+                        }
+                        complete &= carry(copied, a, old, old_at, b, item, at.clone());
                         complete &= b.complete(item, at);
+                        if f.2 {
+                            copied.insert(key, new);
+                        }
                         rt_release(to.get(t.1));
                         to.set(t.1, new);
                     }
@@ -1502,7 +1530,7 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty), i64>, a: &Version, ta: Ty, from:
             let x = from.get(0);
             let new = jit_text((x as usize + HEADER) as *const u8, len_of(x) as i64);
             to.set(0, new);
-            copied.insert((x, tb), new);
+            copied.insert((x, tb, 0), new);
         }
         (Ty::Float, Ty::Float) if b.single => to.set(0, (f64::from_bits(from.get(0) as u64) as f32 as f64).to_bits() as i64),
         (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Float, Ty::Float) => to.set(0, from.get(0)),

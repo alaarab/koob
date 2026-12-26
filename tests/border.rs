@@ -454,6 +454,24 @@ fn a_case_keeps_its_values_when_its_type_starts_or_stops_to_hold_itself() {
     let z = s.adopt(&y).unwrap();
     assert_eq!(z.get("0.n").unwrap().int(), 17);
     assert_eq!(z.get("0.next").unwrap(), s.adopt(&z.get("0.next").unwrap()).unwrap());
+    // The base also reaches what now is in a box, and a box in a box.
+    let deep = "type Part = { n: int, lives: int, next: Expr }
+        enum Expr { End, Wrap(Part) }
+        function start(): Expr { return Expr.Wrap({ n: 1, lives: 3, next: Expr.Wrap({ n: 2, lives: 4, next: Expr.End }) }) }";
+    let numbers = |x: &Value| ["0.n", "0.lives"].map(|p| x.get(p).unwrap().int());
+    rules.write(&flat.replace(", lives: int", "").replace(", lives: 3", ""));
+    assert!(s.reload().unwrap());
+    let plain = s.call("start", []).unwrap();
+    rules.write(deep);
+    assert!(s.reload().unwrap());
+    let base = s.call("start", []).unwrap();
+    assert_eq!(numbers(&s.adopt_into(&plain, Some(base.clone())).unwrap()), [1, 3]);
+    let both = s.adopt_into(&x, Some(base.clone())).unwrap();
+    assert_eq!((numbers(&both), numbers(&both.get("0.next").unwrap())), ([17, 3], [18, 4]));
+    assert_eq!((numbers(&base), numbers(&base.get("0.next").unwrap())), ([1, 3], [2, 4]));
+    let case = |x: &Value| Value::Case("Wrap".into(), vec![x.clone()]);
+    let Value::Case(_, all) = s.adopt_into(&case(&plain), Some(case(&base))).unwrap() else { panic!() };
+    assert_eq!(numbers(&all[0]), [1, 3]);
     // Also inside of what Rust put together.
     let Value::List(all) = s.adopt(&Value::List(vec![x, y])).unwrap() else { panic!() };
     assert_eq!(all.iter().map(|x| x.get("0.n").unwrap().int()).collect::<Vec<_>>(), [17, 17]);

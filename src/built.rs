@@ -241,6 +241,9 @@ impl About {
                 }
             }
         }
+        if !r.0.is_empty() {
+            about.structs.iter_mut().map(|s| &mut s.home).chain(about.enums.iter_mut().map(|e| &mut e.home)).for_each(|home| *home = r.text());
+        }
         about
     }
 }

@@ -82,7 +82,7 @@ function Page.press(state: {ty}, what: string, key: string): {ty} {uses} {{
   const all = Page.nodes(view(state))
   const hit = findHit(all, what, "keydown", key)
   if (hit.at < 0) return state
-  return {MADE}.handle(state, all[hit.node].handlers[hit.at], {{ ...noEvent(), key, value: nodeValue(all[hit.from], "value") }})
+  return {MADE}.handle(state, all[hit.node].handlers[hit.at], {{ ...noEvent(), key, checked: all[hit.from].names.includes("checked"), value: nodeValue(all[hit.from], "value") }})
 }}
 "#
     )

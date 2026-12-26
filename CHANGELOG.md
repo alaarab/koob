@@ -18,6 +18,8 @@
   are written in. `key="abc"` and `key={hash("abc")}` were one key. After its options changed, a `<select>` could stay at another value. A component kept what it had if only `0.0` became `-0.0` in a list. A text that begins with U+FEFF moved the ones after it.
 - **Fixed: tests of pages that passed although a browser does something else.** `Page.click` gives the click to the innermost element with the name. The event's `value` is that of the element itself and not of the one around it that listens, and
   `checked` is only `true` for something that can be checked. In `Page.press` only Enter sends a form, and not in a `<textarea>`.
+- **Fixed: `Page.click` on a `<button type="button">` sent the form around it**, which a browser doesn't do. An `<input type="submit">` does it now.
+  In `Page.press`, `e.checked` was always `false`.
 - **Changed:** `aria-pressed={false}` writes `aria-pressed="false"`, in tests as well, because that says something else than no `aria-pressed`.
 - **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
 - **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.

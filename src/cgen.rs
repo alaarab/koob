@@ -570,7 +570,7 @@ fn remember(p: &Program, i: usize, b: &Body) -> String {
         Slot::Int | Slot::Byte => format!(" && e->a{k} == a{k}"),
         Slot::Float => format!(" && from_float(e->a{k}) == from_float(a{k})"),
         Slot::Text => format!(" && rt_text_eq(e->a{k}, a{k})"),
-        Slot::List(_) => format!(" && rt_list_eq(e->a{k}, a{k})"),
+        Slot::List(_) => format!(" && rt_list_same(e->a{k}, a{k})"),
     });
     let keep = each(&|k, s| format!(" to->a{k} = a{k};{}", if s.is_ref() { format!(" rt_retain(a{k});") } else { String::new() }));
     let release = each(&|k, s| if s.is_ref() { format!(" rt_release(e->a{k});") } else { String::new() });

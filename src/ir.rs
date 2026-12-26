@@ -2196,6 +2196,10 @@ impl<'p, 'a> Lower<'p, 'a> {
             return self.call_changing(i, es, want);
         }
         let vals = self.all_with(es, want, |k| sig.params[k].2);
+        self.call_with(i, vals)
+    }
+    fn call_with(&mut self, i: usize, vals: Vec<Val>) -> Val {
+        let sig = &self.p.signatures[i];
         let regs = vals.iter().flat_map(|v| v.regs.clone()).collect();
         let out = self.fresh(sig.ret);
         self.emit(Inst::Call(out.clone(), i, regs));
@@ -2296,13 +2300,24 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.done_all(&indices);
         Val { ty: sig.ret, regs: out, owned: true }
     }
-    /// `<Name a={x} />`. The arguments are in any order.
+    /// `<Name a={x} />`. The arguments are in any order, and run in that one.
     fn component(&mut self, n: Sym, args: &'p [(Sym, Expr)], e: &Expr) -> Val {
         let i = if let Global::Func(i) = self.p.by_name[&n] { i } else { e.made.get() as usize };
         let params = self.p.funcs[i].1.params.iter();
         let es: Vec<&'p Expr> = params.map(|q| args.iter().find(|a| self.p.same(a.0, q.name)).map_or_else(|| q.default.as_ref().unwrap(), |a| &a.1)).collect();
-        let want: Vec<Ty> = self.p.signatures[i].params.iter().map(|p| p.1).collect();
-        self.call_func(i, &es, &want)
+        let sig = &self.p.signatures[i];
+        let want: Vec<Ty> = sig.params.iter().map(|p| p.1).collect();
+        // What nobody wrote comes last.
+        let mut order: Vec<usize> = args.iter().filter_map(|a| sig.params.iter().position(|q| self.p.same(a.0, q.0))).collect();
+        order.extend((0..es.len()).filter(|k| !order.contains(k)).collect::<Vec<_>>());
+        if order.is_sorted() || !sig.refs.is_empty() {
+            return self.call_func(i, &es, &want);
+        }
+        let (es, want): (Vec<_>, Vec<_>) = order.iter().map(|&k| (es[k], want[k])).unzip();
+        let vals = self.all_with(&es, &want, |k| sig.params[order[k]].2);
+        let mut vals: Vec<_> = order.into_iter().zip(vals).collect();
+        vals.sort_by_key(|v| v.0);
+        self.call_with(i, vals.into_iter().map(|v| v.1).collect())
     }
     /// A list with one item.
     fn single(&mut self, v: Val) -> Val {
@@ -2322,8 +2337,9 @@ impl<'p, 'a> Lower<'p, 'a> {
             if v.ty == Ty::Int {
                 return v;
             }
-            let zero = self.int(0);
-            let r = self.runtime("hash_text", vec![zero, v.regs[0]], false);
+            // Not what `hash` gives, because `key={hash(text)}` is another key.
+            let start = self.int(0x6b65795f74657874);
+            let r = self.runtime("hash_text", vec![start, v.regs[0]], false);
             self.done(&v);
             return self.val(Ty::Int, r);
         }

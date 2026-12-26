@@ -577,17 +577,19 @@ jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/dri
 jobs["watching replays"] = watch_replays
 
 
-def page(path):
-    """Clicks on a page at random."""
+def page(path, script="page.cjs"):
+    """Clicks on a page at random, or does what the script says."""
     if not os.environ.get("PLAYWRIGHT"):
         return "skipped, like the other tests with a browser"
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "web", path, "-o", d)
-        return run("node", "tests/page.cjs", d + "/index.html", seconds).strip()
+        return run("node", f"tests/{script}", d + "/index.html", seconds).strip()
 
 
 jobs["tests in tests/page"] = lambda: tests("tests/page")
 jobs["a page that changes"] = lambda: page("tests/page")
+jobs["tests in tests/page-events"] = lambda: tests("tests/page-events")
+jobs["events of a page"] = lambda: page("tests/page-events", "page-events.cjs")
 jobs["the example page"] = lambda: page("examples/todo")
 for f in ("trees", "change", "generics", "functions"):
     jobs[f"optimized {f}"] = lambda f=f: optimized(f)

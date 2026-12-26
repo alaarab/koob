@@ -14,6 +14,11 @@
 - Fixed: with imports, `const p = { score: 1 }` could be an error because of a type that only another file sees. The types that a file sees now come first.
 - **Now an error:** more types than a type has parameters, as in `Box<int, string>` for `Box<T>`, and the name of another enum in a `match`, as in `Other.Ready => ...`. Both were ignored.
 - **Changed, as in TypeScript:** `"abc".replaceAll("", "-")` gives `-a-b-c-`. Before, it gave `abc`, although `replace("", "-")` always gave `-abc`.
+- **Fixed: pages that showed something else than `view` says.** SVG elements from a component or a list, such as `xs.map(x => <circle ... />)`, weren't drawn. The arguments of a component ran in the order of its parameters, not in the one that they
+  are written in. `key="abc"` and `key={hash("abc")}` were one key. After its options changed, a `<select>` could stay at another value. A component kept what it had if only `0.0` became `-0.0` in a list. A text that begins with U+FEFF moved the ones after it.
+- **Fixed: tests of pages that passed although a browser does something else.** `Page.click` gives the click to the innermost element with the name. The event's `value` is that of the element itself and not of the one around it that listens, and
+  `checked` is only `true` for something that can be checked. In `Page.press` only Enter sends a form, and not in a `<textarea>`.
+- **Changed:** `aria-pressed={false}` writes `aria-pressed="false"`, in tests as well, because that says something else than no `aria-pressed`.
 - **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
 - **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.
 - **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and

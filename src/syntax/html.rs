@@ -270,6 +270,8 @@ impl Parser<'_, '_> {
             match &value.kind {
                 Kind::Text(s) => p.template += &format!(" {name}=\"{}\"", encode(s)),
                 Kind::Int(n) => p.template += &format!(" {name}=\"{n}\""),
+                // `aria-pressed="false"` says something else than no `aria-pressed`.
+                Kind::Bool(b) if name.starts_with("aria-") => p.template += &format!(" {name}=\"{b}\""),
                 Kind::Bool(true) => p.template += &format!(" {name}=\"\""),
                 Kind::Bool(false) => {}
                 _ => {

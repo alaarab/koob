@@ -2379,9 +2379,6 @@ RT void rt_write_file(int64_t p, int64_t s, int64_t loc) { (void)p, (void)s; rt_
 RT int64_t rt_file_exists(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
 RT int64_t rt_text_file(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
 RT int64_t rt_read_input(int64_t loc) { (void)loc; return VAL(&rt_empty); }
-#if defined(_WIN32) && !defined(JIT) && !defined(HOSTED)
-#define WIDE_ARGS
-#endif
 RT int64_t rt_args(int64_t loc, int64_t d) { (void)loc, (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
 RT void rt_print_error(int64_t s) { rt_print(s); }
@@ -2543,6 +2540,9 @@ RT int64_t rt_read_input(int64_t loc) {
 #endif
     return s;
 }
+#if defined(_WIN32) && !defined(JIT) && !defined(HOSTED)
+#define WIDE_ARGS
+#endif
 RT int64_t rt_args(int64_t loc, int64_t d) {
     if (FAKED(3)) return VAL(&rt_empty);
     int count = arg_count;

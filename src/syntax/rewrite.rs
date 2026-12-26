@@ -175,9 +175,10 @@ impl Put<'_> {
 }
 
 /// A part of the library with other names for some functions and types.
-pub fn renamed(f: &File, to: &HashMap<Sym, Sym>, names: &Names) -> File {
+pub fn renamed(f: &File, to: &HashMap<Sym, Sym>, types: &HashMap<Sym, Sym>, names: &Names) -> File {
     struct Renamed<'a> {
         to: &'a HashMap<Sym, Sym>,
+        types: &'a HashMap<Sym, Sym>,
         /// `Text` and `space` for `Text.space`.
         parts: HashMap<(Sym, Sym), Sym>,
     }
@@ -187,9 +188,9 @@ pub fn renamed(f: &File, to: &HashMap<Sym, Sym>, names: &Names) -> File {
         }
         fn ty(&mut self, t: &mut TypeExpr) {
             match t {
-                TypeExpr::Name(n) => self.name(n),
+                TypeExpr::Name(n) => self.type_name(n),
                 TypeExpr::With(n, v) => {
-                    self.name(n);
+                    self.type_name(n);
                     v.iter_mut().for_each(|t| self.ty(t));
                 }
                 TypeExpr::List(t) => self.ty(t),
@@ -212,25 +213,36 @@ pub fn renamed(f: &File, to: &HashMap<Sym, Sym>, names: &Names) -> File {
             }
         }
     }
+    impl Renamed<'_> {
+        fn type_name(&self, n: &mut Sym) {
+            *n = self.types.get(n).copied().unwrap_or(*n);
+        }
+        fn print(&mut self, p: &mut Print) {
+            p.names.iter_mut().for_each(|n| {
+                self.name(n);
+                self.type_name(n);
+            });
+        }
+    }
     let part = |(n, new): (&Sym, &Sym)| {
         let (x, n) = names.get(*n).split_once('.')?;
         Some(((names.find(x)?, names.find(n)?), *new))
     };
-    let mut to = Renamed { to, parts: to.iter().filter_map(part).collect() };
+    let mut to = Renamed { to, types, parts: to.iter().filter_map(part).collect() };
     let mut f = f.clone();
     for f in &mut f.funcs {
         to.func(f);
-        f.print.names.iter_mut().for_each(|n| to.name(n));
+        to.print(&mut f.print);
     }
     for s in &mut f.structs {
-        to.name(&mut s.name);
+        to.type_name(&mut s.name);
         s.fields.iter_mut().for_each(|f| to.ty(&mut f.1));
-        s.print.names.iter_mut().for_each(|n| to.name(n));
+        to.print(&mut s.print);
     }
     for e in &mut f.enums {
-        to.name(&mut e.name);
+        to.type_name(&mut e.name);
         e.cases.iter_mut().flat_map(|c| &mut c.1).for_each(|t| to.ty(t));
-        e.print.names.iter_mut().for_each(|n| to.name(n));
+        to.print(&mut e.print);
     }
     f
 }

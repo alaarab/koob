@@ -683,7 +683,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     /// The number of the case that a string stands for.
     fn text_case(&self, e: u32, s: &str) -> i64 {
-        self.p.types.enums[e as usize].find(self.p.names.find(s).unwrap()).unwrap() as i64
+        self.p.types.enums[e as usize].find(self.p.names.find_text(s).unwrap()).unwrap() as i64
     }
     /// A case with its values. The slots that it doesn't use are always the same.
     fn case(&mut self, i: u32, case: Sym, args: &'p [Expr]) -> Val {
@@ -1383,7 +1383,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             Kind::Text(s) => {
                 if let Ty::Enum(i) = source {
                     // Other cases of it can hold values.
-                    return self.case_of(i, self.p.names.find(s).unwrap(), vec![]);
+                    return self.case_of(i, self.p.names.find_text(s).unwrap(), vec![]);
                 }
                 let r = self.reg(false);
                 self.emit(Inst::Text(r, s.clone()));

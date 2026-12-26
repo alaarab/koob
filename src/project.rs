@@ -1,6 +1,6 @@
 //! The source files of a program, and the results of its tests that are still good.
 use crate::hash::Hash;
-use crate::syntax::{self, rewrite, Changing, File, Names};
+use crate::syntax::{self, rewrite, Changing, File, Names, Operations, Shared};
 use crate::{check, modules, page, NAME};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -14,8 +14,19 @@ pub struct Source {
     stamp: Option<(SystemTime, u64)>,
     content: blake3::Hash,
     parsed: Result<File, syntax::Error>,
+    text: String,
+    shared: Shared,
+    /// What it was read with of `Shared::own` in other files.
+    others: Operations,
     /// Whether the compiler added this itself.
     added: bool,
+}
+
+impl Source {
+    fn new(stamp: Option<(SystemTime, u64)>, text: String, others: Operations, names: &mut Names) -> Source {
+        let (shared, parsed) = syntax::parse(&text, names, &others);
+        Source { stamp, content: blake3::hash(text.as_bytes()), parsed, text, shared, others, added: false }
+    }
 }
 
 /// Something wrong at a line of a file.
@@ -79,7 +90,7 @@ impl Project {
             names.intern(n);
         }
         let mut own = rewrite::builtins(&mut names);
-        let prelude = syntax::parse_own(PRELUDE, &mut names).unwrap_or_else(|e| panic!("prelude: {e:?}"));
+        let prelude = syntax::parse_own(PRELUDE, &mut names, &Operations::new()).unwrap_or_else(|e| panic!("prelude: {e:?}"));
         // These are only for the library. A program can have something else called `Text`.
         for f in &prelude.funcs {
             let n = names.get(f.name).to_string();
@@ -87,7 +98,7 @@ impl Project {
                 own.insert(f.name, names.builtin(&n));
             }
         }
-        let prelude = rewrite::renamed(&prelude, &own, &names);
+        let prelude = rewrite::renamed(&prelude, &own, &HashMap::new(), &names);
         let dir = PathBuf::from(dir);
         let mut passed = HashSet::new();
         if cached {
@@ -119,7 +130,23 @@ impl Project {
             }
             self.files.push((p, s));
         }
+        self.share();
         Ok(changed || !old.is_empty())
+    }
+    /// The functions of lists that the program has its own of, and whether it has imports.
+    fn operations(&self) -> (Operations, bool) {
+        let own = self.files.iter().filter(|f| !f.1.added);
+        (own.clone().flat_map(|f| f.1.shared.own.iter().cloned()).collect(), own.clone().any(|f| !f.1.shared.imports.is_empty()))
+    }
+    /// Reads those files again that other files have something for that changes how they are read.
+    fn share(&mut self) {
+        let (all, modules) = self.operations();
+        for (_, s) in &mut self.files {
+            let others = s.shared.seen(&all, modules);
+            if others != s.others {
+                *s = Source::new(s.stamp, std::mem::take(&mut s.text), others, &mut self.names);
+            }
+        }
     }
     /// A file as it is now, and whether it is different from before.
     fn read(&mut self, p: &Path, old: Option<Source>) -> std::io::Result<(Source, bool)> {
@@ -129,7 +156,7 @@ impl Project {
             let content = blake3::hash(text.as_bytes());
             return Ok(match old {
                 Some(s) if s.content == content => (Source { stamp: None, ..s }, false),
-                _ => (Source { stamp: None, content, parsed: syntax::parse(text, &mut self.names), added: false }, true),
+                _ => (Source::new(None, text.clone(), Operations::new(), &mut self.names), true),
             });
         }
         if let Some(s) = old.as_ref().filter(|s| s.stamp == Some(stamp)) {
@@ -149,20 +176,31 @@ impl Project {
         let content = blake3::hash(text.as_bytes());
         Ok(match old {
             Some(s) if s.content == content => (Source { stamp, ..s }, false),
-            _ => (Source { stamp, content, parsed: syntax::parse(&text, &mut self.names), added: false }, true),
+            _ => (Source::new(stamp, text, Operations::new(), &mut self.names), true),
         })
     }
 
     /// Adds a source file that isn't on disk, until the next `refresh`.
     pub fn add(&mut self, name: &str, text: &str) {
-        let parsed = syntax::parse_own(text, &mut self.names);
-        self.files.push((name.into(), Source { stamp: None, content: blake3::hash(text.as_bytes()), parsed, added: true }));
+        let (mut all, modules) = self.operations();
+        if modules {
+            // A file's own `pop` is then its own alone, but `Stack.pop` can be seen from here.
+            all.retain(|n| n.contains('.'));
+        }
+        self.add_with(name, text, all);
+    }
+    fn add_with(&mut self, name: &str, text: &str, own: Operations) {
+        let parsed = syntax::parse_own(text, &mut self.names, &own);
+        let content = blake3::hash(text.as_bytes());
+        self.files.push((name.into(), Source { stamp: None, content, parsed, text: String::new(), shared: Shared::default(), others: own, added: true }));
     }
 
-    /// Does something with more source files, which are gone again after that.
-    pub fn with<T>(&mut self, more: &[(&str, &str)], f: impl FnOnce(&mut Project) -> T) -> T {
+    /// Does something with more source files, which are gone again after that. Those in `made` have
+    /// only code that the compiler wrote.
+    pub fn with<T>(&mut self, more: &[(&str, &str)], made: &[(&str, &str)], f: impl FnOnce(&mut Project) -> T) -> T {
         let own = self.files.len();
         more.iter().for_each(|(name, text)| self.add(name, text));
+        made.iter().for_each(|(name, text)| self.add_with(name, text, Operations::new()));
         let out = f(self);
         self.files.truncate(own);
         out
@@ -246,7 +284,7 @@ impl Project {
         if errors.is_empty() {
             if rewrite::replaces(&files) {
                 let to = rewrite::replaced(&files, names.to_mut());
-                library = rewrite::renamed(files[0], &to, &names);
+                library = rewrite::renamed(files[0], &to, &HashMap::new(), &names);
                 files[0] = &library;
             }
             let given = files.iter().any(|f| f.funcs.iter().any(syntax::Func::takes_functions));

@@ -2,7 +2,7 @@
 use crate::check::Ty;
 use crate::ir::{walk, walk_block};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 pub mod html;
@@ -15,6 +15,8 @@ pub type Sym = u32;
 #[derive(Default, Clone)]
 pub struct Names {
     map: HashMap<Rc<str>, Sym>,
+    /// Strings that are cases of an enum and look like a name with a tag.
+    texts: HashMap<Rc<str>, Sym>,
     list: Vec<Rc<str>>,
     /// How many handlers have a name so far.
     handlers: u32,
@@ -32,6 +34,22 @@ impl Names {
         self.list.push(s.clone());
         self.map.insert(s, i);
         i
+    }
+    /// A case of an enum that is written as a string, which can have any characters.
+    pub fn text(&mut self, s: &str) -> Sym {
+        if !s.contains(Self::TAG) {
+            return self.intern(s);
+        }
+        if let Some(&i) = self.texts.get(s) {
+            return i;
+        }
+        let i = self.list.len() as Sym;
+        self.list.push(s.into());
+        self.texts.insert(s.into(), i);
+        i
+    }
+    pub fn find_text(&self, s: &str) -> Option<Sym> {
+        if s.contains(Self::TAG) { self.texts.get(s).copied() } else { self.find(s) }
     }
     /// A name for one more handler.
     pub fn handler(&mut self) -> Sym {
@@ -68,7 +86,8 @@ impl Names {
     }
     /// The name as it is written in the program.
     pub fn plain(&self, s: Sym) -> String {
-        Self::without_tags(self.get(s))
+        let name = self.get(s);
+        if self.texts.get(name) == Some(&s) { name.into() } else { Self::without_tags(name) }
     }
     pub fn without_tags(s: &str) -> String {
         let mut parts = s.split(Self::TAG);
@@ -362,7 +381,11 @@ pub struct Rule {
     pub func: Sym,
 }
 /// How the functions behind rules start. The rest comes from the rule's title.
-pub const RULE: &str = "Play.rule_";
+pub const RULE: &str = "Play\u{1}999999.rule_";
+/// What the compiler's own functions around a program are in, as `Play.run`. No program can write it.
+pub const MADE: &str = "Play\u{1}999999";
+/// The start of a handler's name once it is a function.
+pub const HANDLER: &str = "Play\u{1}999999.On";
 
 #[derive(Clone)]
 pub struct Struct {
@@ -483,8 +506,8 @@ struct Parser<'a, 'n> {
     page: bool,
     /// Whether a type can't have `|` after it.
     alone: bool,
-    /// Whether the file has its own function `pop` or `shift`.
-    own_pop: bool,
+    /// The program's own functions with the name of one in `OPERATIONS`, as `pop` or `Stack.pop`, that this file sees.
+    own: Operations,
 }
 
 /// Words that can't be names. `of` isn't one, because it only means something in the head of a loop,
@@ -522,26 +545,91 @@ const INSTEAD: [(&str, &str); 19] = [
 pub const SPACES: [&str; 8] = ["Math", "console", "Date", "Object", "String", "Number", "Play", "Page"];
 /// What is a statement, and has no value.
 const CHANGES: [&str; 5] = ["push", "pop", "shift", "splice", "forEach"];
+/// Functions of lists that the parser turns into other code, unless a program has its own.
+const OPERATIONS: [&str; 9] = ["push", "pop", "shift", "splice", "forEach", "at", "sort", "sortBy", "reverse"];
+pub type Operations = BTreeSet<String>;
+
+/// What other files need to know about a file to read theirs, and the other way round.
+#[derive(Default)]
+pub struct Shared {
+    /// Its functions with the name of one in `OPERATIONS`, as `pop` or `Stack.pop`.
+    pub own: Operations,
+    /// What it imports, and what it calls that.
+    pub imports: Vec<(String, String)>,
+}
+impl Shared {
+    /// Gets it from the tokens, because the file may only be right once this is known.
+    fn new(toks: &[(Tok<'_>, u32)]) -> Shared {
+        let mut out = Shared::default();
+        let at = |i: usize| toks.get(i).map_or(Tok::End, |t| t.0);
+        let mut braces = false;
+        for i in 0..toks.len() {
+            match (at(i), at(i + 1)) {
+                (Tok::Ident("import"), next) => {
+                    braces = next == Tok::P("{") || next == Tok::Ident("type") && at(i + 2) == Tok::P("{");
+                }
+                (Tok::P("}"), _) => braces = false,
+                (Tok::Ident(n), next) if braces && matches!(at(i - 1), Tok::P("{" | ",") | Tok::Ident("type")) => {
+                    let new = if let (Tok::Ident("as"), Tok::Ident(new)) = (next, at(i + 2)) { new } else { n };
+                    out.imports.push((n.into(), new.into()));
+                }
+                (Tok::Ident(word @ ("function" | "const")), Tok::Ident(n)) => {
+                    let (name, last, then) = match (at(i + 2), at(i + 3)) {
+                        (Tok::P("."), Tok::Ident(part)) => (format!("{n}.{part}"), part, i + 4),
+                        _ => (n.to_string(), n, i + 2),
+                    };
+                    // `const pop = (xs: int[]) => ...`, but not `const pop = (1 + 2)`.
+                    let function = word == "function" || (at(then), at(then + 1)) == (Tok::P("="), Tok::P("(")) && (at(then + 2) == Tok::P(")") || at(then + 3) == Tok::P(":"));
+                    if function && OPERATIONS.contains(&last) {
+                        out.own.insert(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    /// What a file sees of what others have, if all of them together have `all`.
+    pub fn seen(&self, all: &Operations, modules: bool) -> Operations {
+        if !modules {
+            return all.difference(&self.own).cloned().collect();
+        }
+        let mut out = Operations::new();
+        for (n, new) in &self.imports {
+            if OPERATIONS.contains(&&**new) {
+                out.insert(new.clone());
+            }
+            out.extend(all.iter().filter_map(|x| x.strip_prefix(&**n)?.strip_prefix('.')).map(|part| format!("{new}.{part}")));
+        }
+        out
+    }
+}
 
 /// The names of the parameters of functions that the checker makes up.
 pub const MADE_UP: [&str; 8] = ["#0", "#1", "#2", "#3", "#4", "#5", "#6", "#7"];
 
-pub fn parse(src: &str, names: &mut Names) -> Res<File> {
-    parse_tokens(lex(src)?, names, false)
+/// `others` is what this file sees of the `Operations` in others.
+pub fn parse(src: &str, names: &mut Names, others: &Operations) -> (Shared, Res<File>) {
+    let toks = match lex(src) {
+        Ok(toks) => toks,
+        Err(e) => return (Shared::default(), Err(e)),
+    };
+    let shared = Shared::new(&toks);
+    if let Some(t) = toks.iter().find(|t| matches!(t.0, Tok::Ident(n) if n.contains(Names::TAG))) {
+        return (shared, Err(Error { line: t.1, msg: format!("unexpected character `{}`", Names::TAG.escape_default()) }));
+    }
+    let file = parse_tokens(toks, names, shared.own.union(others).cloned().collect());
+    (shared, file)
 }
 /// The same for what the compiler wrote, which can have names that no program can.
-pub fn parse_own(src: &str, names: &mut Names) -> Res<File> {
-    parse_tokens(lex(src)?, names, true)
+pub fn parse_own(src: &str, names: &mut Names, own: &Operations) -> Res<File> {
+    parse_tokens(lex(src)?, names, own.clone())
 }
-fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: bool) -> Res<File> {
-    if let Some(t) = toks.iter().find(|t| !own && matches!(t.0, Tok::Ident(n) if n.contains(Names::TAG))) {
-        return Err(Error { line: t.1, msg: format!("unexpected character `{}`", Names::TAG.escape_default()) });
-    }
+fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -> Res<File> {
     for n in MADE_UP.into_iter().chain(["function"]) {
         names.intern(n);
     }
-    let own_pop = toks.windows(2).any(|w| matches!((w[0].0, w[1].0), (Tok::Ident("function"), Tok::Ident("pop" | "shift"))));
-    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own_pop };
+    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own };
     let mut file = File::default();
     loop {
         let line = p.line();
@@ -623,7 +711,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: bool) -> Res<
             while let Tok::Str(s) = p.peek() {
                 let s = unescape(s, p.line())?;
                 p.pos += 1;
-                cases.push((p.names.intern(&s), vec![]));
+                cases.push((p.names.text(&s), vec![]));
                 if !p.eat("|") {
                     break;
                 }
@@ -1153,10 +1241,18 @@ impl<'a> Parser<'a, '_> {
         let b = self.body()?;
         Ok(self.discard(b))
     }
+    /// Whether the program has its own function that `args[0].f(...)` calls.
+    fn is_own(&self, f: Sym, args: &[Expr]) -> bool {
+        if self.own.is_empty() {
+            return false;
+        }
+        let name = self.names.get(f);
+        self.own.contains(name) || matches!(args[0].kind, Kind::Var(v) if self.own.contains(&format!("{}.{name}", self.names.get(v))))
+    }
     /// The list that `list.sort(...)`, or several of these in a row, are about.
     fn sorted<'e>(&self, e: &'e Kind) -> Option<&'e Expr> {
         let Kind::Method(f, args) = e else { return None };
-        if !matches!(&*self.names.plain(*f), "sort" | "sortBy" | "reverse") {
+        if !matches!(&*self.names.plain(*f), "sort" | "sortBy" | "reverse") || self.is_own(*f, args) {
             return None;
         }
         if root(&args[0]).is_some() { Some(&args[0]) } else { self.sorted(&args[0].kind) }
@@ -1169,14 +1265,10 @@ impl<'a> Parser<'a, '_> {
             "shift" => true,
             _ => return None,
         };
-        (args.len() == 1 && root(&args[0]).is_some()).then_some((&args[0], first))
+        (args.len() == 1 && root(&args[0]).is_some() && !self.is_own(*f, args)).then_some((&args[0], first))
     }
     /// Turns each `list.pop()` whose item is used into a block that reads it and takes it out.
     fn take_out(&mut self, b: &mut Block) {
-        // A program can have its own function with this name.
-        if self.own_pop {
-            return;
-        }
         b.each_mut(&mut |e| {
             if self.taking(&e.kind).is_none() {
                 return;
@@ -1924,8 +2016,9 @@ impl<'a> Parser<'a, '_> {
             }
         }
         let Kind::Method(f, args) = &e.kind else { return Ok((StmtKind::Expr(e), true)) };
+        let own = self.is_own(*f, args);
         let f = self.names.get(*f).to_string();
-        if root(&args[0]).is_none() || !CHANGES.contains(&&*f) || self.taking(&e.kind).is_some() {
+        if own || root(&args[0]).is_none() || !CHANGES.contains(&&*f) || self.taking(&e.kind).is_some() {
             return Ok((StmtKind::Expr(e), true));
         }
         let Kind::Method(_, args) = e.kind else { unreachable!() };
@@ -2244,7 +2337,7 @@ impl<'a> Parser<'a, '_> {
                     let types = self.type_args();
                     let call = self.at("(") && !self.new_line();
                     let space = match &e.kind {
-                        Kind::Var(n) => SPACES.iter().find(|s| **s == self.names.get(*n)).copied(),
+                        Kind::Var(n) => SPACES.into_iter().chain([MADE]).find(|s| *s == self.names.get(*n)),
                         _ => None,
                     };
                     let name = self.names.intern(&space.map_or(f.into(), |s| format!("{s}.{f}")));
@@ -2316,11 +2409,7 @@ impl<'a> Parser<'a, '_> {
     /// Turns `list.at(i)` into `list[i]` with a mark, because only the running program knows whether `i` counts from the end.
     fn from_end(&mut self, e: &mut Expr) {
         let Kind::Method(name, args) = &mut e.kind else { return };
-        if args.len() != 2 || self.names.get(*name) != "at" {
-            return;
-        }
-        // A program can have its own function with this name.
-        if self.toks.windows(2).any(|w| w[0].0 == Tok::Ident("function") && w[1].0 == Tok::Ident("at")) {
+        if args.len() != 2 || self.names.get(*name) != "at" || self.is_own(*name, args) {
             return;
         }
         let i = args.pop().unwrap();
@@ -2341,7 +2430,7 @@ impl<'a> Parser<'a, '_> {
                 }
             }
         }
-        let mut code = parse_own(&MERGE.replace("Math.min", &Names::written("Math.min")), self.names).expect("MERGE is fine").funcs.remove(0).body;
+        let mut code = parse_own(&MERGE.replace("Math.min", &Names::written("Math.min")), self.names, &Operations::new()).expect("MERGE is fine").funcs.remove(0).body;
         let [these, comparison, from] = ["sortThese", "sortCompare", "sortFrom"].map(|n| self.names.intern(n));
         code.tail = Some(Box::new(Expr::new(line, Kind::Var(from))));
         // The two items have the names from the comparison, and all else a new one, so that the comparison can use any name.
@@ -2363,7 +2452,7 @@ impl<'a> Parser<'a, '_> {
     /// Turns `list.sort((a, b) => a.x - b.x)` into sorting by `x`.
     fn comparator(&mut self, e: &mut Expr) -> Res<()> {
         let Kind::Method(f, args) = &mut e.kind else { return Ok(()) };
-        if self.names.get(*f) != "sort" || args.len() != 2 {
+        if self.names.get(*f) != "sort" || args.len() != 2 || self.is_own(*f, args) {
             return Ok(());
         }
         let bad = Err(Error { line: e.line, msg: "`sort` needs something like `(a, b) => a.x - b.x`. There is also `sortBy(a => a.x)`".into() });

@@ -7,7 +7,7 @@ use crate::drive;
 use crate::hash::{self, Hash};
 use crate::project::{entry, Project};
 use crate::script::{Script, Value};
-use crate::syntax::{Names, RULE};
+use crate::syntax::{Names, MADE, RULE};
 use crate::{web, NAME};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -154,7 +154,7 @@ impl Game {
     }
     /// `Play.rules(before, world)` gives the number of the first rule that is broken, or 0.
     pub fn checks(&self) -> String {
-        let mut out = format!("function Play.rules(before: {0}, world: {0}): int {{\n", self.world);
+        let mut out = format!("function {MADE}.rules(before: {0}, world: {0}): int {{\n", self.world);
         for (i, r) in self.rules.iter().enumerate() {
             writeln!(out, "  if ({}({}world)) return {}", r.func, if r.before { "before, " } else { "" }, i + 1).unwrap();
         }
@@ -165,18 +165,18 @@ impl Game {
     fn code(&self) -> String {
         let Game { world, input, .. } = self;
         let (before, start) = if self.compares() { ("const before = world", "before") } else { ("", "world") };
-        let step = format!("{before}\n    {}\n    Play.step()\n    const broken = Play.rules({start}, world)\n    if (broken > 0) return broken", self.update());
+        let step = format!("{before}\n    {}\n    Play.step()\n    const broken = {MADE}.rules({start}, world)\n    if (broken > 0) return broken", self.update());
         let next = match (self.bot, self.keys) {
             // Someone who knows how to play gets further, and does odd things for a moment.
             (Some(seed), true) => format!(
-                "if (game % 2 == 1 && Play.chance(game, Math.floor(step / 20), 60) < 0.85) return bot(world{})\n  return Play.random(input, step, game)",
+                "if (game % 2 == 1 && {MADE}.chance(game, Math.floor(step / 20), 60) < 0.85) return bot(world{})\n  return {MADE}.random(input, step, game)",
                 if seed { ", game * 1000003 + step * 64" } else { "" }
             ),
-            (None, true) => "return Play.random(input, step, game)".into(),
+            (None, true) => format!("return {MADE}.random(input, step, game)"),
             _ => "return bot(world, game * 1000003 + step * 64)".into(),
         };
         let params = if self.keys { format!("world: {world}, input: {input}, step: int, game: int") } else { format!("world: {world}, step: int, game: int") };
-        let call = if self.keys { "Play.next(world, input, step, game)" } else { "Play.next(world, step, game)" };
+        let call = format!("{MADE}.next(world, {}step, game)", if self.keys { "input, " } else { "" });
         let [no_input, slice] = ["noInput", "slice"].map(Names::written);
         let first = if self.keys { format!("let input = {no_input}()\n") } else { String::new() };
         let turn = if self.keys { format!("input = {call}") } else { format!("const input = {call}") };
@@ -199,13 +199,13 @@ impl Game {
         };
         format!("\
 {helpers}{checks}
-function Play.next({params}): {input} {{
+function {MADE}.next({params}): {input} {{
   {next}
 }}
-function Play.run(game: int, steps: int): int{uses} {{
+function {MADE}.run(game: int, steps: int): int{uses} {{
   Play.game(game)
   let world = start()
-  const first = Play.rules(world, world)
+  const first = {MADE}.rules(world, world)
   if (first > 0) return first
   {first}for (let step = 0; step < steps; step++) {{
     {turn}
@@ -214,7 +214,7 @@ function Play.run(game: int, steps: int): int{uses} {{
   {end}
   return 0
 }}
-function Play.inputs(game: int, steps: int): {input}[] {{
+function {MADE}.inputs(game: int, steps: int): {input}[] {{
   let world = start()
   let all: {input}[] = []
   {first}for (let step = 0; step < steps; step++) {{
@@ -224,10 +224,10 @@ function Play.inputs(game: int, steps: int): {input}[] {{
   }}
   return all
 }}
-function Play.again(inputs: {input}[]): int{uses} {{
+function {MADE}.again(inputs: {input}[]): int{uses} {{
   Play.game(1)
   let world = start()
-  const first = Play.rules(world, world)
+  const first = {MADE}.rules(world, world)
   if (first > 0) return first
   for (const input of inputs) {{
     {step}
@@ -235,40 +235,40 @@ function Play.again(inputs: {input}[]): int{uses} {{
   {end}
   return 0
 }}
-function Play.held(input: {input}): {input} {{ {held}return input }}
-function Play.first(inputs: {input}[], count: int): {input}[] {{ return inputs.{slice}(0, count) }}
-function Play.without(inputs: {input}[], from: int, to: int): {input}[] {{ return [...inputs.{slice}(0, from), ...inputs.{slice}(to)] }}
-function Play.same(inputs: {input}[], from: int, to: int): {input}[] {{
-  const input = Play.held(inputs[from - 1])
+function {MADE}.held(input: {input}): {input} {{ {held}return input }}
+function {MADE}.first(inputs: {input}[], count: int): {input}[] {{ return inputs.{slice}(0, count) }}
+function {MADE}.without(inputs: {input}[], from: int, to: int): {input}[] {{ return [...inputs.{slice}(0, from), ...inputs.{slice}(to)] }}
+function {MADE}.same(inputs: {input}[], from: int, to: int): {input}[] {{
+  const input = {MADE}.held(inputs[from - 1])
   for (let i = from; i < to; i++) inputs[i] = input
   return inputs
 }}
-function Play.simpler(inputs: {input}[], from: int, to: int, part: int, round: boolean): {input}[] {{
+function {MADE}.simpler(inputs: {input}[], from: int, to: int, part: int, round: boolean): {input}[] {{
   for (let i = from; i < to; i++) {{
       let input = inputs[i]
 {simpler}      inputs[i] = input
   }}
   return inputs
 }}
-function Play.zero(inputs: {input}[], part: int): boolean {{
+function {MADE}.zero(inputs: {input}[], part: int): boolean {{
   for (const input of inputs) {{
 {zeros}  }}
   return false
 }}
-function Play.equal(a: {input}[], b: {input}[]): boolean {{ return a == b }}
+function {MADE}.equal(a: {input}[], b: {input}[]): boolean {{ return a == b }}
 // Where the player does something new.
-function Play.turns(inputs: {input}[]): int[] {{
+function {MADE}.turns(inputs: {input}[]): int[] {{
   let out: int[] = []
   for (let i = 0; i < inputs.length; i++) {{
-    if (i == 0 || inputs[i] != Play.held(inputs[i - 1])) out.push(i)
+    if (i == 0 || inputs[i] != {MADE}.held(inputs[i - 1])) out.push(i)
   }}
   return out
 }}
-function Play.show(inputs: {input}[], i: int): string {{
+function {MADE}.show(inputs: {input}[], i: int): string {{
   const input = inputs[i]
 {shown}
 }}
-function Play.states(inputs: {input}[]): string[] {{
+function {MADE}.states(inputs: {input}[]): string[] {{
   let world = start()
   let before = world
   for (const input of inputs) {{
@@ -304,34 +304,34 @@ pub fn helpers(&self) -> String {
     let (width, height) = self.size;
     let [clamp, key_down] = ["clamp", "keyDown"].map(Names::written);
     format!("\
-function Play.chance(game: int, step: int, k: int): number {{ return noise(game * 1000003 + step * 64 + k) }}
-function Play.finger(f: Finger, game: int, step: int, k: int): Finger {{
-  if (Play.chance(game, step, k) < 0.06) {{
-    const down = Play.chance(game, step, k + 1) < 0.6
-    return {{ x: Play.chance(game, step, k + 2) * {width:?}, y: Play.chance(game, step, k + 3) * {height:?}, touching: down, tapped: down }}
+function {MADE}.chance(game: int, step: int, k: int): number {{ return noise(game * 1000003 + step * 64 + k) }}
+function {MADE}.finger(f: Finger, game: int, step: int, k: int): Finger {{
+  if ({MADE}.chance(game, step, k) < 0.06) {{
+    const down = {MADE}.chance(game, step, k + 1) < 0.6
+    return {{ x: {MADE}.chance(game, step, k + 2) * {width:?}, y: {MADE}.chance(game, step, k + 3) * {height:?}, touching: down, tapped: down }}
   }}
-  const [dx, dy] = [Play.chance(game, step, k + 4) - 0.5, Play.chance(game, step, k + 5) - 0.5]
+  const [dx, dy] = [{MADE}.chance(game, step, k + 4) - 0.5, {MADE}.chance(game, step, k + 5) - 0.5]
   return {{ ...f, x: {clamp}(f.x + dx * 20, 0, {width:?}), y: {clamp}(f.y + dy * 20, 0, {height:?}), tapped: false }}
 }}
-function Play.random(input: Input, step: int, game: int): Input {{
-  const first = Play.finger({{ x: input.x, y: input.y, touching: input.touching, tapped: false }}, game, step, 20)
+function {MADE}.random(input: Input, step: int, game: int): Input {{
+  const first = {MADE}.finger({{ x: input.x, y: input.y, touching: input.touching, tapped: false }}, game, step, 20)
   input.x = first.x
   input.y = first.y
   input.touching = first.touching
   input.tapped = first.tapped
-  input.second = Play.finger(input.second, game, step, 30)
+  input.second = {MADE}.finger(input.second, game, step, 30)
   input.fired = false
   // Someone changes what they press a few times each second.
-  if (Play.chance(game, step, 0) < 0.12) {{
-    input.left = Play.chance(game, step, 1) < 0.35
-    input.right = Play.chance(game, step, 2) < 0.35
-    input.up = Play.chance(game, step, 3) < 0.35
-    input.down = Play.chance(game, step, 4) < 0.35
-    const fire = Play.chance(game, step, 5) < 0.5
+  if ({MADE}.chance(game, step, 0) < 0.12) {{
+    input.left = {MADE}.chance(game, step, 1) < 0.35
+    input.right = {MADE}.chance(game, step, 2) < 0.35
+    input.up = {MADE}.chance(game, step, 3) < 0.35
+    input.down = {MADE}.chance(game, step, 4) < 0.35
+    const fire = {MADE}.chance(game, step, 5) < 0.5
     input.fired = fire && !input.fire
     input.fire = fire
-    input.letters = Play.chance(game, step, 6) < 0.3 ? Math.trunc(2 ** Math.floor(Play.chance(game, step, 7) * 26)) : 0
-    input.digits = Play.chance(game, step, 8) < 0.2 ? Math.trunc(2 ** Math.floor(Play.chance(game, step, 9) * 10)) : 0
+    input.letters = {MADE}.chance(game, step, 6) < 0.3 ? Math.trunc(2 ** Math.floor({MADE}.chance(game, step, 7) * 26)) : 0
+    input.digits = {MADE}.chance(game, step, 8) < 0.2 ? Math.trunc(2 ** Math.floor({MADE}.chance(game, step, 9) * 10)) : 0
     // W, A, S and D also steer.
     if (input.{key_down}(\"W\")) input.up = true
     if (input.{key_down}(\"A\")) input.left = true
@@ -376,7 +376,7 @@ struct Player<'a> {
 impl Player<'_> {
     fn call<const N: usize>(&mut self, name: &str, args: [Value; N]) -> Result<Value, String> {
         self.script.limit = self.short.unwrap_or(self.left.max(0) + LONGEST);
-        let r = self.script.call(name, args);
+        let r = self.script.call(&format!("{MADE}.{name}"), args);
         self.left -= self.script.taken();
         r
     }
@@ -406,9 +406,9 @@ impl Player<'_> {
         let size = |v: &Value| v.clone().object().len() as i64;
         // Takes over a change if the fault stays, and drops what comes after it.
         let attempt = |p: &mut Self, inputs: &mut Value, new: Value| -> bool {
-            match p.play("Play.again", [new.clone()]) {
+            match p.play("again", [new.clone()]) {
                 Some((f, steps)) if f.like(fault) => {
-                    *inputs = p.get("Play.first", [new, steps.into()]);
+                    *inputs = p.get("first", [new, steps.into()]);
                     true
                 }
                 _ => false,
@@ -422,7 +422,7 @@ impl Player<'_> {
                 let mut to = size(&inputs);
                 while to > 0 && self.left > 0 {
                     let from = (to - length).max(0);
-                    let new = self.get("Play.without", [inputs.clone(), from.into(), to.into()]);
+                    let new = self.get("without", [inputs.clone(), from.into(), to.into()]);
                     attempt(self, &mut inputs, new);
                     to = from.min(size(&inputs));
                 }
@@ -432,26 +432,26 @@ impl Player<'_> {
             for whole in [true, false] {
                 let mut i = 0;
                 loop {
-                    let mut turns: Vec<i64> = if whole { vec![0] } else { self.get("Play.turns", [inputs.clone()]).object().items().into_iter().map(Value::int).collect() };
+                    let mut turns: Vec<i64> = if whole { vec![0] } else { self.get("turns", [inputs.clone()]).object().items().into_iter().map(Value::int).collect() };
                     turns.push(size(&inputs));
                     if i + 1 >= turns.len() || self.left <= 0 {
                         break;
                     }
                     let (from, to) = (turns[i], turns[i + 1]);
                     if !whole && i > 0 {
-                        let new = self.get("Play.same", [inputs.clone(), from.into(), to.into()]);
+                        let new = self.get("same", [inputs.clone(), from.into(), to.into()]);
                         if attempt(self, &mut inputs, new) {
                             continue;
                         }
                     }
                     for part in 0..self.game.parts.len() {
                         // A bot that never does nothing with this part may have a reason.
-                        let zero = self.game.keys || self.get("Play.zero", [inputs.clone(), (part as i64).into()]).bool();
+                        let zero = self.game.keys || self.get("zero", [inputs.clone(), (part as i64).into()]).bool();
                         let ways = if self.game.parts[part].1 == Ty::Float { &[false, true][..] } else { &[false] };
                         for &round in &ways[!zero as usize * (ways.len().min(1))..] {
                             let to = to.min(size(&inputs));
-                            let new = self.get("Play.simpler", [inputs.clone(), from.into(), to.into(), (part as i64).into(), round.into()]);
-                            if self.left <= 0 || self.get("Play.equal", [inputs.clone(), new.clone()]).bool() || attempt(self, &mut inputs, new) {
+                            let new = self.get("simpler", [inputs.clone(), from.into(), to.into(), (part as i64).into(), round.into()]);
+                            if self.left <= 0 || self.get("equal", [inputs.clone(), new.clone()]).bool() || attempt(self, &mut inputs, new) {
                                 break;
                             }
                         }
@@ -459,7 +459,7 @@ impl Player<'_> {
                     i += 1;
                 }
             }
-            if self.left <= 0 || self.get("Play.equal", [inputs.clone(), old]).bool() {
+            if self.left <= 0 || self.get("equal", [inputs.clone(), old]).bool() {
                 return inputs;
             }
         }
@@ -468,9 +468,9 @@ impl Player<'_> {
     fn script(&mut self, fault: &Fault, inputs: &Value) -> String {
         let mut out = String::new();
         let time = |step: i64| format!("{:.2}", step as f64 / STEPS);
-        for i in self.get("Play.turns", [inputs.clone()]).object().items() {
+        for i in self.get("turns", [inputs.clone()]).object().items() {
             let i = i.int();
-            writeln!(out, "{} input {}", time(i), self.get("Play.show", [inputs.clone(), i.into()]).text()).unwrap();
+            writeln!(out, "{} input {}", time(i), self.get("show", [inputs.clone(), i.into()]).text()).unwrap();
         }
         let steps = inputs.clone().object().len() as i64;
         writeln!(out, "{}", time(steps)).unwrap();
@@ -502,14 +502,13 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
         return Err(format!("to try the rules, this needs `function bot(state: {world}, seed: int): {input}`. It says what a player might do, with `noise(seed)`, `noise(seed + 1)` and so on, up to 63, for chance"));
     }
     let code = game.code();
-    let own = [more, &[("the bots", &*code)]].concat();
-    let script = p.with(&own, |p| Script::part(p, "Play."))?;
+    let script = p.with(more, &[("the bots", &*code)], |p| Script::part(p, MADE))?;
     let mut player = Player { game, script, left: work, short: None };
     let steps = (seconds * STEPS) as i64;
     let mut out = Searched { games: 0, seconds: 0.0, found: None };
     while out.games < games && player.left > 0 {
         out.games += 1;
-        let broken = player.play("Play.run", [out.games.into(), steps.into()]);
+        let broken = player.play("run", [out.games.into(), steps.into()]);
         let Some((fault, count)) = broken else {
             out.seconds += seconds;
             continue;
@@ -530,7 +529,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
             }
         };
         // A failure while drawing comes after the last step.
-        let inputs = match player.call("Play.inputs", [out.games.into(), count.min(steps).into()]) {
+        let inputs = match player.call("inputs", [out.games.into(), count.min(steps).into()]) {
             Ok(inputs) => inputs,
             Err(e) => {
                 // Reconstructing the moves calls start and the bot again. Report the original failure.
@@ -550,7 +549,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
         }
         let mut simple = player.simplify(&fault, inputs.clone());
         player.short = None;
-        let (fault, count) = match player.play("Play.again", [simple.clone()]) {
+        let (fault, count) = match player.play("again", [simple.clone()]) {
             Some(r) if r.0.like(&fault) => r,
             _ => {
                 simple = inputs;
@@ -563,7 +562,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
             Fault::Rule(r) => {
                 let r = &game.rules[*r];
                 let mut text = format!("this was true after {}", after(count));
-                if let Ok(states) = player.call("Play.states", [inputs]) {
+                if let Ok(states) = player.call("states", [inputs]) {
                     let states: Vec<String> = states.object().items().into_iter().map(Value::text).collect();
                     if states.iter().all(|s| s.len() < 400) {
                         text += &format!("\n    before: {}\n    after:  {}", states[0], states[1]);

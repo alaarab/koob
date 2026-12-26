@@ -7,7 +7,7 @@
 //! function of its own, and the HTML only holds which one it is and the values that it needs. So
 //! `Html` is a value like any other: tests can compare it, and find and use what is in it.
 use crate::check::{self, Program};
-use crate::syntax::{Changing, effect_names, html, parse_own, rewrite, Block, Error, File, Func, Handler, Names, Param, Print, Sym, TypeExpr};
+use crate::syntax::{Changing, effect_names, html, parse_own, rewrite, Block, Error, File, Func, Handler, Names, Operations, Param, Print, Sym, TypeExpr, MADE};
 use std::collections::{HashMap, HashSet};
 
 const PRELUDE: &str = include_str!("page.txt");
@@ -50,38 +50,38 @@ fn made(state: &State, known: &[Known], uses: u8, name: impl Fn(usize) -> String
         let n = name(i);
         if types.is_empty() {
             cases += &format!(", {n}");
-            arms += &format!("{n} => {{ state = Page.{n}(state, event) }}\n");
+            arms += &format!("{n} => {{ state = {MADE}.{n}(state, event) }}\n");
         } else {
             cases += &format!(", {n}({})", types.join(", "));
-            arms += &format!("{n}({0}) => {{ state = Page.{n}(state, event, {0}) }}\n", values.join(", "));
+            arms += &format!("{n}({0}) => {{ state = {MADE}.{n}(state, event, {0}) }}\n", values.join(", "));
         }
     }
     format!(
         r#"enum Handler {{ {cases} }}
-function Page.handle(state: {ty}, handler: Handler, event: Event): {ty} {uses} {{
+function {MADE}.handle(state: {ty}, handler: Handler, event: Event): {ty} {uses} {{
   match (handler) {{
 {arms}  }}
   return state
 }}
-function Page.next(state: {ty}, handlers: Handler[], event: Event): {ty} {uses} {{
-  state = Page.handle(state, handlers[0], event)
+function {MADE}.next(state: {ty}, handlers: Handler[], event: Event): {ty} {uses} {{
+  state = {MADE}.handle(state, handlers[0], event)
   return state
 }}
 function Page.click(state: {ty}, what: string): {ty} {uses} {{
   const all = Page.nodes(view(state))
   const hit = findHit(all, what, "click")
   const on = all[hit.node]
-  return Page.handle(state, on.handlers[hit.at], {{ ...noEvent(), checked: !on.names.includes("checked"), value: nodeValue(on, "value") }})
+  return {MADE}.handle(state, on.handlers[hit.at], {{ ...noEvent(), checked: !on.names.includes("checked"), value: nodeValue(on, "value") }})
 }}
 function Page.type(state: {ty}, what: string, value: string): {ty} {uses} {{
   const all = Page.nodes(view(state))
   const hit = findHit(all, what, "input")
-  return Page.handle(state, all[hit.node].handlers[hit.at], {{ ...noEvent(), value }})
+  return {MADE}.handle(state, all[hit.node].handlers[hit.at], {{ ...noEvent(), value }})
 }}
 function Page.press(state: {ty}, what: string, key: string): {ty} {uses} {{
   const all = Page.nodes(view(state))
   const hit = findHit(all, what, "keydown")
-  return Page.handle(state, all[hit.node].handlers[hit.at], {{ ...noEvent(), key, value: nodeValue(all[hit.node], "value") }})
+  return {MADE}.handle(state, all[hit.node].handlers[hit.at], {{ ...noEvent(), key, value: nodeValue(all[hit.node], "value") }})
 }}
 "#
     )
@@ -114,7 +114,7 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
             to.insert(n, f.name);
         }
     }
-    let parsed = |text: &str, names: &mut Names| parse_own(text, names).unwrap_or_else(|e| panic!("page: {e:?}"));
+    let parsed = |text: &str, names: &mut Names| parse_own(text, names, &Operations::new()).unwrap_or_else(|e| panic!("page: {e:?}"));
     let mut prelude = parsed(PRELUDE, &mut names);
     // What only the library uses can have any name in the program.
     for f in &prelude.funcs {
@@ -124,7 +124,7 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
         }
     }
     let known = |n: &str| matches!(n, "Html" | "Event" | "Handler");
-    let mut types = to.clone();
+    let mut types = HashMap::new();
     for n in prelude.structs.iter().map(|s| s.name).chain(prelude.enums.iter().map(|e| e.name)) {
         let text = names.get(n).to_string();
         if !known(&text) {
@@ -137,8 +137,8 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
             return Err(vec![(i, Error { line, msg: check::belongs(n) })]);
         }
     }
-    prelude = rewrite::renamed(&prelude, &types, &names);
-    let library = |text: &str, names: &mut Names| rewrite::renamed(&parsed(text, names), &to, names);
+    prelude = rewrite::renamed(&prelude, &to, &types, &names);
+    let library = |text: &str, names: &mut Names| rewrite::renamed(&parsed(text, names), &to, &HashMap::new(), names);
     prelude.file = Some(own);
 
     // First everything is checked but the insides of the handlers, which says what they take along.
@@ -166,8 +166,10 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
     let known: Vec<Known> = known.iter().map(|(file, handler, captures)| Known { file: *file, handler, captures: captures.clone() }).collect();
     let effects = |h: &Handler| {
         let mut e = 0;
-        // The state and what the handler takes along are variables, whatever else has their names.
-        for n in h.print.names.iter().filter(|&&n| n != state.name && h.captures.iter().all(|c| c.0 != n)) {
+        let mut called = HashSet::new();
+        html::calls(&h.body, &mut |n| { called.insert(n); });
+        // The state and what the handler takes along are variables, whatever else has their names, unless they are called.
+        for n in h.print.names.iter().filter(|&&n| called.contains(&n) || n != state.name && h.captures.iter().all(|c| c.0 != n)) {
             for f in files.iter().flat_map(|f| &f.funcs).filter(|f| f.name == *n) {
                 e |= f.uses;
             }
@@ -188,6 +190,10 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
     second.file = Some(own + 1);
     second.funcs.iter_mut().for_each(|f| f.print.tokens = tokens);
     second.enums[0].print.tokens = tokens;
+    // A type of the program can have the name of a function that `library` changed.
+    let types = known.iter().flat_map(|k| &k.captures).map(|c| &c.1).chain([&state.ty]);
+    let used: Vec<Sym> = types.flat_map(|t| parsed(&format!("type T = {{ x: {t} }}"), &mut names).structs.remove(0).print.names).collect();
+    second.funcs.iter_mut().map(|f| &mut f.print).chain(second.enums.iter_mut().map(|e| &mut e.print)).for_each(|p| p.names.extend(&used));
 
     let event = names.intern("event of the handler");
     let event_type = TypeExpr::Name(names.intern("Event"));
@@ -195,7 +201,7 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
     let changing = Changing::new(files);
     for (k, uses) in known.iter().zip(&each) {
         let h = k.handler;
-        let name = format!("Page.{}", names.get(h.name));
+        let name = format!("{MADE}.{}", names.get(h.name));
         let name = names.intern(&name);
         let mut ty = |text: &str| {
             let f = parsed(&format!("type T = {{ x: {text} }}"), &mut names);
@@ -238,7 +244,7 @@ pub fn functions(p: &Program) -> Option<Page> {
         let named = p.names.get(f.name).starts_with(|c: char| c.is_ascii_uppercase());
         s.ret == p.signatures[view].ret && named && f.uses == 0 && (1..=24).contains(&slots) && !s.params.iter().any(|q| q.2)
     });
-    Some(Page { start: find("start")?, view, next: find("Page.next")?, memo: memo.collect() })
+    Some(Page { start: find("start")?, view, next: find(&format!("{MADE}.next"))?, memo: memo.collect() })
 }
 pub struct Page {
     /// The functions whose results are kept from one version of the page to the next.

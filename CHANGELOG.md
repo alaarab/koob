@@ -5,6 +5,8 @@
 - **Fixed: wrong results without an error.** If a program had its own `charCodeAt`, `slice` or `indexOf` with the same parameters as the language's, `trim`, `words`, `split`, `toUpperCase`, `splice` and others called that one. With other parameters it
   was an error inside of the library. Your own `split`, `join`, `repeat` and `padStart` work now too. The same goes for pages, and for what plays a game by itself.
 - **Fixed: wrong results without an error.** `key in map` and `map[key] ?? other` called the program's own `has` or `get`, if a function got one as a parameter with that name. With imports, own ones crashed the compiler.
+- **Fixed: wrong results without an error.** Your own `push`, `pop`, `shift`, `splice` or `at` takes the place of the language's, as the guide says. `xs.push(1)` still did what the language's does, and so did `xs.pop()` in most places.
+  Your own `sortBy`, `reverse` and `forEach` were an error as a statement, and so was `Stack.push(s, 1)`.
 - Fixed: `enum Text` was an error inside of the library, and `enum Never` broke a game's rules.
 - The message for a name that belongs to the language, such as `line`, says so.
 

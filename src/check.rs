@@ -483,7 +483,7 @@ impl<'a> Program<'a> {
     /// The linker leaves an untagged name only where a caller can pick one definition.
     pub fn entry_name(&self, i: usize) -> Option<&str> {
         let name = self.names.get(self.funcs[i].1.name);
-        (!self.is_made(i) && !name.contains(Names::TAG)).then_some(name)
+        (!self.is_made(i) && (!name.contains(Names::TAG) || name.starts_with(MADE))).then_some(name)
     }
     /// A type that every program with HTML has.
     fn page_type(&self, name: &str) -> Ty {
@@ -775,7 +775,7 @@ impl<'a> Program<'a> {
     fn signature(&self, fi: usize, f: &Func, errors: &mut Vec<(usize, Error)>) -> Signature {
         let mut sig = Signature { params: vec![], refs: vec![], ret: Ty::Unit };
         // Of what a handler has, only the page's state can change.
-        let fixed = |q: &Param| self.names.get(f.name).starts_with("Page.On") && self.state != Some(q.name);
+        let fixed = |q: &Param| self.names.get(f.name).starts_with(HANDLER) && self.state != Some(q.name);
         let passes = |q: &Param| q.mutable || !fixed(q) && self.changing.passes(self.names, &f.body, q.name);
         let r = (|| {
             for (k, q) in f.params.iter().enumerate() {
@@ -1226,7 +1226,7 @@ impl<'a> Program<'a> {
     /// Checks what a function does. `i` is its number, if there will be code for it.
     fn function(&self, f: &Func, sig: &Signature, i: Option<usize>) -> Res<()> {
         let owner = match self.names.get(f.name) {
-            n if n.starts_with("Page.On") => "this handler".into(),
+            n if n.starts_with(HANDLER) => "this handler".into(),
             n if n.starts_with(RULE) => "this rule".into(),
             "function" => "this function".into(),
             n => format!("`{n}`"),
@@ -1579,7 +1579,7 @@ impl<'p, 'a> Checker<'p, 'a> {
     fn text_case(&self, i: u32, s: &str, line: u32) -> Res<()> {
         let p = self.p;
         let e = &p.types.enums[i as usize];
-        if p.names.find(s).and_then(|n| e.find(n)).is_some_and(|c| e.cases[c].fields.is_empty()) {
+        if p.names.find_text(s).and_then(|n| e.find(n)).is_some_and(|c| e.cases[c].fields.is_empty()) {
             return Ok(());
         }
         let all: Vec<String> = e.cases.iter().filter(|c| c.fields.is_empty()).map(|c| format!("\"{}\"", p.names.get(c.name))).collect();
@@ -1902,7 +1902,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             Global::Generic(k) => matches!(self.p.generics[*k].1, Generic::Func(_)),
             _ => true,
         });
-        let hidden = ["Page.", "Play."];
+        let hidden = ["Page.", "Play.", MADE];
         let near = all.map(|g| self.p.names.get(*g.0)).filter(|n| !hidden.iter().any(|h| n.starts_with(h)) && !Names::is_builtin(n));
         let low = last.to_lowercase();
         let of = name.split_once('.').map_or(String::new(), |n| n.0.to_lowercase());

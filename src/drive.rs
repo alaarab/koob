@@ -7,7 +7,7 @@ use crate::check::Program;
 use crate::jit::{self, Outcome};
 use crate::picture::{Canvas, Draw};
 use crate::project::{entry, reachable, Project};
-use crate::syntax::{Names, RULE};
+use crate::syntax::{Names, MADE, RULE};
 use crate::{hash, page, web, NAME};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_char;
@@ -129,7 +129,7 @@ impl Writer {
         if !self.has_input {
             return Err(format!("begin with what the player does, as in `0 input ...`, which takes the game's {}", self.input));
         }
-        let random = if self.random { format!("input = Play.random(input, step, {}); ", self.game) } else { String::new() };
+        let random = if self.random { format!("input = {MADE}.random(input, step, {}); ", self.game) } else { String::new() };
         let after = &self.after;
         let mut release = String::new();
         if !self.pressed.is_empty() {
@@ -137,11 +137,11 @@ impl Writer {
             let when = times.iter().map(|line| format!("step == up{line}")).collect::<Vec<_>>().join(" || ");
             release = format!("if ({when}) {{ {} }}; ", self.key_state());
         }
-        writeln!(self.main, "while (step < {step}) {{ {random}before = world; {}; step++; Play.step(); {}{release}broken = Play.rules(before, world); if (broken > 0) return broken; {after}}}", self.update, self.held).unwrap();
+        writeln!(self.main, "while (step < {step}) {{ {random}before = world; {}; step++; Play.step(); {}{release}broken = {MADE}.rules(before, world); if (broken > 0) return broken; {after}}}", self.update, self.held).unwrap();
         Ok(())
     }
     fn function(&mut self, line: usize, kind: &str, params: &str, returns: &str, body: &str) {
-        self.lines[line] = format!("function Play.{}{line}({params}){returns} {{ {body} }}", kind.to_lowercase());
+        self.lines[line] = format!("function {MADE}.{}{line}({params}){returns} {{ {body} }}", kind.to_lowercase());
     }
 
     fn command(&mut self, line: usize, text: &str, world: &str) -> Result<(), String> {
@@ -149,6 +149,8 @@ impl Writer {
         let rest = rest.trim();
         let needs = |what: &str| if rest.is_empty() { Err(format!("`{word}` needs {what}")) } else { Ok(()) };
         let own = format!("world: {world}");
+        // What a script shows can be called `at` too.
+        let at = Names::written("at");
         match word {
             "hold" | "press" => {
                 let names = self.keys(rest)?;
@@ -188,31 +190,31 @@ impl Writer {
             }
             "show" => {
                 needs("something to show, such as `world`")?;
-                self.function(line, "Show", &format!("{own}, at: string"), " uses Console", &format!("console.log(at, {rest})"));
-                writeln!(self.main, "Play.show{line}(world, Play.time(step))").unwrap();
+                self.function(line, "Show", &format!("{own}, {at}: string"), " uses Console", &format!("console.log({at}, {rest})"));
+                writeln!(self.main, "{MADE}.show{line}(world, {MADE}.time(step))").unwrap();
             }
             "every" => {
                 let (time, what) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                 let steps = seconds(time).map(|s| (s * STEPS).round()).filter(|&s| s >= 1.0).ok_or("this is `every SECONDS show ...`")?;
                 let what = what.trim().strip_prefix("show ").ok_or("this is `every SECONDS show ...`")?;
-                self.function(line, "Show", &format!("{own}, at: string"), " uses Console", &format!("console.log(at, {what})"));
-                self.after += &format!("if (step % {steps} == 0) {{ Play.show{line}(world, Play.time(step)) }}; ");
+                self.function(line, "Show", &format!("{own}, {at}: string"), " uses Console", &format!("console.log({at}, {what})"));
+                self.after += &format!("if (step % {steps} == 0) {{ {MADE}.show{line}(world, {MADE}.time(step)) }}; ");
             }
             "expect" | "always" => {
                 needs("something that has to be true")?;
                 self.function(line, "Check", &own, "", &format!("expect({rest})"));
-                writeln!(self.main, "Play.check{line}(world)").unwrap();
+                writeln!(self.main, "{MADE}.check{line}(world)").unwrap();
                 if word == "always" {
-                    self.after += &format!("Play.check{line}(world); ");
+                    self.after += &format!("{MADE}.check{line}(world); ");
                 }
             }
             "until" => {
                 needs("something that becomes true")?;
                 self.function(line, "Until", &own, ": boolean", &format!("return {rest}"));
                 writeln!(self.main, "const last{line} = step + 3600").unwrap();
-                writeln!(self.main, "while (!Play.until{line}(world)) {{").unwrap();
-                writeln!(self.main, "if (step == last{line}) Play.never{line}(world)").unwrap();
-                self.lines[line] += &format!(" function Play.never{line}({own}) {{ expect({rest}) }}");
+                writeln!(self.main, "while (!{MADE}.until{line}(world)) {{").unwrap();
+                writeln!(self.main, "if (step == last{line}) {MADE}.never{line}(world)").unwrap();
+                self.lines[line] += &format!(" function {MADE}.never{line}({own}) {{ expect({rest}) }}");
                 writeln!(self.main, "const next{line} = step + 1").unwrap();
                 self.play_to(&format!("next{line}"))?;
                 self.main += "}\n";
@@ -221,7 +223,7 @@ impl Writer {
             "set" => {
                 needs("a change, such as `world.score = 10`")?;
                 self.function(line, "Set", &own, &format!(": {world}"), &format!("{rest}; return world"));
-                writeln!(self.main, "world = Play.set{line}(world)").unwrap();
+                writeln!(self.main, "world = {MADE}.set{line}(world)").unwrap();
             }
             "input" => {
                 needs("what the player does, as a value of the type that the game takes")?;
@@ -231,7 +233,7 @@ impl Writer {
                     self.has_input = true;
                 }
                 self.function(line, "Input", &own, &format!(": {}", self.input.clone()), &format!("return {rest}"));
-                writeln!(self.main, "input = Play.input{line}(world)").unwrap();
+                writeln!(self.main, "input = {MADE}.input{line}(world)").unwrap();
             }
             "draw" | "picture" if !self.draws => return Err("this game has no `function draw(world: ...) uses Canvas`".into()),
             "draw" => writeln!(self.main, "draw(world)").unwrap(),
@@ -325,12 +327,12 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
         w.command(line, text, world).map_err(|e| Error(line, e))?;
     }
     let main = format!(
-        "{}{}function Play.time(step: int): string {{ return `${{(step / {STEPS}).{}(2)}} s ` }}
-function Play.main(): int uses Console, Canvas, Clock, Random {{
+        "{}{}function {MADE}.time(step: int): string {{ return `${{(step / {STEPS}).{}(2)}} s ` }}
+function {MADE}.main(): int uses Console, Canvas, Clock, Random {{
 Play.game({seed})
 let world = start()
 let before = world
-let broken = Play.rules(before, world)
+let broken = {MADE}.rules(before, world)
 if (broken > 0) return broken
 let step = 0
 {}return 0\n}}\n",
@@ -357,14 +359,14 @@ extern "C" fn save_picture(path: *const c_char, len: i64, draws: *const Draw, n:
 }
 
 /// Compiles the game together with more code, and runs that code's `Play.main`.
-fn play(p: &mut Project, more: &[(&str, &str)], timeout_ms: i64) -> Result<Outcome, String> {
+fn play(p: &mut Project, script: (&str, &str), main: &str, timeout_ms: i64) -> Result<Outcome, String> {
     let mut out = None;
     let dir = if p.dir.is_dir() { p.dir.clone() } else { p.dir.parent().unwrap().to_path_buf() };
-    p.with(more, |p| p.checked(|prog| {
+    p.with(&[script], &[("the script", main)], |p| p.checked(|prog| {
         let (width, height) = web::size(prog);
         *CANVAS.lock().unwrap() = Some(Canvas::new(width, height, &dir));
         unsafe { jit_picture = Some(save_picture) };
-        let main = entry(prog, "Play.main").unwrap();
+        let main = entry(prog, &format!("{MADE}.main")).unwrap();
         let h = hash::hash(prog);
         let code = jit::compile(prog, &reachable(&h.func_calls, [main].iter()), &[], true, None);
         // Chance and the clock are the same each time.
@@ -389,7 +391,7 @@ type Wrong = (Option<(usize, u32)>, String);
 
 fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) -> Result<(), Wrong> {
     let [functions, main] = translate(text, game).map_err(|Error(line, e)| (None, format!("{name}:{line}: {e}")))?;
-    let r = play(p, &[(name, &functions), ("the script", &main)], timeout_ms).map_err(|e| (None, e))?;
+    let r = play(p, (name, &functions), &main, timeout_ms).map_err(|e| (None, e))?;
     let after = format!(", after {:.2} s of the game", played().step as f64 / STEPS);
     match r {
         Outcome::Done(0, _) => Ok(()),

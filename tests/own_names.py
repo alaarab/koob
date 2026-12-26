@@ -63,10 +63,66 @@ def one(case):
         assert code == 0 and " 0 failed, 1 passed" in " " + out.splitlines()[-1], f"{own}{KINDS[kind]}\n{out[:1500]}"
 
 
+# Functions of lists, which a program calls as `xs.pop()`, from each place and in each position. The parser turns the language's own into other code.
+OPERATIONS = {"push": "9", "pop": "", "shift": "", "splice": "0, 1", "forEach": "1", "at": "-1", "sort": "", "sortBy": "1", "reverse": "", "slice": "0", "join": "1"}
+PLACES = ("same", "other", "imported", "renamed", "space", "imported space")
+USES = ("const n = CALL", "const n = 0 + CALL", "let n = 0\n  n = CALL", "CALL\n  const n = 7")
+
+
+def operation(case):
+    name, place, use = case
+    args = OPERATIONS[name]
+    space = "Stack." if "space" in place else ""
+    called = "other" if place == "renamed" else name
+    params = "".join(f", a{i}: int" for i in range(len(args.split(",")) if args else 0))
+    function = f"function {space}{called}(ref xs: int[]{params}): int {{ xs = [42]; return 7 }}\n"
+    call = f"Stack.{name}(xs{', ' * bool(args)}{args})" if space else f"xs.{name}({args})"
+    test = f'test("x", () => {{\n  let xs = [5, 6]\n  {use.replace("CALL", call)}\n  expect(`${{n}} ${{xs}}`).toBe("7 [42]")\n}})\n'
+    imports = {"imported": name, "renamed": f"other as {name}", "imported space": "Stack"}.get(place)
+    with tempfile.TemporaryDirectory() as d:
+        main, other = (pathlib.Path(d) / f"{n}.{ext}" for n in ("main", "other"))
+        if place in ("same", "space"):
+            test = function + test
+        else:
+            other.write_text(("export " if imports else "") + function)
+        main.write_text((f'import {{ {imports} }} from "./other"\n' if imports else "") + test)
+        r = subprocess.run([compiler, "test", d, "--no-cache"], capture_output=True, text=True, timeout=60)
+    assert " 0 failed, 1 passed" in " " + r.stdout, f"{case}\n{function}{test}\n{r.stdout[:800]}{r.stderr[:800]}"
+
+
+# Names of what the compiler writes around a program, and cases that look like names with its mark.
+ODD = {
+    "game": """const at = 7
+function Play.main(): int { return 1 }
+function Play.run(n: int): int { return 1 }
+function Play.rule_x(ref n: int) { n++ }
+""",
+    "page": """function Page.On1(): int { return 5 }
+function Page.handle(): int { return 5 }
+type A = "Handler\\u0001999999" | "Html\\u0001999999"
+type B = "a\\u00011" | "a"
+""",
+}
+for kind, own in ODD.items():
+    code, out = outcome(KINDS[kind], own)
+    assert code == 0, out
+with tempfile.TemporaryDirectory() as d:
+    (pathlib.Path(d) / f"main.{ext}").write_text(ODD["game"] + KINDS["game"])
+    script = pathlib.Path(d) / "script.txt"
+    script.write_text("show at\nshow world\n0.5 expect at == 7\n")
+    r = subprocess.run([compiler, "drive", d, str(script)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and r.stdout.splitlines()[:2] == ["0.00 s  7", "0.00 s  0"], r.stdout + r.stderr
+# A type can have the name of a function, also as the state of a page.
+code, out = outcome(KINDS["page"].replace("n: int", "s: slice").replace("n++", "s.n++").replace("n +=", "s.n +=").replace("{n}", "{s.n}").replace("(): int { return 0 }", "(): slice { return { n: 0 } }").replace("toBe(11)", "toBe({ n: 11 })"), "type slice = { n: int }\n")
+assert code == 0, out
+
 for kind in KINDS:
     code, out = outcome(KINDS[kind], "")
     assert code == 0, out
 cases = [(k, w, n) for k in KINDS for w, all in (("function", functions), ("type", types)) for n in sorted(all)] + [("state", "function", n) for n in sorted(functions) if "." not in n]
 with concurrent.futures.ThreadPoolExecutor(2) as pool:
     list(pool.map(one, cases))
-print(f"{len(cases)} programs with {len(functions)} functions and {len(types)} types")
+    # `sort` belongs to the language, except where a file or a space has its own.
+    operations = [(n, p, u) for n in OPERATIONS for p in PLACES for u in USES if n != "sort" or p not in ("same", "other")]
+    list(pool.map(operation, operations))
+print(f"{len(cases) + len(operations)} programs with {len(functions)} functions and {len(types)} types")

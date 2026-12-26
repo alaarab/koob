@@ -7,29 +7,31 @@ let ops, at, texts, letter;
 
 // ---- Templates ----
 
-const templates = new Map();
+// Those in the page, and those inside of an `svg`, where the same names are other elements.
+const templates = [new Map(), new Map()];
+const draws = node => node.namespaceURI === SVG && node.localName !== "foreignObject";
 const plain = s => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#123;/g, "{").replace(/&amp;/g, "&");
 
 // A template, from its text in the program's memory. `parts` says for each part of the page that can
 // change how to get to its element, and which attribute or event it is. No name means that it is
 // between the element's children.
-function template(p) {
+function template(p, within) {
   const view = new DataView(wasm.memory.buffer);
   const s = read(p + 32, Number(view.getBigInt64(p + 8, true)));
   const parts = [], path = [];
-  let i = 0, node = null, root, svg = 0;
+  let i = 0, node = null, root;
   const events = [];
   const put = n => { if (node) { node.appendChild(n); path.push(node.childNodes.length - 1); } else root = n; node = n; };
   while (i < s.length) {
     if (s.startsWith("</>", i)) {
-      if (node.localName === "svg") svg--;
       node = node.parentNode;
       path.pop();
       i += 3;
     } else if (s[i] === "<") {
       const end = i + s.slice(i).search(/[ >]/), tag = s.slice(i + 1, end);
-      if (tag === "svg") svg++;
-      put(svg ? document.createElementNS(SVG, tag) : document.createElement(tag));
+      const svg = tag === "svg" || (node ? draws(node) : within);
+      // A picture has no `div`, which is what a component's children are in.
+      put(svg ? document.createElementNS(SVG, tag === "div" ? "g" : tag) : document.createElement(tag));
       i = end;
       while (s[i] === " ") {
         if (s[i + 1] === "{") {
@@ -64,7 +66,7 @@ function template(p) {
     last = q.path;
   }
   const t = { root, parts, events, lists: parts.some(q => q.name === null) };
-  templates.set(p, t);
+  templates[+within].set(p, t);
   return t;
 }
 function walk(node, path) {
@@ -97,8 +99,9 @@ const digits = () => {
   return String(high === 0 ? low : Math.abs(high) < 1 << 20 ? high * 4294967296 + low : (BigInt(high) << 32n) + BigInt(low));
 };
 
-function make(up, slot) {
-  const p = ops[at++], t = templates.get(p) ?? template(p);
+// `within` says whether it goes into a picture.
+function make(up, slot, within) {
+  const p = ops[at++], t = templates[+within].get(p) ?? template(p, within);
   const root = t.root.cloneNode(true), parts = t.parts, n = parts.length;
   const nodes = n ? new Array(n) : null;
   const piece = new Piece(t, root, nodes, t.lists ? new Array(n).fill(null) : null, up, slot);
@@ -126,9 +129,9 @@ function fill(piece, i, kind, fresh) {
   }
   if (kind === NODES) {
     if (!fresh) node.data = "";
-    const n = ops[at++], list = new Array(n), parent = node.parentNode;
+    const n = ops[at++], list = new Array(n), parent = node.parentNode, within = draws(parent);
     for (let k = 0; k < n; k++) {
-      const x = list[k] = make(piece, i);
+      const x = list[k] = make(piece, i, within);
       parent.insertBefore(x.root, node);
     }
     piece.lists[i] = list;
@@ -143,9 +146,8 @@ function attribute(node, name, kind) {
   const value = kind === WORDS ? word() : kind === DIGITS ? digits() : null;
   if (name === "value") {
     node.shownValue = value ?? "";
-    // A choice has to be there before it can be chosen.
-    if (node.localName === "select") later.push(() => node.value = node.shownValue);
-    else if (node.value !== node.shownValue) node.value = node.shownValue;
+    // A choice has to be there before it can be chosen, so `show` does that.
+    if (node.localName !== "select" && node.value !== node.shownValue) node.value = node.shownValue;
   } else if (name === "checked" || name === "selected") {
     node[name] = node[name === "checked" ? "shownChecked" : "shownSelected"] = on === 1;
   } else if (kind === SWITCH && !name.startsWith("aria-")) {
@@ -171,6 +173,7 @@ function changeList(piece, slot) {
   const end = piece.nodes[slot], parent = end.parentNode;
   let list = piece.lists[slot];
   if (ops[at++]) {
+    const within = draws(parent);
     const start = ops[at++], gone = ops[at++], come = ops[at++];
     // What is in front of the first element that changes, if anything.
     let before = start > 0 ? list[start - 1].root : (list.length ? list[0].root : end).previousSibling;
@@ -179,7 +182,7 @@ function changeList(piece, slot) {
     for (let k = 0; k < come; k++) {
       const from = ops[at++];
       if (from < 0) {
-        fresh[k] = make(piece, slot);
+        fresh[k] = make(piece, slot, within);
         moves[k] = 1;
       } else {
         const i = from & ~MOVED;
@@ -218,9 +221,11 @@ function show(p, n, text, bytes) {
   letter = 0;
   changing = true;
   if (ops[0] === 1) {
-    top_ = make(null, 0);
+    top_ = make(null, 0, false);
     host.replaceChildren(top_.root);
   } else change(top_);
+  // Also if only the choices changed.
+  for (const x of [top_.root, ...top_.root.getElementsByTagName("select")]) if (x.localName === "select" && x.shownValue !== undefined && x.value !== x.shownValue) x.value = x.shownValue;
   for (const f of later) f();
   later = [];
   changing = false;

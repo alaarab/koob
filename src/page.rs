@@ -69,19 +69,20 @@ function {MADE}.next(state: {ty}, handlers: Handler[], event: Event): {ty} {uses
 }}
 function Page.click(state: {ty}, what: string): {ty} {uses} {{
   const all = Page.nodes(view(state))
-  const hit = findHit(all, what, "click")
-  const on = all[hit.node]
-  return {MADE}.handle(state, on.handlers[hit.at], {{ ...noEvent(), checked: !on.names.includes("checked"), value: nodeValue(on, "value") }})
+  const hit = findHit(all, what, "click", "")
+  const from = all[hit.from]
+  return {MADE}.handle(state, all[hit.node].handlers[hit.at], {{ ...noEvent(), checked: checkedNow(from), value: nodeValue(from, "value") }})
 }}
 function Page.type(state: {ty}, what: string, value: string): {ty} {uses} {{
   const all = Page.nodes(view(state))
-  const hit = findHit(all, what, "input")
+  const hit = findHit(all, what, "input", "")
   return {MADE}.handle(state, all[hit.node].handlers[hit.at], {{ ...noEvent(), value }})
 }}
 function Page.press(state: {ty}, what: string, key: string): {ty} {uses} {{
   const all = Page.nodes(view(state))
-  const hit = findHit(all, what, "keydown")
-  return {MADE}.handle(state, all[hit.node].handlers[hit.at], {{ ...noEvent(), key, value: nodeValue(all[hit.node], "value") }})
+  const hit = findHit(all, what, "keydown", key)
+  if (hit.at < 0) return state
+  return {MADE}.handle(state, all[hit.node].handlers[hit.at], {{ ...noEvent(), key, value: nodeValue(all[hit.from], "value") }})
 }}
 "#
     )

@@ -1325,6 +1325,13 @@ over:
     return h;
 }
 RT int64_t rt_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 0, NULL); }
+// Whether nobody can tell them apart. `==` can't say that of numbers: 1 / x is another one for each of the two zeros.
+RT int64_t rt_list_same(int64_t x, int64_t y) {
+    const Obj *a = OBJ(x), *b = OBJ(y);
+    if (a == b) return 1;
+    if (!a->desc->floats) return rt_list_eq(x, y);
+    return !a->desc->refs && a->len == b->len && !memcmp(BYTES(a), BYTES(b), a->len * a->desc->size);
+}
 RT int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0, NULL); }
 #ifdef HOSTED
 int64_t jit_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 1, NULL); }

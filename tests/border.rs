@@ -432,6 +432,17 @@ fn adopt_knows_the_file_of_a_type_and_what_a_case_holds() {
 }
 
 #[test]
+fn adopt_knows_a_file_from_another_folder() {
+    let rules = Rules::new("roots", "type State = { coins: int }\nexport function other(): State { return { coins: 3 } }\nimport { two } from \"./sub/main\"\nfunction both(): int { return two() }\n");
+    let sub = rules.0.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join(format!("main.{NAME}")), "import { other } from \"../main\"\nexport type State = { hp: int }\nfunction start(): State { return { hp: 17 } }\nfunction again(): int { return other().coins }\nexport function two(): int { return 2 }\n").unwrap();
+    let (whole, part) = (rules.load(), Script::load(sub.join(format!("main.{NAME}"))).unwrap());
+    let coins = whole.call("other", []).unwrap();
+    assert_eq!(part.adopt(&coins).unwrap().get("coins").unwrap().int(), 3);
+}
+
+#[test]
 fn a_case_keeps_its_values_when_its_type_starts_or_stops_to_hold_itself() {
     let nested = "type Part = { n: int, next: Expr }
         enum Expr { End, Wrap(Part) }
@@ -470,8 +481,19 @@ fn a_case_keeps_its_values_when_its_type_starts_or_stops_to_hold_itself() {
     assert_eq!((numbers(&both), numbers(&both.get("0.next").unwrap())), ([17, 3], [18, 4]));
     assert_eq!((numbers(&base), numbers(&base.get("0.next").unwrap())), ([1, 3], [2, 4]));
     let case = |x: &Value| Value::Case("Wrap".into(), vec![x.clone()]);
-    let Value::Case(_, all) = s.adopt_into(&case(&plain), Some(case(&base))).unwrap() else { panic!() };
-    assert_eq!(numbers(&all[0]), [1, 3]);
+    // The part alone, as Rust has it, with a base from Rust or from the code.
+    let part = plain.get("0").unwrap();
+    for base in [case(&base.get("0").unwrap()), base.clone()] {
+        let Value::Case(_, all) = s.adopt_into(&case(&part), Some(base)).unwrap() else { panic!() };
+        assert_eq!(["n", "lives"].map(|p| all[0].get(p).unwrap().int()), [1, 3]);
+    }
+    // A part without any fields starts to hold something.
+    rules.write("type Part = {}\nenum Expr { Wrap(Part), End }\nfunction start(): Expr { return Expr.Wrap({}) }");
+    assert!(s.reload().unwrap());
+    let empty = s.call("start", []).unwrap();
+    rules.write(deep);
+    assert!(s.reload().unwrap());
+    assert_eq!(numbers(&s.adopt(&empty).unwrap()), [0, 0]);
     // Also inside of what Rust put together.
     let Value::List(all) = s.adopt(&Value::List(vec![x, y])).unwrap() else { panic!() };
     assert_eq!(all.iter().map(|x| x.get("0.n").unwrap().int()).collect::<Vec<_>>(), [17, 17]);

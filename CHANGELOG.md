@@ -61,6 +61,7 @@
 - **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and
   with 1,000 units 2.9 instead of 6.9. Changed in place, a tick with one to three events takes 120 ns instead of 131. Any `quick` call has less work around it.
   `bench/host` measures all of this with `state`.
+- In 0.1.1 a line break in a string case could make `String` show a later field with the wrong type, for example `[1]` for `[true]`.
 
 ## 0.1.1
 

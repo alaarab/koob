@@ -1,0 +1,7 @@
+type Mark = "\nLi"
+type Marked = { mark: Mark, flags: boolean[] }
+
+test("a line break in a string case leaves the next field alone", () => {
+  const x: Marked = { mark: "\nLi", flags: [true] }
+  expect(String(x)).toBe('{ mark: "\\nLi", flags: [true] }')
+})

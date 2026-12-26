@@ -1097,10 +1097,13 @@ static void show_value(Show *s, const char *type, const int64_t *slots) {
     }
     }
     const char *p = type + 1;
-    int64_t line = 0;
-    while (*p >= '0' && *p <= '9') line = line * 10 + *p++ - '0';
+    int64_t index = 0;
+    while (*p >= '0' && *p <= '9') index = index * 10 + *p++ - '0';
     p = s->shape;
-    for (int64_t k = 0; k <= line; k++) while (*p++ != '\n');
+    for (int64_t k = 0; k <= index; k++) {
+        int64_t n = shape_int(&p);
+        if (k < index) p += n + 1;
+    }
     char kind = *p++;
     if (kind == 'S') {
         const char *between = "{ ";
@@ -1169,7 +1172,7 @@ RT int64_t rt_show(int64_t list, int64_t shape) {
     Show s = {VAL(&rt_empty), BYTES(OBJ(shape))};
     int64_t slots[d->slots + 1];
     for (int64_t k = 0; k < d->slots; k++) slots[k] = cell_get(BYTES(o) + d->kinds[k].at, d->kinds[k].kind);
-    show_value(&s, s.shape, slots);
+    show_value(&s, "r0", slots);
     // The items belong to whoever called this.
     rt_put(o);
     return s.out;

@@ -1,10 +1,12 @@
 # Changes
 
-## Next
+## 0.1.3
 
-- **Fixed: wrong results in 0.1.1 with `const FLOAT_BITS = 32`.** A decimal literal, `parseFloat`, `Number.parseFloat` or `Number(text)` could round twice. For example, `1.000000059604644775390626` gave 1 instead of the next number above it.
-- **Fixed: a wrong result without an error, or a crash. Please update.** In 0.1.1, in `b = [b, match (i) { 0 => { continue }, _ => c }][0]`, `b` lost its value when `break` or `continue` left the assignment before it was done. Later reads got memory that
+**0.1.1 can compute wrong results without an error, in rare kinds of programs. Please update.** The points marked **Fixed** say which. 0.1.2 was never published.
+
+- **Fixed: a wrong result without an error, or a crash.** In 0.1.1, in `b = [b, match (i) { 0 => { continue }, _ => c }][0]`, `b` lost its value when `break` or `continue` left the assignment before it was done. Later reads got memory that
   was used for something else by then. The same happened to a `ref` parameter when `return` left the assignment, and to a variable in `return f(b, ...)` with a `break` or `continue` in it.
+- **Fixed: wrong results in 0.1.1 with `const FLOAT_BITS = 32`.** A decimal literal, `parseFloat`, `Number.parseFloat` or `Number(text)` could round twice. For example, `1.000000059604644775390626` gave 1 instead of the next number above it.
 - **Fixed: wrong results without an error.** If a program had its own `charCodeAt`, `slice` or `indexOf` with the same parameters as the language's, `trim`, `words`, `split`, `toUpperCase`, `splice` and others called that one. With other parameters it
   was an error inside of the library. Your own `split`, `join`, `repeat` and `padStart` work now too. The same goes for pages, and for what plays a game by itself.
 - **Fixed: wrong results without an error.** `key in map` and `map[key] ?? other` called the program's own `has` or `get`, if a function got one as a parameter with that name. With imports, own ones crashed the compiler.
@@ -66,7 +68,6 @@
   `bench/host` measures all of this with `state`.
 - In 0.1.1 a line break in a string case could make `String` show a later field with the wrong type, for example `[1]` for `[true]`.
 - In 0.1.1 `String` left out the opening brace of an empty object.
-- **Fixed: the last bit of some decimals with `FLOAT_BITS = 32`.** In the code and in `parseFloat`, 0.1.1 rounded to 64 bits first and to 32 after that, which can give the number next to the right one.
 - **Fixed: a wrong result without an error.** With `set(xs.at(-1), grow(xs))`, where `set` has a `ref` parameter, 0.1.1 took the length after `grow`, so another item changed. The place comes first now, as for an assignment, so what comes before `.at` has to be there already, also if a later argument would add it.
 - **Fixed: a wrong result without an error.** In 0.1.1 `const xs = empty ? [] : other` inside of a loop kept the list from the round before if `empty` was true, or crashed the program, and `empty ? {} : other` could crash the compiler.
 

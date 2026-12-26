@@ -237,13 +237,14 @@ const F: Ty = Ty::Float;
 /// Builtins whose result is a list of what the table says.
 pub const LISTS: [&str; 2] = ["args", "list_files"];
 /// (name, parameters, result, effects, the runtime function's name after `rt_`)
-pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 36] = [
+pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 37] = [
     ("Date.now", &[], I, 1, "now"),
     ("sleep", &[I], Ty::Unit, 1, "sleep"),
     ("randomInt", &[I], I, 2, "random"),
     ("readFile", &[T], T, 4, "read_file"),
     ("writeFile", &[T, T], Ty::Unit, 4, "write_file"),
     ("fileExists", &[T], Ty::Bool, 4, "file_exists"),
+    ("isTextFile", &[T], Ty::Bool, 4, "text_file"),
     ("readInput", &[], T, 8, "read_input"),
     ("listFiles", &[T], T, 4, "list_files"),
     ("args", &[], T, 8, "args"),

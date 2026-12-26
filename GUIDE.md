@@ -186,6 +186,7 @@ Everything there is. A name from JavaScript that isn't here doesn't exist. Your 
   `clamp(x, low, high)`, `remainder(a, b)` (never negative).
 - **Console**: `console.log(a, b)`, `console.error(s)`, `readInput()` (all of standard input as a string), `args()`.
   **Files**: `readFile(path)`, `writeFile(path, text)`, `fileExists(path)`, `listFiles(folder)`.
+  Strings are always UTF-8. Input, arguments and files that aren't stop the program, with the place of the first wrong byte. `isTextFile(path)` says if `readFile` can read it.
   **Clock**: `Date.now()`, `sleep(ms)`. **Random**: `Math.random()`, `randomInt(n)`.
 - **Rules**: `never("a debt", (s: State) => s.money < 0)` beside `start(): State`, `step(ref s: State, input: Move)` and
   `bot(s: State, seed: int): Move`. `koob test .` plays many games to break it, and shows the shortest one that does.

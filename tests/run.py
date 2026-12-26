@@ -96,6 +96,46 @@ def file_paths():
     return "real and fake files reject paths with a zero byte"
 
 
+def only_text():
+    """What comes from outside and isn't UTF-8 stops a program, and says where."""
+    bad = {"alone": (b"ab\n\x80c", 4, 2), "cut": (b"12345678\xe2\x82", 9, 1), "long": (b"\xc0\xaf", 1, 1), "half": (b"\n\n\xed\xa0\x80", 3, 3), "far": (b"\xf4\x90\x80\x80", 1, 1), "none": (b"a\xff", 2, 1)}
+    good = {"empty": b"", "all": "aé€🍐\U0010ffff\ud7ff\ue000 and more after that, é".encode(), "mark": b"\xef\xbb\xbfx", "zero": b"a\0b"}
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        code = d / f"main.{name}"
+        code.write_text("""function main() uses Console, Files {
+  const all = args()
+  if (all[0] == "input") console.log(readInput().length)
+  if (all[0] == "file") console.log(readFile(all[1]).length)
+  if (all[0] == "is") console.log(isTextFile(all[1]), isTextFile("."), isTextFile("nothing"))
+  if (all[0] == "echo") console.log(all[1])
+}
+""")
+        run(compiler, "build", code, "-o", d / "built")
+        for f, data in [*((f, data) for f, (data, *_) in bad.items()), *good.items()]:
+            (d / f).write_bytes(data)
+        for program in ([compiler, "run", code], [d / "built"]):
+            def call(*args, data=b""):
+                p = subprocess.run([*program, *args], cwd=d, input=data, capture_output=True, timeout=30)
+                return p.returncode, (p.stdout + p.stderr).decode().replace("\r\n", "\n")
+            for f, (data, at, line) in bad.items():
+                place = f" isn't text: byte {at}, in line {line}, isn't UTF-8\n"
+                for got, where, what in [(call("input", data=data), 3, "the input"), (call("file", f), 4, f)]:
+                    assert got[0] == 1 and got[1].endswith(f"main.{name}:{where}: {what}{place}"), got
+                assert call("is", f) == (0, "false false false\n"), f
+            for f, data in good.items():
+                n = f"{len(data)}\n"
+                assert call("input", data=data) == (0, n) and call("file", f) == (0, n), (f, call("input", data=data))
+                assert call("is", f) == (0, "true false false\n"), f
+            assert call("echo", "é") == (0, "é\n"), call("echo", "é")
+        if sys.platform == "linux":
+            (d / "names").mkdir()
+            open(os.fsencode(d) + b"/names/a\xff", "w").close()
+            code.write_text('function main() uses Console, Files { console.log(listFiles("names").length) }\n')
+            assert "a name in names isn't text, because it isn't UTF-8" in subprocess.run([compiler, "run", code], cwd=d, capture_output=True, text=True).stderr
+    return "files, input and arguments"
+
+
 def rename():
     """A name already used by another source file must leave the whole tree alone."""
     with tempfile.TemporaryDirectory() as d:
@@ -639,7 +679,7 @@ class Jobs(dict):
         super().__setitem__(name, job)
 
 
-jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", "tests/own/language", "tests/own/imports", "tests/own/names", "tests/own/page", "tests/own/game", "tests/seen", "tests/own/language", "tests/own/imports", "tests/own/compare", "tests/own/page", "tests/own/game", "tests/seen", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
+jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", "tests/own/language", "tests/own/imports", "tests/own/names", "tests/own/compare", "tests/own/page", "tests/own/game", "tests/seen", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
 jobs["failure messages"] = fails
 jobs["zero bytes in file paths"] = file_paths
 jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
@@ -675,6 +715,7 @@ jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
 jobs["overlapping key presses"] = keys
 jobs["rules that bots try to break"] = bots
+jobs["only text from outside"] = only_text
 jobs["programs with input"] = programs
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()
 jobs["watching replays"] = watch_replays

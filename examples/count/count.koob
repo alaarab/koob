@@ -67,7 +67,8 @@ function walk(rows: Row[], langs: Lang[], folder: string): Row[] uses Files {
     const end = ending(name)
     for (let i = 0; i < langs.length; i++) {
       for (const e of langs[i].endings) {
-        if (e == end) rows[i].count = add(rows[i].count, count(readFile(path), langs[i].marks))
+        // An ending promises nothing: some of these files may hold something else than text.
+        if (e == end && isTextFile(path)) rows[i].count = add(rows[i].count, count(readFile(path), langs[i].marks))
       }
     }
   }

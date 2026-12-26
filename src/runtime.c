@@ -93,7 +93,7 @@ typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t 
 // A literal's count starts here, and always stays below 0.
 #define FOREVER (-((int64_t)1 << 62))
 
-enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT };
+enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT, NOT_TEXT };
 
 // Threads share literals, and code inside a program in Rust can run on several. So it leaves
 // their counts alone.
@@ -185,6 +185,8 @@ static char *put_int(char *to, int64_t n) {
     if (n < 0) *--c = '-';
     return put_text(to, c);
 }
+// What isn't text, and where. There is room for the longest path, and a shorter one if it isn't text itself.
+static LOCAL char not_text[4400];
 static const char *rt_reason(int64_t code) {
     static LOCAL char b[128];
     switch (code) {
@@ -200,6 +202,7 @@ static const char *rt_reason(int64_t code) {
     case BAD_FLOAT: return "this string isn't a number";
     case IO: return "a file can't be read or written";
     case KEY: return "there is no such key in the map";
+    case NOT_TEXT: return not_text;
     case GIVEN: return "a function of the program around this one failed";
     }
     return "unknown failure";
@@ -2370,8 +2373,9 @@ RT void rt_tone(double from, double to, double seconds, double volume) { host_to
 RT int64_t rt_read_file(int64_t p, int64_t loc) { (void)p; rt_fail(IO, loc); }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) { (void)p, (void)s; rt_fail(IO, loc); }
 RT int64_t rt_file_exists(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
-RT int64_t rt_read_input(void) { return VAL(&rt_empty); }
-RT int64_t rt_args(int64_t d) { (void)d; return VAL(&rt_empty); }
+RT int64_t rt_text_file(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
+RT int64_t rt_read_input(int64_t loc) { (void)loc; return VAL(&rt_empty); }
+RT int64_t rt_args(int64_t loc, int64_t d) { (void)loc, (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
 RT void rt_print_error(int64_t s) { rt_print(s); }
 #else
@@ -2469,6 +2473,33 @@ RT void rt_print_error(int64_t s) {
     PRINTING(0);
     come_back();
 }
+// Where the first byte is that can't be in a text, which is always UTF-8, or -1.
+static int64_t wrong_byte(const char *s, int64_t len) {
+    const uint8_t *p = (const uint8_t *)s;
+    for (int64_t i = 0; i < len;) {
+        uint64_t eight;
+        if (len - i >= 8 && (memcpy(&eight, p + i, 8), !(eight & 0x8080808080808080))) { i += 8; continue; }
+        int c = p[i];
+        if (c < 0x80) { i++; continue; }
+        int n = c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xf0 && c < 0xf5 ? 4 : 0;
+        if (!n || len - i < n) return i;
+        // Each character has one way to be written, and halves of a pair are none.
+        int low = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80, high = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
+        if (p[i + 1] < low || p[i + 1] > high) return i;
+        for (int k = 2; k < n; k++) if (p[i + k] >> 6 != 2) return i;
+        i += n;
+    }
+    return -1;
+}
+// Stops if something from outside isn't text, because every function for texts relies on that.
+static void check_text(const char *what, const char *s, int64_t len, int64_t loc) {
+    int64_t at = wrong_byte(s, len), line = 1;
+    if (at < 0) return;
+    for (int64_t i = 0; i < at; i++) line += s[i] == '\n';
+    char *to = put_text(put_int(put_text(put_text(not_text, what), " isn't text: byte "), at + 1), ", in line ");
+    put_text(put_int(to, line), ", isn't UTF-8");
+    rt_fail(NOT_TEXT, loc);
+}
 static int64_t read_all(FILE *f) {
     Obj *o = text_new(4000);
     o->len = 0;
@@ -2485,17 +2516,36 @@ static int64_t read_all(FILE *f) {
         }
     }
 }
-RT int64_t rt_read_input(void) {
+RT int64_t rt_read_input(int64_t loc) {
     if (FAKED(3)) return VAL(&rt_empty);
     go_away();
     int64_t s = read_all(stdin);
     come_back();
+    check_text("the input", BYTES(OBJ(s)), OBJ(s)->len, loc);
     return s;
 }
-RT int64_t rt_args(int64_t d) {
+RT int64_t rt_args(int64_t loc, int64_t d) {
     if (FAKED(3)) return VAL(&rt_empty);
     int64_t l = rt_list(d, arg_count);
-    for (int i = 0; i < arg_count; i++) SLOTS(OBJ(l))[i] = text_from(arg_list[i], strlen(arg_list[i]));
+    for (int i = 0; i < arg_count; i++) {
+        const char *s = arg_list[i];
+#if defined(_WIN32) && !defined(JIT)
+        // Windows gives them in the characters of the computer's language.
+        wchar_t *w = malloc((strlen(s) + 1) * 2);
+        int n = MultiByteToWideChar(CP_ACP, 0, s, -1, w, strlen(s) + 1), size = WideCharToMultiByte(CP_UTF8, 0, w, n, NULL, 0, NULL, NULL);
+        char *b = malloc(size);
+        WideCharToMultiByte(CP_UTF8, 0, w, n, b, size, NULL, NULL);
+        free(w);
+        s = b;
+#endif
+        char what[40];
+        put_int(put_text(what, "argument "), i + 1);
+        check_text(what, s, strlen(s), loc);
+        SLOTS(OBJ(l))[i] = text_from(s, strlen(s));
+#if defined(_WIN32) && !defined(JIT)
+        free((char *)s);
+#endif
+    }
     return l;
 }
 // A zero byte would end the path early in the system call. Refuse it in fake files too.
@@ -2534,7 +2584,23 @@ RT int64_t rt_read_file(int64_t p, int64_t loc) {
     fclose(f);
     if (bad) rt_fail(IO, loc);
     come_back();
+    check_text(path_of(p, loc), BYTES(OBJ(s)), OBJ(s)->len, loc);
     return s;
+}
+// Whether `readFile` can read it.
+RT int64_t rt_text_file(int64_t p, int64_t loc) {
+    check_path(p, loc);
+#ifdef JIT
+    if (FAKED(2)) return fake_file(p) != NULL;
+#endif
+    if (OBJ(p)->len >= 4096) return 0;
+    go_away();
+    FILE *f = open_file(path_of(p, loc), "rb");
+    int64_t s = f ? read_all(f) : 0;
+    int text = f && !ferror(f) && wrong_byte(BYTES(OBJ(s)), OBJ(s)->len) < 0;
+    if (f) fclose(f), rt_release(s);
+    come_back();
+    return text;
 }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
     check_path(p, loc);
@@ -2618,6 +2684,12 @@ RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
     for (struct dirent *e; (e = readdir(f));) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         struct stat info;
+        // The name isn't in a place where the message could show it.
+        if (wrong_byte(e->d_name, strlen(e->d_name)) >= 0) {
+            put_text(put_text(put_text(not_text, "a name in "), path_of(p, loc)), " isn't text, because it isn't UTF-8");
+            closedir(f);
+            rt_fail(NOT_TEXT, loc);
+        }
         int folder = fstatat(dirfd(f), e->d_name, &info, 0) == 0 && S_ISDIR(info.st_mode);
         int64_t name = text_from(e->d_name, strlen(e->d_name)), slash = text_from("/", 1);
         if (folder) name = rt_concat(name, slash);
@@ -2998,7 +3070,7 @@ static const struct { const char *name; void *address; } table[] = {
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),
-    F(file_exists), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_record), F(play_picture), F(expect), F(expect_values),
+    F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_record), F(play_picture), F(expect), F(expect_values),
 };
 const char *jit_symbol(int64_t i, void **address) {
     if (i >= (int64_t)(sizeof table / sizeof *table)) return NULL;

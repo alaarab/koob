@@ -43,6 +43,8 @@
 - **Fixed: tests of pages that passed although a browser does something else.** `Page.click` gives the click to the innermost element with the name. The event's `value` is that of the element itself and not of the one around it that listens, and
   `checked` is only `true` for something that can be checked. In `Page.press` only Enter sends a form, and not in a `<textarea>`.
 - **Changed:** `aria-pressed={false}` writes `aria-pressed="false"`, in tests as well, because that says something else than no `aria-pressed`.
+- **Changed: what isn't text stops the program.** `readFile`, `readInput`, `args` and `listFiles` took any bytes, and texts that aren't UTF-8 had wrong lengths and lost bytes in `slice`. Now a program stops there and says which file and which byte.
+  **New: `isTextFile(path)`** says if `readFile` can read a file, so a program that goes through a whole folder can leave the others out.
 - **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
 - **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.
 - **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and

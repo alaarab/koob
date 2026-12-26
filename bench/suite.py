@@ -1,33 +1,45 @@
-"""Compares ordinary code with the same in Rust: usage: python3 bench/suite.py [RUNS]"""
-import pathlib, re, subprocess, sys, tempfile
+"""Compares ordinary programs in the language with the same in Rust, on one core and on all.
+
+usage: python3 bench/suite.py [RUNS] [CORES]"""
+import os, pathlib, platform, re, subprocess, sys, tempfile
 
 here = pathlib.Path(__file__).resolve().parent
 name = re.search(r'^name = "(.+)"', (here.parent / "Cargo.toml").read_text(), re.M)[1]
 compiler = here.parent / "target/release" / name
-runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
+runs = int(sys.argv[1]) if len(sys.argv) > 1 else 10
+cores = sys.argv[2] if len(sys.argv) > 2 else "4"
+env = {**os.environ, "MAX_CORES": cores, "RAYON_NUM_THREADS": cores}
+# What an executable of the language needs at least, so both may use the same instructions.
+cpu = ["-Ctarget-cpu=x86-64-v2"] if platform.machine() in ("x86_64", "AMD64") else []
 
 
-def times(*cmd):
-    best = {}
-    for _ in range(runs):
-        lines = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.split("\n")
-        for what, ms in zip(lines[::2], lines[1::2]):
-            best[what] = min(int(ms), best.get(what, 10**9))
-    return best
+def rust(d, *flags):
+    subprocess.run(["cargo", "build", "-q", "--release", "--manifest-path", here / "suite/Cargo.toml", "--target-dir", d],
+                   check=True, env={**env, "RUSTFLAGS": " ".join([*cpu, *flags])})
+    return f"{d}/release/suite"
 
 
 with tempfile.TemporaryDirectory() as d:
     subprocess.run([compiler, "build", here / "suite/lang", "-o", f"{d}/built"], check=True)
-    rust = ["rustc", "--edition=2021", "-Copt-level=3", "-Ctarget-cpu=x86-64-v2", here / "suite/suite.rs", "-o"]
-    subprocess.run([*rust, f"{d}/rust"], check=True)
-    subprocess.run([*rust, f"{d}/checked", "-Coverflow-checks=on"], check=True)
-    built, ran = times(f"{d}/built"), times(compiler, "run", here / "suite/lang")
-    rust, checked = times(f"{d}/rust"), times(f"{d}/checked")
+    plain, checked = rust(f"{d}/plain"), rust(f"{d}/checked", "-Coverflow-checks=on")
+    ways = {"built": [f"{d}/built"], "live": [compiler, "run", here / "suite/lang"], "Rust": [plain], "checked": [checked], "all cores": [plain, "cores"]}
+    times, results = {w: {} for w in ways}, {}
+    # In turns, so that whatever else the computer does slows all of them down.
+    for _ in range(runs):
+        for way, cmd in ways.items():
+            lines = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env).stdout.split("\n")
+            for what, ms in zip(lines[::2], lines[1::2]):
+                program, result = what.split()
+                # Float text differs a little between the two languages, so this compares numbers.
+                assert float(result) == results.setdefault(program, float(result)), (way, what)
+                times[way].setdefault(program, []).append(int(ms))
 
-assert built.keys() == ran.keys() and rust.keys() == checked.keys()
-print(f"{'':10}{'build':>8}{'run':>8}{'Rust':>8}{'checked':>9}{'build/Rust':>12}")
-for a, b in zip(built, rust):
-    # Float text differs a little between the two languages, so this compares numbers.
-    (what, x), (_, y) = a.split(), b.split()
-    assert float(x) == float(y), (a, b)
-    print(f"{what:10}{built[a]:8}{ran[a]:8}{rust[b]:8}{checked[b]:9}{built[a] / max(rust[b], 1):12.2f}")
+# The clock counts whole milliseconds. Over a few runs the rounding evens out, which the single fastest run wouldn't do.
+fast = lambda all: sum(sorted(all)[:(len(all) + 1) // 2]) / ((len(all) + 1) // 2)
+word = lambda r: "won" if r < 0.95 else "lost" if r > 1.05 else "even"
+print(f"{runs} runs, {cores} cores, milliseconds. The last two columns are the built program against each Rust.")
+print(f"{'':10}" + "".join(f"{w:>11}" for w in ways) + f"{'one core':>14}{'all cores':>14}")
+for p in results:
+    ms = {w: fast(times[w][p]) for w in ways}
+    against = [ms["built"] / ms[w] for w in ("Rust", "all cores")]
+    print(f"{p:10}" + "".join(f"{ms[w]:11.1f}" for w in ways) + "".join(f"{r:9.2f} {word(r)}" for r in against))

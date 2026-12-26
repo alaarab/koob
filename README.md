@@ -2,8 +2,12 @@
 
 A small typed language for games, web pages and tools, written like JavaScript and TypeScript. Tests rerun
 within milliseconds of a save, and the same program runs at once, as an optimized executable, as
-a web page, or inside a Rust program. Ordinary code runs about as fast as optimized
-Rust, and several times as fast where a loop can use all cores.
+a web page, or inside a Rust program.
+
+It saves time between an edit and its result: 15 to 60 ms from a save to the finished tests in a project of about 36,000 lines, where
+`cargo test` takes 1.3 to 1.4 seconds. That project is generated, not a real game. The code itself doesn't always run
+faster than Rust. Of 14 small programs, built with Koob and compared with ordinary Rust on one core, five are faster, three about the same, and six take 1.1 to 1.8 times
+as long. Compared with Rust that uses all 4 cores, two are faster, four about the same, and eight take 1.1 to 6.9 times as long. The tables are under [Speed](#speed).
 
 ```js
 type Ball = { y: number, speed: number }
@@ -381,24 +385,34 @@ Running time in `bench/speed`, in milliseconds:
 | 1,000 enemies, 20,000 ticks | 279 | 270 | 190 | 288 |
 | The same with 8 ticks of rollback, 1,000 ticks | 120 | 117 | 88 | |
 
-`python3 bench/suite.py` compares 11 programs that nobody tuned with the same in ordinary Rust, on 4
-cores, in milliseconds. Koob shares loops between cores here, and Rust only does what the code
-says:
+`python3 bench/suite.py 15` compares 14 programs with the same in ordinary Rust, on an Apple M4 with 4 cores, in milliseconds.
+Koob shares loops between cores by itself. The Rust runs once on one core and once with rayon wherever its loops or calls can be
+shared. Koob checks every integer for overflow, so there is also Rust that does. The last two columns are Koob `build` against Rust on one core
+and on all: under 0.95 is won, over 1.05 is lost.
 
-| | Koob `build` | Koob `run` | Rust | | | Koob `build` | Koob `run` | Rust |
-|---|---|---|---|---|---|---|---|---|
-| gravity | 46 | 55 | 40 | | life | 48 | 285 | 108 |
-| matrix | 35 | 41 | 130 | | words | 55 | 59 | 17 |
-| primes | 22 | 27 | 19 | | sort | 21 | 28 | 30 |
-| sparks | 26 | 26 | 60 | | shapes | 29 | 66 | 28 |
-| fractal | 19 | 23 | 61 | | fib | 180 | 206 | 86 |
-| maze | 63 | 132 | 29 | | | | | |
+| | Koob `build` | Koob `run` | Rust | Rust, checked | Rust, all cores | against one core | against all cores |
+|---|---|---|---|---|---|---|---|
+| gravity | 33.0 | 35.5 | 32.5 | 33.0 | 32.4 | even, 1.02 | even, 1.02 |
+| matrix | 41.2 | 44.9 | 49.5 | 49.4 | 15.8 | won, 0.83 | lost, 2.61 |
+| primes | 8.0 | 12.0 | 5.0 | 7.6 | 5.0 | lost, 1.60 | lost, 1.60 |
+| sparks | 15.1 | 14.5 | 16.9 | 16.0 | 21.9 | won, 0.89 | won, 0.69 |
+| fractal | 14.6 | 15.6 | 53.8 | 53.2 | 15.2 | won, 0.27 | even, 0.96 |
+| maze | 34.4 | 61.8 | 18.8 | 27.6 | 5.0 | lost, 1.83 | lost, 6.88 |
+| life | 34.4 | 220.6 | 48.9 | 65.4 | 15.6 | won, 0.70 | lost, 2.21 |
+| words | 28.9 | 33.6 | 16.6 | 16.9 | 13.5 | lost, 1.74 | lost, 2.14 |
+| sort | 6.0 | 6.9 | 14.0 | 15.0 | 13.4 | won, 0.43 | won, 0.45 |
+| shapes | 19.1 | 22.9 | 19.4 | 18.9 | 19.9 | even, 0.98 | even, 0.96 |
+| fib | 85.9 | 129.8 | 65.0 | 83.6 | 16.9 | lost, 1.32 | lost, 5.08 |
+| collatz | 455.2 | 623.4 | 312.9 | 466.5 | 85.2 | lost, 1.45 | lost, 5.34 |
+| enemies | 40.4 | 77.0 | 35.6 | 33.4 | 36.5 | lost, 1.13 | lost, 1.11 |
+| rollback | 20.2 | 34.6 | 20.9 | 20.8 | 20.9 | even, 0.97 | even, 0.97 |
+
+Against one core, Koob wins 5, is even in 3 and loses 6. Against all cores it wins 2, is even in 4 and loses 8. The check for overflow is most of what it loses
+in fib and Collatz on one core. On all cores the Rust shares more: Koob doesn't yet share calls of a function to itself, loops that look for
+the largest value, or functions that make lists.
 
 A step of `examples/swarm` with 20,000 bugs takes 1.5 ms in Koob (3.5 on one core), 3.1 to 3.6 ms in
 ordinary Rust and 15 ms in JavaScript with Node. In a browser it takes about 5 ms.
-
-Koob checks every integer for overflow. Rust with `-C overflow-checks=on` takes about 700 ms for
-fib and 1,000 ms for Collatz, much the same as Koob.
 
 The rules of those enemies take 14 ns for each enemy and tick in Koob, about 20 ns when a
 program in Rust loads them, and about 6,700 ns in

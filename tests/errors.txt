@@ -546,3 +546,11 @@ function f() { [1].forEach(x => { for (; true; match (x) { _ => { return } }) {}
 ---
 function f() { for (; false; match (0) { _ => { continue } }) {} }
 => 1: `return`, `break` and `continue` don't work between the parentheses of `for`. Put this into the loop
+---
+function f(): string {
+  return `one
+two ${1}
+three
+  \z`
+}
+=> 5: unknown escape `\z`

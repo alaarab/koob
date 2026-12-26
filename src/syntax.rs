@@ -452,10 +452,12 @@ pub struct Error {
 
 pub type Res<T> = Result<T, Error>;
 
-fn unescape(s: &str, line: u32) -> Res<Rc<str>> {
+/// `line` is where the text starts.
+fn unescape(s: &str, mut line: u32) -> Res<Rc<str>> {
     let mut out = String::new();
     let mut it = s.chars();
     while let Some(c) = it.next() {
+        line += (c == '\n') as u32;
         out.push(match c {
             '\\' => match it.next() {
                 Some('n') => '\n',

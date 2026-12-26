@@ -797,6 +797,8 @@ impl Gen<'_, '_, '_> {
             FSub => return i.fsub(a, b),
             FMul => return i.fmul(a, b),
             FDiv => return i.fdiv(a, b),
+            FMin => return i.fmin(a, b),
+            FMax => return i.fmax(a, b),
             Eq => i.icmp(IntCC::Equal, a, b),
             Ne => i.icmp(IntCC::NotEqual, a, b),
             Lt => i.icmp(IntCC::SignedLessThan, a, b),

@@ -24,7 +24,7 @@ pub enum Bin {
     /// On all 64 bits. A shift is by 0 to 63, and to the right it keeps the sign.
     And, Or, Xor, Left, Right,
     Eq, Ne, Lt, Le, Gt, Ge,
-    FAdd, FSub, FMul, FDiv,
+    FAdd, FSub, FMul, FDiv, FMin, FMax,
     FEq, FNe, FLt, FLe, FGt, FGe,
 }
 
@@ -428,7 +428,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.emit(Inst::Runtime(None, name, args));
     }
     fn bin(&mut self, op: Bin, a: R, b: R, loc: u32) -> R {
-        let float = matches!(op, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv);
+        let float = matches!(op, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv | Bin::FMin | Bin::FMax);
         let r = self.reg(float);
         self.emit(Inst::Bin(op, r, a, b, loc));
         if float { self.round(r) } else { r }
@@ -2456,14 +2456,14 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             Special::Min | Special::Max => {
                 let (a, b) = (v.regs[0], vals[1].regs[0]);
-                let op = match (s == Special::Min, float) {
-                    (true, false) => Bin::Lt,
-                    (true, true) => Bin::FLt,
-                    (false, false) => Bin::Gt,
-                    (false, true) => Bin::FGt,
-                };
+                if float {
+                    let op = if s == Special::Min { Bin::FMin } else { Bin::FMax };
+                    let r = self.bin(op, a, b, loc);
+                    return self.val(Ty::Float, r);
+                }
+                let op = if s == Special::Min { Bin::Lt } else { Bin::Gt };
                 let c = self.bin(op, b, a, loc);
-                let out = self.reg(float);
+                let out = self.reg(false);
                 self.emit(Inst::Copy(out, a));
                 self.emit(Inst::If(c, vec![Inst::Copy(out, b)], vec![]));
                 self.val(v.ty, out)

@@ -70,6 +70,7 @@
 - **Fixed: a wrong result without an error.** With `set(xs.at(-1), grow(xs))`, where `set` has a `ref` parameter, 0.1.1 took the length after `grow`, so another item changed. The place comes first now, as for an assignment, so what comes before `.at` has to be there already, also if a later argument would add it.
 - **Fixed: wrong results without an error.** `break` and `continue` in the condition of a loop that is inside of another loop, or `continue` in the list after `of`, belong to the loop around that one.
   In 0.1.1 such a program could go on after the inner loop with values that were given back already, stand still, or make the compiler crash.
+- **Fixed: a wrong result without an error.** In 0.1.1 `const xs = empty ? [] : other` inside of a loop kept the list from the round before if `empty` was true, or crashed the program, and `empty ? {} : other` could crash the compiler.
 
 ## 0.1.1
 

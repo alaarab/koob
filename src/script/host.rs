@@ -12,7 +12,14 @@ fn text(x: f64, single: bool) -> String {
     if x == 0.0 {
         return "0".into();
     }
-    let e = if single { format!("{:e}", x as f32) } else { format!("{x:e}") };
+    let mut e = if single { format!("{:e}", x as f32) } else { format!("{x:e}") };
+    // In the middle between two texts Rust takes the upper one, and JavaScript and C the even one.
+    // Right below a power of two the nearest digits can read back as another number, so those stay.
+    let after = e.bytes().take_while(|b| *b != b'e').filter(u8::is_ascii_digit).count() - 1;
+    let near = format!("{x:.after$e}");
+    if if single { near.parse() == Ok(x as f32) } else { near.parse() == Ok(x) } {
+        e = near;
+    }
     let (digits, exp) = e.split_once('e').unwrap();
     let exp: i32 = exp.parse().unwrap();
     let (sign, digits) = digits.strip_prefix('-').map_or(("", digits), |d| ("-", d));

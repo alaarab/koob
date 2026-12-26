@@ -20,6 +20,8 @@ singles.push(7.038531308148791e-26, -7.038531308148791e-26, 7.038530691851209e-2
 // Powers of two are where the shortest digits are hardest to find.
 for (let e = -1070; e < 1024; e++) doubles.push(2 ** e, -(2 ** e), 2 ** e * (1 + 2 ** -52), 2 ** e * (1 - 2 ** -53));
 for (let e = -148; e < 128; e++) singles.push(2 ** e, -(2 ** e));
+// These are often in the middle between two texts, where the even one is right.
+for (let i = 0; i < 60; i++) for (let k = 1; k < 400; k += 2) doubles.push(k * 2 ** -i), singles.push(k * 2 ** -i);
 for (let i = 0; i < 40000; i++) {
   bits(8);
   doubles.push(view.getFloat64(0), Math.random(), Math.round(Math.random() * 1e6) / 1000, Math.round(Math.random() * 1e17));
@@ -32,11 +34,13 @@ for (const [size, all, show] of [[64, doubles, String], [32, singles, x => Strin
   writeFileSync(file, xs.join("\n"));
   writeFileSync(join(d, "main." + process.argv[3]), `const FLOAT_BITS = ${size}
 function main() uses Files, Console { for (const l of readFile(${JSON.stringify(file)}).lines()) console.log(parseFloat(l)) }`);
-  const got = execFileSync(process.argv[2], ["run", d], { maxBuffer: 1e9 }).toString().trim().split(/\r?\n/);
-  xs.forEach((x, i) => {
-    const want = show(x);
-    if (want !== got[i]) throw new Error(`${size} bits: ${want} in the browser, ${got[i]} here`);
-  });
+  const exe = join(d, "numbers.exe");
+  execFileSync(process.argv[2], ["build", d, "-o", exe]);
+  for (const [how, cmd, args] of [["run", process.argv[2], ["run", d]], ["built", exe, []]]) {
+    const got = execFileSync(cmd, args, { maxBuffer: 1e9 }).toString().trim().split(/\r?\n/);
+    const bad = xs.map((x, i) => [show(x), got[i]]).filter(([want, got]) => want !== got);
+    if (bad.length) throw new Error(`${size} bits, ${how}: ${bad.length} differ, first ${bad[0][0]} in the browser, ${bad[0][1]} here`);
+  }
 }
 rmSync(d, { recursive: true });
 console.log(`${doubles.length + singles.length} numbers have the same text`);

@@ -19,3 +19,8 @@ test("32-bit random stays below one", { Random: 41913961 }, () => {
   const x = Math.random()
   expect(x < 1 && Math.floor(x * 8) == 7)
 })
+
+test("toFixed just below one half", () => {
+  expect(0.49999997.toFixed(0) == "0")
+  expect((-0.49999997).toFixed(0) == "0")
+})

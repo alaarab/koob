@@ -71,6 +71,8 @@
 - **Fixed: wrong results without an error.** `break` and `continue` in the condition of a loop that is inside of another loop, or `continue` in the list after `of`, belong to the loop around that one.
   In 0.1.1 such a program could go on after the inner loop with values that were given back already, stand still, or make the compiler crash.
 - **Fixed: a wrong result without an error.** In 0.1.1 `const xs = empty ? [] : other` inside of a loop kept the list from the round before if `empty` was true, or crashed the program, and `empty ? {} : other` could crash the compiler.
+- **Fixed: wrong results without an error, with numbers at the edges.** In 0.1.1 `Math.min`, `Math.max` and `clamp` could ignore a `NaN` or give the wrong sign for zero, `Math.hypot` gave infinity or 0 for very large and very small sides,
+  `Math.pow` gave 0 for small results such as `Math.pow(2, -1024)` and was wrong for some powers of `NaN`, `-0.0` and infinity, `Math.sin` and `Math.cos` of large angles gave numbers beyond 1, and `toFixed(0)` made 1 of the number just below 0.5.
 
 ## 0.1.1
 

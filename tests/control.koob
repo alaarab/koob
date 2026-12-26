@@ -1,0 +1,49 @@
+// What leaves a loop from the condition or the list of another one belongs to the loop around it.
+
+function named(i: int): string { return `n${i}` }
+function broken(k: int): string[] {
+  let out: string[] = []
+  for (let i = 0; i < 4; i++) {
+    let own = named(i)
+    let at = 0
+    while (match (i) { 2 => { if (k == 0) { break }; if (k == 1) { continue }; return [own] }, _ => at < 2 }) {
+      out.push(own)
+      own += "!"
+      at++
+    }
+    out.push("end")
+  }
+  return out
+}
+test("leaving a loop from a condition", () => {
+  const two = ["n0", "n0!", "end", "n1", "n1!", "end"]
+  expect(broken(0)).toBe(two)
+  expect(broken(1)).toBe([...two, "n3", "n3!", "end"])
+  expect(broken(2)).toBe(["n2"])
+})
+
+test("leaving a loop from the list of another one", () => {
+  let out: int[] = []
+  for (let i = 0; i < 4; i++) {
+    for (const x of match (i) { 1 => { continue }, 3 => { break }, _ => [i, i * 10] }) out.push(x)
+  }
+  for (let i = 0; i < 3; i++) {
+    for (const c of match (i) { 1 => { continue }, _ => "ab" }) out.push(c.length + i)
+  }
+  expect(out).toBe([0, 0, 2, 20, 1, 1, 3, 3])
+})
+
+test("leaving loops in the condition of a loop", () => {
+  let out: int[] = []
+  for (let i = 0; i < 5; i++) {
+    let n = 0
+    // What is in the body of an inner loop ends that. In its condition, or after it, it reaches the loop with `i`.
+    while (match (i) {
+      1 => { while (match (n) { 3 => { continue }, _ => true }) { n++; if (n == 2) continue }; true }
+      3 => { for (const x of [1, 2, 3]) { if (x == 2) break; n += x }; if (n > 5) { break }; continue }
+      _ => { for (; ; n++) { if (n > 4) break }; n < 6 }
+    }) n += 100
+    out.push(i * 1000 + n)
+  }
+  expect(out).toBe([105, 2105, 4105])
+})

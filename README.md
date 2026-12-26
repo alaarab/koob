@@ -5,7 +5,7 @@ within milliseconds of a save, and the same program runs at once, as an optimize
 a web page, or inside a Rust program.
 
 It saves time between an edit and its result: 15 to 60 ms from a save to the finished tests in a project of about 36,000 lines, where
-`cargo test` takes 1.3 to 1.4 seconds. The code itself doesn't always run faster than Rust. Of 11 small programs compared with ordinary
+`cargo test` takes 1.3 to 1.4 seconds. That project is generated, not a real game. The code itself doesn't always run faster than Rust. Of 11 small programs compared with ordinary
 Rust, built with Koob, five take 27% to 70% of its time, with loops shared between 4 cores where the Rust uses one. Three take
 about the same time, and three take 2 to 3.2 times as long. Not built but started with `run`, they take up to 4.6 times
 as long. The tables are under [Speed](#speed).

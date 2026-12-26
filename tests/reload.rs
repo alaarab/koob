@@ -44,6 +44,27 @@ fn saved_twice_at_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Copying a file can keep the time it had, so its time and size can stay the same.
+#[test]
+#[cfg(unix)]
+fn saved_with_an_old_time() {
+    let dir = std::env::temp_dir().join(format!("old-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("main.{NAME}"));
+    let time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let save = |n: i64| {
+        std::fs::write(&file, format!("function f(): int {{ return {n} }}\n")).unwrap();
+        File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+    };
+    save(1);
+    let mut s = Script::load(&dir).unwrap();
+    assert!(!s.reload().unwrap());
+    save(2);
+    assert!(s.reload().unwrap());
+    assert_eq!(s.call("f", []).unwrap().int(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn same_name_different_kind() {
     let dir = std::env::temp_dir().join(format!("kind-{}", std::process::id()));

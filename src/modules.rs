@@ -21,6 +21,18 @@ pub fn normal(p: &Path) -> PathBuf {
             c => out.push(c),
         }
     }
+    // `../app/main` from inside of `app` is `main`, so that no file has two names.
+    if out.starts_with("..") {
+        if let Ok(here) = std::env::current_dir() {
+            let up = out.components().take_while(|c| *c == Component::ParentDir).count();
+            let (rest, here): (Vec<_>, Vec<_>) = (out.components().skip(up).collect(), here.components().collect());
+            let above = &here[here.len().saturating_sub(up)..];
+            let same = above.iter().zip(&rest).take_while(|(a, b)| a == b).count();
+            if same > 0 {
+                return std::iter::repeat_n(Component::ParentDir, up - same).chain(rest[same..].iter().copied()).collect();
+            }
+        }
+    }
     out
 }
 /// The file that `from "./enemies"` in `file` means.
@@ -59,7 +71,8 @@ struct Top {
     /// `Vec.add`, for each `Vec`.
     parts: HashMap<Sym, Vec<Sym>>,
     exports: HashSet<Sym>,
-    enums: HashSet<Sym>,
+    /// Each enum with its cases.
+    enums: HashMap<Sym, HashSet<Sym>>,
 }
 
 /// Where the names of a program with modules are, to say so in messages.
@@ -149,8 +162,8 @@ pub fn link(files: &[&File], paths: &[Option<PathBuf>], names: &mut Names) -> Re
                     if change.map.values().any(|&x| x == new) {
                         fail(format!("`{what}` has two names here"));
                     }
-                    if other.enums.contains(&n) {
-                        change.enums.insert(local);
+                    if let Some(cases) = other.enums.get(&n) {
+                        change.enums.insert(local, cases.clone());
                     }
                     take(&mut change, (local, new), other.parts.get(&n), names);
                 }
@@ -158,7 +171,7 @@ pub fn link(files: &[&File], paths: &[Option<PathBuf>], names: &mut Names) -> Re
         }
         // What only others have.
         let known: HashSet<Sym> = change.map.keys().copied().collect();
-        let sees = change.map.values().copied().collect();
+        let sees = change.map.iter().map(|(&local, &new)| (new, local)).collect();
         for p in prints(f) {
             for &n in &p.names {
                 if !known.contains(&n) && !library.contains(&n) && homes.contains_key(&n) {
@@ -203,7 +216,7 @@ fn top(f: &File, names: &mut Names) -> Top {
     f.structs.iter().for_each(|s| add(s.name, s.line));
     f.enums.iter().for_each(|e| add(e.name, e.line));
     f.consts.iter().for_each(|c| add(c.name, c.line));
-    t.enums = f.enums.iter().map(|e| e.name).collect();
+    t.enums = f.enums.iter().map(|e| (e.name, e.cases.iter().map(|c| c.0).collect())).collect();
     for &n in &f.exports {
         let h = holder(n, names).map(String::from);
         t.exports.insert(h.map_or(n, |h| names.intern(&h)));
@@ -231,7 +244,7 @@ fn take(change: &mut Change, (local, new): (Sym, Sym), parts: Option<&Vec<Sym>>,
 /// level changes too, everywhere in the file, so it still hides that.
 struct Change<'a> {
     map: HashMap<Sym, Sym>,
-    enums: HashSet<Sym>,
+    enums: HashMap<Sym, HashSet<Sym>>,
     /// The functions with a dot that this file can use.
     parts: HashSet<Sym>,
     names: &'a Names,
@@ -271,6 +284,18 @@ impl Change<'_> {
     }
     /// Two files can have the same definition word for word, and still mean something else by it.
     fn print(&mut self, p: &mut Print, old: Sym, new: Sym) {
+        // Which of the names is which function only shows in the import.
+        let mut other: Vec<(&str, String)> = p.names.iter().filter_map(|n| Some((self.names.get(*n), self.names.plain(*self.map.get(n)?)))).filter(|(a, b)| a != b).collect();
+        if !other.is_empty() {
+            other.sort();
+            other.dedup();
+            let mut h = blake3::Hasher::new();
+            h.update(&p.tokens);
+            for (a, b) in other {
+                h.update(a.as_bytes()).update(&[0]).update(b.as_bytes()).update(&[0]);
+            }
+            p.tokens = *h.finalize().as_bytes();
+        }
         p.names.iter_mut().for_each(|n| self.name(n));
         if old != new {
             p.tokens = *blake3::hash(&[&p.tokens[..], self.names.get(new).as_bytes()].concat()).as_bytes();
@@ -305,7 +330,8 @@ impl Rewrite for Change<'_> {
     fn is_part(&self, x: &Expr, f: Sym) -> bool {
         let Kind::Var(n) = x.kind else { return false };
         let full = || self.names.find(&format!("{}.{}", self.names.get(n), self.names.get(f)));
-        self.enums.contains(&n) || full().is_some_and(|f| self.parts.contains(&f))
+        // A variable can have the name of an enum, and then calls functions like any other.
+        self.enums.get(&n).is_some_and(|cases| cases.contains(&f)) || full().is_some_and(|f| self.parts.contains(&f))
     }
 }
 

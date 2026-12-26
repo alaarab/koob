@@ -531,3 +531,24 @@ function f(): int { while (true) { const x = match (true) { true => { break }, f
 enum Outcome { win, lose }
 function f(o: Outcome): int { return match (o) { win => 10 } }
 => 2: `win` names any value here, but it is also a case of `Outcome`. Write `Outcome.win` for the case, or use another name
+---
+import { zed as win } from "./b"
+enum Outcome { win, lose }
+function f(o: Outcome): int { return match (o) { win => win } }
+--- b
+export const zed = 1
+=> 3: `win` names any value here, but it is also a case of `Outcome`. Write `Outcome.win` for the case, or use another name
+---
+import { win as other } from "./b"
+enum Outcome { win, lose }
+function f(o: Outcome): int { return match (o) { win => other } }
+--- b
+export const win = 1
+=> 3: `win` names any value here, but it is also a case of `Outcome`. Write `Outcome.win` for the case, or use another name
+---
+import { b } from "./b"
+const FLOAT_BITS = 32
+--- b
+export const b = 1
+const FLOAT_BITS = 64
+=> 2: FLOAT_BITS is something else in another file, and it counts for the whole program

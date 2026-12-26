@@ -347,7 +347,7 @@ pub struct Program<'a> {
     laid: cell::Cell<(usize, usize)>,
     pub by_name: HashMap<Sym, Global>,
     /// The names that each file sees. One that isn't in here sees all.
-    sees: HashMap<usize, &'a HashSet<Sym>>,
+    sees: HashMap<usize, &'a HashMap<Sym, Sym>>,
     pub changing: Changing,
     pub names: &'a Names,
     pub types: Types,
@@ -1185,11 +1185,15 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         }
         i += 1;
     }
-    if let Some(&Global::Const(i)) = names.find("FLOAT_BITS").and_then(|n| p.by_name.get(&n)) {
-        let (file, c) = p.consts[i];
+    // It counts for the whole program, also if several files say it.
+    let mut said = None;
+    for &(file, c) in p.consts.iter().filter(|c| names.plain(c.1.name) == "FLOAT_BITS") {
         match c.value.kind {
-            Kind::Int(32) => p.single = true,
-            Kind::Int(64) => {}
+            Kind::Int(n @ (32 | 64)) if said.is_none_or(|s| s == n) => {
+                said = Some(n);
+                p.single = n == 32;
+            }
+            Kind::Int(32 | 64) => errors.push((file, Error { line: c.line, msg: "FLOAT_BITS is something else in another file, and it counts for the whole program".into() })),
             _ => errors.push((file, Error { line: c.line, msg: "FLOAT_BITS can be 32 or 64".into() })),
         }
     }
@@ -1611,8 +1615,10 @@ impl<'p, 'a> Checker<'p, 'a> {
                 }
                 if let (Some(n), Ty::Enum(i)) = (name, t) {
                     let e = &p.types.enums[i as usize];
-                    if e.find(*n).is_some() {
-                        let (n, e) = (p.names.get(*n), p.names.get(e.name));
+                    // An import can have given the name another one.
+                    let n = p.names.plain(*p.sees.get(&self.file).and_then(|s| s.get(n)).unwrap_or(n));
+                    if e.cases.iter().any(|c| p.names.plain(c.name) == n) {
+                        let e = p.names.get(e.name);
                         return err(arm.line, format!("`{n}` names any value here, but it is also a case of `{e}`. Write `{e}.{n}` for the case, or use another name"));
                     }
                 }
@@ -1967,7 +1973,7 @@ impl<'p, 'a> Checker<'p, 'a> {
         let p = self.p;
         let fits = |s: &Struct| s.fields.len() == entries.len() && s.fields.iter().all(|f| entries.iter().any(|e| e.name == Some(f.0)));
         // What comes from the compiler is in files that don't say what they see, and everyone sees it.
-        let sees = |file: usize, n: Sym| p.sees.get(&self.file).is_none_or(|s| s.contains(&n)) || !p.sees.contains_key(&file);
+        let sees = |file: usize, n: Sym| p.sees.get(&self.file).is_none_or(|s| s.contains_key(&n)) || !p.sees.contains_key(&file);
         let mut all: Vec<(Sym, Global, bool)> = vec![];
         for (i, (file, s)) in p.structs.iter().enumerate() {
             let i = i as u32;

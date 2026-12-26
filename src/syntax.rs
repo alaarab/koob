@@ -2,7 +2,7 @@
 use crate::check::Ty;
 use crate::ir::{walk, walk_block};
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 pub mod html;
@@ -431,7 +431,8 @@ pub struct File {
     /// The names that other files can import.
     pub exports: Vec<Sym>,
     /// The names that it sees, if files import from each other. Without that it sees all.
-    pub sees: Option<HashSet<Sym>>,
+    /// Each comes with what the file calls it.
+    pub sees: Option<HashMap<Sym, Sym>>,
     pub funcs: Vec<Func>,
     pub tests: Vec<Test>,
     pub rules: Vec<Rule>,
@@ -551,6 +552,8 @@ pub const SPACES: [&str; 8] = ["Math", "console", "Date", "Object", "String", "N
 const CHANGES: [&str; 5] = ["push", "pop", "shift", "splice", "forEach"];
 /// Functions of lists that the parser turns into other code, unless a program has its own.
 const OPERATIONS: [&str; 9] = ["push", "pop", "shift", "splice", "forEach", "at", "sort", "sortBy", "reverse"];
+/// The same for functions in a space.
+const KNOWN: [&str; 6] = ["Math.min", "Math.max", "console.log", "console.error", "Object.keys", "Object.values"];
 pub type Operations = BTreeSet<String>;
 
 /// What a file and those around it need to know about each other before they can be read. It comes
@@ -569,7 +572,7 @@ pub struct Brought {
 }
 /// Those of these functions that take the place of one in `OPERATIONS`.
 pub fn operations<'a>(functions: impl IntoIterator<Item = &'a String>) -> Operations {
-    functions.into_iter().filter(|n| OPERATIONS.contains(&n.rsplit('.').next().unwrap())).cloned().collect()
+    functions.into_iter().filter(|n| OPERATIONS.contains(&n.rsplit('.').next().unwrap()) || KNOWN.contains(&&***n)).cloned().collect()
 }
 impl Shared {
     fn new(toks: &[(Tok<'_>, u32)]) -> Shared {
@@ -2388,9 +2391,7 @@ impl<'a> Parser<'a, '_> {
                             // The function `Combat.hit`, which a file that comes later may have.
                             if let Kind::Var(v) = e.kind {
                                 let full = format!("{}.{f}", self.names.get(v));
-                                if full.starts_with(|c: char| c.is_ascii_uppercase()) {
-                                    self.names.intern(&full);
-                                }
+                                self.names.intern(&full);
                             }
                             args.insert(0, e);
                             Kind::Method(name, args)
@@ -2420,6 +2421,7 @@ impl<'a> Parser<'a, '_> {
     fn known_call(&mut self, name: Sym, mut args: Vec<Expr>, line: u32) -> Res<Kind> {
         let new = |k| Expr::new(line, k);
         match self.names.get(name) {
+            n if self.own.contains(n) => Ok(Kind::Call(name, args)),
             "Math.min" | "Math.max" if args.len() > 2 => {
                 let first = args.remove(0);
                 let rest = self.known_call(name, args, line)?;

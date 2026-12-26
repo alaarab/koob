@@ -34,7 +34,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: A tag of this version, in main, with every check green
+      - name: A tag of this version, in main, with every check and the long random tests green
         if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,6 +46,8 @@ jobs:
           grep -qxF "## $version" CHANGELOG.md || stop "CHANGELOG.md has nothing about $version"
           green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/platforms.yml/runs?head_sha=$GITHUB_SHA&event=push" -q '[.workflow_runs[] | select(.conclusion == "success")] | length')
           [ "$green" -gt 0 ] || stop "Platforms isn't green for this commit in main"
+          long=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/long.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch" -q '[.workflow_runs[] | select(.conclusion == "success")] | length')
+          [ "$long" -gt 0 ] || stop "the long random tests aren't green for this commit: gh workflow run long.yml --ref main"
       - name: What is out already
         id: out
         run: |

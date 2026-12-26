@@ -15,6 +15,9 @@ seed = time.time_ns() // 10**9 % 10**6
 # How many seconds a check may take. One that hangs says where, and the others go on.
 LIMIT = float(os.environ.get("LIMIT", 600))
 check = threading.local()
+# A fault that a sanitizer finds ends the program with an exit code. On a Mac it would also make a report of a crash each time.
+for checks in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "TSAN_OPTIONS"):
+    os.environ.setdefault(checks, "abort_on_error=0")
 
 
 def start(cmd, **more):
@@ -32,7 +35,10 @@ def finish(p, timeout=None):
             print(f"HANGS {check.name}: {' '.join(p.args)}\n{stacks(p.pid)}", flush=True)
         finally:
             try:
-                os.killpg(p.pid, signal.SIGKILL)
+                if sys.platform == "win32":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, timeout=30)
+                else:
+                    os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             out, err = p.communicate(timeout=30)
@@ -41,6 +47,8 @@ def finish(p, timeout=None):
 
 def stacks(group):
     """The processes of a group, and the stacks of all their threads. All of this together may take two minutes."""
+    if sys.platform == "win32":
+        return "Windows has nothing here that shows them"
     end = time.time() + 120
     ask = lambda *cmd: subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=max(1, end - time.time())).stdout
     out = ""
@@ -73,7 +81,7 @@ def fails():
     without_times = lambda s: re.sub(r"\. \d.*", "", s)
     got = without_times(run(compiler, "test", "tests/fails", "--no-cache", code=1))
     want = without_times((root / "tests/fails/expected.txt").read_text())
-    assert got == want, f"got:\n{got}"
+    assert got.replace("\\", "/") == want, f"got:\n{got}"
     return "every failure is reported where it should be"
 
 
@@ -93,8 +101,55 @@ def file_paths():
     return "real and fake files reject paths with a zero byte"
 
 
+def only_text():
+    """What comes from outside and isn't UTF-8 stops a program, and says where."""
+    bad = {"alone": (b"ab\n\x80c", 4, 2), "cut": (b"12345678\xe2\x82", 9, 1), "long": (b"\xc0\xaf", 1, 1), "half": (b"\n\n\xed\xa0\x80", 3, 3), "far": (b"\xf4\x90\x80\x80", 1, 1), "none": (b"a\xff", 2, 1)}
+    good = {"empty": b"", "all": "aé€🍐\U0010ffff\ud7ff\ue000 and more after that, é".encode(), "mark": b"\xef\xbb\xbfx", "zero": b"a\0b"}
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        code = d / f"main.{name}"
+        code.write_text("""function main() uses Console, Files {
+  const all = args()
+  if (all[0] == "input") console.log(readInput().length)
+  if (all[0] == "file") console.log(readFile(all[1]).length)
+  if (all[0] == "is") console.log(isTextFile(all[1]), isTextFile("."), isTextFile("nothing"))
+  if (all[0] == "echo") console.log(all[1])
+}
+""")
+        run(compiler, "build", code, "-o", d / "built.exe")
+        for f, data in [*((f, data) for f, (data, *_) in bad.items()), *good.items()]:
+            (d / f).write_bytes(data)
+        for program in ([compiler, "run", code], [d / "built.exe"]):
+            def call(*args, data=b""):
+                p = subprocess.run([*program, *args], cwd=d, input=data, capture_output=True, timeout=30)
+                return p.returncode, (p.stdout + p.stderr).decode().replace("\r\n", "\n")
+            for f, (data, at, line) in bad.items():
+                place = f" isn't text: byte {at}, in line {line}, isn't UTF-8\n"
+                for got, where, what in [(call("input", data=data), 3, "the input"), (call("file", f), 4, f)]:
+                    assert got[0] == 1 and got[1].endswith(f"main.{name}:{where}: {what}{place}"), got
+                assert call("is", f) == (0, "false false false\n"), f
+            for f, data in good.items():
+                n = f"{len(data)}\n"
+                assert call("input", data=data) == (0, n) and call("file", f) == (0, n), (f, call("input", data=data))
+                assert call("is", f) == (0, "true false false\n"), f
+            for s in ("é", "漢 🍐"):
+                assert call("echo", s) == (0, s + "\n"), call("echo", s)
+            assert call("input", data=b"a\x1a\xff")[0] == 1 and call("input", data=b"a\x1ab") == (0, "3\n")
+            if sys.platform != "win32":
+                p = subprocess.run([*program, "echo", b"ab\xff"], cwd=d, capture_output=True)
+                assert p.returncode and b"argument 2 isn't text: byte 3" in p.stderr, p
+        if sys.platform == "linux":
+            (d / "names").mkdir()
+            open(os.fsencode(d) + b"/names/a\xff", "w").close()
+            code.write_text('function main() uses Console, Files { console.log(listFiles("names").length) }\n')
+            assert "a name in names isn't text: byte 2 isn't UTF-8" in subprocess.run([compiler, "run", code], cwd=d, capture_output=True, text=True).stderr
+    return "files, input and arguments"
+
+
 def rename():
     """A name already used by another source file must leave the whole tree alone."""
+    if sys.platform == "win32":
+        return "skipped: rename.sh is a shell script"
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
         shutil.copy(root / "rename.sh", d)
@@ -267,6 +322,55 @@ def bots():
             assert why is None or why in call("test", d, code=1)
         code.write_text(COUNTER.replace("LINE", "").replace("RULE", far).replace("function bot", "function other"))
         assert "`function bot(state: State, seed: int): Push`" in call("test", d, code=1)
+    # A replay says all of the input exactly, and what isn't found again is no replay.
+    game = "function start(): {0} {{ return {1} }}\nfunction update(w: {0}, i: {2}): {0} {{ {3} }}\n{4}\n"
+    simple = "function bot(w: int, seed: int): int { return 1 }\n"
+    for file, source, line in [
+        ("negative", game.format("boolean", "false", "number", "return 1 / i < 0", "function bot(w: boolean, seed: int): number { return -0.0 }\nnever(\"negative\", (w: boolean) => w)"), "input -0.0"),
+        ("large", game.format("number", "0.0", "number", "return i", "function bot(w: number, seed: int): number { return 1.0 / 0.0 }\nnever(\"large\", (w: number) => w > 1e300)"), "input (1.0 / 0.0)"),
+        ("large", game.format("number", "0.0", "number", "return i", "function bot(w: number, seed: int): number { return 2.0 ** 63.0 }\nnever(\"large\", (w: number) => w > 1e18)"), "input 9223372036854776000.0"),
+        ("inside", "interface Push { a: number, b: string }\n" + game.format("number", "0.0", "Push", "return i.a", "function bot(w: number, seed: int): Push { return { a: 0.0 / 0.0, b: \"x\\n\" } }\nnever(\"inside\", (w: number) => w != w)"), 'input { a: (0.0 / 0.0), b: "x\\n" }'),
+        ("the-bots-stopped-the-game", game.format("int", "0", "int", "return i", simple + 'function draw(w: int) uses Canvas, Random { expect(randomInt(6) != 5) }\nnever("other", (w: int) => false)'), "chance "),
+        ("fraction", game.format("number", "0.0", "number", "return i", "function bot(w: number, seed: int): number { return 1000000000000000.5 }\nnever(\"fraction\", (w: number) => w == 1000000000000000.5)"), "input 1000000000000000.5\n"),
+        ("list", game.format("boolean", "false", "number[]", "return 1 / i[1] < 0", "function bot(w: boolean, seed: int): number[] { return [0.0 / 0.0, -0.0] }\nnever(\"list\", (w: boolean) => w)"), "input [(0.0 / 0.0), -0.0]"),
+        ("case", "enum Move { Stay, By(number, string), Both(Move, Move[]) }\n" + game.format("boolean", "false", "Move", "return match (i) { Both(a, b) => 1 / part(b[0]) < 0, _ => w }", "function part(m: Move): number { return match (m) { By(x, _) => x, _ => 1.0 } }\nfunction bot(w: boolean, seed: int): Move { return Move.Both(Move.Stay, [Move.By(-0.0, \"a\")]) }\nnever(\"case\", (w: boolean) => w)"), 'input Move.Both(Move.Stay, [Move.By(-0.0, "a")])'),
+        ("place", game.format("boolean", "false", "Input", "return 1 / i.x < 0", "function bot(w: boolean): Input { return { ...noInput(), x: -0.0 } }\nnever(\"place\", (w: boolean) => w)"), "x: -0.0"),
+        ("moving", game.format("int", "0", "Input", 'return i.keyDown("W") ? 1 : 0', 'never("moving", (w: int) => w == 1)'), "up: true, letters: 4194304"),
+        ("rule", game.format("int", "0", "int", "return i", simple + 'never("!", (w: int) => w == 1)'), "input 1"),
+    ]:
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            (d / f"main.{name}").write_text(source)
+            call("test", d, code=1)
+            replay = d / f"replays/{file}.play"
+            assert line in replay.read_text(), replay.read_text()
+            broken(replay, "after ")
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        # Nothing comes before the first step, so there is nothing to compare.
+        (d / f"main.{name}").write_text(game.format("int", "0", "int", "return w + 1", simple + 'never("still", (a: int, b: int) => a == b)'))
+        fixed(1)
+        out = call("drive", d, "--random", "1", "--seconds", "4.1", "--always", "world < 246", code=1)
+        assert "after 246 steps" in out, out
+        # Drawing fails without a step, and what is shown plays after `always` too.
+        (d / f"main.{name}").write_text(game.format("int", "0", "int", "return w", simple + "function draw(w: int) uses Canvas, Random { expect(randomInt(100) < 0) }"))
+        out = call("drive", d, "--random", "1", "--seconds", "1", "--always", "true", code=1)
+        assert ", after 0 steps" in out, out
+        (d / "script").write_text(out.split("play this script:\n")[1])
+        assert "this expectation is false" in call("drive", d, d / "script", code=1)
+        seen = set()
+        for start in ("chance 7", "0s chance 7", "always true\n0.0 chance 7"):
+            (d / f"main.{name}").write_text(game.format("int", "0", "int", "return w", "function draw(w: int) uses Canvas, Random, Console { console.log(randomInt(1000000)) }"))
+            (d / "script").write_text(start + "\ndraw\n")
+            seen.add(call("drive", d, d / "script").split("\n")[0])
+        assert len(seen) == 1, seen
+        # Replays also run in a game without rules.
+        (d / f"main.{name}").write_text(game.format("int", "0", "int", "return w + 1", ""))
+        (d / "replays").mkdir()
+        (d / "replays/check.play").write_text("0 input 1\n1 expect world == 60\n")
+        fixed(1)
+        (d / "replays/check.play").write_text("0 input 1\n1 expect world == 0\n")
+        broken(d / "replays/check.play", "this expectation is false")
     # Only the generated bot reads the dimensions.
     for dimension in ("WIDTH", "HEIGHT"):
         with tempfile.TemporaryDirectory() as d:
@@ -330,6 +434,60 @@ def watch_replays():
                 watcher.kill()
                 watcher.wait(timeout=5)
     return "noticed an edited and a deleted replay"
+
+
+def imports():
+    """What a test imports can change by its name alone, or in a file outside of the folder."""
+    import queue, threading
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        write = lambda file, text: (d / f"{file}.{name}").write_text(text)
+        (d / "app").mkdir()
+
+        def check(want, *args, **how):
+            out = subprocess.run([compiler, "test", *args], capture_output=True, text=True, timeout=60, **how)
+            assert want in out.stdout, out.stdout + out.stderr
+
+        write("lib", "export function probe(s: string, i: int): int { return 1 }\n")
+        code = 'import { probe as NAME } from "../lib"\ntest("x", () => { expect("a".charCodeAt(0)).toBe("a".length) })\n'
+        write("app/main", code.replace("NAME", "charCodeAt"))
+        check("1 passed, 0 cached", d / "app")
+        check("1 cached", d / "app")
+        write("app/main", code.replace("NAME", "length"))
+        check("1 failed", d / "app")
+        # The same file, through its folder's parent.
+        write("lib", 'import { E } from "./app/main"\nexport function get(): E { return E.A }\n')
+        write("app/main", 'import { get } from "../lib"\nexport enum E { A }\ntest("x", () => { expect(get()).toBe(E.A) })\n')
+        check("0 failed, 1 passed", ".", cwd=d / "app")
+        # A file next to the folder can have its name.
+        write("app", "export const x = 1\n")
+        write("app/main", 'import { x } from "../app"\ntest("x", () => { expect(x).toBe(1) })\n')
+        check("0 failed, 1 passed", ".", cwd=d / "app")
+        write("lib", "export const b = 1\nconst FLOAT_BITS = 32\n")
+        write("app/main", 'import { b } from "../lib"\nconst FLOAT_BITS = 32\ntest("x", () => { expect(16777217.0 == 16777216.0) })\n')
+        check("0 failed, 1 passed", d / "app")
+
+        write("lib", "export const answer = 1\n")
+        write("app/main", 'import { answer } from "../lib"\ntest("x", () => { expect(answer).toBe(1) })\n')
+        results = queue.Queue()
+        with subprocess.Popen([compiler, "watch", "."], cwd=d / "app", stdout=subprocess.PIPE, text=True) as watcher:
+            threading.Thread(target=lambda: [results.put(line) for line in watcher.stdout if " cached. " in line], daemon=True).start()
+            try:
+                assert "0 failed" in results.get(timeout=15)
+                # Saved again until it is seen, because the first can come before the folder is watched.
+                for k in range(15):
+                    write("lib", f"export const answer = {k + 2}\n")
+                    try:
+                        assert "1 failed" in results.get(timeout=2)
+                        break
+                    except queue.Empty:
+                        pass
+                else:
+                    raise AssertionError("didn't see a change outside of the folder")
+            finally:
+                watcher.kill()
+                watcher.wait(timeout=5)
+    return "noticed other names, one file with two paths, and a change outside of the folder"
 
 
 PROGRAMS = """
@@ -397,6 +555,23 @@ def browser(game, steps):
     return f"{steps} steps are the same in all three"
 
 
+def decimal_cache():
+    """Two literals with the same 64 bits can give different answers with 32."""
+    with tempfile.TemporaryDirectory() as d:
+        file = pathlib.Path(d) / f"main.{name}"
+        text = '''const FLOAT_BITS = 32
+function Reading(x: number): Html { return <p>{x > 1 ? "up" : "down"}</p> }
+function view(app: int): Html { return <Reading x={1.000000059604644775390625} /> }
+function start(): int { return 0 }
+test("middle", () => { expect(Page.text(view(0))).toBe("down") })
+'''
+        file.write_text(text)
+        run(compiler, "test", d)
+        file.write_text(text.replace("625}", "626}"))
+        assert "FAIL middle" in run(compiler, "test", d, code=1)
+    return "a change of the last digit is noticed"
+
+
 def optimized(file):
     """The tests in a file also hold in optimized code, both kinds of it."""
     text = (root / f"tests/{file}.{name}").read_text()
@@ -409,6 +584,25 @@ def optimized(file):
         run(compiler, "build", d, "-o", f"{d}/native")
         assert run(compiler, "run", d) == run(f"{d}/native") == "done\n"
     return f"{count} tests"
+
+
+def out_of_stack():
+    """Endless calls end with a reason, in a built program too. What was printed before is not lost, even if it runs out while printing."""
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / f"main.{name}").write_text("""
+function ever(n: int): int { return ever(n + 1) + 1 }
+function print(n: int): int uses Console { console.log("before"); return print(n + 1) + 1 }
+function main() uses Console {
+  console.log("before")
+  console.log(args().length > 0 ? print(0) : ever(0))
+}
+""")
+        run(compiler, "build", d, "-o", f"{d}/native")
+        for cmd in ([compiler, "run", d], [f"{d}/native"], [compiler, "run", d, "print"], [f"{d}/native", "print"]):
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            assert r.returncode == 1 and r.stdout.startswith("before\n") and "ran out of stack" in r.stderr, (r.returncode, r.stdout[-200:], r.stderr[-500:])
+            assert len(cmd) > 3 or cmd[-1] == "print" or r.stdout == "before\n", r.stdout[-200:]
+    return "says so in 4 ways"
 
 
 def conditions():
@@ -464,8 +658,8 @@ def guide():
 
 def runtime_work():
     with tempfile.TemporaryDirectory() as d:
-        program = pathlib.Path(d) / "runtime"
-        subprocess.run(["clang", "-O2", "tests/runtime.c", "-pthread", "-lm", "-o", program], cwd=root, check=True, timeout=60)
+        program = pathlib.Path(d) / "runtime.exe"
+        subprocess.run(["clang", "-O2", "tests/runtime.c", *([] if sys.platform == "win32" else ["-pthread", "-lm"]), "-o", program], cwd=root, check=True, timeout=60)
         return subprocess.check_output([program], text=True, timeout=15).strip()
 
 
@@ -514,11 +708,13 @@ class Jobs(dict):
         super().__setitem__(name, job)
 
 
-jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/modules", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
+jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/texts." + name, "tests/control." + name, "tests/numbers." + name, "tests/modules", "tests/own/language", "tests/own/imports", "tests/own/names", "tests/own/compare", "tests/own/page", "tests/own/game", "tests/seen", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
 jobs["failure messages"] = fails
 jobs["zero bytes in file paths"] = file_paths
 jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
 jobs["subnormal remainder in the browser"] = lambda: browser("tests/limits", 1)
+jobs["reading decimals"] = lambda: browser("tests/decimals", 1)
+jobs["cached decimals"] = decimal_cache
 for e in sorted((root / "examples").iterdir()):
     if any("function draw(" in f.read_text() for f in e.glob(f"*.{name}")):
         jobs[f"{e.name} in the browser"] = lambda e=e: browser(f"examples/{e.name}", 12000)
@@ -530,11 +726,17 @@ jobs[f"cached results {seed}"] = lambda: run(sys.executable, "tests/fuzz_cache.p
 for s in (seed, seed + 1):
     jobs[f"broken source {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_source.py", compiler, s, seconds).strip()
 jobs[f"random maps {seed}"] = lambda: run(sys.executable, "tests/fuzz_maps.py", compiler, seed, seconds).strip()
+jobs[f"random texts {seed}"] = lambda: run(sys.executable, "tests/fuzz_texts.py", compiler, seed, seconds).strip()
+jobs[f"stable sorts and nested lists {seed}"] = lambda: run(sys.executable, "tests/fuzz_collections.py", compiler, seed, seconds).strip()
+jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/fuzz_numbers.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
 jobs["copy coverage limits"] = copy_coverage
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()
+jobs["own functions with the library's names"] = lambda: run(sys.executable, "tests/own_names.py", compiler).strip()
+jobs[f"ref arguments and callbacks {seed}"] = lambda: run(sys.executable, "tests/fuzz_calls.py", compiler, seed, seconds).strip()
+jobs[f"match and loops in each other {seed}"] = lambda: run(sys.executable, "tests/fuzz_match.py", compiler, seed, seconds).strip()
 jobs[f"programs split into files {seed}"] = lambda: run(sys.executable, "tests/fuzz_modules.py", compiler, seed, seconds).strip()
 jobs[f"watch {seed}"] = lambda: run(sys.executable, "tests/fuzz_watch.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
@@ -543,32 +745,39 @@ jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()
     jobs[f"the same as in Python {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_reference.py", compiler, s, seconds).splitlines()[0]
+for kind in ("deep", "large", "long", "wrong"):
+    jobs[f"at the edge: {kind} {seed}"] = lambda kind=kind: run(sys.executable, "tests/stress.py", compiler, seed, seconds, kind).splitlines()[0]
 jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
 jobs["overlapping key presses"] = keys
 jobs["rules that bots try to break"] = bots
+jobs["only text from outside"] = only_text
 jobs["programs with input"] = programs
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()
 jobs["watching replays"] = watch_replays
+jobs["imports that change"] = imports
 
 
-def page(path):
-    """Clicks on a page at random."""
+def page(path, script="page.cjs"):
+    """Clicks on a page at random, or does what the script says."""
     if not os.environ.get("PLAYWRIGHT"):
         return "skipped, like the other tests with a browser"
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "web", path, "-o", d)
-        return run("node", "tests/page.cjs", d + "/index.html", seconds).strip()
+        return run("node", f"tests/{script}", d + "/index.html", seconds).strip()
 
 
 jobs["tests in tests/page"] = lambda: tests("tests/page")
 jobs["a page that changes"] = lambda: page("tests/page")
+jobs["tests in tests/page-events"] = lambda: tests("tests/page-events")
+jobs["events of a page"] = lambda: page("tests/page-events", "page-events.cjs")
 jobs["the example page"] = lambda: page("examples/todo")
-for f in ("trees", "change", "generics", "functions"):
+for f in ("trees", "change", "generics", "functions", "numbers"):
     jobs[f"optimized {f}"] = lambda f=f: optimized(f)
 jobs["the guide"] = guide
 jobs["what errors say"] = errors
 jobs["shared conditions"] = conditions
+jobs["a program that runs out of stack"] = out_of_stack
 def new():
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "new", f"{d}/app")
@@ -590,7 +799,7 @@ if shutil.which("node"):
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
 
 
 def timed(name, job):

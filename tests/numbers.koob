@@ -1,0 +1,63 @@
+// Extreme values, also checked in optimized and built programs.
+test("the length fits even when its square doesn't", () => {
+  expect(Math.hypot(1e200, 0) == 1e200)
+  expect(Math.hypot(0, -1e-200) == 1e-200)
+  expect(Math.abs(Math.hypot(3e200, 4e200) / 1e200 - 5) < 1e-14)
+  expect(Math.abs(Math.hypot(-3e-200, 4e-200) / 1e-200 - 5) < 1e-14)
+  expect(Math.hypot(0, 0) == 0 && Math.hypot(3, 4) == 5)
+  expect(Math.hypot(0 / 0, 1 / 0) == 1 / 0 && Number.isNaN(Math.hypot(0 / 0, 1)))
+})
+
+test("ordinary lengths keep every bit", () => {
+  for (let i = 0; i < 1000; i++) {
+    const x = i * 37.7 - 11111
+    const y = i * i / 7
+    expect(Math.hypot(x, y) == Math.sqrt(x * x + y * y))
+  }
+})
+
+test("a negative power can fit even when its reciprocal doesn't", () => {
+  expect(Math.pow(2, -1024) == 5.562684646268003e-309)
+  expect(Math.pow(-1e155, -2) == 1e-310)
+})
+
+test("powers of zero and infinity", () => {
+  const inf = 1 / 0
+  expect(Number.isNaN(Math.pow(0, 0 / 0)))
+  expect(Math.pow(-2, inf) == inf && Math.pow(-2, -inf) == 0)
+  expect(Math.pow(-inf, 0.5) == inf && Math.pow(-inf, -0.5) == 0)
+  expect(Math.pow(-0.0, -1025) == -inf && 1 / Math.pow(-0.0, 1025) == -inf)
+  expect(Math.pow(-0.0, -1026) == inf && 1 / Math.pow(-0.0, 1026) == inf)
+})
+
+test("sine and cosine of large angles", () => {
+  expect(Math.abs(Math.sin(1e20) + 0.6452512852657808) < 1e-15)
+  expect(Math.abs(Math.cos(-1e20) - 0.7639704044417283) < 1e-15)
+  expect(Math.abs(Math.sin(-1e300) - 0.8178819121159085) < 1e-15)
+  expect(Math.abs(Math.cos(1e300) + 0.5753861119575491) < 1e-15)
+  // Next to a multiple of PI, all the digits come from far behind the point.
+  expect(Math.abs(Math.sin(524290.9731796398) / 4.143074816496259e-11 - 1) < 1e-15)
+  expect(Math.abs(Math.sin(-3141592653.589793) / 3.3201412914529495e-08 - 1) < 1e-15)
+  expect(Math.abs(Math.cos(31415928.10669426) / 4.300380371949761e-10 - 1) < 1e-15)
+  expect(Math.abs(Math.sin(4194296.3695105826) / -4.734845863394074e-11 - 1) < 1e-15)
+  expect(Math.abs(Math.sin(4194305.794288543) / 4.119744890243123e-10 - 1) < 1e-15)
+  expect(1 / Math.sin(-0.0) == -1 / 0)
+})
+
+test("minimum and maximum with NaN", () => {
+  const nan = 0 / 0
+  expect(Number.isNaN(Math.min(1, nan)) && Number.isNaN(Math.min(nan, 1)))
+  expect(Number.isNaN(Math.max(1, nan)) && Number.isNaN(Math.max(nan, 1)))
+  expect(Number.isNaN(clamp(nan, -1, 1)))
+})
+
+test("minimum and maximum of the two zeros", () => {
+  expect(1 / Math.max(-0.0, 0) == 1 / 0 && 1 / Math.max(0, -0.0) == 1 / 0)
+  expect(1 / Math.min(0, -0.0) == -1 / 0 && 1 / Math.min(-0.0, 0) == -1 / 0)
+})
+
+test("toFixed just below one half", () => {
+  expect(0.49999999999999994.toFixed(0) == "0")
+  expect((-0.49999999999999994).toFixed(0) == "0")
+  expect(0.49999999999999994.toFixed(1) == "0.5")
+})

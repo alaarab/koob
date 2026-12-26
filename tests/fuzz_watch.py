@@ -22,7 +22,15 @@ with tempfile.TemporaryDirectory() as d:
         elif how == 1:
             new = path.with_suffix(".new")
             new.write_text(code)
-            os.replace(new, path)
+            for wait in range(200):
+                try:
+                    os.replace(new, path)
+                    break
+                except PermissionError:
+                    # Windows refuses it while someone reads the old one, and an editor tries again.
+                    if sys.platform != "win32" or wait == 199:
+                        raise
+                    time.sleep(0.005)
         else:
             with open(path, "w") as f:
                 time.sleep(rng.random() * 0.004)
@@ -47,21 +55,24 @@ with tempfile.TemporaryDirectory() as d:
                 failed = set()
 
     threading.Thread(target=listen, daemon=True).start()
-    while enough.more(rounds=rounds):
-        for _ in range(rng.randrange(1, 6)):
-            i = rng.randrange(FILES)
-            values[i] = rng.randrange(1, 4)
-            save(i)
-            edits += 1
-            time.sleep(rng.random() * 0.012)
-        want = {f"t{i}" for i in range(FILES) if values[i] != 1}
-        stop = time.time() + 3
-        while time.time() < stop and not (results and results[-1] == want):
-            time.sleep(0.001)
-        time.sleep(0.02)
-        if not results or results[-1] != want:
-            w.kill()
-            sys.exit(f"seed {seed}, edit {edits}: watch says {results[-1:]}, not {want}")
-        rounds += 1
-    w.kill()
+    try:
+        while enough.more(rounds=rounds):
+            for _ in range(rng.randrange(1, 6)):
+                i = rng.randrange(FILES)
+                values[i] = rng.randrange(1, 4)
+                save(i)
+                edits += 1
+                time.sleep(rng.random() * 0.012)
+            want = {f"t{i}" for i in range(FILES) if values[i] != 1}
+            stop = time.time() + 3
+            while time.time() < stop and not (results and results[-1] == want):
+                time.sleep(0.001)
+            time.sleep(0.02)
+            if not results or results[-1] != want:
+                sys.exit(f"seed {seed}, edit {edits}: watch says {results[-1:]}, not {want}")
+            rounds += 1
+    finally:
+        # Otherwise it goes on after a mistake here, and whoever started this waits for it.
+        w.kill()
+        w.wait()
 print(f"seed {seed}: {edits} edits, and the last result was right in all {rounds} rounds {enough}")

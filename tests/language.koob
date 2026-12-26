@@ -227,6 +227,8 @@ test("math", () => {
 })
 test("library", () => {
   expect("a,b,,c".split(",") == ["a", "b", "", "c"] && ["a", "b"].join("-") == "a-b" && "".split(",") == [""])
+  expect(["abc".replace("", "-"), "abc".replaceAll("", "-"), "abc".replaceAll("", "")]).toBe(["-abc", "-a-b-c-", "abc"])
+  expect(["".replace("", "-"), "".replaceAll("", "-"), "é🍐".replaceAll("", "-")]).toBe(["-", "-", "-é-🍐-"])
   expect("aXbX".replaceAll("X", "yy") == "ayybyy" && "hello".indexOf("lo") == 3 && "a".indexOf("ab") == -1)
   expect("a\r\nb\n\nc".lines() == ["a", "b", "", "c"] && "a\n".lines() == ["a"] && "  a  bc ".words() == ["a", "bc"])
   expect("  a b ".trim() == "a b" && "AbÉc".toLowerCase() == "abÉc" && "abc".startsWith("ab") && "abc".endsWith("bc"))
@@ -525,4 +527,204 @@ test("a loop's first round sees what was there before", () => {
   }
   expect((sum < 0 ? "below" : "not below") == "below")
   expect(kept([1, 2], 1) == "3" && kept([1, 6], 1) == "3" && kept([6], 2) == "start" && lowest(3) == "below" && lowest(9) == "not below")
+})
+function scopePick(n: int): int {
+  const ys = [n].map(x => {
+    if (x == 1) return 1
+    else { const k = x * 2
+      if (k == 4) return 44 }
+    const k = 7
+    return k
+  })
+  return ys[0]
+}
+test("what an else declares ends with it", () => { expect(`${scopePick(1)} ${scopePick(2)} ${scopePick(3)}`).toBe("1 44 7") })
+function orderBump(ref i: int): int { i++; return i }
+type OrderP = { a: int, b: number }
+test("an item is taken from the place that was read", () => {
+  let rows = [[1, 5], [2, 6]]
+  const k = 0
+  let taken: int[] = []
+  if (true) {
+    const k = rows[k].pop()
+    taken.push(k)
+  }
+  if (true) {
+    const k = rows[k].shift()
+    taken.push(k)
+  }
+  expect(taken).toEqual([5, 1])
+  expect(rows).toEqual([[], [2, 6]])
+})
+test("a comparison with loops of its own", () => {
+  const xs = [3, 1, 2].sort((a, b) => {
+    let sum = 0
+    for (const q of [1, 2]) {
+      if (q == 2) break
+      sum += q
+    }
+    if (sum != 1) return 0
+    return a - b
+  })
+  expect(xs).toEqual([1, 2, 3])
+})
+test("a choice between lists in a splice keeps its place in the order", () => {
+  let i = 0
+  let xs: int[][] = []
+  xs.splice(0, 0, true ? [i] : [9], [orderBump(i)], i > 5 ? [] : [i, 7])
+  const after = i
+  expect(xs).toEqual([[0], [orderBump(i) - 1], [after, 7]])
+  let ns: number[][] = []
+  ns.splice(0, 0, true ? [orderBump(i)] : [0], [orderBump(i)], [0.5])
+  expect(ns).toEqual([[after + 2], [after + 3], [0.5]])
+  i = 0
+  xs.splice(0, xs.length, true ? [orderBump(i)] : [], [i])
+  expect(xs).toEqual([[1], [1]])
+  xs.splice(1, orderBump(i) - 1, xs[0], [i])
+  expect(xs).toEqual([[1], [1], [2]])
+})
+test("values of a splice come in order", () => {
+  let i = 0
+  let ps: OrderP[] = []
+  ps.splice(0, 0, { a: i, b: 1 }, { a: orderBump(i), b: i }, { a: i, b: 0.5 })
+  expect(ps).toBe([{ a: 0, b: 1 }, { a: 1, b: 1 }, { a: 1, b: 0.5 }])
+  let ms: Record<string, int>[] = []
+  ms.splice(0, 0, { "x": i, [`k${orderBump(i)}`]: i }, {})
+  expect(ms).toBe([{ "x": 1, k2: 2 }, {}])
+  let q = [[1.5]]
+  q.splice(0, 1, [i], [], [orderBump(i)])
+  expect(q).toBe([[2], [], [3]])
+})
+function orderFirst(m: Record<int, int>, ref i: int): boolean { let out = 0
+  for (const k of [1, 2, 3]) { if (i in m) out++ ; i++ }
+  return out == 1 && !(orderBump(i) in m) }
+test("the key of in comes first", () => { let i = 1
+  expect(orderFirst({ 2: 5 }, i))
+  while (orderBump(i) in { 5: 1, 6: 1, 7: 1 }) {}
+  expect(i).toBe(8)
+})
+test("return in the condition of a loop in forEach", () => {
+  let seen: int[] = []
+  const go = 3
+  ;[1, 2].forEach(x => {
+    for (let k = 0; match (x) { 1 => { if (k == 2) return
+          k < go }, _ => k < go }; k++) { if (k == 1) continue
+      seen.push(x * 10 + k) }
+    seen.push(x)
+  })
+  expect(seen).toBe([10, 20, 22, 2])
+  seen.filter(x => x > 20).forEach(x => seen.push(x))
+  expect(seen).toBe([10, 20, 22, 2, 22])
+})
+const smallestInt = -9_223_372_036_854_775_808
+test("the smallest int", () => { expect(match (smallestInt) { -9223372036854775808 => 1, _ => 0 }).toBe(1)
+  expect(`${smallestInt}`).toBe("-9223372036854775808") })
+function orderNext(ref i: int): int { const n = i
+  i++
+  return n }
+test("an index that calls something leaves those before it alone", () => {
+  let a = [[[10]], [[20]]]
+  let i = 0
+  const x = a[i][orderNext(i)].pop()
+  expect(x == 10)
+  expect(a == [[[]], [[20]]])
+})
+test("a sort goes back to where its list was", () => {
+  let rows = [[2, 1], [9]]
+  let i = 0
+  rows[i].sortBy(x => {
+    i = 1
+    return x
+  })
+  expect(rows == [[1, 2], [9]])
+  i = 0
+  rows[i].sort((a, b) => { i = 1
+    return b - a })
+  expect(rows).toBe([[2, 1], [9]])
+})
+test("a comparison can use any name", () => {
+  const sortCompare = 0
+  const ys = [2, 1].sort((a, b) =>
+    a - b + sortCompare)
+  expect(ys == [1, 2])
+})
+function scopeSame(): int { return 1 }
+test("a variable of the same name as what it comes from", () => {
+  let xs = [[1, 2], [3, 4]]
+  if (true) {
+    let xs = xs.pop()
+    expect(xs).toBe([3, 4])
+  }
+  expect(xs).toBe([[1, 2]])
+  expect([0].map(x => {
+    if (x == 1) return 0
+    else { const scopeSame = 2
+      if (scopeSame() == 1) return scopeSame + 1 }
+    return 4
+  })).toBe([3])
+  let deep: int[][][] = []
+  deep.splice(0, xs.pop().length - 2, [xs.length == 0 ? [] : [7]])
+  expect(deep).toBe([[[]]])
+})
+test("substring and includes do what they do in TypeScript", () => {
+  expect("abc".substring(2, 0)).toBe("ab")
+  expect("abc".substring(1)).toBe("bc")
+  expect("abc".substring(-2, 2)).toBe("ab")
+  expect("abc".substring(2, -1)).toBe("ab")
+  expect("abc".substring(9, 1)).toBe("bc")
+  const nan = Number("bad")
+  const xs = [1, nan, 0.5]
+  expect(xs.includes(nan))
+  expect(xs.indexOf(nan)).toBe(-1)
+  expect(xs.includes(0.5) && !xs.includes(2) && ![1.5].includes(nan))
+  expect("abc".replace("b", "[$&]")).toBe("a[$&]c")
+})
+test("a sort in the step of a loop sorts, and one with NaN keeps the order", () => {
+  let xs = [3, 1, 2]
+  let ys = [2, 1]
+  for (let i = 0; i < 2; xs.sort((a, b) => { return a - b })) {
+    i++
+    if (i == 1) continue
+    expect(xs).toEqual([1, 2, 3])
+    ys = [1, 2]
+  }
+  for (let i = 0; i < 1; ys.reverse()) i++
+  expect(ys).toEqual([2, 1])
+  expect([1, 2].sort((a, b) => 0 / 0 * (a - b))).toEqual([1, 2])
+})
+test("what an else does counts, also if more comes after it", () => {
+  let i = 0
+  const ys = [1, 2].map(x => {
+    if (x == 2) return 0
+    else orderBump(i)
+    i *= 10
+    return i
+  })
+  expect(ys).toEqual([10, 0])
+  expect(i).toBe(10)
+  const zs = [1].map(x => {
+    if (x == 2) return 0
+    else orderBump(i)
+    orderBump(i)
+  })
+  expect(zs).toEqual([12]);
+  [1].forEach(x => {
+    if (x == 2) return
+    else orderBump(i)
+    orderBump(i)
+  })
+  expect(i).toBe(14)
+})
+test("several sorts in a row change the list, whatever they compare with", () => {
+  let xs = [1, 3, 2]
+  xs.reverse().sort((a, b) => (a - b) * 2)
+  expect(xs).toEqual([1, 2, 3])
+  xs.sort((a, b) => (b - a) * 2).reverse()
+  expect(xs).toEqual([1, 2, 3])
+  let rows = [[2, 1], [4, 3]]
+  let i = 0
+  rows[i].sort((a, b) => { i = 1; return a - b }).sort((a, b) => (a - b) * 3).reverse()
+  expect(rows).toEqual([[2, 1], [4, 3]])
+  rows[i].sortBy(x => x).sort((a, b) => (a - b) * 3)
+  expect(rows).toEqual([[2, 1], [3, 4]])
 })

@@ -1,5 +1,86 @@
 # Changes
 
+## 0.1.3
+
+**0.1.1 can compute wrong results without an error, in rare kinds of programs. Please update.** The points marked **Fixed** say which. 0.1.2 was never published.
+
+- **Fixed: a wrong result without an error, or a crash.** In 0.1.1, in `b = [b, match (i) { 0 => { continue }, _ => c }][0]`, `b` lost its value when `break` or `continue` left the assignment before it was done. Later reads got memory that
+  was used for something else by then. The same happened to a `ref` parameter when `return` left the assignment, and to a variable in `return f(b, ...)` with a `break` or `continue` in it.
+- **Fixed: wrong results in 0.1.1 with `const FLOAT_BITS = 32`.** A decimal literal, `parseFloat`, `Number.parseFloat` or `Number(text)` could round twice. For example, `1.000000059604644775390626` gave 1 instead of the next number above it.
+- **Fixed: wrong results without an error.** If a program had its own `charCodeAt`, `slice` or `indexOf` with the same parameters as the language's, `trim`, `words`, `split`, `toUpperCase`, `splice` and others called that one. With other parameters it
+  was an error inside of the library. Your own `split`, `join`, `repeat` and `padStart` work now too. The same goes for pages, and for what plays a game by itself.
+- **Fixed: wrong results without an error.** `key in map` and `map[key] ?? other` called the program's own `has` or `get`, if a function got one as a parameter with that name. With imports, own ones crashed the compiler.
+- **Fixed: wrong results without an error.** Your own `push`, `pop`, `shift`, `splice` or `at` takes the place of the language's, as the guide says. `xs.push(1)` still did what the language's does, and so did `xs.pop()` in most places.
+  Your own `sortBy`, `reverse` and `forEach` were an error as a statement, and so was `Stack.push(s, 1)`.
+  This only matters to a program with a function of its own called `push`, `pop`, `shift`, `splice` or `at`. Look for `function push(` and so on: `xs.push(1)` calls that one from now on. If you meant the language's, give yours another name.
+- `xs.sort(...)` with any comparison works on its own line, also in a row with others, as in `xs.reverse().sort((a, b) => (a - b) * 2)`. It was an error.
+- Fixed: `enum Text` was an error inside of the library, and `enum Never` broke a game's rules.
+- The message for a name that belongs to the language, such as `line`, says so.
+- Fixed: `choose(1, 2.5)` was an error where `choose(2.5, 1)` was none. An `int` for a type parameter now becomes a `number` if another argument is one.
+- Fixed: with imports, `const p = { score: 1 }` could be an error because of a type that only another file sees. The types that a file sees now come first.
+- **Now an error:** more types than a type has parameters, as in `Box<int, string>` for `Box<T>`, and the name of another enum in a `match`, as in `Other.Ready => ...`. Both were ignored.
+- **Changed, as in TypeScript:** `"abc".replaceAll("", "-")` gives `-a-b-c-`. Before, it gave `abc`, although `replace("", "-")` always gave `-abc`.
+- **Fixed: wrong results without an error.** Three rare ones: a function that gives `int` and goes on as one that gives `number`, `"" + (c ? 1 : 0.5)` with ints over 2^53, and a function as an argument whose variable a later argument changes, as in `read(() => x, bump(x))`. The last one is now an error.
+- **Now an error:** a function with a `ref` parameter that changes a list or an object which isn't `ref` and doesn't come back. The change was lost, which is an error in all other functions.
+- Fixed: `[...match (x) { _ => [] }, 1]` crashed the compiler, four or more functions in one call were too many to find their types, and `Option.Some([1])` can be an `Option<number[]>`.
+- **Fixed: a test could stay "cached" although it fails now**, after a change of only the new name in an import, as from `a as b` to `a as c`.
+- **Fixed: wrong results without an error, with imports.** `Ops as Object` still called the language's `Object.keys`, a variable with the name of an enum called the language's function instead of the imported one, and
+  `const FLOAT_BITS = 32` in two files that import from each other did nothing. If two files want something else there, it is an error now. A pattern that is also a case of the enum was no error if an import had that name.
+- Fixed: `koob watch .` and `reload` with the folder `.` didn't notice a change in an import from outside of the folder, a file saved with its old time and size wasn't read again, and a file that went away in the middle of a save could hide another change.
+- Fixed: `Vec as v` in an import crashed the compiler at `v.length()`, and a file that was imported through the parent folder counted as another one.
+- **Fixed: wrong results without an error, in the order of things.** `a[i][next(i)].pop()`, `rows[i].sortBy(...)` where the function changes `i`, `list.splice(0, 0, [i], next(i))` and `i in maps[next(i)]` used an `i` that something later had changed.
+- **Fixed: wrong results without an error.** In `x => { if (a) return 1 else { const n = 2 } return n }` the last `n` was the one from the `else`, and a `return` in the condition of a loop inside of `forEach` ended the whole function.
+- **Fixed: wrong results without an error.** `const xs = xs.pop()`, with an outer list of the same name, took the item from the new variable instead of the outer list.
+- **Fixed: wrong results without an error.** `const i = rows[i].pop()`, with an outer `i`, read the item from one row and took it out of another, and so
+  did `shift`. This is in 0.1.1.
+- **Now an error:** `return` in a loop inside of what `sort` compares with. It ended the function around the `sort`, without an error in 0.1.1.
+- **Fixed: wrong results without an error.** `for (...; xs.sort((a, b) => { ... }))` didn't sort `xs`. A comparison in `sort` that gives `NaN` turned the
+  two items around, and now they keep their order. Both are in 0.1.1.
+- Fixed: `c ? [] : { 1: 2 }` ran out of stack. It's an error, because an empty map is `{}`.
+- **Changed, as in TypeScript:** `"abc".substring(2, 0)` gives `ab`, because the lower place comes first. Before, it gave an empty text.
+- **Changed, as in TypeScript:** `includes` finds `NaN` in a list of numbers. `indexOf` still gives -1 for it.
+- **Now an error:** `- 2` on a line of its own after `return 10`. It was ignored. And `return`, `break` or `continue` inside of the last part of `for (...; ...; ...)`.
+- Your own `localeCompare` counts in `sort` too, `list.filter(...).forEach(...)` works, and so does the smallest int, `-9223372036854775808`. A variable called `sortCompare` in a comparison hung the compiler.
+- **Fixed for Rust: values lost without an error in `adopt` and `adopt_into`.** What a case holds was lost if a change of the code made its type hold itself, or ended that. A new field inside of a case ignored `base`. If two files have a
+  type of the same name, a value could become the other one's. `adopt` also carries over what is inside of a `Value::List` or `Value::Case` now. This also holds between a built program and the same code loaded live.
+- **Fixed for Rust: `build::folder` with two names such as `a-b` and `a_b`** gave both the same code.
+- **Now an error for Rust:** a `bool` in `quick` for an enum that is inside of another one, where every case but the first was `true`. Such an enum can have its own type from `cases!` now.
+- Fixed for Rust: `set` with a conversion that reads from the same script waited forever, `==` on one thread could read a count that another one was changing, and a panic while a `quick` call reads its result kept its lists in memory.
+- **Fixed: replays that passed although the game was wrong.** `koob test` didn't play the files in `replays` if the game had no `never`. A replay that the bots wrote lost the sign of `-0.0`, wrote an infinite number or `NaN` as a name, and
+  played a failure that only comes by chance while drawing with other chance. It could also hold W without going up, which no player can do. A new replay is only saved now if it shows the failure again.
+- Fixed for rules: one with the state before and after a step was also asked before the first step, with the same state twice. `koob drive --seconds 4.1` played one step too few. The bots searched for many seconds after an input with `NaN`.
+  A rule without a letter in its name got a replay that was never found again.
+- Fixed in the page of `koob play`: "Copy script" left out the step that failed, and a finger or Space that went down during a pause.
+- New in scripts for games: `chance 7` as the first command decides what the game itself does with chance.
+- **Fixed: pages that showed something else than `view` says.** SVG elements from a component or a list, such as `xs.map(x => <circle ... />)`, weren't drawn. The arguments of a component ran in the order of its parameters, not in the one that they
+  are written in. `key="abc"` and `key={hash("abc")}` were one key. After its options changed, a `<select>` could stay at another value. A component kept what it had if only `0.0` became `-0.0` in a list. A text that begins with U+FEFF moved the ones after it.
+- **Fixed: tests of pages that passed although a browser does something else.** `Page.click` gives the click to the innermost element with the name. The event's `value` is that of the element itself and not of the one around it that listens, and
+  `checked` is only `true` for something that can be checked. In `Page.press` only Enter sends a form, and not in a `<textarea>`.
+- **Fixed: `Page.click` on a `<button type="button">` sent the form around it**, which a browser doesn't do. An `<input type="submit">` does it now.
+  In `Page.press`, `e.checked` was always `false`.
+- **Changed:** `aria-pressed={false}` writes `aria-pressed="false"`, in tests as well, because that says something else than no `aria-pressed`.
+- **Changed: what isn't text stops the program.** `readFile`, `readInput`, `args` and `listFiles` took any bytes, and texts that aren't UTF-8 had wrong lengths and lost bytes in `slice`. Now a program stops there and says which file and which byte.
+  **New: `isTextFile(path)`** says if `readFile` can read a file, so a program that goes through a whole folder can leave the others out.
+- **Fixed: a built program that ran out of stack** ended without a word. It now prints what was still waiting to be printed and says why, as `koob run` does.
+- **Fixed for Rust: a panic while a `quick` call reads its result**, such as an `UncheckedCase` that the code doesn't have next to a `Value`, could leave the script locked forever.
+- **Faster: a state with lists inside of lists.** With an older copy kept in each tick, a rule with 72 units takes 0.44 µs instead of 0.65, and
+  with 1,000 units 2.9 instead of 6.9. Changed in place, a tick with one to three events takes 120 ns instead of 131. Any `quick` call has less work around it.
+  `bench/host` measures all of this with `state`.
+- In 0.1.1 a line break in a string case could make `String` show a later field with the wrong type, for example `[1]` for `[true]`.
+- In 0.1.1 `String` left out the opening brace of an empty object.
+- **Fixed: a wrong result without an error.** With `set(xs.at(-1), grow(xs))`, where `set` has a `ref` parameter, 0.1.1 took the length after `grow`, so another item changed. The place comes first now, as for an assignment, so what comes before `.at` has to be there already, also if a later argument would add it.
+- **Fixed: a wrong result without an error.** In 0.1.1 `const xs = empty ? [] : other` inside of a loop kept the list from the round before if `empty` was true, or crashed the program, and `empty ? {} : other` could crash the compiler.
+- **Fixed: wrong results without an error.** `break` and `continue` in the condition of a loop that is inside of another loop, or `continue` in the list after `of`, belong to the loop around that one.
+  In 0.1.1 such a program could go on after the inner loop with values that were given back already, stand still, or make the compiler crash.
+- **Fixed: wrong results without an error, with numbers at the edges.** In 0.1.1 `Math.min`, `Math.max` and `clamp` could ignore a `NaN` or give the wrong sign for zero, `Math.hypot` gave infinity or 0 for very large and very small sides,
+  `Math.pow` gave 0 for small results such as `Math.pow(2, -1024)` and was wrong for some powers of `NaN`, `-0.0` and infinity, `Math.sin` and `Math.cos` of large angles gave numbers beyond 1, and `toFixed(0)` made 1 of the number just below 0.5.
+- **Fixed:** with `run`, `test` and `watch` on Windows, and with code that Rust loads there or in a browser, a number in the middle between two texts
+  got another last digit than everywhere else: `2 ** -25` was `2.9802322387695313e-8`, not `2.9802322387695312e-8`. 0.1.1 has this fault. Only the text was off, never the number.
+- **Tested more on Windows:** all checks run there now, except those with a real browser, checked memory and `rename.sh`. Until 0.1.1 only a part did,
+  and on a Mac with an Intel processor that is still so. The README says which.
+- **Known on Windows:** `console.log` ends a line with `\r\n`, and a `\n` inside of a text becomes that too. While `koob watch` or `koob play` reads a file,
+  Windows can refuse to let an editor put a new file in its place. The old file stays as it was, and saving again works.
+
 ## 0.1.1
 
 **Copies of the source that call themselves 0.1.0 can compute wrong results without an error, in two cases. Please update.** The first point below

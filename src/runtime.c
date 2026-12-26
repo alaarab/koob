@@ -28,6 +28,10 @@ typedef unsigned long uintptr_t;
 #define NOMINMAX
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <shellapi.h>
+#if defined(_MSC_VER) && !defined(JIT) && !defined(HOSTED)
+#pragma comment(lib, "shell32")
+#endif
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>
@@ -53,6 +57,7 @@ typedef unsigned long uintptr_t;
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -92,7 +97,7 @@ typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t 
 // A literal's count starts here, and always stays below 0.
 #define FOREVER (-((int64_t)1 << 62))
 
-enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT };
+enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT, NOT_TEXT };
 
 // Threads share literals, and code inside a program in Rust can run on several. So it leaves
 // their counts alone.
@@ -104,6 +109,17 @@ enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, G
 static inline void keep(Obj *o) { if (COUNTS(o)) o->count++; }
 // Whether that was the last reference.
 static inline int let_go(Obj *o) { return COUNTS(o) && --o->count == 0; }
+// The same two for many in a row. Some of them are empty lists, which are literals, and no processor can guess which. So this doesn't
+// branch: what would go into the count of a literal goes to `nowhere`.
+static inline void keep_one_of_many(Obj *o) {
+    int64_t nowhere, n = o->count + 1, *to = COUNTS(o) ? &o->count : &nowhere;
+    *to = n;
+}
+static inline int let_go_one_of_many(Obj *o) {
+    int64_t nowhere, n = o->count - 1, *to = COUNTS(o) ? &o->count : &nowhere;
+    *to = n;
+    return n == 0;
+}
 
 // What compiled code inside a program in Rust uses of its heap.
 typedef struct {
@@ -173,6 +189,8 @@ static char *put_int(char *to, int64_t n) {
     if (n < 0) *--c = '-';
     return put_text(to, c);
 }
+// What isn't text, and where. There is room for the longest path, and a shorter one if it isn't text itself.
+static LOCAL char not_text[4400];
 static const char *rt_reason(int64_t code) {
     static LOCAL char b[128];
     switch (code) {
@@ -188,6 +206,7 @@ static const char *rt_reason(int64_t code) {
     case BAD_FLOAT: return "this string isn't a number";
     case IO: return "a file can't be read or written";
     case KEY: return "there is no such key in the map";
+    case NOT_TEXT: return not_text;
     case GIVEN: return "a function of the program around this one failed";
     }
     return "unknown failure";
@@ -521,15 +540,18 @@ RT COLD void rt_free(int64_t x) {
         todo = OBJ(o->count);
         const Desc *d = o->desc;
         if (d && d->refs)
-            for (int64_t i = 0; i < o->len; i++)
-                for (int64_t k = 0; k < d->slots; k++)
-                    if (IS_REF(d->kinds[k].kind)) {
-                        Obj *c = OBJ(REF(ITEM(o, d, i), d->kinds[k]));
-                        if (let_go(c)) {
+            for (int64_t k = 0; k < d->slots; k++)
+                if (IS_REF(d->kinds[k].kind)) {
+                    int64_t size = d->size;
+                    char *first = BYTES(o) + d->kinds[k].at;
+                    for (int64_t i = 0; i < o->len; i++) {
+                        Obj *c = OBJ(*(int64_t *)(first + i * size));
+                        if (__builtin_expect(let_go_one_of_many(c), 0)) {
                             c->count = VAL(todo);
                             todo = c;
                         }
                     }
+                }
         put(h, o);
     }
 }
@@ -604,6 +626,15 @@ RT int64_t rt_list(int64_t d, int64_t len) {
     o->len = len;
     return VAL(o);
 }
+// The items were copied, so what is inside of them is held once more.
+static inline void keep_items(const char *items, const Desc *d, int64_t len) {
+    int64_t size = d->size;
+    for (int64_t k = 0; k < d->slots; k++)
+        if (IS_REF(d->kinds[k].kind)) {
+            const char *first = items + d->kinds[k].at;
+            for (int64_t i = 0; i < len; i++) keep_one_of_many(OBJ(*(const int64_t *)(first + i * size)));
+        }
+}
 static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
     int64_t unit = d->size;
     Obj *n = list_alloc(d, o->len + room);
@@ -613,10 +644,7 @@ static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
         rt_put(o);
         return n;
     }
-    if (d->refs)
-        for (int64_t i = 0; i < o->len; i++)
-            for (int64_t k = 0; k < d->slots; k++)
-                if (IS_REF(d->kinds[k].kind)) keep(OBJ(REF(ITEM(n, d, i), d->kinds[k])));
+    if (d->refs) keep_items(BYTES(n), d, o->len);
     let_go(o);
     return n;
 }
@@ -687,10 +715,7 @@ static void copy_items(Obj *to, const Obj *from, const Desc *d, int64_t at, int6
     char *start = ITEM(to, d, to->len);
     memcpy(start, ITEM(from, d, at), n * d->size);
     to->len += n;
-    if (d->refs)
-        for (int64_t i = 0; i < n; i++)
-            for (int64_t k = 0; k < d->slots; k++)
-                if (IS_REF(d->kinds[k].kind)) keep(OBJ(REF(start + i * d->size, d->kinds[k])));
+    if (d->refs) keep_items(start, d, n);
 }
 // Adds the items of y to x, and uses up x.
 RT int64_t rt_append(int64_t x, int64_t desc, int64_t y) {
@@ -900,6 +925,65 @@ RT int64_t rt_parse_int(int64_t x, int64_t loc) {
     return n;
 }
 
+static inline double as_float(int64_t x) { double d; __builtin_memcpy(&d, &x, 8); return d; }
+static inline int64_t from_float(double d) { int64_t x; __builtin_memcpy(&x, &d, 8); return x; }
+
+// Compare the digits with the exact middle m * 2^power. For a negative power
+// multiply by 5 instead of 2 and move the decimal point left. At most 25 bits
+// times 5^150 gives 113 digits. Work from the units up, twelve powers at a time.
+static int compare_middle(const char *s, int len, unsigned m, int power) {
+    char digits[114];
+    int n = 0;
+    do digits[n++] = m % 10; while (m /= 10);
+    for (int left = power < 0 ? -power : power; left > 0; left -= 12) {
+        unsigned factor = 1, carry = 0;
+        for (int j = 0; j < 12 && j < left; j++) factor *= power < 0 ? 5 : 2;
+        for (int j = 0; j < n; j++) {
+            carry += digits[j] * factor;
+            digits[j] = carry % 10;
+            carry /= 10;
+        }
+        while (carry) digits[n++] = carry % 10, carry /= 10;
+    }
+    int middle = n + (power < 0 ? power : 0);
+
+    // Compare the positions of the points first, then the significant digits.
+    int i = s[0] == '-' || s[0] == '+', point = 0, dot = 0, leading = 1, diff = 0;
+    for (; i < len && s[i] != 'e' && s[i] != 'E'; i++) {
+        if (s[i] == '.') { dot = 1; continue; }
+        if (!dot) point++;
+        if (leading && s[i] == '0') { point--; continue; }
+        leading = 0;
+        if (!diff) diff = s[i] - '0' - (n ? digits[--n] : 0);
+    }
+    if (i < len) {
+        i++;
+        int neg = s[i] == '-', exp = 0;
+        if (neg || s[i] == '+') i++;
+        for (; i < len && exp < 1000; i++) exp = exp * 10 + s[i] - '0';
+        point += neg ? -exp : exp;
+    }
+    if (point != middle) return point - middle;
+    while (!diff && n) diff = -digits[--n];
+    return diff;
+}
+
+// Rounding twice can only go wrong when the double is exactly halfway.
+// In units of half a step it must be an odd integer, even at zero and overflow.
+static double for_single(const char *s, int len, double x) {
+    double a = __builtin_fabs(x);
+    int e = (from_float(a) >> 52) - 1023;
+    if (e < -150 || e > 127) return x;
+    int power = e < -126 ? -150 : e - 24;
+    double step = as_float((int64_t)(power + 1023) << 52);
+    double units = a / step;
+    unsigned m = (unsigned)units;
+    if (m != units || !(m & 1)) return x;
+    int diff = compare_middle(s, len, m, power);
+    if (!diff) return x;
+    return __builtin_copysign((diff < 0 ? m - 1 : m + 1) * step, x);
+}
+
 #if defined(HOSTED) && (defined(__wasm__) || defined(_WIN32))
 // Rust has these everywhere.
 int host_float_text(double x, char *out, int single);
@@ -912,6 +996,10 @@ __attribute__((import_module("env"), import_name("parse_float"))) double host_pa
 static int float_text(double x, char *out, int single) { return host_float_text(x, out, single); }
 static double float_parse(const char *s, int64_t len) { return host_parse_float(s, len); }
 #else
+static int reads_back(const char *s, int single, double x) {
+    double y = strtod(s, NULL);
+    return (single ? (float)for_single(s, strlen(s), y) : y) == x;
+}
 // Adds one to the last digit, unless that would change the digit before it.
 static int next_up(char *e) {
     char *c = strchr(e, 'e') - 1;
@@ -933,13 +1021,13 @@ static int float_text(double x, char *out, int single) {
     // nearest digits can read back as the number below, while the next ones up still work.
     int unused, from = 0, to = 16, power = frexp(fabs(x), &unused) == 0.5;
     if (power) to = 0;
-#define READS_BACK(p) (snprintf(e, sizeof e, "%.*e", p, x), (single ? strtof(e, NULL) : strtod(e, NULL)) == x)
+#define READS_BACK(p) (snprintf(e, sizeof e, "%.*e", p, x), reads_back(e, single, x))
     while (from < to) {
         int mid = (from + to) / 2;
         if (READS_BACK(mid)) to = mid;
         else from = mid + 1;
     }
-    for (p = from; !READS_BACK(p) && !(power && next_up(e) && (single ? strtof(e, NULL) : strtod(e, NULL)) == x) && p < 16;) p++;
+    for (p = from; !READS_BACK(p) && !(power && next_up(e) && reads_back(e, single, x)) && p < 16;) p++;
     int n = 0, exp = atoi(strchr(e, 'e') + 1);
     char digits[24];
     int nd = 0;
@@ -999,11 +1087,19 @@ static int64_t text_of_float(double x, int single) {
 RT int64_t rt_float_text(double x) { return text_of_float(x, 0); }
 RT int64_t rt_single_text(double x) { return text_of_float(x, 1); }
 RT int64_t rt_is_float(int64_t x) { return float_ok(OBJ(x)); }
-RT double rt_parse_float(int64_t x) {
+static double read_float(int64_t x, int single) {
     if (!float_ok(OBJ(x))) return __builtin_nan("");
     go_away();
     double y = float_parse(BYTES(OBJ(x)), OBJ(x)->len);
+    if (single) y = for_single(BYTES(OBJ(x)), OBJ(x)->len, y);
     come_back();
+    return y;
+}
+RT double rt_parse_float(int64_t x) { return read_float(x, 0); }
+RT double rt_parse_single(int64_t x) { return read_float(x, 1); }
+RT double rt_checked_single(int64_t x, int64_t loc) {
+    double y = rt_parse_single(x);
+    if (y != y) rt_fail(BAD_FLOAT, loc);
     return y;
 }
 RT double rt_checked_float(int64_t x, int64_t loc) {
@@ -1053,7 +1149,6 @@ static int64_t shape_int(const char **p) {
     return n;
 }
 static inline int64_t cell_get(const char *at, int64_t kind);
-static inline double as_float(int64_t x);
 // `type` is where the description names the type.
 static void show_value(Show *s, const char *type, const int64_t *slots) {
     switch (*type) {
@@ -1072,12 +1167,16 @@ static void show_value(Show *s, const char *type, const int64_t *slots) {
     }
     }
     const char *p = type + 1;
-    int64_t line = 0;
-    while (*p >= '0' && *p <= '9') line = line * 10 + *p++ - '0';
+    int64_t index = 0;
+    while (*p >= '0' && *p <= '9') index = index * 10 + *p++ - '0';
     p = s->shape;
-    for (int64_t k = 0; k <= line; k++) while (*p++ != '\n');
+    for (int64_t k = 0; k <= index; k++) {
+        int64_t n = shape_int(&p);
+        if (k < index) p += n + 1;
+    }
     char kind = *p++;
     if (kind == 'S') {
+        if (*p == '\n') return show_bytes(s, "{}", 2);
         const char *between = "{ ";
         while (*p != '\n') {
             int64_t n = shape_int(&p);
@@ -1144,7 +1243,7 @@ RT int64_t rt_show(int64_t list, int64_t shape) {
     Show s = {VAL(&rt_empty), BYTES(OBJ(shape))};
     int64_t slots[d->slots + 1];
     for (int64_t k = 0; k < d->slots; k++) slots[k] = cell_get(BYTES(o) + d->kinds[k].at, d->kinds[k].kind);
-    show_value(&s, s.shape, slots);
+    show_value(&s, "r0", slots);
     // The items belong to whoever called this.
     rt_put(o);
     return s.out;
@@ -1171,8 +1270,6 @@ static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
 
 // ---- Comparing and hashing whole values ----
 
-static inline double as_float(int64_t x) { double d; __builtin_memcpy(&d, &x, 8); return d; }
-static inline int64_t from_float(double d) { int64_t x; __builtin_memcpy(&x, &d, 8); return x; }
 // A slot in a list, as it is in a variable.
 static inline int64_t cell_get(const char *at, int64_t kind) {
     return kind == 4 ? *(const uint8_t *)at : kind == 5 ? from_float(*(const float *)at) : *(const int64_t *)at;
@@ -1231,6 +1328,8 @@ static Equal *equal_slot(Equal *table, size_t cap, Obj *a, Obj *b) {
 // preceded it, so count each visit instead: against the script's steps, or against what
 // Rust allows in `left`, which is below zero afterwards if that wasn't enough.
 typedef struct { Obj *a, *b; int64_t i, k; } Visit;
+// Given as the `h` of a comparison, numbers have to be the same bits.
+enum { EXACT = 2 };
 static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left) {
     Visit local[16], *stack = local;
     size_t depth = 1, room = 16, count = 0, cap = 0;
@@ -1242,6 +1341,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
 #endif
 #endif
     stack[0] = (Visit){a, b, 0, 0};
+    int exact = b && h == EXACT;
     if (b) h = 1;
     while (depth) {
         Visit *v = &stack[depth - 1];
@@ -1249,7 +1349,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
         const Desc *d = a->desc;
         if (!v->i && !v->k) {
             if (b) {
-                if (same_list(a, b)) { depth--; continue; }
+                if (exact ? a == b : same_list(a, b)) { depth--; continue; }
                 if (a->len != b->len) { h = 0; break; }
                 if (!a->len || (cap && equal_slot(seen, cap, a, b)->a)) { depth--; continue; }
                 if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) {
@@ -1292,7 +1392,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
             }
             stack[depth++] = (Visit){OBJ(p), OBJ(q), 0, 0};
         } else if (b) {
-            if (kind == 2 ? !rt_text_eq(p, q) : IS_FLOAT(kind) ? as_float(p) != as_float(q) : p != q) { h = 0; break; }
+            if (kind == 2 ? !rt_text_eq(p, q) : IS_FLOAT(kind) && !exact ? as_float(p) != as_float(q) : p != q) { h = 0; break; }
         } else {
             if (left && kind == 2 && (*left -= OBJ(p)->len / 8) < 0) goto over;
             h = kind == 2 ? rt_hash_text(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p)) : rt_hash_int(h, p);
@@ -1307,6 +1407,10 @@ over:
     return h;
 }
 RT int64_t rt_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 0, NULL); }
+// Whether nobody can tell them apart. `==` can't say that of numbers: 1 / x is another one for each of the two zeros.
+RT int64_t rt_list_same(int64_t x, int64_t y) {
+    return x == y || walk_lists(OBJ(x), OBJ(y), EXACT, 0, NULL);
+}
 RT int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0, NULL); }
 #ifdef HOSTED
 int64_t jit_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 1, NULL); }
@@ -1458,9 +1562,56 @@ static double kernel_cos(double x) {
     double h = 0.5 * z, w = 1.0 - h;
     return w + ((1.0 - w - h) + r);
 }
-// Brings x near zero by taking away quarter turns. Far from zero this loses digits, as
-// it does everywhere, but it loses the same ones on every machine.
+// For large angles, count quarter turns with enough bits to keep the fraction.
+// These are the first 1152 bits of 2/pi, least significant word first.
+static double large_angle(double x, int64_t *n) {
+    static const uint32_t digits[] = {
+        0x1f8d5d08, 0x6bfb5fb1, 0x8a5292ea, 0x3d0739f7, 0xebe5f17b, 0x7527bac7,
+        0x9e5fea2d, 0x4f463f66, 0x27cb09b7, 0x6d367ecf, 0x5a0a6d1f, 0xef2f118b,
+        0xde05980f, 0x1ff897ff, 0xbdf9283b, 0x9c845f8b, 0x835339f4, 0x3991d639,
+        0xb45f7e41, 0xe99c7026, 0x2ebb4484, 0xe88235f5, 0xb129a73e, 0xfe1deb1c,
+        0x09d1921c, 0x06492eea, 0x424dd2e0, 0xb7246e3a, 0xdebbc561, 0xfe5163ab,
+        0x3c439041, 0xdb629599, 0xf534ddc0, 0xfc2757d1, 0x4e441529, 0xa2f9836e,
+    };
+    uint64_t bits = from_float(__builtin_fabs(x));
+    int exponent = (int)(bits >> 52) - 1023;
+    uint64_t m = (bits & 0xfffffffffffff) | 0x10000000000000;
+    uint32_t product[38] = {0};
+    for (int j = 0; j < 2; j++, m >>= 32) {
+        uint64_t carry = 0;
+        for (int i = 0; i < 36; i++) {
+            carry += (uint64_t)digits[i] * (uint32_t)m + product[i + j];
+            product[i + j] = (uint32_t)carry;
+            carry >>= 32;
+        }
+        product[36 + j] = (uint32_t)carry;
+    }
+    // Keep two bits for the quadrant and 126 for the fraction. A whole turn wraps to zero.
+    int shift = 1152 + 52 - exponent - 126, i = shift / 32, at = shift % 32;
+    uint64_t word[2];
+    for (int j = 0; j < 2; j++, i += 2) {
+        word[j] = ((uint64_t)product[i + 1] << 32 | product[i]) >> at;
+        if (at && i + 2 < 38) word[j] |= (uint64_t)product[i + 2] << (64 - at);
+    }
+    uint64_t low = word[0], high = word[1];
+    if (x < 0) low = -low, high = ~high + !low;
+    *n = (high + ((uint64_t)1 << 61)) >> 62;
+    high = high << 2 | low >> 62, low <<= 2;
+    int down = high >> 63;
+    if (down) low = -low, high = ~high + !low;
+    // Near a multiple of a quarter turn the first bits are zeros. No double comes so near that all are.
+    int zeros = high ? __builtin_clzll(high) : low ? 64 + __builtin_clzll(low) : 0;
+    if (zeros >= 64) high = low << (zeros - 64);
+    else if (zeros) high = high << zeros | low >> (64 - zeros);
+    // Multiply by pi/2 in two parts, so that it is rounded only at the end.
+    double first = (double)(high >> 11), rest = (double)(high & 0x7ff) * 0x1p-11;
+    double r = first * 0x1.921fb54442d18p0 + (rest * 0x1.921fb54442d18p0 + first * 0x1.1a62633145c07p-54);
+    r *= as_float((int64_t)(1023 - 53 - zeros) << 52);
+    return down ? -r : r;
+}
+// Brings x near zero by taking away quarter turns. Up to 2^22, k times the first part is exact.
 static double quarter_turns(double x, int64_t *n) {
+    if (__builtin_fabs(x) >= 0x1p22) return large_angle(x, n);
     double k = __builtin_floor(x * 6.36619772367581382433e-01 + 0.5);
     *n = rt_to_int(k);
     double r = x - k * 1.57079632673412561417e+00;
@@ -1470,6 +1621,7 @@ static double quarter_turns(double x, int64_t *n) {
     return y - w;
 }
 RT double rt_sin(double x) {
+    if (x == 0) return x;
     int64_t n;
     if (x - x != 0) return __builtin_nan("");
     double r = quarter_turns(x, &n);
@@ -1552,15 +1704,17 @@ RT double rt_pow(double x, double y) {
         int64_t n = (int64_t)__builtin_fabs(y);
         double r = 1, b = x;
         for (; n; n >>= 1, b *= b) if (n & 1) r *= b;
+        // A negative power may still fit when the positive one overflows.
+        if (y < 0 && __builtin_isinf(r)) return rt_pow(1 / x, -y);
         return y < 0 ? 1 / r : r;
     }
-    if (x == 0) return y > 0 ? 0 : __builtin_inf();
-    if (x < 0 && __builtin_isfinite(y) && y == __builtin_floor(y)) {
-        double r = rt_exp(y * rt_ln(-x));
-        // From 2^53 on, every number is even.
-        return __builtin_fabs(y) < 0x1p53 && ((int64_t)y & 1) ? -r : r;
-    }
-    return rt_exp(y * rt_ln(x));
+    if (y != y) return y;
+    double a = __builtin_fabs(x);
+    // Only a finite negative base with a finite fractional exponent has no real root.
+    if (x < 0 && __builtin_isfinite(x) && __builtin_isfinite(y) && y != __builtin_floor(y)) return __builtin_nan("");
+    double r = rt_exp(y * rt_ln(a));
+    // From 2^53 on, every number is even.
+    return __builtin_signbit(x) && __builtin_fabs(y) < 0x1p53 && y == __builtin_floor(y) && ((int64_t)y & 1) ? -r : r;
 }
 // A number from 0 up to 1 that looks random, and is always the same for the same n.
 RT double rt_noise(int64_t n) { return ((uint64_t)rt_hash_int(0, n) >> 11) * 0x1p-53; }
@@ -1677,7 +1831,6 @@ static void unlock(Lock *l) { pthread_mutex_unlock(l); }
 static void wait_for(Bell *b, Lock *l) { pthread_cond_wait(b, l); }
 static void ring(Bell *b) { pthread_cond_broadcast(b); }
 #endif
-#ifdef JIT
 #ifdef _WIN32
 // Leaves room for what handles running out of stack.
 static void add_alt_stack(void) {
@@ -1694,6 +1847,61 @@ static void add_alt_stack(void) {
     if (sigaltstack(NULL, &old) == 0 && !(old.ss_flags & SS_DISABLE)) return;
     new.ss_sp = malloc(new.ss_size);
     sigaltstack(&new, NULL);
+}
+#endif
+#ifndef JIT
+// A program that was built says that it ran out of stack, as `run` does. Without this the system would end it without a word. Only the
+// first thread can run out: functions that call themselves never go to other cores.
+static volatile int printing;
+#define PRINTING(yes) (printing = (yes))
+static COLD void stack_is_over(void) {
+    // It can't have been in the middle of printing if it gets here, so the lines before this one aren't lost.
+    if (!printing) fflush(stdout);
+    const char *why = "ran out of stack, which often means that a function calls itself forever\n";
+#ifdef _WIN32
+    _write(2, why, (unsigned)strlen(why));
+#else
+    if (write(2, why, strlen(why)) < 0) _exit(1);
+#endif
+    _exit(1);
+}
+#ifdef _WIN32
+static LONG WINAPI on_fault(EXCEPTION_POINTERS *e) {
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) stack_is_over();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void watch_stack(void) {
+    add_alt_stack();
+    SetUnhandledExceptionFilter(on_fault);
+}
+#else
+// Where the stack begins, from where it grows down, and how far it can.
+static uintptr_t stack_top;
+static uint64_t stack_size = (uint64_t)8 << 20;
+static void on_fault(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    uint64_t depth = stack_top - (uintptr_t)info->si_addr, near = 1 << 20;
+    // This has to be about where the stack ends. Anything else is a mistake of ours, and the system should say so.
+    if ((uintptr_t)info->si_addr < stack_top && depth > stack_size - stack_size / 4 && depth < stack_size + near) stack_is_over();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+static void watch_stack(void) {
+// The address sanitizer has its own way.
+#ifndef CHECK_MEMORY
+    stack_top = (uintptr_t)__builtin_frame_address(0);
+    struct rlimit most;
+    // A stack without a limit ends where something else is, and nobody knows where that will be.
+    if (getrlimit(RLIMIT_STACK, &most) || most.rlim_cur == RLIM_INFINITY) return;
+    stack_size = most.rlim_cur;
+    add_alt_stack();
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+#endif
 }
 #endif
 #endif
@@ -2291,11 +2499,15 @@ RT void rt_tone(double from, double to, double seconds, double volume) { host_to
 RT int64_t rt_read_file(int64_t p, int64_t loc) { (void)p; rt_fail(IO, loc); }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) { (void)p, (void)s; rt_fail(IO, loc); }
 RT int64_t rt_file_exists(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
-RT int64_t rt_read_input(void) { return VAL(&rt_empty); }
-RT int64_t rt_args(int64_t d) { (void)d; return VAL(&rt_empty); }
+RT int64_t rt_text_file(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
+RT int64_t rt_read_input(int64_t loc) { (void)loc; return VAL(&rt_empty); }
+RT int64_t rt_args(int64_t loc, int64_t d) { (void)loc, (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
 RT void rt_print_error(int64_t s) { rt_print(s); }
 #else
+#ifndef PRINTING
+#define PRINTING(yes) ((void)0)
+#endif
 static int arg_count;
 static char **arg_list;
 static LOCAL uint64_t seed;
@@ -2371,17 +2583,48 @@ RT int64_t rt_random(int64_t n) {
 RT void rt_print(int64_t s) {
     if (FAKED(3)) return;
     go_away();
+    PRINTING(1);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
     putchar('\n');
+    PRINTING(0);
     come_back();
 }
 RT void rt_print_error(int64_t s) {
     if (FAKED(3)) return;
     go_away();
+    PRINTING(1);
     fflush(stdout);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stderr);
     fputc('\n', stderr);
+    PRINTING(0);
     come_back();
+}
+// Where the first byte is that can't be in a text, which is always UTF-8, or -1.
+static int64_t wrong_byte(const char *s, int64_t len) {
+    const uint8_t *p = (const uint8_t *)s;
+    for (int64_t i = 0; i < len;) {
+        uint64_t eight;
+        if (len - i >= 8 && (memcpy(&eight, p + i, 8), !(eight & 0x8080808080808080))) { i += 8; continue; }
+        int c = p[i];
+        if (c < 0x80) { i++; continue; }
+        int n = c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xf0 && c < 0xf5 ? 4 : 0;
+        if (!n || len - i < n) return i;
+        // Each character has one way to be written, and halves of a pair are none.
+        int low = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80, high = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
+        if (p[i + 1] < low || p[i + 1] > high) return i;
+        for (int k = 2; k < n; k++) if (p[i + k] >> 6 != 2) return i;
+        i += n;
+    }
+    return -1;
+}
+// Stops if something from outside isn't text, because every function for texts relies on that.
+static void check_text(const char *what, const char *s, int64_t len, int64_t loc) {
+    int64_t at = wrong_byte(s, len), line = 1;
+    if (at < 0) return;
+    for (int64_t i = 0; i < at; i++) line += s[i] == '\n';
+    char *to = put_text(put_int(put_text(put_text(not_text, what), " isn't text: byte "), at + 1), ", in line ");
+    put_text(put_int(to, line), ", isn't UTF-8");
+    rt_fail(NOT_TEXT, loc);
 }
 static int64_t read_all(FILE *f) {
     Obj *o = text_new(4000);
@@ -2399,17 +2642,59 @@ static int64_t read_all(FILE *f) {
         }
     }
 }
-RT int64_t rt_read_input(void) {
+RT int64_t rt_read_input(int64_t loc) {
     if (FAKED(3)) return VAL(&rt_empty);
     go_away();
+#ifdef _WIN32
+    // Otherwise byte 26 is the end.
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
     int64_t s = read_all(stdin);
     come_back();
+    check_text("the input", BYTES(OBJ(s)), OBJ(s)->len, loc);
+#ifdef _WIN32
+    // Lines end the same way on every computer.
+    char *b = BYTES(OBJ(s));
+    int64_t n = 0, len = OBJ(s)->len;
+    for (int64_t i = 0; i < len; i++)
+        if (b[i] != '\r' || i + 1 == len || b[i + 1] != '\n') b[n++] = b[i];
+    OBJ(s)->len = n;
+#endif
     return s;
 }
-RT int64_t rt_args(int64_t d) {
+#if defined(_WIN32) && !defined(JIT) && !defined(HOSTED)
+#define WIDE_ARGS
+#endif
+RT int64_t rt_args(int64_t loc, int64_t d) {
     if (FAKED(3)) return VAL(&rt_empty);
-    int64_t l = rt_list(d, arg_count);
-    for (int i = 0; i < arg_count; i++) SLOTS(OBJ(l))[i] = text_from(arg_list[i], strlen(arg_list[i]));
+    int count = arg_count;
+#ifdef WIDE_ARGS
+    // What `main` gets there has only the characters of the computer's language.
+    wchar_t **wides = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!wides) rt_fail(MEMORY, loc);
+    count--;
+#endif
+    int64_t l = rt_list(d, count);
+    for (int i = 0; i < count; i++) {
+        char what[40];
+        put_int(put_text(what, "argument "), i + 1);
+#ifdef WIDE_ARGS
+        // It fails for half of a pair, which is no character.
+        int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wides[i + 1], -1, NULL, 0, NULL, NULL);
+        if (!size) put_text(put_text(not_text, what), " isn't text"), rt_fail(NOT_TEXT, loc);
+        char *s = malloc(size);
+        WideCharToMultiByte(CP_UTF8, 0, wides[i + 1], -1, s, size, NULL, NULL);
+        SLOTS(OBJ(l))[i] = text_from(s, size - 1);
+        free(s);
+#else
+        const char *s = arg_list[i];
+        check_text(what, s, strlen(s), loc);
+        SLOTS(OBJ(l))[i] = text_from(s, strlen(s));
+#endif
+    }
+#ifdef WIDE_ARGS
+    LocalFree(wides);
+#endif
     return l;
 }
 // A zero byte would end the path early in the system call. Refuse it in fake files too.
@@ -2448,7 +2733,23 @@ RT int64_t rt_read_file(int64_t p, int64_t loc) {
     fclose(f);
     if (bad) rt_fail(IO, loc);
     come_back();
+    check_text(path_of(p, loc), BYTES(OBJ(s)), OBJ(s)->len, loc);
     return s;
+}
+// Whether `readFile` can read it.
+RT int64_t rt_text_file(int64_t p, int64_t loc) {
+    check_path(p, loc);
+#ifdef JIT
+    if (FAKED(2)) return fake_file(p) != NULL;
+#endif
+    if (OBJ(p)->len >= 4096) return 0;
+    go_away();
+    FILE *f = open_file(path_of(p, loc), "rb");
+    int64_t s = f ? read_all(f) : 0;
+    int text = f && !ferror(f) && wrong_byte(BYTES(OBJ(s)), OBJ(s)->len) < 0;
+    if (f) fclose(f), rt_release(s);
+    come_back();
+    return text;
 }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) {
     check_path(p, loc);
@@ -2520,7 +2821,12 @@ RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
     if (f == INVALID_HANDLE_VALUE) rt_fail(IO, loc);
     do {
         if (!wcscmp(e.cFileName, L".") || !wcscmp(e.cFileName, L"..")) continue;
-        if (!WideCharToMultiByte(CP_UTF8, 0, e.cFileName, -1, name, sizeof name - 1, NULL, NULL)) continue;
+        // There is room for the longest name, so it only fails for half of a pair, which is no character.
+        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, e.cFileName, -1, name, sizeof name - 1, NULL, NULL)) {
+            put_text(put_text(put_text(not_text, "a name in "), path_of(p, loc)), " isn't text");
+            FindClose(f);
+            rt_fail(NOT_TEXT, loc);
+        }
         if (e.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) strcat(name, "/");
         out = add_text(out, d, text_from(name, strlen(name)));
     } while (FindNextFileW(f, &e));
@@ -2532,6 +2838,13 @@ RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) {
     for (struct dirent *e; (e = readdir(f));) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         struct stat info;
+        // The name isn't in a place where the message could show it.
+        int64_t wrong = wrong_byte(e->d_name, strlen(e->d_name));
+        if (wrong >= 0) {
+            put_text(put_int(put_text(put_text(put_text(not_text, "a name in "), path_of(p, loc)), " isn't text: byte "), wrong + 1), " isn't UTF-8");
+            closedir(f);
+            rt_fail(NOT_TEXT, loc);
+        }
         int folder = fstatat(dirfd(f), e->d_name, &info, 0) == 0 && S_ISDIR(info.st_mode);
         int64_t name = text_from(e->d_name, strlen(e->d_name)), slash = text_from("/", 1);
         if (folder) name = rt_concat(name, slash);
@@ -2909,10 +3222,10 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(given), F(unique), F(push), F(remove), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
-    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(list_eq), F(hash_int), F(hash_float),
+    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),
-    F(file_exists), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_record), F(play_picture), F(expect), F(expect_values),
+    F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_record), F(play_picture), F(expect), F(expect_values),
 };
 const char *jit_symbol(int64_t i, void **address) {
     if (i >= (int64_t)(sizeof table / sizeof *table)) return NULL;

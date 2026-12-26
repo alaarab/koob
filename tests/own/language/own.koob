@@ -1,0 +1,44 @@
+// A program can have its own function with the name of almost any function. The library still calls its own.
+type P = { n: int, s: string }
+function slice(s: string, from: int, to: int): string { return "?" }
+function indexOf(s: string, part: string, from: int): int { return -1 }
+function charCodeAt(s: string, i: int): int { return 32 }
+function repeat(s: string, times: int): string { return "?" }
+function split(s: string, by: string): string[] { return ["?"] }
+function join(xs: string[], by: string): string { return "?" }
+function trim(s: string): string { return "?" }
+function sortBy(ps: P[], n: int): P[] { return [] }
+function Text.space(c: int): boolean { return false }
+test("the library calls its own", () => {
+  expect(" a ".padEnd(4, " ").words()).toBe(["a"])
+  expect(isSpace(" ") && !isSpace("a")).toBe(true)
+  expect("a b".words()).toBe(["a", "b"])
+  expect("a\nb".lines()).toBe(["a", "b"])
+  expect("abc".toUpperCase()).toBe("ABC")
+  expect("7".padStart(3, "0") + "7".padEnd(3, "0")).toBe("007700")
+  expect("a-b".replaceAll("-", "+") + "a-b".replace("-", "+")).toBe("a+ba+b")
+  expect("abc".substring(1, 2) + String("abc".startsWith("ab")) + String("abc".endsWith("bc"))).toBe("btruetrue")
+})
+test("and so does what the compiler writes", () => {
+  let xs = [1, 2, 3, 4]
+  xs.splice(1, 2, 9)
+  expect(xs).toBe([1, 9, 4])
+  const ps: P[] = [{ n: 2, s: "b" }, { n: 1, s: "c" }, { n: 1, s: "a" }]
+  expect(ps.sort((a, b) => a.n - b.n || a.s.localeCompare(b.s)).map(p => p.s)).toBe(["a", "c", "b"])
+})
+test("the program calls the program's", () => {
+  const none: P[] = []
+  expect("abc".slice(0, 1) + "abc".repeat(2) + ["a", "b"].join(",") + " a ".trim()).toBe("????")
+  expect("abc".indexOf("b", 0) + "a".charCodeAt(0)).toBe(31)
+  expect("a,b".split(",")).toBe(["?"])
+  expect([{ n: 1, s: "" }].sortBy(1)).toBe(none)
+})
+enum Text { Short, Long(int) }
+function gives(m: Record<string, int>, has: (m: Record<string, int>, k: string) => boolean, get: (m: Record<string, int>, k: string, o: int) => int): string {
+  return `${"x" in m} ${m["x"] ?? 0} ${has(m, "x")} ${get(m, "x", 0)}`
+}
+test("operators don't call the program's functions either", () => {
+  const m: Record<string, int> = {}
+  expect(gives(m, (m, k) => true, (m, k, o) => 7)).toBe("false 0 true 7")
+  expect(Text.Long(2) == Text.Short).toBe(false)
+})

@@ -87,7 +87,7 @@ These are different, and most of them on purpose:
   something that they reach changes. The effects are Clock, Random, Files, Console, Canvas,
   Sound and Engine.
 - **An `enum` can hold values**, also of its own type: `enum Tree { Leaf, Branch(Tree, int, Tree) }`. `match` takes them out, and has to cover every case, so adding one
-  shows where the code must handle it. Patterns can also be numbers and strings.
+  shows where the code must handle it. Patterns can also be ints and strings.
 
   ```js
   enum Event { Quit, Hit(damage: int, who: string), Say(string[]) }
@@ -355,6 +355,10 @@ each change on:
 with Python, copies that have to stay copies in checked memory, random edits with and without the cache, saves at random moments under `watch`,
 12,000 steps of the game compared between the compiler, an executable and WebAssembly, and, with
 PLAYWRIGHT set, a real browser that plays while the code changes.
+
+GitHub runs all of it for each change on Linux, and without the real browser on a Mac with an Apple processor. On Windows checked memory
+and `rename.sh` are left out too. On a Mac with an Intel processor only a part runs: the tests that are written in the
+language, code that is loaded live and built in, the tests for Rust, and one executable. The random programs don't run there.
 
 ## Speed
 

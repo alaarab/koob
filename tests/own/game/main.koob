@@ -1,0 +1,10 @@
+// What plays a game by itself uses `slice`, `clamp`, `keyDown` and `noInput`.
+function slice(): int { return 0 }
+function clamp(a: int): int { return a }
+function keyDown(): int { return 0 }
+function noInput(): int { return 0 }
+function toFixed(): string { return "wrong" }
+function start(): int { return 0 }
+function step(w: int, input: Input): int { return w }
+never("negative", (w: int) => w < 0)
+never("two", (w: int) => w > 2)

@@ -1,0 +1,9 @@
+import { code as charCodeAt, Ops as Object, Vec as v } from "./other"
+enum E { A }
+test("what an import brings in goes by its new name", () => {
+  const E = "a"
+  expect(E.charCodeAt(0)).toBe(7)
+  const m: Record<string, int> = { a: 1 }
+  expect(Object.keys(m)).toBe(["mine"])
+  expect(v.zz() + (v).zz()).toBe(16)
+})

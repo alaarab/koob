@@ -225,7 +225,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
             let rows: String = locs.0.iter().map(|l| format!("{{{},{}}},", l.0, l.1)).collect();
             let files: String = files.iter().map(|f| format!("{f:?},")).collect();
             writeln!(s, "static const int64_t locs[][2] = {{{rows}{{0,0}}}};\nstatic const char *const files[] = {{{files}}};").unwrap();
-            s.push_str("int main(int argc, char **argv) {\n    arg_count = argc - 1, arg_list = argv + 1;\n    rt_locs = locs, rt_files = files;\n");
+            s.push_str("int main(int argc, char **argv) {\n    arg_count = argc - 1, arg_list = argv + 1;\n    rt_locs = locs, rt_files = files;\n    watch_stack();\n");
             let left = "#ifdef CHECK_MEMORY\n    if (first.live) fprintf(stderr, \"%lld values were left in memory\\n\", (long long)first.live), exit(99);\n#endif\n";
             if p.signatures[main].ret == Ty::Int {
                 writeln!(s, "    int64_t code = f{main}();\n{left}    return fflush(stdout) ? 1 : (int)code;\n}}").unwrap();
@@ -454,6 +454,9 @@ impl Out {
                     Bin::FSub => float("-"),
                     Bin::FMul => float("*"),
                     Bin::FDiv => float("/"),
+                    // Either NaN wins. For equal zeros, the sign decides.
+                    Bin::FMin => format!("r{r} = r{x} != r{x} || r{x} < r{y} || (r{x} == r{y} && __builtin_signbit(r{x})) ? r{x} : r{y};"),
+                    Bin::FMax => format!("r{r} = r{x} != r{x} || r{x} > r{y} || (r{x} == r{y} && !__builtin_signbit(r{x})) ? r{x} : r{y};"),
                 }
             }
             Inst::Un(op, r, a) => match op {
@@ -570,7 +573,7 @@ fn remember(p: &Program, i: usize, b: &Body) -> String {
         Slot::Int | Slot::Byte => format!(" && e->a{k} == a{k}"),
         Slot::Float => format!(" && from_float(e->a{k}) == from_float(a{k})"),
         Slot::Text => format!(" && rt_text_eq(e->a{k}, a{k})"),
-        Slot::List(_) => format!(" && rt_list_eq(e->a{k}, a{k})"),
+        Slot::List(_) => format!(" && rt_list_same(e->a{k}, a{k})"),
     });
     let keep = each(&|k, s| format!(" to->a{k} = a{k};{}", if s.is_ref() { format!(" rt_retain(a{k});") } else { String::new() }));
     let release = each(&|k, s| if s.is_ref() { format!(" rt_release(e->a{k});") } else { String::new() });
@@ -620,7 +623,7 @@ fn check_layouts(p: &Program) {
         let l = p.layout(l);
         (l.size, l.cells.iter().map(|c| c.0).collect::<Vec<_>>())
     };
-    let find = |n: &str| p.by_name[&p.names.find(n).unwrap()];
+    let find = |n: &str| p.by_name[&p.names.find_builtin(n).or_else(|| p.names.find(n)).unwrap()];
     let (Global::Struct(html), Global::Enum(part)) = (find("Html"), find("HtmlPart")) else { unreachable!() };
     assert_eq!(at(Ty::Struct(html)), (24, vec![0, 8, 16]));
     assert_eq!(at(Ty::Enum(part)), (40, vec![32, 0, 8, 16, 24]));

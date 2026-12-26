@@ -1,0 +1,3 @@
+const FLOAT_BITS = 32
+function update(x: number, input: Input, seconds: number): number { return x }
+function draw(x: number) uses Canvas {}

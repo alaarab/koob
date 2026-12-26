@@ -1,0 +1,7 @@
+import { zero } from "./other"
+function start(): int { return zero() }
+function view(app: int): Html {
+  const h = { node: 1, at: 2 }
+  return <p>{h.node}</p>
+}
+test("a type of the page that another file has a private one like", () => { expect(start()).toBe(0) })

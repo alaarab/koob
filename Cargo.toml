@@ -1,6 +1,6 @@
 [package]
 name = "koob"
-version = "0.1.1"
+version = "0.1.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "A small typed language for games, web pages and tools, written like TypeScript, with tests that rerun within milliseconds"

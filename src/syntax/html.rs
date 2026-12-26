@@ -270,6 +270,8 @@ impl Parser<'_, '_> {
             match &value.kind {
                 Kind::Text(s) => p.template += &format!(" {name}=\"{}\"", encode(s)),
                 Kind::Int(n) => p.template += &format!(" {name}=\"{n}\""),
+                // `aria-pressed="false"` says something else than no `aria-pressed`.
+                Kind::Bool(b) if name.starts_with("aria-") => p.template += &format!(" {name}=\"{b}\""),
                 Kind::Bool(true) => p.template += &format!(" {name}=\"\""),
                 Kind::Bool(false) => {}
                 _ => {
@@ -375,7 +377,11 @@ impl Parser<'_, '_> {
             self.pos += 1;
             p.template += "</>";
             let children = self.html(p, line);
-            args.push((self.names.intern("children"), children));
+            let name = self.names.intern("children");
+            if args.iter().any(|x| x.0 == name) {
+                return Err(Error { line, msg: "`children` is given twice: as an attribute, and between the tags".into() });
+            }
+            args.push((name, children));
         }
         let call = Expr::new(line, Kind::Component(self.names.intern(name), args));
         let Some(key) = key else { return Ok(call) };
@@ -512,7 +518,7 @@ fn free_expr(e: &mut Expr, bound: &mut Vec<Sym>, f: &mut impl FnMut(&mut Expr)) 
                 for p in &a.patterns {
                     match p {
                         Pattern::Any(n) => bound.extend(n),
-                        Pattern::Case(_, Some(names)) => bound.extend(names.iter().flatten()),
+                        Pattern::Case(_, Some(names), _) => bound.extend(names.iter().flatten()),
                         _ => {}
                     }
                 }

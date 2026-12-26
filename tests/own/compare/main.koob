@@ -1,0 +1,4 @@
+function localeCompare(a: string, b: string): int { return a < b ? 1 : a > b ? -1 : 0 }
+test("an own localeCompare counts in sort", () => {
+  expect(["a", "c", "b"].sort((a, b) => a.localeCompare(b))).toBe(["c", "b", "a"])
+})

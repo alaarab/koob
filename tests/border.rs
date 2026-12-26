@@ -418,3 +418,124 @@ fn restricted_rules_at_random() {
     }
     assert!(refused * 5 > rounds && refused * 5 < rounds * 4, "{refused} of {rounds}");
 }
+
+#[test]
+fn adopt_knows_the_file_of_a_type_and_what_a_case_holds() {
+    let rules = Rules::new("homes", "import { other } from \"./a\"\nexport type State = { hp: int }\nfunction start(): State { return { hp: 17 } }\n");
+    std::fs::write(rules.0.join(format!("a.{NAME}")), "type State = { coins: int }\nexport function other(): State { return { coins: 3 } }\n").unwrap();
+    let mut s = rules.load();
+    let olds = [s.call("start", []).unwrap(), s.call("other", []).unwrap()];
+    rules.write("import { other } from \"./a\"\nexport type State = { hp: int, more: int }\nfunction start(): State { return { hp: 1, more: 2 } }\n");
+    assert!(s.reload().unwrap());
+    assert_eq!(s.adopt(&olds[0]).unwrap().get("hp").unwrap().int(), 17);
+    assert_eq!(s.adopt(&olds[1]).unwrap().get("coins").unwrap().int(), 3);
+}
+
+#[test]
+fn adopt_knows_a_file_from_another_folder() {
+    let rules = Rules::new("roots", "type State = { coins: int }\nexport function other(): State { return { coins: 3 } }\nimport { two } from \"./sub/main\"\nfunction both(): int { return two() }\n");
+    let sub = rules.0.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join(format!("main.{NAME}")), "import { other } from \"../main\"\nexport type State = { hp: int }\nfunction start(): State { return { hp: 17 } }\nfunction again(): int { return other().coins }\nexport function two(): int { return 2 }\n").unwrap();
+    let (whole, part) = (rules.load(), Script::load(sub.join(format!("main.{NAME}"))).unwrap());
+    let coins = whole.call("other", []).unwrap();
+    assert_eq!(part.adopt(&coins).unwrap().get("coins").unwrap().int(), 3);
+}
+
+#[test]
+fn a_case_keeps_its_values_when_its_type_starts_or_stops_to_hold_itself() {
+    let nested = "type Part = { n: int, next: Expr }
+        enum Expr { End, Wrap(Part) }
+        function start(): Expr { return Expr.Wrap({ n: 17, next: Expr.Wrap({ n: 18, next: Expr.End }) }) }";
+    let flat = "type Part = { n: int, lives: int }
+        enum Expr { End, Wrap(Part) }
+        function start(): Expr { return Expr.Wrap({ n: 1, lives: 3 }) }";
+    let rules = Rules::new("boxes", nested);
+    let mut s = rules.load();
+    let x = s.call("start", []).unwrap();
+    rules.write(flat);
+    assert!(s.reload().unwrap());
+    let y = s.adopt(&x).unwrap();
+    assert_eq!((y.get("0.n").unwrap().int(), y.get("0.lives").unwrap().int()), (17, 0));
+    // What is new in the same case comes from the base.
+    let y = s.adopt_into(&x, Some(s.call("start", []).unwrap())).unwrap();
+    assert_eq!((y.get("0.n").unwrap().int(), y.get("0.lives").unwrap().int()), (17, 3));
+    rules.write(&nested.replace("enum Expr { End,", "enum Expr { End, Other(string),"));
+    assert!(s.reload().unwrap());
+    let z = s.adopt(&y).unwrap();
+    assert_eq!(z.get("0.n").unwrap().int(), 17);
+    assert_eq!(z.get("0.next").unwrap(), s.adopt(&z.get("0.next").unwrap()).unwrap());
+    // The base also reaches what now is in a box, and a box in a box.
+    let deep = "type Part = { n: int, lives: int, next: Expr }
+        enum Expr { End, Wrap(Part) }
+        function start(): Expr { return Expr.Wrap({ n: 1, lives: 3, next: Expr.Wrap({ n: 2, lives: 4, next: Expr.End }) }) }";
+    let numbers = |x: &Value| ["0.n", "0.lives"].map(|p| x.get(p).unwrap().int());
+    rules.write(&flat.replace(", lives: int", "").replace(", lives: 3", ""));
+    assert!(s.reload().unwrap());
+    let plain = s.call("start", []).unwrap();
+    rules.write(deep);
+    assert!(s.reload().unwrap());
+    let base = s.call("start", []).unwrap();
+    assert_eq!(numbers(&s.adopt_into(&plain, Some(base.clone())).unwrap()), [1, 3]);
+    let both = s.adopt_into(&x, Some(base.clone())).unwrap();
+    assert_eq!((numbers(&both), numbers(&both.get("0.next").unwrap())), ([17, 3], [18, 4]));
+    assert_eq!((numbers(&base), numbers(&base.get("0.next").unwrap())), ([1, 3], [2, 4]));
+    let case = |x: &Value| Value::Case("Wrap".into(), vec![x.clone()]);
+    // The part alone, as Rust has it, with a base from Rust or from the code.
+    let part = plain.get("0").unwrap();
+    for base in [case(&base.get("0").unwrap()), base.clone()] {
+        let Value::Case(_, all) = s.adopt_into(&case(&part), Some(base)).unwrap() else { panic!() };
+        assert_eq!(["n", "lives"].map(|p| all[0].get(p).unwrap().int()), [1, 3]);
+    }
+    // A part without any fields starts to hold something.
+    rules.write("type Part = {}\nenum Expr { Wrap(Part), End }\nfunction start(): Expr { return Expr.Wrap({}) }");
+    assert!(s.reload().unwrap());
+    let empty = s.call("start", []).unwrap();
+    rules.write(deep);
+    assert!(s.reload().unwrap());
+    assert_eq!(numbers(&s.adopt(&empty).unwrap()), [0, 0]);
+    // Also inside of what Rust put together.
+    let Value::List(all) = s.adopt(&Value::List(vec![x, y])).unwrap() else { panic!() };
+    assert_eq!(all.iter().map(|x| x.get("0.n").unwrap().int()).collect::<Vec<_>>(), [17, 17]);
+}
+
+koob::cases! {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Paint { Solid, None }
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Color { Red, Green, Blue }
+}
+#[test]
+fn an_enum_inside_of_an_enum_is_no_boolean() {
+    let rules = Rules::new("inside", "enum Color { Red, Green, Blue }
+        enum Paint { Solid(Color), None }
+        enum Mixed { One(Color), Two(boolean) }
+        function paint(): Paint { return Paint.Solid(Color.Blue) }
+        function mixed(): Mixed { return Mixed.One(Color.Blue) }");
+    let s = rules.load();
+    assert!(s.quick::<(), (Paint, bool)>("paint").is_err());
+    assert_eq!(s.quick::<(), (Paint, Color)>("paint").unwrap().call(()).unwrap(), (Paint::Solid, Color::Blue));
+    assert!(s.quick::<(), (koob::UncheckedCase, bool)>("mixed").is_err());
+    assert_eq!(s.quick::<(), (koob::UncheckedCase, koob::UncheckedCase)>("mixed").unwrap().call(()).unwrap().1.0, 2);
+}
+
+/// A conversion can read a value of the same script.
+struct NumberFrom(Value);
+impl From<NumberFrom> for Value {
+    fn from(x: NumberFrom) -> Value {
+        x.0.get("n").unwrap()
+    }
+}
+#[test]
+fn what_goes_into_set_can_come_from_the_same_script() {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rules = Rules::new("into", "type State = { n: int, m: int }\nfunction start(): State { return { n: 7, m: 0 } }");
+        let mut w = rules.load().call("start", []).unwrap();
+        let from = NumberFrom(w.clone());
+        w.set("m", from).unwrap();
+        assert_eq!(w.get("m").unwrap().int(), 7);
+        done.send(()).unwrap();
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(60)).expect("it waits for itself");
+}

@@ -7,6 +7,7 @@ use crate::check::Program;
 use crate::jit::{self, Outcome};
 use crate::picture::{Canvas, Draw};
 use crate::project::{entry, reachable, Project};
+use crate::syntax::{Names, MADE, RULE};
 use crate::{hash, page, web, NAME};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_char;
@@ -32,6 +33,7 @@ A script has one command on each line, and can start a line with the time in sec
        set world.score = 100           changes the game
   0    input { x: 1 }        all of the input at once, for games with a type of their own for it
        random 7              random input from here on, always the same for the same number
+       chance 7              the same for what the game itself does with chance. This comes first
 
 `world` is the game's state. A line without a time happens right after the one before it.
 A game takes 60 steps in each second.";
@@ -63,6 +65,8 @@ struct Writer {
     pressed: BTreeMap<String, usize>,
     random: bool,
     game: i64,
+    /// The line of the first command.
+    first: usize,
     /// The code for a step, the code that ends a tap after it, and the input's type.
     update: String,
     held: String,
@@ -128,7 +132,7 @@ impl Writer {
         if !self.has_input {
             return Err(format!("begin with what the player does, as in `0 input ...`, which takes the game's {}", self.input));
         }
-        let random = if self.random { format!("input = Play.random(input, step, {}); ", self.game) } else { String::new() };
+        let random = if self.random { format!("input = {MADE}.random(input, step, {}); ", self.game) } else { String::new() };
         let after = &self.after;
         let mut release = String::new();
         if !self.pressed.is_empty() {
@@ -136,11 +140,11 @@ impl Writer {
             let when = times.iter().map(|line| format!("step == up{line}")).collect::<Vec<_>>().join(" || ");
             release = format!("if ({when}) {{ {} }}; ", self.key_state());
         }
-        writeln!(self.main, "while (step < {step}) {{ {random}before = world; {}; step++; Play.step(); {}{release}broken = Play.rules(before, world); if (broken > 0) return broken; {after}}}", self.update, self.held).unwrap();
+        writeln!(self.main, "while (step < {step}) {{ {random}before = world; {}; step++; Play.step(); {}{release}broken = {MADE}.rules(before, world); if (broken > 0) return broken; {after}}}", self.update, self.held).unwrap();
         Ok(())
     }
     fn function(&mut self, line: usize, kind: &str, params: &str, returns: &str, body: &str) {
-        self.lines[line] = format!("function Play.{}{line}({params}){returns} {{ {body} }}", kind.to_lowercase());
+        self.lines[line] = format!("function {MADE}.{}{line}({params}){returns} {{ {body} }}", kind.to_lowercase());
     }
 
     fn command(&mut self, line: usize, text: &str, world: &str) -> Result<(), String> {
@@ -148,6 +152,8 @@ impl Writer {
         let rest = rest.trim();
         let needs = |what: &str| if rest.is_empty() { Err(format!("`{word}` needs {what}")) } else { Ok(()) };
         let own = format!("world: {world}");
+        // What a script shows can be called `at` too.
+        let at = Names::written("at");
         match word {
             "hold" | "press" => {
                 let names = self.keys(rest)?;
@@ -187,31 +193,31 @@ impl Writer {
             }
             "show" => {
                 needs("something to show, such as `world`")?;
-                self.function(line, "Show", &format!("{own}, at: string"), " uses Console", &format!("console.log(at, {rest})"));
-                writeln!(self.main, "Play.show{line}(world, Play.time(step))").unwrap();
+                self.function(line, "Show", &format!("{own}, {at}: string"), " uses Console", &format!("console.log({at}, {rest})"));
+                writeln!(self.main, "{MADE}.show{line}(world, {MADE}.time(step))").unwrap();
             }
             "every" => {
                 let (time, what) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                 let steps = seconds(time).map(|s| (s * STEPS).round()).filter(|&s| s >= 1.0).ok_or("this is `every SECONDS show ...`")?;
                 let what = what.trim().strip_prefix("show ").ok_or("this is `every SECONDS show ...`")?;
-                self.function(line, "Show", &format!("{own}, at: string"), " uses Console", &format!("console.log(at, {what})"));
-                self.after += &format!("if (step % {steps} == 0) {{ Play.show{line}(world, Play.time(step)) }}; ");
+                self.function(line, "Show", &format!("{own}, {at}: string"), " uses Console", &format!("console.log({at}, {what})"));
+                self.after += &format!("if (step % {steps} == 0) {{ {MADE}.show{line}(world, {MADE}.time(step)) }}; ");
             }
             "expect" | "always" => {
                 needs("something that has to be true")?;
                 self.function(line, "Check", &own, "", &format!("expect({rest})"));
-                writeln!(self.main, "Play.check{line}(world)").unwrap();
+                writeln!(self.main, "{MADE}.check{line}(world)").unwrap();
                 if word == "always" {
-                    self.after += &format!("Play.check{line}(world); ");
+                    self.after += &format!("{MADE}.check{line}(world); ");
                 }
             }
             "until" => {
                 needs("something that becomes true")?;
                 self.function(line, "Until", &own, ": boolean", &format!("return {rest}"));
                 writeln!(self.main, "const last{line} = step + 3600").unwrap();
-                writeln!(self.main, "while (!Play.until{line}(world)) {{").unwrap();
-                writeln!(self.main, "if (step == last{line}) Play.never{line}(world)").unwrap();
-                self.lines[line] += &format!(" function Play.never{line}({own}) {{ expect({rest}) }}");
+                writeln!(self.main, "while (!{MADE}.until{line}(world)) {{").unwrap();
+                writeln!(self.main, "if (step == last{line}) {MADE}.never{line}(world)").unwrap();
+                self.lines[line] += &format!(" function {MADE}.never{line}({own}) {{ expect({rest}) }}");
                 writeln!(self.main, "const next{line} = step + 1").unwrap();
                 self.play_to(&format!("next{line}"))?;
                 self.main += "}\n";
@@ -220,7 +226,7 @@ impl Writer {
             "set" => {
                 needs("a change, such as `world.score = 10`")?;
                 self.function(line, "Set", &own, &format!(": {world}"), &format!("{rest}; return world"));
-                writeln!(self.main, "world = Play.set{line}(world)").unwrap();
+                writeln!(self.main, "world = {MADE}.set{line}(world)").unwrap();
             }
             "input" => {
                 needs("what the player does, as a value of the type that the game takes")?;
@@ -230,7 +236,7 @@ impl Writer {
                     self.has_input = true;
                 }
                 self.function(line, "Input", &own, &format!(": {}", self.input.clone()), &format!("return {rest}"));
-                writeln!(self.main, "input = Play.input{line}(world)").unwrap();
+                writeln!(self.main, "input = {MADE}.input{line}(world)").unwrap();
             }
             "draw" | "picture" if !self.draws => return Err("this game has no `function draw(world: ...) uses Canvas`".into()),
             "draw" => writeln!(self.main, "draw(world)").unwrap(),
@@ -245,6 +251,13 @@ impl Writer {
                 self.game = rest.parse().map_err(|_| "this is `random NUMBER`, and each number gives other input")?;
                 self.pressed.clear();
                 self.random = true;
+            }
+            "chance" => {
+                // `translate` has already used it.
+                rest.parse::<i64>().map_err(|_| "this is `chance NUMBER`, and with each number the game does something else")?;
+                if line != self.first {
+                    return Err("`chance` has to be the first command".into());
+                }
             }
             _ => return Err(format!("there is no command `{word}`. `{NAME} drive` lists them")),
         }
@@ -271,18 +284,30 @@ fn seconds(s: &str) -> Option<f64> {
 
 /// Writes the script as code: functions that keep its line numbers, and the game's loop.
 fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
+    // Only code that the compiler writes has such names.
+    if let Some(i) = script.lines().position(|l| l.contains(Names::TAG)) {
+        return Err(Error(i + 1, "unexpected character".into()));
+    }
     let mut w = Writer { update: game.update(), held: game.held().into(), input: game.input.clone(), draws: game.draws, ..Writer::default() };
     w.now = Some(0);
     if game.keys {
-        w.main += "let input = noInput()\n";
+        w.main += &format!("let input = {}()\n", Names::written("noInput"));
         w.has_input = true;
     }
     let world = &game.world;
     w.lines.push(String::new());
     // Random input from the start also changes what the game itself does with chance.
-    let first = script.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
-    let first = first.trim_start_matches(['0', '.', ' ', '\t']);
-    let seed = first.strip_prefix("random ").and_then(|n| n.trim().parse::<i64>().ok()).unwrap_or(0);
+    // `always` may stand in front of `chance`, because it does nothing yet.
+    let commands = script.lines().enumerate().map(|(i, l)| {
+        let l = l.trim();
+        let (word, rest) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+        (i + 1, if seconds(word) == Some(0.0) { rest.trim() } else { l })
+    }).filter(|(_, l)| !l.is_empty() && !l.starts_with('#'));
+    let number = |l: &str, word: &str| l.strip_prefix(word).filter(|n| n.starts_with(char::is_whitespace)).and_then(|n| n.trim().parse::<i64>().ok());
+    let first = commands.clone().next().and_then(|(_, l)| number(l, "random"));
+    let chance = commands.clone().find(|(_, l)| l.split_whitespace().next() != Some("always"));
+    w.first = chance.map_or(0, |c| c.0);
+    let seed = first.or(chance.and_then(|(_, l)| number(l, "chance"))).unwrap_or(0);
     for (i, text) in script.lines().enumerate() {
         let line = i + 1;
         w.lines.push(String::new());
@@ -320,17 +345,18 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
         w.command(line, text, world).map_err(|e| Error(line, e))?;
     }
     let main = format!(
-        "{}{}function Play.time(step: int): string {{ return `${{(step / {STEPS}).toFixed(2)}} s ` }}
-function Play.main(): int uses Console, Canvas, Clock, Random {{
+        "{}{}function {MADE}.time(step: int): string {{ return `${{(step / {STEPS}).{}(2)}} s ` }}
+function {MADE}.main(): int uses Console, Canvas, Clock, Random {{
 Play.game({seed})
 let world = start()
 let before = world
-let broken = Play.rules(before, world)
+let broken = {MADE}.begins(world)
 if (broken > 0) return broken
 let step = 0
 {}return 0\n}}\n",
         if game.keys { game.helpers() } else { String::new() },
         game.checks(),
+        Names::written("toFixed"),
         w.main
     );
     Ok([w.lines[1..].join("\n") + "\n", main])
@@ -351,14 +377,14 @@ extern "C" fn save_picture(path: *const c_char, len: i64, draws: *const Draw, n:
 }
 
 /// Compiles the game together with more code, and runs that code's `Play.main`.
-fn play(p: &mut Project, more: &[(&str, &str)], timeout_ms: i64) -> Result<Outcome, String> {
+fn play(p: &mut Project, script: (&str, &str), main: &str, timeout_ms: i64) -> Result<Outcome, String> {
     let mut out = None;
     let dir = if p.dir.is_dir() { p.dir.clone() } else { p.dir.parent().unwrap().to_path_buf() };
-    p.with(more, |p| p.checked(|prog| {
+    p.with(&[script], &[("the script", main)], |p| p.checked(|prog| {
         let (width, height) = web::size(prog);
         *CANVAS.lock().unwrap() = Some(Canvas::new(width, height, &dir));
         unsafe { jit_picture = Some(save_picture) };
-        let main = entry(prog, "Play.main").unwrap();
+        let main = entry(prog, &format!("{MADE}.main")).unwrap();
         let h = hash::hash(prog);
         let code = jit::compile(prog, &reachable(&h.func_calls, [main].iter()), &[], true, None);
         // Chance and the clock are the same each time.
@@ -383,7 +409,7 @@ type Wrong = (Option<(usize, u32)>, String);
 
 fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) -> Result<(), Wrong> {
     let [functions, main] = translate(text, game).map_err(|Error(line, e)| (None, format!("{name}:{line}: {e}")))?;
-    let r = play(p, &[(name, &functions), ("the script", &main)], timeout_ms).map_err(|e| (None, e))?;
+    let r = play(p, (name, &functions), &main, timeout_ms).map_err(|e| (None, e))?;
     let after = format!(", after {:.2} s of the game", played().step as f64 / STEPS);
     match r {
         Outcome::Done(0, _) => Ok(()),
@@ -395,6 +421,12 @@ fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) ->
         Outcome::Failed(why, Some((f, line))) if f == p.file_names().len() - page::FILES.len() => Err((None, format!("{name}:{line}: {why}{after}"))),
         Outcome::Failed(why, at) => Err((at.filter(|a| a.0 < p.file_names().len()), why + &after)),
     }
+}
+
+/// Whether a script that nobody has seen yet runs, and something goes wrong in it.
+pub fn shows(p: &mut Project, game: &Game, text: &str) -> bool {
+    let Ok([functions, main]) = translate(text, game) else { return false };
+    !matches!(play(p, ("the replay", &functions), &main, crate::cli::TIMEOUT_MS), Err(_) | Ok(Outcome::Done(0, _)))
 }
 
 /// Plays a saved script again.
@@ -421,7 +453,10 @@ pub fn random(p: &mut Project, games: i64, seconds: f64, always: Option<&str>) -
     let mut game = game(p)?;
     let mut code = String::new();
     if let Some(a) = always {
-        code = format!("function Never.always(world: {}): boolean {{ return !({a}) }}\n", game.world);
+        if a.contains(Names::TAG) {
+            return Err("unexpected character in this condition".into());
+        }
+        code = format!("function {RULE}always(world: {}): boolean {{ return !({a}) }}\n", game.world);
         game.always(a, p.file_names().len() - page::FILES.len());
     }
     let start = std::time::Instant::now();

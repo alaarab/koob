@@ -15,9 +15,8 @@
 //! In the program:
 //!
 //!     let rules = Script::built(koob::built!("rules"), Engine::default())?;
-use crate::check::Global;
 use crate::built::{Writer, FORMAT};
-use crate::check::Program;
+use crate::check::{Global, Program, Ty};
 use crate::ir::{self, Locs};
 use crate::modules::relative;
 use crate::project::{roomy, Project};
@@ -28,6 +27,19 @@ use std::path::{Path, PathBuf};
 #[path = "c.rs"]
 mod c;
 
+/// The file that a type is from, and those of the types it was made for.
+pub(crate) fn home(p: &Program, files: &[String], t: Ty) -> String {
+    let (file, g) = match t {
+        Ty::Struct(s) => (p.structs[s as usize].0, Global::Struct(s)),
+        Ty::Enum(e) => (p.enums[e as usize].0, Global::Enum(e)),
+        Ty::List(l) => return home(p, files, p.types.item(l)),
+        Ty::Map(m) => return format!("{} {}", home(p, files, p.types.map(m).0), home(p, files, p.types.map(m).1)),
+        _ => return String::new(),
+    };
+    let made = p.made_for(g).unwrap_or_default().into_iter().map(|t| home(p, files, t)).collect::<Vec<_>>().join(" ");
+    format!("{} {made}", files.get(file).map_or("", |f| f))
+}
+
 /// Compiles a source file, or a folder of them, for `built!(name)`. Only build scripts can call
 /// this. An error says what is wrong in the code, and where.
 pub fn folder(name: &str, path: impl AsRef<Path>) -> Result<(), String> {
@@ -36,7 +48,12 @@ pub fn folder(name: &str, path: impl AsRef<Path>) -> Result<(), String> {
     println!("cargo:rerun-if-env-changed=SKIP_OPTIMIZER");
     let var = |name: &str| std::env::var(name).map_err(|_| format!("only a build script can do this, because it needs {name}"));
     // Two packages in one program can use the same name.
-    let id: String = format!("built_{}_{name}", var("CARGO_PKG_NAME")?).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let package = var("CARGO_PKG_NAME")?;
+    let whole = format!("built_{package}_{name}");
+    let mut id: String = whole.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    // `a-b` and `a_b` are two, and so are `a` and `A`, which can be one file. No name has a line break,
+    // so `b_c` in the package `a` isn't `c` in `a_b`.
+    id = format!("{id}_{}", &blake3::hash(format!("{package}\n{name}").as_bytes()).to_hex()[..12]);
     let out = PathBuf::from(var("OUT_DIR")?);
     let file = out.join(format!("{id}.c"));
     std::fs::write(&file, roomy(|| source(path, &id))?).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -69,11 +86,12 @@ fn source(path: &Path, id: &str) -> Result<String, String> {
     let above = path.parent().unwrap_or(path);
     let files: Vec<String> = p.file_names().iter().skip(1).map(|f| Path::new(f).strip_prefix(above).map_or_else(|_| relative(&above.join("x"), Path::new(f)), |f| f.to_string_lossy().into_owned()).replace('\\', "/")).collect();
     let mut code = String::new();
+    let inside = p.inside();
     p.checked(|program| {
         let all: Vec<usize> = (0..program.funcs.len()).collect();
         let (c, locs) = cgen::generate(program, &all, cgen::Target::Part(ir::wanted(program, program.names).iter().map(|w| w.0).collect()), &[]);
         code = c;
-        let about: Vec<String> = describe(program, program.names, &locs, &files).iter().map(|b| b.to_string()).collect();
+        let about: Vec<String> = describe(program, program.names, &locs, &files, &inside).iter().map(|b| b.to_string()).collect();
         code += &format!("static const uint8_t about[] = {{{}}};\n", about.join(","));
         code += "typedef struct { int64_t format; const uint8_t *about; int64_t len; const Call *calls; const Desc *const *descs; } Built;\n";
         code += &format!("extern const Built {id};\nconst Built {id} = {{{FORMAT}, about, {}, calls, descs}};\n", about.len());
@@ -82,7 +100,7 @@ fn source(path: &Path, id: &str) -> Result<String, String> {
 }
 
 /// What `About::read` reads, in the same order.
-fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String]) -> Vec<u8> {
+fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String], inside: &[String]) -> Vec<u8> {
     let name = |s: Sym| names.plain(s);
     let mut w = Writer::default();
     w.int(p.single as usize);
@@ -144,6 +162,9 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String]) -> Vec<u8
                 w.int(boxed as usize);
             }
         }
+    }
+    for t in (0..p.types.structs.len() as u32).map(Ty::Struct).chain((0..p.types.enums.len() as u32).map(Ty::Enum)) {
+        w.text(&home(p, inside, t));
     }
     w.0
 }

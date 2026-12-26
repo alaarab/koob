@@ -39,7 +39,7 @@ function addNodes(out: HtmlNode[], h: Html, up: int): HtmlNode[] {
       match (h.parts[part]) {
         Words(w) => { out[at].names.push(name); out[at].values.push(w) }
         Digits(n) => { out[at].names.push(name); out[at].values.push(String(n)) }
-        Switch(on) => if (on == 1) { out[at].names.push(name); out[at].values.push("") }
+        Switch(on) => if (name.startsWith("aria-")) { out[at].names.push(name); out[at].values.push(on == 1 ? "true" : "false") } else if (on == 1) { out[at].names.push(name); out[at].values.push("") }
         On(f) => { out[at].events.push(name); out[at].handlers.push(f[0]) }
         _ => {}
       }
@@ -104,41 +104,69 @@ function isCalled(all: HtmlNode[], i: int, name: string): boolean {
   return nodeText(all, i).trim() == name
 }
 // The position of the handler that an event reaches, and of its element. The position is -1 if there is none.
-type Hit = { node: int, at: int }
+// `from` is the element that the event happens to.
+type Hit = { node: int, at: int, from: int }
 
 // The element itself, or the nearest one around it, that listens for the event.
 function upward(all: HtmlNode[], from: int, event: string): Hit {
   for (let i = from; i >= 0; i = all[i].up) {
     const at = all[i].events.indexOf(event)
-    if (at >= 0) return { node: i, at }
+    if (at >= 0) return { node: i, at, from }
   }
-  return { node: from, at: -1 }
+  return { node: from, at: -1, from }
 }
-function findHit(all: HtmlNode[], what: string, event: string): Hit {
+// What an event does to an element that is called `what`, or to one inside of it with the same name. The innermost one gets it.
+function hitIn(all: HtmlNode[], i: int, what: string, event: string, key: string): Hit {
+  let k = i + 1
+  while (k < all.length && all[k].up >= i) {
+    if (isCalled(all, k, what)) {
+      const hit = hitIn(all, k, what, event, key)
+      if (hit.node >= 0) return hit
+      const inside = k
+      k++
+      while (k < all.length && all[k].up >= inside) k++
+    } else k++
+  }
+  const hit = upward(all, i, event)
+  if (hit.at >= 0) return hit
+  // These two keys click on a button.
+  if (event == "keydown" && all[i].tag == "button" && (key == "Enter" || key == " ")) return hitIn(all, i, what, "click", "")
+  if (event == "click") {
+    const box = checkbox(all, i)
+    if (box.at >= 0) return box
+  }
+  if (event == "click" && sends(all[i]) || event == "keydown") {
+    const form = upward(all, i, "submit")
+    // The event is the form's own then. Of the keys only Enter sends a form, and not where it starts a new line.
+    if (form.at >= 0) return { node: form.node, at: event == "click" || key == "Enter" && all[i].tag != "textarea" ? form.at : -1, from: form.node }
+  }
+  return { node: -1, at: -1, from: i }
+}
+// A hit without a handler is something that the page doesn't listen to.
+function findHit(all: HtmlNode[], what: string, event: string, key: string): Hit {
   let known: string[] = []
   for (let i = 0; i < all.length; i++) {
     if (!isCalled(all, i, what)) continue
-    const hit = upward(all, i, event)
-    if (hit.at >= 0) return hit
-    if (event == "click") {
-      const box = checkbox(all, i)
-      if (box.at >= 0) return box
-      if (all[i].tag == "button") {
-        const form = upward(all, i, "submit")
-        if (form.at >= 0) return form
-      }
-    }
-    if (event == "keydown") {
-      const form = upward(all, i, "submit")
-      if (form.at >= 0) return form
-    }
+    const hit = hitIn(all, i, what, event, key)
+    if (hit.node >= 0) return hit
   }
   for (let i = 0; i < all.length; i++) {
     if (all[i].tag != "" && (upward(all, i, event).node == i && all[i].events.includes(event))) known.push(nodeName(all, i))
   }
   // Nothing has that name, so this fails and shows what there is.
   expect(what).toBe(known.join(" or "))
-  return { node: 0, at: -1 }
+  return { node: 0, at: -1, from: 0 }
+}
+// Whether a click on it sends the form around it.
+function sends(n: HtmlNode): boolean {
+  const type = nodeValue(n, "type").toLowerCase()
+  return n.tag == "button" ? type != "button" && type != "reset" : n.tag == "input" && (type == "submit" || type == "image")
+}
+// What a click makes of `checked`. Only a box can lose it again.
+function checkedNow(n: HtmlNode): boolean {
+  if (n.tag != "input") return false
+  const type = nodeValue(n, "type")
+  return type == "checkbox" ? !n.names.includes("checked") : type == "radio" || n.names.includes("checked")
 }
 function nodeName(all: HtmlNode[], i: int): string {
   for (const a of ["aria-label", "placeholder", "title", "name", "id"]) {
@@ -150,9 +178,9 @@ function nodeName(all: HtmlNode[], i: int): string {
 // A click on a checkbox, or on the label around it.
 function checkbox(all: HtmlNode[], i: int): Hit {
   for (let k = i; k < all.length && (k == i || all[k].up >= i); k++) {
-    if (all[k].tag == "input" && nodeValue(all[k], "type") == "checkbox") return { node: k, at: all[k].events.indexOf("input") }
+    if (all[k].tag == "input" && nodeValue(all[k], "type") == "checkbox") return { node: k, at: all[k].events.indexOf("input"), from: k }
   }
-  return { node: i, at: -1 }
+  return { node: i, at: -1, from: i }
 }
 
 // The page as HTML.

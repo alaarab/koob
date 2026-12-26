@@ -1,6 +1,6 @@
 //! The source files of a program, and the results of its tests that are still good.
 use crate::hash::Hash;
-use crate::syntax::{self, rewrite, Changing, File, Names};
+use crate::syntax::{self, rewrite, Changing, File, Names, Operations, Shared};
 use crate::{check, modules, page, NAME};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -11,11 +11,22 @@ const PRELUDE: &str = include_str!("prelude.txt");
 
 pub struct Source {
     /// `None` if the file was saved so recently that a second save could have the same time.
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Option<(SystemTime, u64, Moved)>,
     content: blake3::Hash,
     parsed: Result<File, syntax::Error>,
+    text: String,
+    shared: Shared,
+    /// What it was read with of `Shared::own` in other files.
+    others: Operations,
     /// Whether the compiler added this itself.
     added: bool,
+}
+
+impl Source {
+    fn new(stamp: Option<(SystemTime, u64, Moved)>, text: String, others: Operations, names: &mut Names) -> Source {
+        let (shared, parsed) = syntax::parse(&text, names, &others);
+        Source { stamp, content: blake3::hash(text.as_bytes()), parsed, text, shared, others, added: false }
+    }
 }
 
 /// Something wrong at a line of a file.
@@ -31,6 +42,10 @@ pub struct Project {
     pub names: Names,
     prelude: File,
     files: Vec<(PathBuf, Source)>,
+    /// Whether the last `refresh` failed, so that nobody knows what it saw.
+    missed: bool,
+    /// Those that only an import led to, and not the folder.
+    imported: HashSet<PathBuf>,
     /// What an editor holds and may not have saved, which goes before the files on disk.
     pub open: HashMap<PathBuf, String>,
     pub passed: HashSet<Hash>,
@@ -66,6 +81,17 @@ pub fn find(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// When something last happened to a file, also if that gave it an old time, as copying does.
+pub type Moved = (i64, i64);
+#[cfg(unix)]
+pub fn moved(m: &std::fs::Metadata) -> Moved {
+    use std::os::unix::fs::MetadataExt;
+    (m.ctime(), m.ctime_nsec())
+}
+#[cfg(not(unix))]
+pub fn moved(_: &std::fs::Metadata) -> Moved {
+    (0, 0)
+}
 /// Whether a file's time is old enough for the next save to get another one. Some file systems only
 /// count in steps of two seconds. A time in the future says nothing.
 pub fn settled(time: SystemTime) -> bool {
@@ -78,14 +104,23 @@ impl Project {
         for n in check::BUILTINS.iter().map(|b| b.0).chain(check::SPECIALS.map(|s| s.0)).chain(["length"]) {
             names.intern(n);
         }
-        let prelude = syntax::parse(PRELUDE, &mut names).unwrap_or_else(|e| panic!("prelude: {e:?}"));
+        let mut own = rewrite::builtins(&mut names);
+        let prelude = syntax::parse_own(PRELUDE, &mut names, &Operations::new()).unwrap_or_else(|e| panic!("prelude: {e:?}"));
+        // These are only for the library. A program can have something else called `Text`.
+        for f in &prelude.funcs {
+            let n = names.get(f.name).to_string();
+            if n.starts_with("Text.") || n.starts_with("Input.") {
+                own.insert(f.name, names.builtin(&n));
+            }
+        }
+        let prelude = rewrite::renamed(&prelude, &own, &HashMap::new(), &names);
         let dir = PathBuf::from(dir);
         let mut passed = HashSet::new();
         if cached {
             let bytes = std::fs::read(cache_file(&dir)).unwrap_or_default();
             passed.extend(bytes.chunks_exact(32).map(|c| Hash::try_from(c).unwrap()));
         }
-        Project { dir, names, prelude, files: vec![], open: HashMap::new(), passed }
+        Project { dir, names, prelude, files: vec![], missed: false, imported: HashSet::new(), open: HashMap::new(), passed }
     }
 
     /// Reads the files that changed since the last call, and those that they import. Returns whether
@@ -97,30 +132,63 @@ impl Project {
         let mut seen: HashSet<PathBuf> = paths.iter().map(|p| modules::normal(p)).collect();
         let mut old: HashMap<_, _> = self.files.drain(..).collect();
         let mut changed = false;
+        self.imported.clear();
         let mut paths = VecDeque::from(paths);
         while let Some(p) = paths.pop_front() {
-            let (s, new) = self.read(&p, old.remove(&p))?;
+            let before = old.remove(&p);
+            let (s, new) = match self.read(&p, before) {
+                Ok(read) => read,
+                Err(e) => {
+                    // What changed until here still has to be seen next time.
+                    self.files.extend(old);
+                    self.missed = true;
+                    return Err(e);
+                }
+            };
             changed |= new;
-            for i in s.parsed.iter().flat_map(|f| &f.imports) {
+            for i in &s.shared.imports {
                 let to = modules::target(&p, &i.from);
                 if !seen.contains(&to) && to.is_file() {
                     seen.insert(to.clone());
+                    self.imported.insert(to.clone());
                     paths.push_back(to);
                 }
             }
             self.files.push((p, s));
         }
-        Ok(changed || !old.is_empty())
+        self.share();
+        Ok(std::mem::take(&mut self.missed) || changed || !old.is_empty())
+    }
+    /// The functions of lists that the program has its own of, and whether it has imports.
+    fn operations(&self) -> (Operations, bool) {
+        let own = self.files.iter().filter(|f| !f.1.added).map(|f| &f.1.shared);
+        (syntax::operations(own.clone().flat_map(|s| &s.functions)), own.clone().any(|s| !s.imports.is_empty()))
+    }
+    /// Reads those files again that other files have something for that changes how they are read.
+    fn share(&mut self) {
+        let (all, modules) = self.operations();
+        let shared: HashMap<_, _> = self.files.iter().filter(|_| modules).map(|(p, s)| (modules::normal(p), &s.shared)).collect();
+        let others: Vec<Operations> = self.files.iter().map(|(p, s)| {
+            if !modules {
+                return all.difference(&s.shared.functions).cloned().collect();
+            }
+            s.shared.imports.iter().filter_map(|i| Some(i.operations(&shared.get(&modules::target(p, &i.from))?.functions))).flatten().collect()
+        }).collect();
+        for ((_, s), others) in self.files.iter_mut().zip(others) {
+            if others != s.others {
+                *s = Source::new(s.stamp, std::mem::take(&mut s.text), others, &mut self.names);
+            }
+        }
     }
     /// A file as it is now, and whether it is different from before.
     fn read(&mut self, p: &Path, old: Option<Source>) -> std::io::Result<(Source, bool)> {
         let m = std::fs::metadata(p)?;
-        let stamp = (m.modified()?, m.len());
+        let stamp = (m.modified()?, m.len(), moved(&m));
         if let Some(text) = self.open.get(p) {
             let content = blake3::hash(text.as_bytes());
             return Ok(match old {
                 Some(s) if s.content == content => (Source { stamp: None, ..s }, false),
-                _ => (Source { stamp: None, content, parsed: syntax::parse(text, &mut self.names), added: false }, true),
+                _ => (Source::new(None, text.clone(), Operations::new(), &mut self.names), true),
             });
         }
         if let Some(s) = old.as_ref().filter(|s| s.stamp == Some(stamp)) {
@@ -140,20 +208,31 @@ impl Project {
         let content = blake3::hash(text.as_bytes());
         Ok(match old {
             Some(s) if s.content == content => (Source { stamp, ..s }, false),
-            _ => (Source { stamp, content, parsed: syntax::parse(&text, &mut self.names), added: false }, true),
+            _ => (Source::new(stamp, text, Operations::new(), &mut self.names), true),
         })
     }
 
     /// Adds a source file that isn't on disk, until the next `refresh`.
     pub fn add(&mut self, name: &str, text: &str) {
-        let parsed = syntax::parse(text, &mut self.names);
-        self.files.push((name.into(), Source { stamp: None, content: blake3::hash(text.as_bytes()), parsed, added: true }));
+        let (mut all, modules) = self.operations();
+        if modules {
+            // A file's own `pop` is then its own alone, but `Stack.pop` can be seen from here.
+            all.retain(|n| n.contains('.'));
+        }
+        self.add_with(name, text, all);
+    }
+    fn add_with(&mut self, name: &str, text: &str, own: Operations) {
+        let parsed = syntax::parse_own(text, &mut self.names, &own);
+        let content = blake3::hash(text.as_bytes());
+        self.files.push((name.into(), Source { stamp: None, content, parsed, text: String::new(), shared: Shared::default(), others: own, added: true }));
     }
 
-    /// Does something with more source files, which are gone again after that.
-    pub fn with<T>(&mut self, more: &[(&str, &str)], f: impl FnOnce(&mut Project) -> T) -> T {
+    /// Does something with more source files, which are gone again after that. Those in `made` have
+    /// only code that the compiler wrote.
+    pub fn with<T>(&mut self, more: &[(&str, &str)], made: &[(&str, &str)], f: impl FnOnce(&mut Project) -> T) -> T {
         let own = self.files.len();
         more.iter().for_each(|(name, text)| self.add(name, text));
+        made.iter().for_each(|(name, text)| self.add_with(name, text, Operations::new()));
         let out = f(self);
         self.files.truncate(own);
         out
@@ -175,14 +254,19 @@ impl Project {
     }
     /// The same, with the hash of what was read.
     pub fn outside_read(&self) -> Vec<(PathBuf, [u8; 32])> {
-        let dir = modules::normal(&self.dir);
-        let own = |p: &Path| modules::normal(p).starts_with(&dir) || dir.as_os_str().is_empty() && !matches!(p.components().next(), Some(std::path::Component::ParentDir));
-        self.files.iter().filter(|(p, s)| !s.added && !own(p)).map(|f| (f.0.clone(), *f.1.content.as_bytes())).collect()
+        self.files.iter().filter(|(p, s)| !s.added && self.imported.contains(p)).map(|f| (f.0.clone(), *f.1.content.as_bytes())).collect()
     }
     /// The name of a file as errors show it. The first one is the prelude.
     pub fn file_names(&self) -> Vec<String> {
         let own = self.files.iter().map(|f| f.0.display().to_string());
         std::iter::once("prelude".to_string()).chain(own).chain(page::FILES.map(String::from)).collect()
+    }
+
+    /// The same files as `file_names`, by where they are in the project. That is the same on every computer.
+    pub fn inside(&self) -> Vec<String> {
+        let dir = if self.dir.is_dir() { &self.dir } else { self.dir.parent().unwrap() };
+        let own = self.files.iter().map(|f| crate::modules::relative(&dir.join("x"), &f.0));
+        std::iter::once(String::new()).chain(own).chain(page::FILES.map(String::from)).collect()
     }
 
     pub fn check(&self, then: impl FnOnce(&check::Program)) -> bool {
@@ -233,7 +317,13 @@ impl Project {
                 *f = new.as_ref().unwrap_or(f);
             }
         }
+        let library;
         if errors.is_empty() {
+            if rewrite::replaces(&files) {
+                let to = rewrite::replaced(&files, names.to_mut());
+                library = rewrite::renamed(files[0], &to, &HashMap::new(), &names);
+                files[0] = &library;
+            }
             let given = files.iter().any(|f| f.funcs.iter().any(syntax::Func::takes_functions));
             let own = if given { rewrite::own_names(&files, names.to_mut()) } else { vec![] };
             for (f, new) in files.iter_mut().zip(&own) {

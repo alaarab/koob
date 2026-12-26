@@ -99,3 +99,38 @@ test("functions that call themselves", () => {
   const k = 3
   expect(count(4, x => x * k)).toBe(30)
 })
+
+function isOdd(f: () => number): boolean { return f() % 2 == 1 }
+function askOdd(f: () => int): boolean { return isOdd(f) }
+function addTwice(f: (x: int) => number): number { return f(1) + f(2) }
+function pass(f: (x: int) => int): number { return addTwice(f) }
+function chain<A, B, C, D, E>(i: (x: D) => E, h: (x: C) => D, g: (x: B) => C, f: (x: A) => B, x: A): E { return i(h(g(f(x)))) }
+test("a function that goes on to another one gives what that one wants", () => {
+  expect(askOdd(() => 9007199254740993)).toBe(false)
+  let n = 0
+  expect(pass(x => { n += x
+    return x * 2 })).toBe(6)
+  expect(n).toBe(3)
+  expect(chain(x => x + 0.5, x => x.length, x => `${x}!`, x => x * 2, 21)).toBe(3.5)
+})
+function askLater(f: () => int, y: int): int { return f() + y }
+function countOwn(xs: int[], ref n: int) {
+  let xs = xs
+  xs.push(1)
+  n = xs.length
+}
+test("a variable of the same name further in is another one", () => {
+  let x = 1
+  expect(askLater(() => x, match (0) { _ => { let x = 5
+    x++
+    x } })).toBe(7)
+  const xs = [4]
+  let n = 0
+  countOwn(xs, n)
+  expect(`${n} ${xs.length}`).toBe("2 1")
+  let rows = [[1], [2]]
+  for (const r of rows) { if (true) { let rows = rows
+      rows.push([9])
+      n += rows.length } }
+  expect(`${n} ${rows.length}`).toBe("8 2")
+})

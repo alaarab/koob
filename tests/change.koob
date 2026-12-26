@@ -539,6 +539,13 @@ test("the place comes first, and then the value", () => {
   rows[i].splice(step(i), step(i), step(i), i)
   expect(rows == [[2, 3, 2, 3], [4, 5, 6]])
 })
+function addTo(ref x: int, by: int) { x += by }
+test("a ref counts from the end before the next argument grows the list", () => {
+  let xs = [1]
+  xs.at(-1).addTo(enlarge(xs, 2))
+  expect(xs).toBe([3, 2])
+})
+
 test("a value that changes the place", () => {
   let xs = [1, 2]
   xs[1] += enlarge(xs, 5)
@@ -556,4 +563,57 @@ test("a value that changes the place", () => {
   let words = ["x", "y"]
   words[0] += wipe(words[0])
   expect(words == ["x!", "y"])
+})
+
+type Rack = { xs: int[][], n: int }
+enum Stock { Nothing, Some(int[][]) }
+function rack(n: int): Rack { return { xs: [[n], [n, n]], n } }
+function leaveRef(ref x: Rack, k: int): int {
+  x = [x, match (k) { 0 => { return 1 }, _ => rack(k) }][0]
+  return 2
+}
+function leaveField(ref x: Rack, k: int): int {
+  x.xs = [x.xs, match (k) { 0 => { return 1 }, _ => [[k]] }][0]
+  return 2
+}
+function leaveText(ref s: string, k: int): int {
+  s = s + match (k) { 0 => { return 1 }, _ => "x" }
+  return 2
+}
+function leaveEnum(ref s: Stock, k: int): int {
+  s = match (s) { Some(all) => { if (k == 0) return 1; Stock.Some([...all, [k]]) }, _ => Stock.Nothing }
+  return 2
+}
+test("a ref keeps its value if the function returns in the middle of an assignment", () => {
+  let x = rack(5)
+  expect(leaveRef(x, 0) + leaveField(x, 0) == 2)
+  let other = rack(8)
+  other.xs.push([other.n])
+  expect(x).toBe({ xs: [[5], [5, 5]], n: 5 })
+  expect(leaveField(x, 3) == 2 && x.xs == [[5], [5, 5]])
+  let s = `ab${other.n}`
+  expect(leaveText(s, 0) == 1 && s == "ab8")
+  expect(leaveText(s, 1) == 2 && s == "ab8x")
+  let some = Stock.Some([[6], [other.n]])
+  expect(leaveEnum(some, 0) == 1 && some == Stock.Some([[6], [8]]))
+  expect(leaveEnum(some, 4) == 2 && some == Stock.Some([[6], [8], [4]]))
+})
+
+function goesOn(n: int): int[][] {
+  let b = [[n]]
+  for (let i = 0; i < 4; i++) b = [b, match (i) { 0 => { continue }, 1 => { break }, _ => [[i]] }][0]
+  const other = [[9], [9]]
+  b.push([other.length])
+  return b
+}
+function returnsLater(n: int): int[] {
+  let b = [n, n]
+  for (let i = 0; i < 4; i++) { return [b, match (i) { 0 => { continue }, 1 => { break }, _ => [i] }][0] }
+  const other = [9, 9, 9]
+  b.push(other.length)
+  return b
+}
+test("a variable keeps its value if a loop goes on in the middle of an assignment or a return", () => {
+  expect(goesOn(3)).toBe([[3], [2]])
+  expect(returnsLater(4)).toBe([4, 4, 3])
 })

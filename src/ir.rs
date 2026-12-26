@@ -24,7 +24,7 @@ pub enum Bin {
     /// On all 64 bits. A shift is by 0 to 63, and to the right it keeps the sign.
     And, Or, Xor, Left, Right,
     Eq, Ne, Lt, Le, Gt, Ge,
-    FAdd, FSub, FMul, FDiv,
+    FAdd, FSub, FMul, FDiv, FMin, FMax,
     FEq, FNe, FLt, FLe, FGt, FGe,
 }
 
@@ -98,7 +98,7 @@ impl Body {
 pub struct Locs(pub Vec<(usize, u32)>);
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 43] = [
+const INTERNAL: [(&str, &str, &str); 45] = [
     ("slice", "iii", "i"),
     ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
@@ -108,6 +108,8 @@ const INTERNAL: [(&str, &str, &str); 43] = [
     ("char_at", "iii", "i"),
     ("fmod", "ff", "f"),
     ("parse_float", "i", "f"),
+    ("parse_single", "i", "f"),
+    ("checked_single", "ii", "f"),
     ("sort_by", "iii", "i"),
     ("empty_list", "", "i"),
     ("find_int", "ii", "i"),
@@ -144,7 +146,8 @@ const INTERNAL: [(&str, &str, &str); 43] = [
     ("expect_values", "iii", ""),
 ];
 /// Describes a type to `rt_show`. A plain type is one letter. Another one is `r` and the number
-/// of a line, and the first line is for the type itself.
+/// of a description, starting at zero. A string case can contain a newline, so each
+/// description starts with its size in bytes.
 fn shape_of(p: &Program, t: Ty) -> String {
     fn part(p: &Program, t: Ty, seen: &mut Vec<Ty>) -> String {
         match t {
@@ -166,12 +169,12 @@ fn shape_of(p: &Program, t: Ty) -> String {
         let n = p.names.plain(n);
         format!("{}:{n}", n.len())
     };
-    let mut seen = vec![];
-    let mut out = format!("{}\n", part(p, t, &mut seen));
+    let mut seen = vec![t];
+    let mut out = String::new();
     let mut k = 0;
     while let Some(&t) = seen.get(k) {
         k += 1;
-        out += &match t {
+        let description = match t {
             Ty::Struct(s) => {
                 let one = |f: &(Sym, Ty, usize)| format!("{}{} {},", name(f.0), f.2, part(p, f.1, &mut seen));
                 format!("S{}", p.types.structs[s as usize].fields.iter().map(one).collect::<String>())
@@ -196,13 +199,13 @@ fn shape_of(p: &Program, t: Ty) -> String {
             }
             _ => unreachable!(),
         };
-        out.push('\n');
+        out += &format!("{}:{description}\n", description.len());
     }
     out
 }
 
 /// Builtins that take one more argument, the source location, because they can fail.
-const CAN_FAIL: [&str; 6] = ["read_file", "list_files", "write_file", "file_exists", "parse_int", "checked_float"];
+const CAN_FAIL: [&str; 9] = ["read_input", "args", "text_file", "read_file", "list_files", "write_file", "file_exists", "parse_int", "checked_float"];
 
 /// Each runtime function's parameters and result. `true` stands for a Float.
 pub fn runtime_functions() -> Vec<(&'static str, Vec<bool>, Option<bool>)> {
@@ -236,7 +239,7 @@ pub(crate) fn wanted(p: &Program, names: &Names) -> Vec<(usize, Wanted)> {
 fn paths(p: &Program, names: &Names, t: Ty) -> Vec<Name> {
     match t {
         Ty::Struct(s) => p.types.structs[s as usize].fields.iter().flat_map(|f| within(names.get(f.0), paths(p, names, f.1))).collect(),
-        Ty::Enum(e) => of_enum(p.types.enums[e as usize].cases.iter().map(|c| names.get(c.name).into()).collect(), p.types.slots(t).len()),
+        Ty::Enum(e) => of_enum(p.types.enums[e as usize].cases.iter().map(|c| names.get(c.name).into()).collect(), p.types.slots(t).len(), p.types.enums[e as usize].cases.iter().flat_map(|c| &c.fields).map(|&(t, at)| (at, paths(p, names, t)))),
         _ => vec![Name::default(); p.types.slots(t).len()],
     }
 }
@@ -275,6 +278,23 @@ struct Live {
     owned: bool,
 }
 
+/// What `break` and `continue` in a loop's body need to know about the loop.
+struct Round<'p> {
+    /// How much of `live` was there when the body began.
+    live: usize,
+    /// What the loop does after each round.
+    step: Option<&'p Stmt>,
+    /// Where the step says that it left the loop around this one, see `Head`.
+    left: R,
+}
+/// The condition of a loop (or its step, where only `continue` puts it). What leaves a round in there belongs to the loop around it, but the
+/// instructions are inside of this one. So they say in `left` what it was, end this one, and what comes after it does the rest.
+#[derive(Clone, Copy)]
+struct Head {
+    left: R,
+    live: usize,
+}
+
 /// Where a changeable value is.
 enum Home {
     Regs(Vec<R>),
@@ -289,8 +309,11 @@ pub struct Lower<'p, 'a> {
     regs: Vec<bool>,
     code: Vec<Inst>,
     live: Vec<Live>,
-    /// How much of `live` was there when each loop began.
-    loops: Vec<usize>,
+    /// The loops whose body this is in.
+    loops: Vec<Round<'p>>,
+    head: Option<Head>,
+    /// The registers of a `Head` that something in it uses.
+    left: Vec<R>,
     /// Variables whose value may move out on their next read: position in `live`, and slots.
     movable: Vec<(usize, usize, usize)>,
     moved: Vec<(usize, usize, usize)>,
@@ -299,8 +322,6 @@ pub struct Lower<'p, 'a> {
     ret: Ty,
     /// The parameters that go back to the caller, which come first in `live`.
     refs: &'p [usize],
-    /// What the innermost loop does after each round.
-    step: Option<&'p Stmt>,
 }
 
 #[cfg(test)]
@@ -346,7 +367,7 @@ fn literal_operands_are_checked_once() {
 impl<'p, 'a> Lower<'p, 'a> {
     fn new(p: &'p Program<'a>, locs: &'p mut Locs, file: usize, ret: Ty) -> Self {
         Lower {
-            p, locs, file, ret, refs: &[], regs: vec![], code: vec![], live: vec![], loops: vec![], movable: vec![], moved: vec![], lent: vec![], step: None,
+            p, locs, file, ret, refs: &[], regs: vec![], code: vec![], live: vec![], loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
         }
     }
     pub fn func(p: &'p Program<'a>, locs: &'p mut Locs, i: usize) -> Body {
@@ -407,6 +428,11 @@ impl<'p, 'a> Lower<'p, 'a> {
         r
     }
     fn runtime(&mut self, name: &'static str, args: Vec<R>, float: bool) -> R {
+        let name = match name {
+            "parse_float" if self.p.single => "parse_single",
+            "checked_float" if self.p.single => "checked_single",
+            _ => name,
+        };
         let r = self.reg(float);
         self.emit(Inst::Runtime(Some(r), name, args));
         if !float || !self.p.single {
@@ -428,7 +454,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.emit(Inst::Runtime(None, name, args));
     }
     fn bin(&mut self, op: Bin, a: R, b: R, loc: u32) -> R {
-        let float = matches!(op, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv);
+        let float = matches!(op, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv | Bin::FMin | Bin::FMax);
         let r = self.reg(float);
         self.emit(Inst::Bin(op, r, a, b, loc));
         if float { self.round(r) } else { r }
@@ -557,7 +583,9 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn ret(&mut self, e: &'p Expr) {
         let old = std::mem::take(&mut self.movable);
-        for i in 0..self.live.len() {
+        // After a `break` or `continue` in `e`, the function goes on, and needs its variables.
+        let goes_on = e.leaves(false);
+        for i in 0..if goes_on { 0 } else { self.live.len() } {
             let v = &self.live[i];
             let Some(n) = v.name else { continue };
             // Another variable of the same name could hide this one.
@@ -610,7 +638,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             if let Pattern::Any(name @ Some(_)) = arm.patterns[0] {
                 self.live.push(Live { name, ty: v.ty, regs: v.regs.clone(), owned: false });
             }
-            if let (Ty::Enum(e), Pattern::Case(n, Some(names))) = (v.ty, &arm.patterns[0]) {
+            if let (Ty::Enum(e), Pattern::Case(n, Some(names), _)) = (v.ty, &arm.patterns[0]) {
                 let e = &self.p.types.enums[e as usize];
                 let case = &e.cases[e.find(*n).unwrap()];
                 for (k, (name, &(ty, at))) in names.iter().zip(&case.fields).enumerate() {
@@ -667,7 +695,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                         (Pattern::Int(n), _) => *n,
                         (Pattern::Bool(b), _) => *b as i64,
                         (Pattern::Text(s), Ty::Enum(e)) => self.text_case(e, s),
-                        (Pattern::Case(n, _), Ty::Enum(e)) => self.p.types.enums[e as usize].find(*n).unwrap() as i64,
+                        (Pattern::Case(n, ..), Ty::Enum(e)) => self.p.types.enums[e as usize].find(*n).unwrap() as i64,
                         _ => unreachable!(),
                     };
                     let n = self.int(n);
@@ -683,7 +711,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     /// The number of the case that a string stands for.
     fn text_case(&self, e: u32, s: &str) -> i64 {
-        self.p.types.enums[e as usize].find(self.p.names.find(s).unwrap()).unwrap() as i64
+        self.p.types.enums[e as usize].find(self.p.names.find_text(s).unwrap()).unwrap() as i64
     }
     /// A case with its values. The slots that it doesn't use are always the same.
     fn case(&mut self, i: u32, case: Sym, args: &'p [Expr]) -> Val {
@@ -739,10 +767,42 @@ impl<'p, 'a> Lower<'p, 'a> {
         })).collect();
         Val { ty: Ty::Enum(i), regs, owned: true }
     }
-    fn body(&mut self, b: &'p Block) {
-        self.loops.push(self.live.len());
+    fn body(&mut self, b: &'p Block, step: Option<&'p Stmt>, left: R) {
+        let head = self.head.take();
+        self.loops.push(Round { live: self.live.len(), step, left });
         self.block(b, Ty::Unit);
         self.loops.pop();
+        self.head = head;
+    }
+    /// Runs `f` for the condition or the step of a loop that began with `live` values.
+    fn in_head<T>(&mut self, left: R, live: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let old = self.head.replace(Head { left, live });
+        let t = f(self);
+        self.head = old;
+        t
+    }
+    /// `break` or `continue`.
+    fn jump(&mut self, ends: bool) {
+        if let Some(h) = self.head {
+            self.release_from(h.live);
+            self.left.push(h.left);
+            self.emit(Inst::Int(h.left, 1 + ends as i64));
+            return self.emit(Inst::Break);
+        }
+        self.release_from(self.loops.last().unwrap().live);
+        if !ends {
+            // Every variable of the loop's body is gone by now, and so is what an assignment in it has moved.
+            let round = self.loops.pop().unwrap();
+            if let Some(step) = round.step {
+                let live = self.live.split_off(round.live);
+                let moved = std::mem::take(&mut self.moved);
+                self.in_head(round.left, round.live, |l| l.stmt(step));
+                self.moved = moved;
+                self.live.extend(live);
+            }
+            self.loops.push(round);
+        }
+        self.emit(if ends { Inst::Break } else { Inst::Continue });
     }
     fn stmt(&mut self, s: &'p Stmt) {
         match &s.kind {
@@ -793,38 +853,37 @@ impl<'p, 'a> Lower<'p, 'a> {
                 }
             }
             StmtKind::While(c, b, step) => {
-                let old = std::mem::replace(&mut self.step, step.as_deref());
+                let (left, live) = (self.reg(false), self.live.len());
                 let (code, _) = self.inside(|l| {
-                    let c = l.expr(c, Ty::Bool).regs[0];
+                    let c = l.in_head(left, live, |l| l.expr(c, Ty::Bool).regs[0]);
                     l.emit(Inst::If(c, vec![], vec![Inst::Break]));
-                    l.body(b);
+                    l.body(b, step.as_deref(), left);
                     if let (Some(s), false) = (step, ends(b)) {
-                        l.stmt(s);
+                        l.in_head(left, live, |l| l.stmt(s));
                     }
                 });
-                self.step = old;
+                if !self.left.contains(&left) {
+                    return self.emit(Inst::Loop(code));
+                }
+                self.emit(Inst::Int(left, 0));
                 self.emit(Inst::Loop(code));
+                for ends in [false, true] {
+                    let n = self.int(1 + ends as i64);
+                    let hit = self.bin(Bin::Eq, left, n, 0);
+                    let (code, _) = self.inside(|l| l.jump(ends));
+                    self.emit(Inst::If(hit, code, vec![]));
+                }
             }
             StmtKind::For(name, from, b) => {
-                let old = self.step.take();
                 self.for_loop(*name, from, b, s.line);
-                self.step = old;
             }
             StmtKind::Return(Some(e)) => self.ret(e),
             StmtKind::Return(None) => {
                 self.release_from(0);
                 self.leave(vec![]);
             }
-            StmtKind::Break | StmtKind::Continue => {
-                self.release_from(*self.loops.last().unwrap());
-                if let (StmtKind::Continue, Some(step)) = (&s.kind, self.step) {
-                    // Every variable of the loop's body is gone by now.
-                    let live = self.live.split_off(*self.loops.last().unwrap());
-                    self.stmt(step);
-                    self.live.extend(live);
-                }
-                self.emit(if matches!(s.kind, StmtKind::Break) { Inst::Break } else { Inst::Continue });
-            }
+            StmtKind::Break => self.jump(true),
+            StmtKind::Continue => self.jump(false),
             StmtKind::Expect(e) => self.expect(e),
             StmtKind::Expr(e) => {
                 let v = self.expr(e, Ty::Unit);
@@ -871,16 +930,18 @@ impl<'p, 'a> Lower<'p, 'a> {
                 l.emit(Inst::Len(len, regs[0]));
                 let some = l.bin(Bin::Lt, start, len, loc);
                 l.emit(Inst::If(some, vec![], vec![Inst::Continue]));
-                l.loops.push(l.live.len());
+                let head = l.head.take();
+                l.loops.push(Round { live: l.live.len(), step: None, left: i });
                 l.live.push(Live { name: Some(name), ty: item, regs, owned: true });
                 l.block(b, Ty::Unit);
                 l.loops.pop();
+                l.head = head;
                 l.release_from(l.live.len() - 1);
                 l.live.pop();
                 return;
             }
             l.live.push(Live { name: Some(name), ty: item, regs, owned: false });
-            l.body(b);
+            l.body(b, None, i);
             l.live.pop();
         });
         self.emit(Inst::Loop(code));
@@ -959,13 +1020,15 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.bin(Bin::Lt, r, zero, 0)
     }
     /// Only a negative index passed to `.at` is relative to the length.
-    fn index(&mut self, list: R, i: R, relative: bool) -> R {
-        if !relative {
-            return i;
-        }
+    fn relative_index(&mut self, i: R, list: impl FnOnce(&mut Self) -> R) -> R {
         let (negative, out, len) = (self.negative(i), self.reg(false), self.reg(false));
         self.emit(Inst::Copy(out, i));
-        self.emit(Inst::If(negative, vec![Inst::Len(len, list), Inst::Bin(Bin::AddFast, out, len, i, 0)], vec![]));
+        let (code, _) = self.inside(|l| {
+            let list = list(l);
+            l.emit(Inst::Len(len, list));
+            l.emit(Inst::Bin(Bin::AddFast, out, len, i, 0));
+        });
+        self.emit(Inst::If(negative, code, vec![]));
         out
     }
     /// The parts of a map at `h`: its keys and its values.
@@ -1063,12 +1126,20 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn indices(&mut self, e: &'p Expr) -> Vec<Val> {
         match &e.kind {
             Kind::Field(x, _) => self.indices(x),
-            Kind::Index(x, i, _) => {
+            Kind::Index(x, i, relative) => {
                 let mut v = self.indices(x);
-                let key = self.key_type(self.place_type(x));
-                // A later one could change the variable that a text comes from.
-                let i = self.owned(i, key);
-                let i = Val { regs: self.copy(&i), ..i };
+                let t = self.place_type(x);
+                let key = self.key_type(t);
+                // A later argument can change the key or the length that `.at` counts from.
+                let mut i = self.owned(i, key);
+                i.regs = if *relative && matches!(t, Ty::List(_)) {
+                    vec![self.relative_index(i.regs[0], |l| {
+                        let (h, t) = l.home(x, &mut v.iter());
+                        l.read(&h, t).regs[0]
+                    })]
+                } else {
+                    self.copy(&i)
+                };
                 self.live.push(Live { name: None, ty: key, regs: i.regs.clone(), owned: true });
                 v.push(i);
                 v
@@ -1093,7 +1164,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Home::Memory(r, l, o) => Home::Memory(r, l, o + at as u32),
                 }, ty)
             }
-            Kind::Index(x, _, relative) => {
+            Kind::Index(x, _, _) => {
                 let (h, t) = self.home(x, indices);
                 if let Ty::Map(m) = t {
                     let keys = self.read(&Self::map_part(&h, 0), Ty::Int).regs[0];
@@ -1113,7 +1184,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let item = self.p.types.item(l);
                 let at = self.reg(false);
                 let loc = self.loc(e.line);
-                let i = self.index(list, indices.next().unwrap().regs[0], *relative);
+                let i = indices.next().unwrap().regs[0];
                 self.emit(Inst::Item(at, list, i, self.p.layout(l).size, loc));
                 (Home::Memory(at, l, 0), item)
             }
@@ -1172,12 +1243,14 @@ impl<'p, 'a> Lower<'p, 'a> {
                 return self.assign_key(x, i, m, e);
             }
         }
-        // In `x = f(x)` the old value can move into `f`, since nothing else will read it.
+        // In `x = f(x)` the old value can move into `f`, since nothing else will read it. But if something
+        // leaves `f(x)` before there is a new one, the old one stays: after `break` and `continue` the code
+        // behind the loop reads it, and after `return` the caller does, if `x` is a `ref`.
         let old_movable = std::mem::take(&mut self.movable);
         let saved = self.moved.len();
         let target = self.fixed_place(place);
         if let Some((n, range)) = target {
-            if mentions(e, n) == 1 && self.live[range.0].owned {
+            if mentions(e, n) == 1 && self.live[range.0].owned && !e.leaves(self.refs.contains(&range.0)) {
                 self.movable.push(range);
             }
         }
@@ -1345,6 +1418,11 @@ impl<'p, 'a> Lower<'p, 'a> {
                 v = self.val(Ty::Float, r);
             }
             Cast::Text(_) => v = self.into_text(v),
+            Cast::NumberText => {
+                let r = self.un(Un::ToFloat, v.regs[0]);
+                v = self.val(Ty::Float, r);
+                v = self.into_text(v);
+            }
         }
         if v.ty == Ty::Never && want != Ty::Unit {
             // Code after this never runs, but it still needs registers to name.
@@ -1355,7 +1433,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn evaluate(&mut self, e: &'p Expr, want: Ty) -> Val {
         let source = match e.cast.get() {
             Cast::Text(t) => t,
-            Cast::Float => Ty::Int,
+            Cast::Float | Cast::NumberText => Ty::Int,
             Cast::None => e.ty.get(),
         };
         match &e.kind {
@@ -1371,9 +1449,9 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let es = h.captures.iter().filter(|c| used.iter().any(|u| u.0 == c.0)).map(|c| &c.1).collect();
                 self.case_of(i, h.name, es)
             }
-            Kind::Float(n) => {
+            Kind::Float((n, f)) => {
                 let r = self.reg(true);
-                self.emit(Inst::Float(r, if self.p.single { *n as f32 as f64 } else { *n }));
+                self.emit(Inst::Float(r, if self.p.single { *f as f64 } else { *n }));
                 self.val(Ty::Float, r)
             }
             Kind::Bool(b) => {
@@ -1383,7 +1461,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             Kind::Text(s) => {
                 if let Ty::Enum(i) = source {
                     // Other cases of it can hold values.
-                    return self.case_of(i, self.p.names.find(s).unwrap(), vec![]);
+                    return self.case_of(i, self.p.names.find_text(s).unwrap(), vec![]);
                 }
                 let r = self.reg(false);
                 self.emit(Inst::Text(r, s.clone()));
@@ -1697,7 +1775,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let to = self.known_item(self.p.types.map_lists(m)[1], list.regs[1], at);
                     return (to, self.p.types.map(m).1, holder);
                 }
-                let i = self.index(list.regs[0], i.regs[0], *relative);
+                let i = if *relative { self.relative_index(i.regs[0], |_| list.regs[0]) } else { i.regs[0] };
                 match t {
                     Ty::Text => {
                         // The result is new, or lasts forever, so it doesn't need the holder.
@@ -2100,7 +2178,14 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let to = m.reg(false);
                     m.emit(Inst::Item(to, list, i, m.p.layout(l).size, loc));
                     let x = m.read(&Home::Memory(to, l, 0), item);
-                    let hit = m.compare(Op::Eq, &x, &vals[1], line);
+                    let mut hit = m.compare(Op::Eq, &x, &vals[1], line);
+                    if s == Special::Includes && item == Ty::Float {
+                        // As in TypeScript, `includes` finds NaN, and `indexOf` doesn't.
+                        let (a, b) = (x.regs[0], vals[1].regs[0]);
+                        let (a, b) = (m.bin(Bin::FNe, a, a, loc), m.bin(Bin::FNe, b, b, loc));
+                        let both = m.bin(Bin::And, a, b, loc);
+                        hit = m.bin(Bin::Or, hit, both, loc);
+                    }
                     m.emit(Inst::If(hit, vec![Inst::Copy(at, i), Inst::Break], vec![]));
                     let next = m.bin(Bin::Add, i, one, loc);
                     m.emit(Inst::Copy(i, next));
@@ -2196,6 +2281,10 @@ impl<'p, 'a> Lower<'p, 'a> {
             return self.call_changing(i, es, want);
         }
         let vals = self.all_with(es, want, |k| sig.params[k].2);
+        self.call_with(i, vals)
+    }
+    fn call_with(&mut self, i: usize, vals: Vec<Val>) -> Val {
+        let sig = &self.p.signatures[i];
         let regs = vals.iter().flat_map(|v| v.regs.clone()).collect();
         let out = self.fresh(sig.ret);
         self.emit(Inst::Call(out.clone(), i, regs));
@@ -2296,13 +2385,24 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.done_all(&indices);
         Val { ty: sig.ret, regs: out, owned: true }
     }
-    /// `<Name a={x} />`. The arguments are in any order.
+    /// `<Name a={x} />`. The arguments are in any order, and run in that one.
     fn component(&mut self, n: Sym, args: &'p [(Sym, Expr)], e: &Expr) -> Val {
         let i = if let Global::Func(i) = self.p.by_name[&n] { i } else { e.made.get() as usize };
         let params = self.p.funcs[i].1.params.iter();
         let es: Vec<&'p Expr> = params.map(|q| args.iter().find(|a| self.p.same(a.0, q.name)).map_or_else(|| q.default.as_ref().unwrap(), |a| &a.1)).collect();
-        let want: Vec<Ty> = self.p.signatures[i].params.iter().map(|p| p.1).collect();
-        self.call_func(i, &es, &want)
+        let sig = &self.p.signatures[i];
+        let want: Vec<Ty> = sig.params.iter().map(|p| p.1).collect();
+        // What nobody wrote comes last.
+        let mut order: Vec<usize> = args.iter().filter_map(|a| sig.params.iter().position(|q| self.p.same(a.0, q.0))).collect();
+        order.extend((0..es.len()).filter(|k| !order.contains(k)).collect::<Vec<_>>());
+        if order.is_sorted() || !sig.refs.is_empty() {
+            return self.call_func(i, &es, &want);
+        }
+        let (es, want): (Vec<_>, Vec<_>) = order.iter().map(|&k| (es[k], want[k])).unzip();
+        let vals = self.all_with(&es, &want, |k| sig.params[order[k]].2);
+        let mut vals: Vec<_> = order.into_iter().zip(vals).collect();
+        vals.sort_by_key(|v| v.0);
+        self.call_with(i, vals.into_iter().map(|v| v.1).collect())
     }
     /// A list with one item.
     fn single(&mut self, v: Val) -> Val {
@@ -2322,8 +2422,9 @@ impl<'p, 'a> Lower<'p, 'a> {
             if v.ty == Ty::Int {
                 return v;
             }
-            let zero = self.int(0);
-            let r = self.runtime("hash_text", vec![zero, v.regs[0]], false);
+            // Not what `hash` gives, because `key={hash(text)}` is another key.
+            let start = self.int(0x6b65795f74657874);
+            let r = self.runtime("hash_text", vec![start, v.regs[0]], false);
             self.done(&v);
             return self.val(Ty::Int, r);
         }
@@ -2428,14 +2529,14 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             Special::Min | Special::Max => {
                 let (a, b) = (v.regs[0], vals[1].regs[0]);
-                let op = match (s == Special::Min, float) {
-                    (true, false) => Bin::Lt,
-                    (true, true) => Bin::FLt,
-                    (false, false) => Bin::Gt,
-                    (false, true) => Bin::FGt,
-                };
+                if float {
+                    let op = if s == Special::Min { Bin::FMin } else { Bin::FMax };
+                    let r = self.bin(op, a, b, loc);
+                    return self.val(Ty::Float, r);
+                }
+                let op = if s == Special::Min { Bin::Lt } else { Bin::Gt };
                 let c = self.bin(op, b, a, loc);
-                let out = self.reg(float);
+                let out = self.reg(false);
                 self.emit(Inst::Copy(out, a));
                 self.emit(Inst::If(c, vec![Inst::Copy(out, b)], vec![]));
                 self.val(v.ty, out)

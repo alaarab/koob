@@ -1,7 +1,8 @@
 // What compiled code calls in a browser, for games and pages.
 let audio, muted = false;
 const bytes = (p, n) => new Uint8Array(wasm.memory.buffer, p, n);
-const read = (p, n) => new TextDecoder().decode(bytes(p, n).slice());
+// Without `ignoreBOM`, a U+FEFF at the start would be left out.
+const read = (p, n) => new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes(p, n).slice());
 const REASONS = { 1: "this expectation is false", 2: "integer overflow, or division by zero", 6: "ran out of memory", 7: "this string isn't a whole number", 8: "files can't be used in a browser", 9: "there is no such key in the map", 11: "this string isn't a number" };
 // The shortest digits that give the same 32-bit number.
 function shorten(x) {
@@ -14,7 +15,16 @@ function shorten(x) {
     if (/[13579]e/.test(near) && /^50*e/.test(all.slice(n + 1))) near = near.replace(/\d(?=e)/, d => d - 1);
     // Right above a power of two, the next digits can work where the nearest ones don't.
     const up = near.replace(/[0-8](?=e)/, d => +d + 1);
-    for (const s of [near, up]) if (Math.fround(+s) === x) return +s;
+    for (const s of [near, up]) {
+      const y = +s, f = Math.fround(y), other = 2 * y - f;
+      // If y is a middle, compare the digits exactly. Every middle times 2^150 is an integer.
+      if (y !== f && Number.isFinite(f) && Math.fround(other) === other) {
+        const [digits, e] = s.split("e"), power = BigInt(+e - n);
+        const a = BigInt(digits.replace(".", "")) << 150n, b = BigInt(y * 2 ** 150);
+        const diff = power < 0n ? a - b * 10n ** -power : a * 10n ** power - b;
+        if ((diff < 0n ? Math.min(f, other) : diff > 0n ? Math.max(f, other) : f) === x) return y;
+      } else if (f === x) return y;
+    }
   }
   return x;
 }

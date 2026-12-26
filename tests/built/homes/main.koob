@@ -1,0 +1,3 @@
+import { other } from "./a"
+export type State = { hp: int }
+function start(): State { return { hp: 17 } }

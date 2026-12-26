@@ -1,0 +1,101 @@
+// What an event reaches and what it says, in tests and in a browser. `tests/page-events.cjs` looks at the same page.
+type App = { log: string, on: boolean, flag: boolean, n: int }
+function start(): App { return { log: "", on: false, flag: false, n: 0 } }
+const MARK = 65279
+
+function next(ref i: int): int {
+  const old = i
+  i++
+  return old
+}
+function Pair(a: int, b: int, c: int = 7): Html { return <p id="pair">{a},{b},{c}</p> }
+function Sign(xs: number[]): Html {
+  for (const x of xs) return <p id="sign">{1 / x}</p>
+  return <p>empty</p>
+}
+function Dot(x: int): Html { return <circle cx={x} cy="10" r="5" /> }
+function Group(children: Html): Html { return <g>{children}</g> }
+
+type Item = { name: string, price: number }
+function Count(xs: Item[]): Html {
+  for (const x of xs) return <i>{x.name}</i>
+  return <i>none</i>
+}
+
+function view(app: App): Html {
+  const none = ""
+  let i = 0
+  const chosen = "b"
+  const text = String.fromCodePoint(MARK) + "A"
+  const second = "B"
+  const [a, b] = [<input key="abc" title="one" />, <input key={hash("abc")} title="two" />]
+  return <main>
+    <select size="2" value={none} id="none"><option value="">None</option><option value="a">A</option></select>
+    <p id="count"><Count xs={app.on ? [{ name: "Tea", price: 2.5 }] : []} /></p>
+    <div onClick={() => app.log += "outer "}><button onClick={e => app.log += `inner ${e.checked} `}>Go</button></div>
+    <div onClick={e => app.log += `label ${e.value} `} title="Go on"><b>Go on</b></div>
+    <button value="v" onClick={e => app.log += `value ${e.value} `}>Value</button>
+    <div onKeyDown={e => app.log += `${e.value} ${e.key} `}><input placeholder="Name" value="Ada" /></div>
+    <form onSubmit={e => app.log += `sent ${e.value}`}>
+      <input placeholder="Mail" value="x" />
+      <textarea placeholder="Words"></textarea>
+      <button>Send</button>
+      <span onClick={() => app.log += "cancel "}><button type="button">Cancel</button></span>
+      <input type="submit" title="Post" />
+    </form>
+    <label><span>Flag</span><input type="checkbox" checked={app.flag} onChange={e => app.flag = e.checked} /></label>
+    <input type="checkbox" title="Box" checked={!app.flag} onKeyDown={e => app.log += `${e.checked} ${e.key} `} />
+    <button onClick={() => app.on = !app.on} aria-pressed={app.on} aria-busy={false} aria-live>Swap</button>
+    <Pair b={next(i)} a={next(i)} />
+    <Sign xs={[app.on ? -0.0 : 0.0]} />
+    <section id="keys">{app.on ? [b, a] : [a, b]}</section>
+    <select value={chosen}>
+      <option value={app.on ? "b" : "a"}>First</option>
+      <option value={app.on ? "a" : "b"}>Second</option>
+    </select>
+    <svg width="30" height="30">
+      <Dot x={10} />
+      <Group><Dot x={20} /></Group>
+      <foreignObject><p>words</p></foreignObject>
+      {[1, 2].map(x => <Dot x={x} />)}
+    </svg>
+    <p id="mark">{text}<b>{second}</b></p>
+    <p id="log">{app.log}</p>
+  </main>
+}
+
+test("only some buttons send a form", () => {
+  let app = Page.click(start(), "Cancel")
+  app = Page.press(app, "Cancel", "Enter")
+  expect(app.log).toBe("cancel cancel ")
+  expect(Page.click(start(), "Post").log).toBe("sent ")
+  expect(Page.press(start(), "Box", "a").log).toBe("true a ")
+  expect(Page.press({ ...start(), flag: true }, "Box", "a").log).toBe("false a ")
+})
+test("the innermost element gets a click, with what it holds", () => {
+  let app = Page.click(start(), "Go")
+  expect(app.log).toBe("inner false ")
+  app = Page.click(app, "Go on")
+  app = Page.click(app, "Value")
+  expect(app.log).toBe("inner false label  value v ")
+  app = Page.click(app, "Flag")
+  expect(app.flag)
+  expect(!Page.click(app, "Flag").flag)
+})
+test("a key reaches what is around the field, and only Enter sends a form", () => {
+  expect(Page.press(start(), "Name", "a").log).toBe("Ada a ")
+  expect(Page.press(start(), "Mail", "Escape").log).toBe("")
+  expect(Page.press(start(), "Mail", "Enter").log).toBe("sent ")
+  expect(Page.press(start(), "Words", "Enter").log).toBe("")
+  expect(Page.click(start(), "Send").log).toBe("sent ")
+  expect(Page.press(start(), "Send", " ").log).toBe("sent ")
+  expect(Page.press(start(), "Value", "Enter").log).toBe("value v ")
+  expect(Page.press(start(), "Send", "a").log).toBe("")
+})
+test("arguments of a component run in the order that they are written in", () => {
+  expect(Page.html(view(start())).includes("<p id=\"pair\">1,0,7</p>"))
+})
+test("aria says true or false", () => {
+  expect(Page.html(view(start())).includes("<button aria-pressed=\"false\" aria-busy=\"false\" aria-live=\"true\">Swap</button>"))
+  expect(Page.html(view(Page.click(start(), "Swap"))).includes("<button aria-pressed=\"true\" aria-busy=\"false\" aria-live=\"true\">Swap</button>"))
+})

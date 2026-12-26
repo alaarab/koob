@@ -29,7 +29,8 @@ def profile(n, least, *more, **how):
         n *= min(least * 5 // 4 // max(count, 1) + 1, 8)
 
 
-# Programs whose time is on the lines that end with `// hot`, and that once showed others.
+# Programs whose time is on the lines that end with `// hot`, and that once showed others. One with a line that ends with `// once` has
+# loops that begin with an `if` on a variable, which has no place of its own. So it only has to show nothing on the wrong lines.
 LEAVE = """function leave(d: int, s: string, u: string): int {
   if (d == 0) return s == u ? 1 : 0
   const r = leave(d - 1, s, u)
@@ -81,6 +82,35 @@ function main() uses Console {
     k++ // hot
   }
   console.log(p.a, k, cold)
+}
+"""),
+    "a loop starts with an `if` on a variable from before it": (1000000, LISTS + """  const flag = n > 5 // once
+  let k = n
+  while (true) { // hot
+    const c = a // hot
+    a = b // hot
+    b = c // hot
+    if (flag) { // hot
+      k-- // hot
+      if (k == 0) break // hot
+    }
+  }
+  console.log(a, flag)
+}
+"""),
+    "a loop writes to an item whose address was found before it": (1000000, """type P = { x: int, y: int }
+""" + LISTS + """  let ps: P[] = [{ x: n, y: 0 }]
+  ps[0].y = n
+  let k = n
+  while (true) { // hot
+    k-- // hot
+    ps[0].x = k // hot
+    const c = a // hot
+    a = b // hot
+    b = c // hot
+    if (k == 0) break // hot
+  }
+  console.log(a, ps)
 }
 """),
     "after an `if` that is rarely true": (1000000, LISTS + """  let odd = 0
@@ -138,7 +168,9 @@ function main() uses Console { console.log(work(parseInt(args()[0]))) }
 
 
 # Letting go of a list has no line. It takes 42 % in the first of these with x86-64, and other processors can need longer for it.
-GOOD = 40 if platform.machine() in ("x86_64", "AMD64") else 25
+# The lowest share on the right lines was 49.2 % with x86-64, and with arm64 46.1 % on Linux and 41.5 % on a Mac (GitHub run 51996512146).
+# With 300 samples, three standard errors are less than 9 points. An older mistake, a wrong name, was 24 points off, and has to fail.
+GOOD = 40 if platform.machine() in ("x86_64", "AMD64") else 33
 
 
 def places():
@@ -147,7 +179,8 @@ def places():
         path.write_text(source)
         hot = {i + 1 for i, line in enumerate(source.splitlines()) if line.endswith("// hot")}
         _, report, count = profile(n, 300)
-        good = bad = release = 0
+        once = {i + 1 for i, line in enumerate(source.splitlines()) if line.endswith("// once")}
+        good = bad = release = cold = 0
         for row in report.splitlines()[1:]:
             if match := re.search(r"([\d.]+) %  release +in the library$", row):
                 release = float(match[1])
@@ -156,7 +189,8 @@ def places():
                 shares.append((int(caller[1]), float(row.split()[0])))
             good += sum(s for l, s in shares if l in hot)
             bad += sum(s for l, s in shares if l not in hot)
-        assert good > GOOD and good + release > 80 and bad < 20, f"{what}: {good:.0f} % on the lines that take the time, {release:.0f} % on `release`, {bad:.0f} % on others\n{report}\n{source}"
+            cold += sum(s for l, s in shares if l in once)
+        assert (once or good > GOOD and good + release > 80) and bad < 20 and cold < 5, f"{what}: {good:.0f} % on the lines that take the time, {release:.0f} % on `release`, {bad:.0f} % on others\n{report}\n{source}"
         found.append(f"{what}: {good:.1f} % on its lines, {release:.1f} % on release, {bad:.1f} % on others, {count} samples")
     return found
 

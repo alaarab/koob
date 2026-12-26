@@ -405,6 +405,9 @@ impl<'p, 'a> Lower<'p, 'a> {
         let mut slots = types.slots(self.ret);
         slots.extend(self.refs.iter().flat_map(|&i| types.slots(self.live[i].ty)));
         let returns = slots.iter().map(|&s| s == Slot::Float).collect();
+        // Whoever adds registers other than with `reg` also has to make `origins` longer, with 0 for the new ones. After this, `new_origins`
+        // would hide that some are missing, and later ones would have the origins of others.
+        assert!(!self.locs.1 || !cfg!(any(test, debug_assertions)) || self.origins.len() == self.regs.len(), "each register needs an origin");
         Body { regs: self.regs, origins: self.origins, single: vec![], params, returns, code: self.code }
     }
 

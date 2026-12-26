@@ -81,13 +81,15 @@ fn code_without_a_location_stays_in_its_block() {
     assert_eq!(all[5..], [(10, 14, None), (14, 18, Some('c')), (18, 20, Some('c')), (20, 24, Some('c')), (24, 30, Some('c'))]);
 }
 
-/// Where in the source an instruction is from, if that is known.
+/// Where in the source an instruction is from, if that is known. A register was made by the instruction that writes it, unless that is a
+/// `Copy` to a variable. One that is only read can be from a line that ran once, long before: a variable in front of the loop, or
+/// the address of an item that the optimizer found there already. So `If` and `Store` have no place.
 fn place(i: &Inst, body: &Body) -> Option<u32> {
     let origin = |r: &u32| body.origins.get(*r as usize).copied().filter(|&l| l != 0);
     match i {
         Inst::Bin(_, _, _, _, loc) | Inst::Item(_, _, _, _, loc) if *loc != 0 => Some(*loc),
         Inst::Bin(_, r, ..) | Inst::Un(_, r, _) | Inst::Load(r, ..) | Inst::Len(r, _)
-        | Inst::KnownItem(r, ..) | Inst::Store(r, ..) => origin(r),
+        | Inst::KnownItem(r, ..) => origin(r),
         Inst::Call(out, ..) => out.first().and_then(origin),
         Inst::Runtime(out, name, _) if *name != "retain" => out.as_ref().and_then(origin),
         _ => None,
@@ -97,12 +99,25 @@ fn place(i: &Inst, body: &Body) -> Option<u32> {
 pub(super) fn first_place(code: &[Inst], body: &Body) -> Option<u32> {
     for i in code {
         match i {
-            Inst::If(c, ..) => return body.origins.get(*c as usize).copied().filter(|&l| l != 0),
-            Inst::Loop(_) | Inst::Break | Inst::Continue | Inst::Return(_) => return None,
+            // What comes after these can run less often.
+            Inst::If(..) | Inst::Loop(_) | Inst::Break | Inst::Continue | Inst::Return(_) => return None,
             _ => if let Some(l) = place(i, body) { return Some(l) },
         }
     }
     None
+}
+
+#[test]
+fn a_line_that_only_made_a_value_is_not_where_it_is_used() {
+    use crate::check::Cell;
+    use crate::ir::{Bin, Spot};
+    let body = Body { regs: vec![false; 3], origins: vec![5, 6, 7], single: vec![], params: 2, returns: vec![], code: vec![] };
+    let store = Inst::Store(0, Spot { list: 0, from: 0, cell: Cell::Int }, 1);
+    assert_eq!(place(&store, &body), None);
+    assert_eq!(first_place(&[Inst::If(0, vec![], vec![]), Inst::Len(2, 1)], &body), None);
+    assert_eq!(first_place(&[Inst::Copy(1, 0), Inst::If(1, vec![], vec![])], &body), None);
+    assert_eq!(first_place(&[store, Inst::Len(2, 1)], &body), Some(7));
+    assert_eq!(first_place(&[Inst::Bin(Bin::Lt, 2, 0, 1, 9), Inst::If(2, vec![], vec![])], &body), Some(9));
 }
 
 /// Whether there is a call that a sample can be in.
@@ -385,6 +400,17 @@ function main() uses Console {
     assert_eq!(lines("parse_int"), [10], "{found:?}");
     assert!(lines("int_text").contains(&17), "{found:?}");
     assert!(lines("concat").contains(&18), "{found:?}");
+}
+/// `operations` looks whether each register has an origin.
+#[test]
+fn a_loop_that_fills_a_map_has_an_origin_for_each_register() {
+    operations(r#"function main() uses Console {
+  const n = parseInt(args()[0])
+  let m: Record<int, int> = {}
+  for (let i = 0; i < n; i++) m[i * 7 % 1000] = i
+  console.log(m.length)
+}
+"#);
 }
 #[test]
 fn only_the_one_caller_of_a_library_function_is_named() {

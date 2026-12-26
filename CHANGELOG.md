@@ -63,6 +63,7 @@
   `bench/host` measures all of this with `state`.
 - In 0.1.1 a line break in a string case could make `String` show a later field with the wrong type, for example `[1]` for `[true]`.
 - In 0.1.1 `String` left out the opening brace of an empty object.
+- **Fixed: a wrong result without an error.** With `set(xs.at(-1), grow(xs))`, where `set` has a `ref` parameter, 0.1.1 took the length after `grow`, so another item changed. The place comes first now, as for an assignment, so what comes before `.at` has to be there already, also if a later argument would add it.
 
 ## 0.1.1
 

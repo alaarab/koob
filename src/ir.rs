@@ -2105,7 +2105,14 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let to = m.reg(false);
                     m.emit(Inst::Item(to, list, i, m.p.layout(l).size, loc));
                     let x = m.read(&Home::Memory(to, l, 0), item);
-                    let hit = m.compare(Op::Eq, &x, &vals[1], line);
+                    let mut hit = m.compare(Op::Eq, &x, &vals[1], line);
+                    if s == Special::Includes && item == Ty::Float {
+                        // As in TypeScript, `includes` finds NaN, and `indexOf` doesn't.
+                        let (a, b) = (x.regs[0], vals[1].regs[0]);
+                        let (a, b) = (m.bin(Bin::FNe, a, a, loc), m.bin(Bin::FNe, b, b, loc));
+                        let both = m.bin(Bin::And, a, b, loc);
+                        hit = m.bin(Bin::Or, hit, both, loc);
+                    }
                     m.emit(Inst::If(hit, vec![Inst::Copy(at, i), Inst::Break], vec![]));
                     let next = m.bin(Bin::Add, i, one, loc);
                     m.emit(Inst::Copy(i, next));

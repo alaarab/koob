@@ -113,7 +113,7 @@ function example(): number { return area(Shape.Group([Shape.Dot, Shape.Box(2, 3)
 
 - An enum can hold itself, as in `enum Expr { Num(number), Add(Expr, Expr) }`. A type can hold itself only through an enum, a list or a map:
   `type Node = { key: int, left: Tree, right: Tree }` and `enum Tree { Leaf, Branch(Node) }`.
-- `match` also takes numbers and strings: `match (word) { "a" | "b" => 1` then `_ => 0 }`. It covers every case, or has `_`. No patterns inside patterns. A name in a
+- `match` also takes an `int` or a string: `match (word) { "a" | "b" => 1` then `_ => 0 }`. It covers every case, or has `_`. No patterns inside patterns. A name in a
   pattern fits every value, so one that is also a case of the enum, such as `win =>` with a case `win`, is an error. Write `Outcome.win`.
 
 ## Generics and modules
@@ -169,7 +169,7 @@ test("find", () => {
 Everything there is. A name from JavaScript that isn't here doesn't exist. Your own function can have the name of most of these, and then takes its place in your code. Taken are `String`, `Number`, `sort`, `hash`, `has`, `get`, `int`, `isInt`, `parseInt`, `isNumber`, `parseFloat`, `noise`, `toString`, and all that need an effect, such as `line`, `rect`, `label`, `clear`, `args` and `sleep`, also in a program that doesn't draw. In a program with imports, a file can have any name.
 
 - **Lists**: `length`, `push(x)`, `pop()`, `shift()`, `splice(i, count, ...items)` (a statement; `splice(i, 0, x)` inserts, and past the end nothing is left to remove), `slice(from, to)`, `at(-1)` (the last item), `map`, `filter`, `some`, `every`,
-  `findIndex(x => ...)` (or -1), `indexOf(x)`, `includes(x)`, `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
+  `findIndex(x => ...)` (or -1), `indexOf(x)`, `includes(x)` (only this one finds `NaN`), `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
   `join(",")`. The functions in them take one value, never the index.
 - **Sorting** gives a new list and keeps the order of equal items. `sortBy(x => key)`, where the key is a number or a string; `-key` for high to low.
   `sort()` for numbers and strings. For several keys: `ps.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))`. Any other comparison works too.
@@ -178,7 +178,7 @@ Everything there is. A name from JavaScript that isn't here doesn't exist. Your 
   `Object.values(m)`, both ordered by key from low to high. Adding a key between others moves those after it, so filling a very large map in mixed
   order is slow: about 0.03 s for 25,000 keys and 0.6 s for 100,000. In order from low to high it is fast.
 - **Strings**: `length`, `slice(from, to)`, `substring`, `charAt(i)`, `indexOf(part, from)`, `includes`, `startsWith`, `endsWith`, `split(by)`, `lines()`, `words()` (split at white space: the space and the characters 9 to 13),
-  `trim()`, `replace` (the first), `replaceAll` (an empty string is in front of each character and at the end), `repeat(n)`, `padStart(n, " ")`, `padEnd`, `toLowerCase`, `toUpperCase` (both for a to z only), `charCodeAt(i)`,
+  `trim()`, `replace` (the first), `replaceAll` (an empty string is in front of each character and at the end; both put in the new text as it is, also `$&`), `repeat(n)`, `padStart(n, " ")`, `padEnd`, `toLowerCase`, `toUpperCase` (both for a to z only), `charCodeAt(i)`,
   `String.fromCodePoint(n)`, and for one character `isDigit(c)`, `isLetter(c)` (a to z), `isSpace(c)`.
 - **Numbers**: `isInt(s)` and `isNumber(s)` say if a string is one, then `parseInt(s)` and `parseFloat(s)` read it.
   Both stop the program at a string that is none. For one, `Number("bad")` gives `NaN` instead.

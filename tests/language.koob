@@ -661,3 +661,16 @@ test("a variable of the same name as what it comes from", () => {
   deep.splice(0, xs.pop().length - 2, [xs.length == 0 ? [] : [7]])
   expect(deep).toBe([[[]]])
 })
+test("substring and includes do what they do in TypeScript", () => {
+  expect("abc".substring(2, 0)).toBe("ab")
+  expect("abc".substring(1)).toBe("bc")
+  expect("abc".substring(-2, 2)).toBe("ab")
+  expect("abc".substring(2, -1)).toBe("ab")
+  expect("abc".substring(9, 1)).toBe("bc")
+  const nan = Number("bad")
+  const xs = [1, nan, 0.5]
+  expect(xs.includes(nan))
+  expect(xs.indexOf(nan)).toBe(-1)
+  expect(xs.includes(0.5) && !xs.includes(2) && ![1.5].includes(nan))
+  expect("abc".replace("b", "[$&]")).toBe("a[$&]c")
+})

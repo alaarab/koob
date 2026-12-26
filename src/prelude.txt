@@ -69,7 +69,12 @@ function isLetter(s: string): boolean { return s.length == 1 && (s >= "a" && s <
 function String.fromCharCode(code: int): string { return String.fromCodePoint(code) }
 function isSpace(s: string): boolean { return s.length == 1 && Text.space(s.charCodeAt(0)) }
 function charAt(s: string, i: int): string { return i >= 0 && i < s.length ? s[i] : "" }
-function substring(s: string, from: int, to: int = 9007199254740992): string { return s.slice(Math.max(from, 0), Math.max(to, 0)) }
+// The lower place comes first, whichever it is, as in JavaScript.
+function substring(s: string, from: int, to: int = 9007199254740992): string {
+  const a = Math.max(from, 0)
+  const b = Math.max(to, 0)
+  return s.slice(Math.min(a, b), Math.max(a, b))
+}
 function startsWith(s: string, start: string): boolean {
   return s.length >= start.length && s.slice(0, start.length) == start
 }

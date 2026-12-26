@@ -87,7 +87,7 @@ These are different, and most of them on purpose:
   something that they reach changes. The effects are Clock, Random, Files, Console, Canvas,
   Sound and Engine.
 - **An `enum` can hold values**, also of its own type: `enum Tree { Leaf, Branch(Tree, int, Tree) }`. `match` takes them out, and has to cover every case, so adding one
-  shows where the code must handle it. Patterns can also be numbers and strings.
+  shows where the code must handle it. Patterns can also be ints and strings.
 
   ```js
   enum Event { Quit, Hit(damage: int, who: string), Say(string[]) }

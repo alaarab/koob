@@ -1,3 +1,8 @@
 import { other } from "./a"
 export type State = { hp: int }
-function start(): State { return { hp: 17 } }
+function start(): State {
+  // In the middle between two texts the even one is right, also in a browser and on Windows.
+  expect(String(parseFloat("2.98023223876953125e-8")) == "2.9802322387695312e-8")
+  expect(String(parseFloat("-0.00006151199340820312500")) == "-0.00006151199340820312")
+  return { hp: 17 }
+}

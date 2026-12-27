@@ -1595,6 +1595,11 @@ function sum(n: int): int {
     assert!(s.reload().unwrap());
     assert_eq!(promoted(&s), Some(entry));
     assert!(s.call("sum", [0.into()]).unwrap_err().contains(":6:"));
+    // New locations before the loop should not change its generated code.
+    std::fs::write(&file, format!("function other(n: int): int {{\n  return n + 1\n}}\n{source}")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(promoted(&s), Some(entry));
+    assert!(s.call("sum", [0.into()]).unwrap_err().contains(":8:"));
     std::fs::write(&file, source.replace("n * 2", "n * 3")).unwrap();
     assert!(s.reload().unwrap());
     assert_eq!(promoted(&s), None);

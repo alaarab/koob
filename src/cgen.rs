@@ -317,14 +317,20 @@ const BLOCK: usize = 1 << 12;
 
 /// Which places in the source each function has: blocks of numbers that depend on its name, so that they stay when others change.
 #[derive(Default)]
-struct Blocks {
+pub(crate) struct Blocks<const BITS: u32> {
     taken: HashSet<usize>,
-    rows: Vec<(u32, usize, u32)>,
+    pub(crate) rows: Vec<(u32, usize, u32)>,
 }
-impl Blocks {
-    fn lower(&mut self, p: &Program, i: usize, name: u64) -> Body {
+impl<const BITS: u32> Blocks<BITS> {
+    /// A script keeps dense location numbers for step and stack checks.
+    #[cfg(live)]
+    pub(crate) fn after(entries: usize) -> Self {
+        Self { taken: (0..entries.div_ceil(BLOCK)).collect(), rows: vec![] }
+    }
+
+    pub(crate) fn lower(&mut self, p: &Program, i: usize, name: u64) -> Body {
         // The highest numbers mean that there is no place.
-        let all = (1 << 32) / BLOCK - 1;
+        let all = (1 << BITS) / BLOCK - 1;
         let (mut at, mut blocks) = (name as usize % all, 1);
         loop {
             while at + blocks > all || (at..at + blocks).any(|k| self.taken.contains(&k)) {
@@ -357,7 +363,7 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         let n = seen.entry(name.clone()).and_modify(|n| *n += 1).or_insert(0);
         names.insert(i, hash(&format!("{name} {n}")));
     }
-    let mut blocks = Blocks::default();
+    let mut blocks = Blocks::<32>::default();
     let bodies = funcs.iter().map(|&i| blocks.lower(p, i, names[&i])).collect();
     let (bodies, funcs) = opt::program(p, &mut Locs::default(), funcs, bodies, &mut [], |i| i == main, true);
 

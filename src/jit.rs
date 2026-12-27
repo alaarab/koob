@@ -199,6 +199,8 @@ pub struct Code {
     spans: Vec<(usize, usize, u32)>,
     names: HashMap<usize, String>,
     locs: Locs,
+    /// Locations in reusable script functions, ordered by their stable number.
+    rows: Vec<(u32, usize, u32)>,
     /// Which thread the code is for, if it has a profile.
     place: Option<i64>,
     // The code refers to these by address.
@@ -319,7 +321,11 @@ impl Code {
     /// The file and line where a call failed.
     pub(crate) fn place(&self, r: &Report) -> Option<(usize, u32)> {
         let loc = if r.trap != 0 { self.source(r.trap as usize)? as i64 } else { r.loc };
-        self.locs.0.get(loc as usize).copied()
+        self.locs.0.get(loc as usize).copied().or_else(|| {
+            let id = u32::try_from(loc).ok()?;
+            let k = self.rows.binary_search_by_key(&id, |row| row.0).ok()?;
+            Some((self.rows[k].1, self.rows[k].2))
+        })
     }
 }
 
@@ -463,11 +469,24 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     if !callable {
         locs.1 = Some(Calls { profiling, ..Calls::default() });
     }
+    // Number locations by function, as in a native build. Adding a rule
+    // earlier in the file then leaves both code and embedded checks alone.
+    let promote = cfg!(target_os = "linux") && _hot && std::env::var_os("SKIP_HOT").is_none();
+    // Cranelift reserves the high bit for relative locations.
+    let mut blocks = (promote && callable).then(|| crate::cgen::Blocks::<31>::after(funcs.len()));
+    let mut seen = HashMap::new();
     let bodies: Vec<Body> = funcs.iter().map(|&i| match given.get(&i) {
         Some(&at) => given_body(p, i, at),
         None => {
             if let Some(pr) = &mut profile { pr.function(p, &mut locs, i); }
-            Lower::func(p, &mut locs, i)
+            if let Some(blocks) = &mut blocks {
+                let name = p.funcs[i].1.name;
+                let n = seen.entry(name).and_modify(|n| *n += 1).or_insert(0);
+                let key = blake3::hash(format!("{} {n}", p.names.get(name)).as_bytes());
+                blocks.lower(p, i, u64::from_le_bytes(key.as_bytes()[..8].try_into().unwrap()))
+            } else {
+                Lower::func(p, &mut locs, i)
+            }
         }
     }).collect();
     let mut test_bodies: Vec<Body> = tests.iter().map(|&i| {
@@ -518,7 +537,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     }
 
     #[cfg(target_os = "linux")]
-    let _hot = if _hot && std::env::var_os("SKIP_HOT").is_none() {
+    let _hot = if promote {
         hot::prepare(p, funcs, &bodies, locs.1.as_ref())
     } else { vec![] };
     let mut data = Data::default();
@@ -659,11 +678,13 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             data.desc(p, l);
         }
     }
+    let mut rows = blocks.map_or_else(Vec::new, |b| b.rows);
+    rows.sort_unstable_by_key(|row| row.0);
     let _texts = data.texts.into_values().collect();
     Code {
         #[cfg(target_os = "linux")]
         _hot,
-        module, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs,
+        module, rows, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs,
     }
 }
 

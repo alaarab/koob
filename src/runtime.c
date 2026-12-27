@@ -115,7 +115,7 @@ typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t 
 // A literal's count starts here, and always stays below 0.
 #define FOREVER (-((int64_t)1 << 62))
 
-enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT, NOT_TEXT };
+enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT, NOT_TEXT, INPUT_ERROR };
 
 // Threads share literals, and code inside a program in Rust can run on several. So it leaves
 // their counts alone.
@@ -248,6 +248,7 @@ static const char *rt_reason(int64_t code) {
     case NUMBER: return "this string isn't a whole number";
     case BAD_FLOAT: return "this string isn't a number";
     case IO: return "a file can't be read or written";
+    case INPUT_ERROR: return "can't read standard input";
     case KEY: return "there is no such key in the map";
     case NOT_TEXT: return not_text;
     case GIVEN: return "a function of the program around this one failed";
@@ -2895,7 +2896,9 @@ static int64_t read_input(int64_t loc, int one_line) {
         PRINTING(0);
     }
     int64_t s = read_stream(stdin, one_line);
+    int bad = ferror(stdin);
     come_back();
+    if (bad) rt_fail(INPUT_ERROR, loc);
     check_text("the input", BYTES(OBJ(s)), OBJ(s)->len, loc);
 #ifdef _WIN32
     // Lines end the same way on every computer.

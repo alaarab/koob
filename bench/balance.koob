@@ -1,0 +1,24 @@
+import { play as volley, replay as volleyReplay } from "../examples/balance/volley"
+import { play as race, replay as raceReplay } from "../examples/balance/race"
+
+// Verify both recorded endings before comparing every margin with Rust.
+function check(seed: int, opponent: int,
+    play: (seed: int, opponent: int, revised: boolean) => int, trace: string) uses Console {
+  const lines = trace.lines()
+  const old = play(seed, opponent, false)
+  const revised = play(seed, opponent, true)
+  expect(lines.length == 2)
+  expect(lines[0].endsWith("/" + String(old)))
+  expect(lines[1].endsWith("/" + String(revised)))
+  console.log(seed, opponent, old, revised)
+}
+
+// Follow the example grid with 250 further seeds.
+function main() uses Console {
+  for (let s = 1; s <= 500; s++) {
+    for (let o = 0; o < 4; o++) {
+      check(s, o, volley, volleyReplay(s, o))
+      check(s, o, race, raceReplay(s, o))
+    }
+  }
+}

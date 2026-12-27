@@ -1602,7 +1602,12 @@ fn first_unique(code: &[Inst], r: R) -> Option<R> {
 }
 /// An inner loop might never start, even if the outer loop does.
 fn always_unique(code: &[Inst], r: R) -> bool {
-    code.iter().any(|i| matches!(i, Inst::Runtime(_, "unique", v, _) if v[0] == r))
+    code.iter().any(|i| match i {
+        Inst::Runtime(_, "unique", v, _) => v[0] == r,
+        // A unit may move or respawn. Either way, it gets written.
+        Inst::If(_, x, y) => always_unique(x, r) && always_unique(y, r),
+        _ => false,
+    })
 }
 
 #[test]

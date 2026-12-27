@@ -59,3 +59,37 @@ is subject to hash collisions.
 The separate Chromium checks used a headless browser with GPU rendering
 disabled. All four passed, including reload, seeking to an earlier state
 and replaying the same input without a browser.
+
+## Recursive range queries
+
+The programs in [bench/torture](../../bench/torture) sum the positions
+inside a moving interval in a sorted list of 4,095 positions. Both visit
+the midpoint and descend only into halves that can contain another hit.
+Rust takes borrowed subslices. Koob passes the list and two bounds to
+avoid copying. Both use signed 64-bit positions and totals. Rust was
+compiled with `rustc -C opt-level=3`. Koob used a release compiler on the
+first trial above, with the wide write correction and `MAX_CORES=1`.
+
+Each run checked the complete answer against Python using two binary
+searches and a prefix sum. The sums were 1,201,620,579 for 10,000 queries
+and 121,905,159,936 for 1,010,000. The table subtracts the smaller run's
+median from the larger one's to separate repeated work from startup.
+Linux counted retired user instructions from exec, including child
+threads, in three runs per size. Seven separate runs per size measured
+elapsed time under the capture lock. The order rotated.
+
+| Per million extra queries | Instructions | Relative to Rust | Elapsed |
+| --- | ---: | ---: | ---: |
+| Rust | 973,928,892 | 1.00× | 94.5 ms |
+| Koob built | 1,371,791,164 | 1.41× | 94.1 ms |
+| Koob live | 1,812,020,921 | 1.86× | 119.2 ms |
+
+The long runs varied from 80 to 196 ms in Rust, 86 to 150 ms built and
+98 to 233 ms live. The elapsed samples overlap too much to claim a win.
+The instruction gap repeated. The built Koob function has two recursive
+call sites, a bounds check and overflow branches on midpoint and sum
+arithmetic. Release Rust turns the right descent into a loop and indexes
+the midpoint without a bounds branch. The checks protect programs that
+use other inputs. A useful optimization would have to prove the bounds
+or preserve the failure. I did not isolate the extra live instructions.
+This measures one kind of query and excludes time to edit or compile.

@@ -226,3 +226,36 @@ type Unit = { at: At, type: int, name: string }
     assert!(types.add::<[f32; 3]>().is_err());
     assert!(types.add::<UncheckedCase>().is_err());
 }
+
+#[test]
+fn batch_numeric_rules() {
+    let code = "type At = { x: number, y: number }
+function turn(p: At): At { return { x: p.y, y: -p.x } }
+function divide(a: int, b: int): int { return Math.trunc(a / b) }
+function flag(x: boolean): boolean { return !x }
+function walk(n: int): int { let total = 0; for (let i = 0; i < n; i++) total += i; return total }
+";
+    let dir = folder("batch", code);
+    let mut s = Script::load(&dir).unwrap();
+    let batch = s.batch::<[i64; 2], i64>("divide").unwrap();
+    let mut out = [0; 3];
+    batch.call(&[], &mut []).unwrap();
+    assert!(batch.call(&[[1, 2]], &mut out).is_err());
+    let why = batch.call(&[[9, 3], [1, 0], [7, 2]], &mut out).unwrap_err();
+    assert!(why.contains("item 1") && why.contains(":3:"), "{why}");
+    assert_eq!((out[0], out[2]), (3, 0));
+    batch.call(&[[9, 3], [5, -2], [7, 2]], &mut out).unwrap();
+    assert_eq!(out, [3, -2, 3]);
+    let turn = s.batch::<At, At>("turn").unwrap();
+    let mut points = [At { x: 0., y: 0. }; 2];
+    turn.call(&[At { x: 1., y: 2. }, At { x: -4., y: 5. }], &mut points).unwrap();
+    assert_eq!(points, [At { x: 2., y: -1. }, At { x: 5., y: 4. }]);
+    assert!(s.batch::<[f32; 2], At>("turn").is_err());
+    assert!(s.batch::<bool, bool>("flag").is_err());
+    assert!(s.batch::<At, i64>("turn").is_err());
+    s.limit = 20;
+    let walk = s.batch::<i64, i64>("walk").unwrap();
+    walk.call(&[9; 100], &mut [0; 100]).unwrap();
+    assert!(walk.call(&[9, 100], &mut [0; 2]).unwrap_err().contains("item 1"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

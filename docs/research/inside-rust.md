@@ -181,3 +181,42 @@ aarch64-apple-ios contained only the host and Koob. The Wasm tree
 additionally had js-sys and wasm-bindgen. The Android cross-build
 stopped before compiling because no NDK was installed. No Apple SDK
 was available. Phone execution remains unverified here.
+
+## Many small calls
+
+```rust
+let tick = script.batch::<i64, i64>("tick")?;
+tick.call(&inputs, &mut outputs)?;
+```
+
+A batch makes the same calls in order under one heap lock and one
+failure guard. Both slices must have the same length. Each row gets a
+fresh step budget. On failure the error includes the zero-based item
+index and the rule error. Earlier results are complete, the failing
+row may have been partially written and later outputs are untouched.
+The operation holds the lock for the whole batch. Bound the batch size
+when other threads need the same script.
+
+The batch accepts only contiguous 64-bit integer and double slots in
+the exact order used by the code. Name checks still apply. A batch
+that needs rounding, reordering, padding or ownership changes is
+rejected at binding. Use `quick` for those signatures.
+
+For 1,024 independent increments with both input loads and output
+stores included, the three loops produced identical arrays. Median
+per item in a release build, seven groups of 2,000 batches each:
+
+| Loop | Instructions | ns |
+|---|---:|---:|
+| Rust | 2.3 | 0.1 |
+| Built quick | 396 | 30.1 |
+| Built batch | 25.3 | 2.1 |
+| Live quick | 412 | 30.4 |
+| Live batch | 41.3 | 3.2 |
+
+The built batch removes 94% of the quick loop's instructions, live
+90%. Rust still uses about 11× fewer instructions than built and 18×
+fewer than live for this tiny rule. Rust can inline the increment and
+vectorize across items. The batch still dispatches each row through a
+function pointer, records its index, restores its budget and checks
+overflow. A single isolated call has no batching gain.

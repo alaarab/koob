@@ -125,6 +125,12 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     }
     writeln!(out, "{:?}", s.call("shuffle", [1.into()])).unwrap();
     writeln!(out, "{:?}", s.quick::<i64, (i64, i64)>("shuffle").unwrap().call(1)).unwrap();
+    let batch = s.batch::<[i64; 2], i64>("share")?;
+    let mut out_rows = [0; 2];
+    assert!(batch.call(&[[7, 2], [5, 0]], &mut out_rows).unwrap_err().contains("item 1"));
+    batch.call(&[[7, 2], [-7, 2]], &mut out_rows)?;
+    assert_eq!(out_rows, [3, -3]);
+    assert!(s.batch::<f64, f64>("identity").is_err()); // this module rounds to f32
     let quick = s.quick::<(i64, i64), i64>("share")?;
     writeln!(out, "{:?} {:?} {:?}", quick.call((-7, 2)), quick.call((7, 0)), quick.call((i64::MIN, -1))).unwrap();
     let places = w.get("places")?;

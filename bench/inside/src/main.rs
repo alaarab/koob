@@ -25,7 +25,10 @@ fn sources(kib: usize) -> Vec<Source> {
 
 struct Meter(Option<std::fs::File>);
 impl Meter {
-    fn run<T>(&self, label: &str, rounds: usize, mut f: impl FnMut(usize) -> T) {
+    fn run<T>(&self, label: &str, rounds: usize, f: impl FnMut(usize) -> T) {
+        self.rows(label, rounds, 1, f)
+    }
+    fn rows<T>(&self, label: &str, rounds: usize, rows: usize, mut f: impl FnMut(usize) -> T) {
         let mut times = vec![];
         let mut counts = vec![];
         for _ in 0..7 {
@@ -42,9 +45,9 @@ impl Meter {
         }
         times.sort_unstable();
         counts.sort_unstable();
-        print!("{label:26} {:10.1} ns", times[3] as f64 / rounds as f64);
+        print!("{label:26} {:10.1} ns", times[3] as f64 / (rows * rounds) as f64);
         if !counts.is_empty() {
-            print!(" {:11.1} instructions", counts[3] as f64 / rounds as f64);
+            print!(" {:11.1} instructions", counts[3] as f64 / (rows * rounds) as f64);
         }
         println!();
     }
@@ -109,6 +112,27 @@ fn bench(m: &Meter, label: &str, s: &Script) -> Result<(), String> {
     m.run("Rust tick", 500_000, |i| i as i64 + 1);
     m.run("quick tick", 500_000, |i| tick.call(i as i64).unwrap());
     m.run("dynamic tick", 100_000, |i| s.call("tick", [(i as i64).into()]).unwrap().int());
+    // Compare the same increment on independent rows, including input loads
+    // and output stores in all three loops. Print the cost per row.
+    let batch = s.batch::<i64, i64>("tick")?;
+    let input: Vec<i64> = (0..1024).collect();
+    let mut rust = vec![0; input.len()];
+    let mut single = rust.clone();
+    let mut many = rust.clone();
+    m.rows("Rust tick in loop", 2000, input.len(), |_| {
+        for (y, x) in rust.iter_mut().zip(black_box(&input)) { *y = x + 1; }
+        black_box(&rust);
+    });
+    m.rows("quick tick in loop", 2000, input.len(), |_| {
+        for (y, &x) in single.iter_mut().zip(black_box(&input)) { *y = tick.call(x).unwrap(); }
+        black_box(&single);
+    });
+    m.rows("batch tick in loop", 2000, input.len(), |_| {
+        batch.call(black_box(&input), &mut many).unwrap();
+        black_box(&many);
+    });
+    assert_eq!(rust, single);
+    assert_eq!(rust, many);
     compare(m, s, 2)?;
     compare(m, s, 200)
 }

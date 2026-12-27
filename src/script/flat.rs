@@ -1141,3 +1141,75 @@ impl<A: Args, R: Gives> Quick<A, R> {
         Ok(R::get(&mut done.3, &mut bigs))
     }
 }
+
+
+/// A numeric rule applied to many independent inputs in order. Obtained from
+/// `Script::batch`. Binding and reloading work as for `Quick`.
+pub struct Batch<A, R>(Quick<A, R>);
+
+impl Script {
+    /// Bind one rule for a slice of calls. Each row must consist entirely of
+    /// 64-bit numbers, in slot order, without padding or conversions. For
+    /// example, two integer arguments fit `[i64; 2]`. Use `quick` for other types.
+    pub fn batch<A: Flat + Args + Copy, R: Flat + Gives + Copy>(&self, name: &str) -> Result<Batch<A, R>, String> {
+        let quick = self.quick::<A, R>(name)?;
+        let v = &self.version;
+        let f = &v.functions[name];
+        // The normal signature check includes names. Check actual storage
+        // against the code as well: this path never calls Flat::give or take.
+        fn direct<T: Flat>(v: &Version, types: impl Iterator<Item = Ty>) -> bool {
+            let mut memory = vec![];
+            T::memory(0, &mut memory);
+            let slots = types.flat_map(|t| v.slots(t).into_owned());
+            let mut count = 0;
+            for slot in slots {
+                let cell = match slot {
+                    Slot::Int => Cell::Int,
+                    Slot::Float if !v.single => Cell::Float,
+                    _ => return false,
+                };
+                if memory.get(count) != Some(&(count * 8, Some(cell))) {
+                    return false;
+                }
+                count += 1;
+            }
+            count > 0 && memory.len() == count && size_of::<T>() == count * 8 && align_of::<T>() >= align_of::<i64>()
+        }
+        if !direct::<A>(v, f.params.iter().map(|p| p.0)) || !direct::<R>(v, f.gives.iter().copied()) {
+            return Err(format!("`{name}` needs contiguous 64-bit numbers for a batch. Use quick for conversions"));
+        }
+        Ok(Batch(quick))
+    }
+}
+
+impl<A, R> Batch<A, R> {
+    /// Fill one output per input. Stops at the first error and reports its
+    /// zero-based index. Only earlier rows have complete results. Later rows
+    /// stay untouched. Each call gets the script's step limit at binding.
+    pub fn call(&self, input: &[A], output: &mut [R]) -> Result<(), String> {
+        extern "C" {
+            fn jit_batch(call: Call, steps: i64, given: *const i64, input: *const u8, output: *mut u8,
+                         len: usize, in_bytes: usize, out_bytes: usize, index: *mut usize, report: *mut Report) -> i32;
+        }
+        if input.len() != output.len() {
+            return Err(format!("{} batch inputs need as many outputs, got {}", input.len(), output.len()));
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        let q = &self.0;
+        let _heap = q.version.heap.lock();
+        let mut report = Report::empty();
+        let mut index = 0;
+        // Binding verified complete numeric rows. The slices cannot overlap,
+        // and every result bit pattern is valid even if the call stops early.
+        let error = unsafe {
+            jit_batch(q.call, q.limit, q.version.given.as_ptr(), input.as_ptr().cast(), output.as_mut_ptr().cast(),
+                      input.len(), size_of::<A>(), size_of::<R>(), &mut index, &mut report)
+        };
+        if error != 0 {
+            return Err(format!("batch item {index}: {}", failure(&q.version, &q.stamps, report)));
+        }
+        Ok(())
+    }
+}

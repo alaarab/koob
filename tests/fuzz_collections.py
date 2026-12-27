@@ -29,6 +29,19 @@ function main() uses Console {
     for (const k of data.slice(3)) {
       rows.push({ key: keys[k], text: names[k], items: [rows.length] })
     }
+    // Keep a snapshot across conditional pushes, including growth with room left
+    // in the previous allocation. An item can itself be shared with the input.
+    let queue: Row[] = []
+    let snapshot: Row[] = []
+    for (const row of rows) {
+      const i = row.items[0]
+      if (i == (rows.length >> 1)) snapshot = queue
+      if (data[i + 3] != 0) queue.push(row)
+      if (data[i + 3] == 1) queue.pop()
+    }
+    if (queue.length > 0) queue[0].items[0] = -3
+    console.log(show(snapshot))
+    console.log(show(queue))
     let byKey = rows.sortBy(r => r.key)
     const byText = rows.sortBy(r => r.text)
     const byBoth = byText.sortBy(r => r.key)
@@ -71,6 +84,11 @@ def program(single):
         needle = rng.choice([-2, -1, rng.randint(0, n)])
         lines.append(" ".join(map(str, [start, count, needle, *keys])))
         ids = list(range(n))
+        queue = [i for i in ids if keys[i] > 1]
+        want.append(",".join(str(i) for i in queue if i < n // 2))
+        if queue:
+            queue[0] = -3
+        want.append(",".join(map(str, queue)))
         by_key = sorted(ids, key=lambda i: ranks[keys[i]])
         by_text = sorted(ids, key=lambda i: names[keys[i]])
         both = sorted(ids, key=lambda i: (ranks[keys[i]], names[keys[i]]))

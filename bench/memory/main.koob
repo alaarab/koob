@@ -33,6 +33,18 @@ function visible(n: int, ticks: int): int {
   return score
 }
 
+// Control for visible when no later pass needs the points.
+function direct(n: int, ticks: int): int {
+  let score = 0
+  for (let t = 0; t < ticks; t++) {
+    for (let i = 0; i < n; i++) {
+      const x = (i * 7919 + t) & 65535
+      if (x < 44000) score += x ^ (i ^ t)
+    }
+  }
+  return score
+}
+
 // Stationary units indexed by id. A compact list is the control for both layouts.
 function damage(n: int, ticks: int, stride: int): int {
   let hp: Record<int, int> = {}
@@ -58,6 +70,7 @@ function main() uses Console {
   const n = parseInt(a[1])
   const ticks = parseInt(a[2])
   if (a[0] == "visible") console.log(visible(n, ticks))
+  else if (a[0] == "direct") console.log(direct(n, ticks))
   else if (a[0] == "dense" || a[0] == "sparse") console.log(damage(n, ticks, a[0] == "dense" ? 1 : 97))
   else if (a[0] == "wide" || a[0] == "compact") console.log(scan(n, ticks, a[0] == "wide"))
   else console.log(predict(n, ticks, a[0] == "slice"))

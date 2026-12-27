@@ -450,6 +450,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         test_ids.push(module.declare_function(&format!("t{i}"), Linkage::Local, &s).unwrap());
     }
 
+    let quick_push = !profiling && std::env::var_os("SKIP_INLINE_PUSH").is_none();
     let mut data = Data::default();
     let mut fcx = FunctionBuilderContext::new();
     let all: Vec<FuncId> = funcs.iter().map(|i| ids.funcs[i]).chain(test_ids.iter().copied()).collect();
@@ -513,7 +514,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
-            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -607,6 +608,7 @@ struct Gen<'x, 'p, 'a> {
     /// The location of the function, if its steps count.
     line: Option<i64>,
     watch: Watch,
+    quick_push: bool,
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
     run: *mut Run,
@@ -728,6 +730,29 @@ impl Gen<'_, '_, '_> {
     fn dead(&mut self) {
         let b = self.b.create_block();
         self.b.switch_to_block(b);
+    }
+    // Same guard as rt_push. A single owner and a spare slot are both
+    // necessary. Shared lists, literals and full blocks go to the runtime.
+    fn push(&mut self, args: &[Value], out: R) {
+        let (list, flags) = (args[0], MemFlagsData::trusted());
+        let count = self.b.ins().load(I64, flags, list, 0);
+        let len = self.b.ins().load(I64, flags, list, 8);
+        let cap = self.b.ins().load(I64, flags, list, 16);
+        let unique = self.b.ins().icmp_imm_s(IntCC::Equal, count, 1);
+        let room = self.b.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+        let fits = self.b.ins().band(unique, room);
+        let (append, grow, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(grow);
+        self.b.ins().brif(fits, append, &[], grow, &[]);
+        self.b.switch_to_block(append);
+        let next = self.b.ins().iadd_imm_s(len, 1);
+        self.b.ins().store(flags, next, list, 8);
+        self.set(out, list);
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(grow);
+        self.call(self.ids.runtime["push"], args, &[out]);
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(after);
     }
     fn item(&mut self, list: Value, i: Value, size: u32) -> Value {
         let offset = self.b.ins().imul_imm_s(i, size as i64);
@@ -921,7 +946,16 @@ impl Gen<'_, '_, '_> {
                 }
                 let previous = self.b.srcloc();
                 if self.profile.is_none() { self.b.set_srcloc(SourceLoc::new(*site)); }
-                if *name == "fail" {
+                // Adding blocks for a long sequence of individual pushes can
+                // nearly double live compilation work. Pay for them in loops only.
+                let in_loop = self.quick_push && !self.loops.is_empty();
+                if in_loop && *name == "push" {
+                    self.push(&args, out.unwrap());
+                } else if in_loop && *name == "last" {
+                    let len = self.b.ins().load(I64, flags, args[0], 8);
+                    let last = self.b.ins().iadd_imm_s(len, -1);
+                    self.set(out.unwrap(), last);
+                } else if *name == "fail" {
                     // Arithmetic that always fails. It stops here as any other does, so that Windows can show the calls, too.
                     // Not `trap`: Cranelift moves that to the branch before it, which has no location.
                     let yes = self.b.ins().iconst(I64, 1);

@@ -46,6 +46,19 @@ fn visible(n: i64, ticks: i64) -> i64 {
     score
 }
 
+fn direct(n: i64, ticks: i64) -> i64 {
+    let mut score = 0;
+    for t in 0..ticks {
+        for i in 0..n {
+            let x = (i * 7919 + t) & 65535;
+            if x < 44000 {
+                score += x ^ (i ^ t);
+            }
+        }
+    }
+    score
+}
+
 fn damage(n: i64, ticks: i64, stride: i64) -> i64 {
     let mut hp = BTreeMap::new();
     for i in 0..n {
@@ -92,6 +105,7 @@ fn main() {
     let ticks = args[3].parse().unwrap();
     let score = match args[1].as_str() {
         "visible" => visible(n, ticks),
+        "direct" => direct(n, ticks),
         "dense" | "sparse" => {
             let stride = if args[1] == "dense" { 1 } else { 97 };
             if args.len() > 4 { sorted(n, ticks, stride) } else { damage(n, ticks, stride) }

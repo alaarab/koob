@@ -836,6 +836,20 @@ RT int64_t rt_push(int64_t x, int64_t d) {
     o->len++;
     return VAL(o);
 }
+// A speculative reservation must not grow the heap or report a failure
+// before an earlier error in the loop. Leave that case to ordinary pushes.
+RT int64_t rt_fits_extend(int64_t x, int64_t d, int64_t n) {
+    if (!n) return 1;
+    if ((uint64_t)n >> 40) return 0;
+    Obj *o = OBJ(x);
+    if (o->count == 1 && o->len + n <= o->cap) return 1;
+    const Desc *desc = (const Desc *)(uintptr_t)d;
+    uint64_t limit = (uint64_t)1 << (sizeof(size_t) == 4 ? 31 : 40);
+    if ((uint64_t)(o->len + n) > (limit - sizeof(Obj)) / desc->size) return 0;
+    int k = block_size(sizeof(Obj) + (uint64_t)(o->len + n) * desc->size);
+    Heap *h = HEAP;
+    return h->free_lists[k] || (h->region_next && ((size_t)1 << k) <= (size_t)(h->region_end - h->region_next));
+}
 // Makes room for n more items.
 RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
     if (n == 0) return x;
@@ -3618,7 +3632,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(last),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),

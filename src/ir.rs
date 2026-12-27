@@ -155,7 +155,7 @@ impl Locs {
 }
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 45] = [
+const INTERNAL: [(&str, &str, &str); 46] = [
     ("slice", "iii", "i"),
     ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
@@ -179,6 +179,7 @@ const INTERNAL: [(&str, &str, &str); 45] = [
     ("reuse", "ii", "i"),
     ("cut", "ii", "i"),
     ("extend", "iii", "i"),
+    ("fits_extend", "iii", "i"),
     ("unique", "ii", "i"),
     ("push", "ii", "i"),
     ("remove", "iii", "i"),

@@ -125,7 +125,8 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
     }
     let code = std::mem::take(&mut b.code);
     let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code);
-    let code = room(&mut f, code, plain);
+    let mut fallback = HashMap::new();
+    let code = room(&mut f, code, plain, &mut fallback);
     b.code = match first {
         Some(first) => {
             f = Func::new(f.regs, b.params, &code);
@@ -140,6 +141,10 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
             rounds(&mut f, code)
         }
     };
+    if !fallback.is_empty() {
+        restore_loops(&mut b.code, &mut fallback);
+        debug_assert!(fallback.is_empty());
+    }
     b.regs = f.regs;
     b.new_origins();
 }
@@ -308,37 +313,89 @@ fn can_reserve(code: &[Inst], plain: &Plain) -> bool {
     safe
 }
 
-fn room(f: &mut Func, code: Vec<Inst>, plain: &Plain) -> Vec<Inst> {
+// Keep a single push in a pure loop eligible for sharing even if computing
+// an item can fail. Check space first. No other allocation may intervene.
+fn can_try(code: &[Inst], plain: &Plain) -> bool {
+    let (mut pure, mut pushes) = (true, 0);
+    each(code, &mut |i| match i {
+        Inst::Runtime(_, "push", ..) => pushes += 1,
+        Inst::Runtime(_, name, ..) => pure &= *name == "last" || PLAIN.contains(name),
+        Inst::Call(_, f, ..) => pure &= plain.contains_key(f),
+        Inst::Given(..) => pure = false,
+        _ => {}
+    });
+    pure && pushes == 1
+}
+
+// The original loop uses the same registers as the fast path. Restore
+// it after the sharing proof has counted the writes in the fast path.
+fn restore_loops(code: &mut [Inst], fallback: &mut HashMap<R, Inst>) {
+    for i in code {
+        match i {
+            Inst::If(c, x, y) => {
+                restore_loops(x, fallback);
+                if let Some(original) = fallback.remove(c) {
+                    debug_assert!(y.is_empty());
+                    y.push(original);
+                } else {
+                    restore_loops(y, fallback);
+                }
+            }
+            Inst::Loop(x, _) => restore_loops(x, fallback),
+            _ => {}
+        }
+    }
+}
+
+fn room(f: &mut Func, code: Vec<Inst>, plain: &Plain, fallback: &mut HashMap<R, Inst>) -> Vec<Inst> {
     let mut out = Vec::with_capacity(code.len());
     for i in code {
         match i {
             Inst::If(c, x, y) => {
-                let x = room(f, x, plain);
-                out.push(Inst::If(c, x, room(f, y, plain)));
+                let x = room(f, x, plain, fallback);
+                out.push(Inst::If(c, x, room(f, y, plain, fallback)));
             }
             Inst::Loop(x, at) => {
-                let mut x = room(f, x, plain);
-                if let Some(l) = counted(f, &x, true).filter(|_| can_reserve(&x, plain)) {
+                let mut x = room(f, x, plain, fallback);
+                let mut guard = None;
+                if let Some(l) = counted(f, &x, true) {
+                    let safe = can_reserve(&x, plain);
+                    if !safe && !can_try(&x, plain) {
+                        out.push(Inst::Loop(x, at));
+                        continue;
+                    }
                     let mut end = None;
                     let mut k = l.at;
                     while k + 4 < x.len() {
                         k += 1;
                         let Some((list, desc)) = one_push(f, &x, k) else { continue };
                         let end = *end.get_or_insert_with(|| limit(f, &x, &l, &mut out));
-                        let [n, d, len, base, new, at] = [0; 6].map(|_| f.reg(false));
+                        let [n, d, len, base, new, index] = [0; 6].map(|_| f.reg(false));
                         out.extend([
                             Inst::Bin(Bin::Distance, n, end, l.i, 0),
                             Inst::Desc(d, desc),
+                        ]);
+                        if !safe {
+                            let fits = f.reg(false);
+                            out.push(Inst::Runtime(Some(fits), "fits_extend", vec![list, d, n], crate::ir::NO_CALL));
+                            fallback.insert(fits, Inst::Loop(x.clone(), at));
+                            guard = Some((fits, out.len()));
+                        }
+                        out.extend([
                             Inst::Len(len, list),
                             Inst::Bin(Bin::SubWrap, base, len, l.i, 0),
                             Inst::Runtime(Some(new), "extend", vec![list, d, n], crate::ir::NO_CALL),
                             Inst::Copy(list, new),
                         ]);
                         let Inst::KnownItem(to, _, _, size) = x[k + 3] else { unreachable!() };
-                        x.splice(k..k + 4, [Inst::Bin(Bin::AddWrap, at, base, l.i, 0), Inst::KnownItem(to, list, at, size)]);
+                        x.splice(k..k + 4, [Inst::Bin(Bin::AddWrap, index, base, l.i, 0), Inst::KnownItem(to, list, index, size)]);
                     }
                 }
                 out.push(Inst::Loop(x, at));
+                if let Some((fits, start)) = guard {
+                    let fast = out.split_off(start);
+                    out.push(Inst::If(fits, fast, vec![]));
+                }
             }
             i => out.push(i),
         }

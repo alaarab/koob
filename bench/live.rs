@@ -13,13 +13,33 @@ use std::{env, fs, path::Path};
 
 const SEEDS: usize = 48;
 
+// A save takes wall time, including scheduler delays. For throughput on
+// Linux, time the foreground thread like the single-thread work in gap.py.
+#[cfg(target_os = "linux")]
+fn clock() -> Duration {
+    use std::ffi::c_long;
+    extern "C" {
+        fn clock_gettime(clock: i32, out: *mut [c_long; 2]) -> i32;
+    }
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+    let mut stamp = [0; 2];
+    assert_eq!(unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut stamp) }, 0);
+    Duration::new(stamp[0] as u64, stamp[1] as u32)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clock() -> Duration {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
+}
+
 fn batch(run: &impl Fn(i64) -> i64, answers: &[i64]) -> f64 {
     let mut got = [0; SEEDS];
-    let start = Instant::now();
+    let start = clock();
     for (k, value) in got.iter_mut().enumerate() {
         *value = run(black_box(k as i64 + 1));
     }
-    let elapsed = start.elapsed();
+    let elapsed = clock() - start;
     assert_eq!(got, answers);
     elapsed.as_secs_f64() * 1e6 / SEEDS as f64
 }
@@ -57,7 +77,7 @@ fn measure(file: &Path, name: &str, rust: fn(i64) -> i64) {
         (median(&run, &expected), median(&rust, &answers))
     });
 
-    let unrelated = changed + "\nfunction revision(): int { return 2 }\n";
+    let unrelated = format!("function revision(n: int): int {{ return n + 1 }}\n{changed}");
     let save = Instant::now();
     fs::write(file, unrelated).unwrap();
     assert!(script.reload().unwrap());
@@ -83,6 +103,7 @@ fn main() {
     let dir = env::temp_dir().join(format!("{NAME}-live-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let file = dir.join(format!("main.{NAME}"));
+    println!("Save and edit in wall ms. Calls in {} µs per seed.", if cfg!(target_os = "linux") { "thread CPU" } else { "wall" });
     println!("workload      save ms   0.1s µs  Rust µs  ratio     1s µs  Rust µs  ratio     5s µs  Rust µs  ratio   edit ms  reuse µs");
     for (name, rust) in workloads {
         if names.is_empty() || names.iter().any(|n| n == name) {

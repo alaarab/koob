@@ -615,12 +615,14 @@ impl Column<'_> {
             out.set_len(self.len);
             return out;
         }
-        let (mut at, slots) = (self.at, &mut [0; MOST][..self.kinds.len()]);
-        for _ in 0..self.len {
-            slots.iter_mut().enumerate().for_each(|(k, x)| *x = at.get(k));
-            out.push(T::take(&mut Source(slots.iter())));
-            at.at = at.at.wrapping_add(self.step);
-        }
+        let mut at = self.at;
+        with_slots::<64, _>(self.kinds.len(), |slots| {
+            for _ in 0..self.len {
+                slots.iter_mut().enumerate().for_each(|(k, x)| *x = at.get(k));
+                out.push(T::take(&mut Source(slots.iter())));
+                at.at = at.at.wrapping_add(self.step);
+            }
+        });
         out
     }
     /// Writes an item to each place, and lets go of what was there if there was something.
@@ -629,15 +631,16 @@ impl Column<'_> {
             return self.copy(runs, items.as_ptr() as *mut u8, size_of::<T>(), false);
         }
         let (count, old) = (self.kinds.len(), old && self.kinds.iter().any(|k| k.is_ref()));
-        let slots = &mut [0; MOST][..count];
-        for x in items {
-            x.give(&mut Sink(slots.iter_mut()));
-            if old {
-                release(self.kinds, &self.at.all(count));
+        with_slots::<64, _>(count, |slots| {
+            for x in items {
+                x.give(&mut Sink(slots.iter_mut()));
+                if old {
+                    release(self.kinds, &self.at.all(count));
+                }
+                self.at.set_all(slots);
+                self.at.at = self.at.at.wrapping_add(self.step);
             }
-            self.at.set_all(slots);
-            self.at.at = self.at.at.wrapping_add(self.step);
-        }
+        });
     }
 }
 
@@ -798,8 +801,15 @@ impl Script {
 
 // ---- Calls that make nothing but the lists that they give ----
 
-/// The most numbers and texts that a `Quick` function can take or return, and that an item can have.
-const MOST: usize = 64;
+/// Keep small calls and conversions on the stack. A wide list needs scratch space once per column.
+#[inline]
+fn with_slots<const N: usize, R>(n: usize, f: impl FnOnce(&mut [i64]) -> R) -> R {
+    if n > N {
+        return f(&mut vec![0; n]);
+    }
+    let mut local = [MaybeUninit::<i64>::uninit(); N];
+    f(zeros(&mut local[..n]))
+}
 
 /// A function whose types were compared with Rust's once, so that a call only copies numbers.
 /// It stays the function of the code that it came from, also after a reload.
@@ -902,7 +912,7 @@ impl Version {
             parts.push(p);
             names.push(n);
         }
-        if code != parts || parts.len() > MOST {
+        if code != parts {
             return Err(other_type((&code, &here), (&parts, &names)).unwrap_or_else(|| format!("{code:?}, and not {parts:?}")));
         }
         if let Some(other) = other_name(&here, &names) {
@@ -924,9 +934,12 @@ fn zeros(room: &mut [MaybeUninit<i64>]) -> &mut [i64] {
 }
 impl<A: Args, R: Gives> Quick<A, R> {
     pub fn call(&self, args: A::With<'_>) -> Result<R, String> {
-        // Only as many as the function has are ever used, so the others don't get a value.
-        let (mut from, mut to) = ([const { MaybeUninit::<i64>::uninit() }; MOST], [const { MaybeUninit::<i64>::uninit() }; MOST]);
-        let (from, to) = (zeros(&mut from[..self.params]), zeros(&mut to[..self.gives]));
+        with_slots::<128, _>(self.params + self.gives, |room| {
+            let (from, to) = room.split_at_mut(self.params);
+            self.run(args, from, to)
+        })
+    }
+    fn run(&self, args: A::With<'_>, from: &mut [i64], to: &mut [i64]) -> Result<R, String> {
         // Dropping a value locks the heap, so this comes first.
         if A::wrong(&args, &mut Bigs { next: self.bigs[0].iter(), spare: None }) {
             return Err("a `Value` here isn't what the function takes, or comes from another version of the code. `adopt` carries it over".into());

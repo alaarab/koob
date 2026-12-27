@@ -560,7 +560,11 @@ def program():
     for _ in range(rnd.randrange(2, 5)):
         # A function gets one variable to change, and a copy of another one that it may keep and change as well.
         f = main.name()
-        inner = {"say": say, "p": env["a"], "q": copy.deepcopy(env["b"])}
+        # Rust can also lend the same state twice, even to a rule changing its first argument.
+        other = rnd.choice(["a", "b", "b"])
+        if other == "a":
+            shapes["shared: ref and value together"] += 1
+        inner = {"say": say, "p": env["a"], "q": copy.deepcopy(env[other])}
         body = Body(types, inner, [Place("p", ("p",), t), Place("q", ("q",), t)])
         body.done = []
         body.line("let q = q0")
@@ -569,7 +573,7 @@ def program():
         body.say(Place("p", ("p",), t))
         body.say(Place("q", ("q",), t))
         code += [f"function {f}(ref p: {types.text(t)}, q0: {types.text(t)}, given: int[]) uses Console {{"] + body.lines + ["}"]
-        main.line(f"{f}(a, b, given)")
+        main.line(f"{f}(a, {other}, given)")
         env["a"] = inner["p"]
         main.say(Place("b", ("b",), t))
         if rnd.random() < 0.5:
@@ -654,7 +658,7 @@ def main():
 
 ALL = ["shared: " + s for s in ("assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "among a map's values", "looked up", "in a list and out", "from the end", "reduced",
     "slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "appended to nothing", "joined", "object spread", "into a part of something", "with a function that changes its own",
-    "given back through ref", "into a new variable")] + ["changed: " + s for s in ("in place", "through ref", "to another part", "to something new", "in a loop over it", "push", "insert",
+    "given back through ref", "ref and value together", "into a new variable")] + ["changed: " + s for s in ("in place", "through ref", "to another part", "to something new", "in a loop over it", "push", "insert",
     "pop or splice", "key deleted", "key set", "the first one", "the copy", "inside of a part that is shared")] + ["changed three deep or more", "shared in loops", "a list of its own that goes into another one",
     "a list turned", "a list sorted", "a list longer", "a list doubled", "a list fewer",
     "named twice in a return", "named twice in its own new value",

@@ -46,7 +46,8 @@ impl Sink<'_> {
 ///
 /// # Safety
 /// What `parts`, `take`, `give` and `memory` say has to fit together, and `memory` has to name every byte of the type that isn't padding:
-/// values are made and read by it alone. So only the macros should write this.
+/// values are made and read by it alone. For numeric cells the indicated Rust fields must
+/// accept every bit pattern. Only the macros should write this.
 pub unsafe trait Flat: Sized {
     #[doc(hidden)]
     fn parts(out: &mut Vec<Part>);
@@ -176,6 +177,28 @@ unsafe impl<T: Flat + 'static> Gives for Vec<T> {
     fn get(from: &mut Source, bigs: &mut Bigs) -> Vec<T> {
         let Some(Big(Kind::List(rows))) = bigs.next.next() else { unreachable!() };
         unsafe { rows.read(from.next()) }
+    }
+}
+/// Lend a resident value to a quick call. The root stays in Rust even on failure.
+/// Only the slots cross the boundary. The rule gets its own copy on first change.
+unsafe impl Args for &Value {
+    type With<'a> = &'a Value;
+    fn takes(out: &mut Takes) {
+        Value::takes(out);
+    }
+    #[inline]
+    fn wrong(with: &&Value, bigs: &mut Bigs) -> bool {
+        Value::wrong(with, bigs)
+    }
+    #[inline]
+    fn fill(with: &Value, bigs: &mut Bigs, to: &mut Sink) {
+        let (Some(Big(Kind::Value(_, _, kinds))), Value::Object(o)) = (bigs.next.next(), with) else { unreachable!() };
+        // The call releases these references exactly as for a moved Value. Keep
+        // the outside count intact so a failed call can find the original.
+        unsafe { retain(kinds, &o.slots) };
+        let (slots, rest) = std::mem::take(&mut to.0).into_slice().split_at_mut(kinds.len());
+        slots.copy_from_slice(&o.slots);
+        to.0 = rest.iter_mut();
     }
 }
 /// The state of a game goes in here and comes out again without a copy. If something else holds a part of it, such as a clone,
@@ -675,6 +698,21 @@ impl Lookup<'_> {
         let (ty, at) = self.find(path)?;
         if let Ty::List(l) = ty { Ok((l, at)) } else { Err(format!("{} is {}, not a list", place(path), self.version.show(ty))) }
     }
+    /// Only a complete, contiguous match can be borrowed. In particular, a
+    /// bool or enum in Rust cannot represent every possible byte in a list.
+    unsafe fn numeric<T: Flat + Copy>(&self, path: &str) -> Result<(*mut T, usize), String> {
+        let (list, at) = self.list(path)?;
+        let rows = Rows::new::<T>(self.version, list)?;
+        let x = at.get(0);
+        let (size, len) = (size_of::<T>(), len_of(x));
+        let data = (x as usize + HEADER) as *mut T;
+        if size == 0 || rows.step != size || rows.runs.as_deref() != Some(&[(0, 0, size)])
+            || rows.kinds.iter().any(|s| !matches!(s, Slot::Int | Slot::Float))
+            || len > isize::MAX as usize / size || !data.is_aligned() || align_of::<T>() > 8 {
+            return Err(format!("{} needs matching numeric fields without padding to borrow as a slice", place(path)));
+        }
+        Ok((data, len))
+    }
     /// Reaches a field of a list's items. `field` can be "" for whole items.
     unsafe fn column<T: Flat, R>(&self, list: &str, field: &str, f: impl FnOnce(Column) -> Result<R, String>) -> Result<R, String> {
         let (l, at) = self.list(list)?;
@@ -701,6 +739,43 @@ impl Lookup<'_> {
 impl Value {
     fn list(&self) -> Result<&Object, String> {
         if let Value::Object(o) = self { Ok(o) } else { Err(format!("{self:?} holds no lists")) }
+    }
+    /// Borrows a list of numbers or numeric records in place. Use `""` for a list
+    /// that is the value itself. Rust and the code must have identical layouts,
+    /// including precision and field order. Use `read` when conversion is needed.
+    pub fn slice<T: Flat + Copy>(&self, path: &str) -> Result<&[T], String> {
+        let o = self.list()?;
+        let _heap = o.version.heap.lock();
+        unsafe {
+            let (at, len) = o.lookup().numeric::<T>(path)?;
+            // The borrowed root keeps every item alive and prevents writes through
+            // any other value. The heap never moves a live allocation.
+            Ok(std::slice::from_raw_parts(at, len))
+        }
+    }
+
+    /// Borrows items for writing. A snapshot keeps its old items. Only the lists
+    /// shared on the way to this one need copying. The length cannot change.
+    pub fn slice_mut<T: Flat + Copy>(&mut self, path: &str) -> Result<&mut [T], String> {
+        let Value::Object(o) = self else { return Err("this value holds no lists".into()) };
+        let version = o.version.clone();
+        let _heap = version.heap.lock();
+        unsafe {
+            // Check before detaching anything, including read-only map keys.
+            let (_, len) = Lookup { access: Access::CheckWrite, ..o.lookup() }.numeric::<T>(path)?;
+            if len == 0 {
+                return Ok(&mut []);
+            }
+            let at = o.change(|lookup| {
+                let (l, at) = lookup.list(path)?;
+                let x = rt_unique(at.get(0), version.code().desc(l));
+                at.set(0, x);
+                Ok::<_, String>((x as usize + HEADER) as *mut T)
+            })?;
+            // change restored the outside count. The exclusive root borrow and
+            // uniqueness along the whole path exclude all other item accesses.
+            Ok(std::slice::from_raw_parts_mut(at, len))
+        }
     }
     /// How many items the list or map at a path has.
     pub fn len_at(&self, path: &str) -> Result<usize, String> {
@@ -850,6 +925,9 @@ impl Script {
     ///
     ///     let step = rules.quick::<(Value, &[Event]), (Vec<Hit>, Value)>("step")?;
     ///     let (hits, world) = step.call((world, &events))?;
+    ///
+    /// Pass `&Value` to keep the original even if a call fails. The rule shares lists until
+    /// it changes them. For an in-place update, move the `Value` instead.
     ///
     /// Two fields of the same type, or two cases of an enum, that change places in the code go unnoticed here, unless Rust
     /// has names for them too, see `fields!` and `cases!`.

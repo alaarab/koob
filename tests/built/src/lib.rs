@@ -142,6 +142,18 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     }
     let pull = s.quick::<([f32; 3], &[[f32; 3]]), [f32; 3]>("pull")?;
     writeln!(out, "{:?}", pull.call(([0.3, 0.0, 0.0], &w.read("places", "")?))).unwrap();
+    // Borrow the same memory from Rust and from the rule, also on phones and the web.
+    let shared = s.quick::<([f32; 3], &Value), [f32; 3]>("pull")?;
+    let view = places.slice::<[f32; 3]>("")?;
+    assert_eq!(shared.call(([0.3, 0.0, 0.0], &places))?, pull.call(([0.3, 0.0, 0.0], view))?);
+    let mut items = s.call("fill", [0.into(), 3.into()])?;
+    let saved = items.clone();
+    let original = saved.slice::<i64>("")?;
+    items.slice_mut::<i64>("")?[0] = 42;
+    let index = s.quick::<(&Value, i64), i64>("pick")?;
+    assert!(index.call((&items, 3)).is_err());
+    assert_eq!(index.call((&items, 0))?, 42);
+    assert_eq!(original, [0, 1, 2]);
     // Each of these fails, and nothing is lost by that.
     let pick = s.quick::<(&[i64], i64), i64>("pick")?;
     s.limit = 1_000_000_000;

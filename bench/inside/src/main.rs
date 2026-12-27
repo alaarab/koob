@@ -60,17 +60,30 @@ fn compare(m: &Meter, script: &Script, kib: usize) -> Result<(), String> {
     let state = script.quick::<&[Source], Value>("keep")?.call(&all)?;
     let power = script.quick::<(&[Source], i64), f64>("power")?;
     let rule = script.quick::<(Value, f64, f64), f64>("damage")?;
+    let shared = script.quick::<(&Value, i64), f64>("power")?;
+    let borrowed = script.quick::<(&Value, f64, f64), f64>("damage")?;
+    let view = state.slice::<Source>("")?;
+    assert_eq!(view, all);
     assert_eq!(state.read::<Source>("", "")?, all);
+    // A bad index returns an error. The next call and the borrowed view still work.
+    assert!(shared.call((&state, n as i64)).unwrap_err().contains("there is no item"));
+    assert_eq!(view, all);
     for i in 0..32 {
         assert_eq!(power.call((&all, i))?, all[i as usize].power);
+        assert_eq!(shared.call((&state, i))?, all[i as usize].power);
         let x = i as f64;
+        assert_eq!(borrowed.call((&state, x, 2.0))?, damage(&all, x, 2.0));
         assert_eq!(rule.call((state.clone(), x, 2.0))?, damage(&all, x, 2.0));
     }
     println!("{kib} KiB, {n} sources");
     m.run("Rust slice + index", 500_000, |i| black_box(&all)[i % n].power);
     m.run("Rust slice into Koob", rounds, |i| power.call((&all, (i % n) as i64)).unwrap());
+    m.run("resident + index", 100_000, |i| shared.call((&state, (i % n) as i64)).unwrap());
+    m.run("look up slice", 10_000, |_| state.slice::<Source>("").unwrap());
+    m.run("reuse slice + index", 500_000, |i| black_box(view)[i % n].power);
     m.run("read back to Vec", rounds, |_| state.read::<Source>("", "").unwrap());
     m.run("Rust damage", rounds, |i| damage(&all, (i % 32) as f64, 2.0));
+    m.run("damage with borrow", rounds, |i| borrowed.call((&state, (i % 32) as f64, 2.0)).unwrap());
     m.run("damage with clone", rounds, |i| rule.call((state.clone(), (i % 32) as f64, 2.0)).unwrap());
     Ok(())
 }

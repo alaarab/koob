@@ -45,3 +45,44 @@ the multiplier between one and two. From starting the file write through
 the median was 9.88 ms (73.1 million instructions) at 2 KiB and 12.17 ms
 (89.7 million) at 200 KiB. This includes neither editor polling nor drawing.
 A handle from the old version cannot take the new version's state.
+
+## Borrowing a resident state
+
+Pass a list from Rust once through a quick function that returns it as a
+`Value`, or start with the state a rule already returned. Bind the next
+call with `quick::<(&Value, i64), f64>("power")` and call it with
+`(&state, index)`. This borrows the Rust root and gives the rule a counted
+reference. The list has no per-item transfer. The original survives an error.
+A rule writing through `ref` gets a private copy and returns the changed
+value. Move a unique `Value` instead for in-place changes when the old
+version isn't needed.
+
+Use `state.slice::<Source>("")?` to read the same list from Rust and
+`state.slice_mut::<Source>("")?` to change it. A path such as
+`"teams.0.sources"` works too. A mutable borrow makes each shared list
+on the path unique first. The slice cannot outlive the value. No heap
+lock is held while Rust uses it. The runtime does not relocate live items,
+and numeric payloads contain no references for error recovery to trace.
+Only matching numeric layouts work, including field order, precision,
+stride and alignment. Use `read` and `write` for conversions, enums,
+booleans, strings or changing length. Ordinary Rust slices still copy
+on entry because they have no Koob list header or ownership counts.
+
+The same host, including the checked call and its error boundary, measured
+the following medians after adding borrowing. Units are instructions / ns.
+
+| Operation | 2 KiB built | 200 KiB built | 2 KiB live | 200 KiB live |
+|---|---:|---:|---:|---:|
+| Borrow and index in Koob | 613 / 30 | 613 / 31 | 633 / 29 | 633 / 28 |
+| Resolve and check a Rust slice | 9,576 / 576 | 9,576 / 527 | 9,719 / 523 | 9,719 / 540 |
+| Index that slice in Rust | 22 / 1.2 | 22 / 1.2 | 22 / 1.1 | 22 / 1.2 |
+| Damage with borrow | 1,418 / 120 | 77,451 / 7,205 | 1,937 / 179 | 128,658 / 14,122 |
+| Rust damage | 947 / 143 | 92,820 / 14,119 | 947 / 142 | 92,820 / 14,231 |
+
+The 200 KiB built input went from 10,323 to 613 instructions. Looking up a
+slice each time still pays for comparing field names and layouts. Reusing
+the resulting slice matches ordinary Rust indexing. Borrowing instead of
+cloning removed 606 instructions per damage call in both modes. At 64
+sources live still took 26% longer than Rust. Batch work into one call
+when possible. The benchmark tests recovery from an out-of-range index
+while Rust holds a slice and verifies the next result.

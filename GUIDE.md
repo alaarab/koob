@@ -191,3 +191,26 @@ Everything there is. A name from JavaScript that isn't here doesn't exist. Your 
 - **Rules**: `never("a debt", (s: State) => s.money < 0)` beside `start(): State`, `step(ref s: State, input: Move)` and
   `bot(s: State, seed: int): Move`. `koob test .` plays many games to break it, and shows the shortest one that does.
 - **Tests**: `test("name", () => { ... })`, `expect(condition)`, `expect(a).toBe(b)`. `hash(x)` is a number for any value.
+
+## Saving a running program
+
+Keep the state in a struct, enum, list or map returned by the program. In Rust the calls are the same for a live script and one built into the application.
+
+```rust
+let bytes = world.save()?;
+// In the next version of the program, start supplies defaults for new fields.
+let fresh = rules.call("start", [])?;
+let (world, changes) = rules.restore_report(&bytes, Some(fresh))?;
+for change in changes { eprintln!("{change}"); }
+```
+
+- `rules.restore(&bytes)?` uses the type's defaults. Numbers start at zero, booleans at false, text, lists and maps empty, and enums at their first case. A required recursive child needs a value.
+  `restore_into(&bytes, Some(fresh))` keeps defaults from `fresh` in structs and matching enum cases. The saved items replace a list or map as a whole.
+- Fields and cases match by name, case arguments by position. Reordering fields or cases is safe. A rename looks like a removal and an addition.
+  Incompatible fields and removed cases leave the default in place. A map drops keys whose case is gone. `restore_report` also returns up to 64 messages about such changes.
+  To move data to a new name, keep the old field for one version and copy its value after restoring.
+- In a page made by `koob web`, after startup, `koobState.save()` gives a `Uint8Array`. `koobState.restore(bytes)` replaces the running state and returns the messages.
+  A bad file throws and leaves the state alone. In Rust a bad file gives `Err`.
+- The versioned bytes use UTF-8, variable-length signed integers and little-endian floating-point bits at the program's precision.
+  A checksum catches accidents. Check the values yourself before trusting another player's save.
+  The file and the allocation budget are each limited to 64 MiB, with a smaller budget for small inputs and a depth limit of 500. Shared lists are written once per occurrence.

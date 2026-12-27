@@ -30,7 +30,7 @@ game has been tried. The only Amper game with Koob in it is the practice game, a
 | 3D | Missing in Koob | Amper draws in 3D, and Koob only says where things are. Koob has no shaders, meshes or cameras. | Test: the practice game's 3D arena drew in a browser |
 | Sound | Partly | Rules can ask Amper to play or stop a sound by name. Koob can't mix or load sound itself, apart from simple tones on its own web pages. | Code. No test plays a sound through Amper. |
 | Network | Partly | Koob has no network. Amper sends the data. The practice game predicts moves with Koob rules and stayed correct with simulated packet loss. Its conversion between Koob and Amper's network types is written by hand. | Test, here, in one process. Never between two computers. |
-| Replays | Partly | The same input gives the same bits. A Koob state can be copied and compared, but there is no way to save one to a file or send it. | Test, here and GitHub, and code |
+| Replays | Partly | The same input gives the same bits. A Koob state can be saved as bytes and restored after the code changes. | Test, here and GitHub, and code |
 | Browser | Partly | Rules give the same bits in Chromium, Firefox and WebKit. The practice game ran in Chromium here with WebGL 2, and the player moved. | Test. Not tried: the game in Firefox, Safari or with WebGPU. |
 | Android | Partly | Rules give the same bits in the emulator (x86). For ARM phones they are only built. No Amper game with Koob was built for Android. | Test, GitHub |
 | iPhone | Partly | The same: the simulator on an Intel Mac, and only built for real iPhones. | Test, GitHub |
@@ -182,7 +182,7 @@ design of its own. These sizes are guesses.
 | 1 | Done for three small rules, see "The first trial". Next, let one of them decide in real play, with the Rust version running beside it and compared after every tick. | Medium |
 | 2 | Run the check for exact results on a real Android phone, a real iPhone and a Windows computer. Then start the practice game with Koob on each, and make that a regular check in Amper. | Medium |
 | 3 | Decide what a game does when a tick fails. The state from before it is still there, and no memory is lost. | Small |
-| 4 | Give a Koob state a file format with a version, for saves, replays and joining a match. | Medium |
+| 4 | Give a Koob state a file format with a version, for saves, replays and joining a match. | Done |
 | 5 | Connect a Koob state to Amper's `Rules` and `Predicted`, so that a game doesn't convert it by hand. | Medium |
 | 6 | Only for rules that are too heavy for one core: loops on several cores inside Amper. | Medium to large |
 | 7 | Freeze a version of Koob for the game, and play for some weeks with testers, with a switch back to Rust. | Medium |

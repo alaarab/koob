@@ -1,0 +1,60 @@
+import { after, takeDue, remaining } from "./ticks"
+import { tickEvents, enqueueAt, nextEvents } from "./events"
+import { LobbyPhase, SeatAction, SeatCommand, openLobby, seatCommand, receiveSeat, finishRound } from "./lobby"
+
+test("tick boundaries stay exact beyond the last consecutive floating point integer", () => {
+  const start = 9007199254740993
+  let timer = after(start, 7)
+  expect(remaining(timer, start + 6)).toBe(1)
+  expect(takeDue(timer, start + 6, 7)).toBe(0)
+  expect(takeDue(timer, start + 21, 7)).toBe(3)
+  expect(timer.at).toBe(start + 28)
+  let queue = tickEvents<int>(start)
+  enqueueAt(queue, start + 1, 9)
+  enqueueAt(queue, start, 8)
+  expect(nextEvents(queue)).toBe([8])
+  expect(nextEvents(queue)).toBe([9])
+})
+
+test("event delivery agrees with scanning the input tape", () => {
+  let q = tickEvents<int>(0)
+  let times: int[] = []
+  for (let i = 0; i < 256; i++) {
+    const tick = (i * 37) % 43
+    times.push(tick)
+    expect(enqueueAt(q, tick, i))
+  }
+  for (let tick = 0; tick < 43; tick++) {
+    let want: int[] = []
+    for (let i = 0; i < times.length; i++) if (times[i] == tick) want.push(i)
+    expect(nextEvents(q)).toBe(want)
+    expect(!enqueueAt(q, tick, -1))
+  }
+  expect(q.pending.length).toBe(0)
+})
+
+type Delivery = { sender: int, cmd: SeatCommand }
+
+test("delayed votes and a replay from the same tick", () => {
+  let room = openLobby(3, 2)
+  for (let i = 0; i < 2; i++) expect(receiveSeat(room, i + 1, seatCommand(room, i, SeatAction.Sit)))
+  let mail = tickEvents<Delivery>(10)
+  for (let i = 0; i < 2; i++) {
+    const cmd = seatCommand(room, i, SeatAction.Ready)
+    enqueueAt(mail, 10, { sender: i + 1, cmd })
+    enqueueAt(mail, 11, { sender: i + 1, cmd })
+  }
+  const savedRoom = room
+  const savedMail = mail
+  for (let pass = 0; pass < 2; pass++) {
+    room = savedRoom
+    mail = savedMail
+    for (const item of nextEvents(mail)) expect(receiveSeat(room, item.sender, item.cmd))
+    expect(room.phase == LobbyPhase.Playing && room.round == 1)
+    expect(finishRound(room, 3, 1))
+    const before = room
+    for (const item of nextEvents(mail)) expect(!receiveSeat(room, item.sender, item.cmd))
+    expect(room).toBe(before)
+    expect(room.phase == LobbyPhase.Finished && room.votes == 0)
+  }
+})

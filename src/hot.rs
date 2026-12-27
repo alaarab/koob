@@ -5,12 +5,11 @@ use crate::cgen;
 use cranelift_codegen::ir::AtomicRmwOp;
 use std::fmt::Write;
 use std::fs::File;
-use std::io::Write as _;
+use std::io::{Read, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, LazyLock, OnceLock, Weak};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 const WARM: usize = 8;
 
@@ -25,7 +24,7 @@ pub(super) struct Unit {
     entry: AtomicUsize,
     // A result may contain a literal or descriptor in this mapping. Every
     // version using the function keeps the mapping for its entire lifetime.
-    library: OnceLock<Library>,
+    library: OnceLock<Option<(Library, usize)>>,
     source: String,
 }
 
@@ -36,10 +35,9 @@ impl Unit {
     }
 
     fn build(&self) {
-        if let Some((library, entry)) = Library::build(&self.source) {
-            if self.library.set(library).is_ok() {
-                self.entry.store(entry, Ordering::Release);
-            }
+        // A failed compiler or loader leaves the original code in place.
+        if let Some((_, entry)) = self.library.get_or_init(|| Library::build(&self.source)) {
+            self.entry.store(*entry, Ordering::Release);
         }
     }
 
@@ -85,7 +83,24 @@ impl Unit {
         b.switch_to_block(first);
         let counter = b.ins().iconst(I64, self.calls.as_ptr() as i64);
         let one = b.ins().iconst(I64, 1);
-        b.ins().atomic_rmw(I64, flags, AtomicRmwOp::Add, counter, one);
+        let previous = b.ins().atomic_rmw(I64, flags, AtomicRmwOp::Add, counter, one);
+        let signal = b.ins().icmp_imm_s(IntCC::Equal, previous, (WARM - 1) as i64);
+        let (wake, start) = (b.create_block(), b.create_block());
+        b.ins().brif(signal, wake, &[], start, &[]);
+        b.set_cold_block(wake);
+        b.switch_to_block(wake);
+        // Inside the signal guard, use only an eventfd write. Never wait
+        // on a Rust lock or allocate on the calling thread.
+        let mut sig = cranelift_codegen::ir::Signature::new(b.func.signature.call_conv);
+        let int = cranelift_codegen::ir::types::I32;
+        sig.params = vec![AbiParam::new(int), param(false)];
+        sig.returns.push(AbiParam::new(int));
+        let sig = b.import_signature(sig);
+        let fd = b.ins().iconst(int, WORK.as_ref().unwrap().as_raw_fd() as i64);
+        let write = b.ins().iconst(I64, eventfd_write as *const () as i64);
+        b.ins().call_indirect(sig, write, &[fd, one]);
+        b.ins().jump(start, &[]);
+        b.switch_to_block(start);
         false
     }
 }
@@ -93,32 +108,27 @@ impl Unit {
 // Only weak references outside the code that can call the function. A
 // rejected reload cannot invalidate the old version or pin a new one.
 static CACHE: LazyLock<Mutex<HashMap<blake3::Hash, Weak<Unit>>>> = LazyLock::new(Default::default);
-static WORK: LazyLock<Sender<Weak<Unit>>> = LazyLock::new(|| {
-    let (send, receive) = mpsc::channel::<Weak<Unit>>();
-    let _ = std::thread::Builder::new().name("live compiler".into()).spawn(move || {
-        let mut waiting = Vec::new();
-        loop {
-            if waiting.is_empty() {
-                let Ok(unit) = receive.recv() else { break };
-                waiting.push(unit);
-            }
-            waiting.extend(receive.try_iter());
-            // Never call into Rust to schedule work inside the runtime's
-            // signal and longjmp guard, even on the first hot call.
-            waiting.retain(|weak| {
-                let Some(unit) = weak.upgrade() else { return false };
-                if unit.calls.load(Ordering::Relaxed) < WARM {
-                    return true;
-                }
-                unit.build();
-                false
-            });
-            if !waiting.is_empty() {
-                std::thread::sleep(Duration::from_millis(10));
+// A single event counter can wake the compiler for any number of units.
+// Reading drains the counter. A concurrent eighth call will either appear
+// in this scan or leave a notification for the next one.
+static WORK: LazyLock<Option<File>> = LazyLock::new(|| {
+    const EFD_CLOEXEC: i32 = 0x80000;
+    let fd = unsafe { eventfd(0, EFD_CLOEXEC) };
+    if fd < 0 { return None; }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mut reader = file.try_clone().ok()?;
+    std::thread::Builder::new().name("live compiler".into()).spawn(move || {
+        while reader.read_exact(&mut [0; 8]).is_ok() {
+            let todo: Vec<_> = CACHE.lock().unwrap().values().filter(|weak| {
+                weak.upgrade().is_some_and(|unit| unit.library.get().is_none()
+                    && unit.calls.load(Ordering::Acquire) >= WARM)
+            }).cloned().collect();
+            for weak in todo {
+                if let Some(unit) = weak.upgrade() { unit.build(); }
             }
         }
-    });
-    send
+    }).ok()?;
+    Some(file)
 });
 
 pub(super) fn prepare(p: &Program, funcs: &[usize], bodies: &[Body], calls: Option<&Calls>, lines: &[Option<i64>]) -> Vec<Option<Binding>> {
@@ -179,7 +189,7 @@ fn intern(source: String) -> Option<Arc<Unit>> {
         calls: AtomicUsize::new(0), entry: AtomicUsize::new(0),
         library: OnceLock::new(), source,
     });
-    WORK.send(Arc::downgrade(&unit)).ok()?;
+    WORK.as_ref()?;
     cache.insert(key, Arc::downgrade(&unit));
     Some(unit)
 }
@@ -202,6 +212,8 @@ fn header() -> &'static str {
 }
 
 extern "C" {
+    fn eventfd(initial: u32, flags: i32) -> i32;
+    fn eventfd_write(fd: i32, value: u64) -> i32;
     fn memfd_create(name: *const c_char, flags: u32) -> i32;
     fn dlopen(path: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;

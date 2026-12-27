@@ -42,6 +42,17 @@ pub struct Spot {
 /// Stands for the type of a list when the item is a byte of a text.
 const TEXT: u32 = u32::MAX;
 
+/// One packed operation. Load and Store use the current index in a list.
+/// Arithmetic operands are positions in this sequence, in evaluation order.
+#[derive(Clone, Copy, Debug)]
+pub enum Packed {
+    Load(R),
+    Splat(R),
+    Number(f64),
+    Bin(Bin, usize, usize),
+    Store(R, usize),
+}
+
 #[derive(Clone, Debug)]
 pub enum Inst {
     Int(R, i64),
@@ -72,6 +83,8 @@ pub enum Inst {
     /// Calls `f`, which does some of the rounds of a loop, for all of them. The cores share that
     /// work. `outs` are pairs of a sum and its size.
     Cores { f: usize, args: Vec<R>, from: R, to: R, outs: Vec<R> },
+    /// Advance the index by full vectors. The original loop does the tail.
+    Wide { i: R, end: R, ops: Vec<Packed> },
     If(R, Vec<Inst>, Vec<Inst>),
     /// Counts all rounds of the loop right after it at once, from the first number up to the
     /// second. Only code that counts its steps needs it.

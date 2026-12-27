@@ -3,7 +3,7 @@ use crate::check::{Cell, Program, Slot};
 use crate::ir::{self, kind, Body, Calls, Inst, Locs, Lower, Site, NO_CALL, R};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    types::{F32, F64, I64},
+    types::{F32, F64, F64X2, I64},
     AbiParam, Block, FuncRef, InstBuilder, InstructionData, MemFlagsData, Opcode, SourceLoc, StackSlotData, StackSlotKind, TrapCode, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
@@ -760,6 +760,58 @@ impl Gen<'_, '_, '_> {
     fn code(&mut self, code: &[Inst]) {
         code.iter().for_each(|i| self.inst(i));
     }
+    /// Run complete groups of pairs. A worker can start at an odd index,
+    /// so even an aligned list needs unaligned vector loads and stores.
+    fn wide(&mut self, index: R, end: R, ops: &[ir::Packed]) {
+        use ir::Packed::*;
+        let flags = MemFlagsData::new().with_notrap();
+        let pairs = if ops.len() <= 12 { 4 } else { 1 };
+        let (start, end) = (self.get(index), self.get(end));
+        let n = self.bin(ir::Bin::Distance, end, start);
+        let whole = self.b.ins().band_imm_s(n, -2 * pairs);
+        let stop = self.b.ins().iadd(start, whole);
+        let (head, body, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let mut values = vec![end; ops.len()];
+        for (k, op) in ops.iter().enumerate() {
+            let v = match *op {
+                Splat(r) => self.get(r),
+                Number(n) => self.b.ins().f64const(n),
+                _ => continue,
+            };
+            values[k] = self.b.ins().splat(F64X2, v);
+        }
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(head);
+        self.step();
+        let i = self.get(index);
+        let full = self.b.ins().icmp(IntCC::SignedLessThan, i, stop);
+        self.b.ins().brif(full, body, &[], after, &[]);
+        self.b.switch_to_block(body);
+        for pair in 0..pairs {
+            let offset = (16 * pair) as i32;
+            for (k, op) in ops.iter().enumerate() {
+                values[k] = match *op {
+                    Load(r) => {
+                        let list = self.get(r);
+                        let at = self.item(list, i, 8);
+                        self.b.ins().load(F64X2, flags, at, offset)
+                    }
+                    Bin(op, a, b) => self.bin(op, values[a], values[b]),
+                    Store(r, v) => {
+                        let list = self.get(r);
+                        let at = self.item(list, i, 8);
+                        self.b.ins().store(flags, values[v], at, offset);
+                        continue;
+                    }
+                    Splat(_) | Number(_) => continue,
+                };
+            }
+        }
+        let next = self.b.ins().iadd_imm_s(i, 2 * pairs);
+        self.set(index, next);
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(after);
+    }
     fn inst(&mut self, i: &Inst) {
         if let Some(pr) = &mut self.profile {
             if let Some(loc) = pr.location(i, self.body) {
@@ -986,6 +1038,7 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(place);
                 self.b.switch_to_block(after);
             }
+            Inst::Wide { i, end, ops } => self.wide(*i, *end, ops),
             Inst::Rounds(i, end) => {
                 if self.watch == Watch::Count {
                     self.counted = true;

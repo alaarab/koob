@@ -787,6 +787,30 @@ impl<'a> Out<'a> {
                 }
                 "}".into()
             }
+            Inst::Wide { i, end, ops } => {
+                use crate::ir::Packed::*;
+                let width = if ops.len() <= 12 { 8 } else { 2 };
+                writeln!(self.code, "if (r{i} < r{end}) {{").unwrap();
+                writeln!(self.code, "int64_t stop = r{end} - (int64_t)(((uint64_t)r{end} - (uint64_t)r{i}) % {width});").unwrap();
+                writeln!(self.code, "for (; r{i} < stop; r{i} += {width}) for (int j = 0; j < {width}; j += 2) {{").unwrap();
+                self.code.push_str("typedef double Pair __attribute__((vector_size(16)));\n");
+                for (k, op) in ops.iter().enumerate() {
+                    let at = |r| format!("BYTES(OBJ(r{r})) + (r{i} + j) * 8");
+                    let line = match *op {
+                        Load(r) => format!("Pair v{k}; __builtin_memcpy(&v{k}, {}, 16);", at(r)),
+                        Store(r, v) => format!("__builtin_memcpy({}, &v{v}, 16);", at(r)),
+                        Splat(r) => format!("Pair v{k} = {{r{r}, r{r}}};"),
+                        Number(n) => format!("Pair v{k} = {{{n:e}, {n:e}}};"),
+                        Bin(op, a, b) => {
+                            use crate::ir::Bin::*;
+                            let sign = match op { FAdd => "+", FSub => "-", FMul => "*", FDiv => "/", _ => unreachable!() };
+                            format!("Pair v{k} = v{a} {sign} v{b};")
+                        }
+                    };
+                    writeln!(self.code, "{line}").unwrap();
+                }
+                "}\n}".into()
+            }
             Inst::Rounds(..) if !self.part => return,
             Inst::Rounds(i, end) => {
                 self.counted = true;

@@ -191,6 +191,18 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             args.iter_mut().chain([from, to]).for_each(|r| f(r, false));
             outs.iter_mut().for_each(|r| f(r, true));
         }
+        Inst::Wide { i, end, ops } => {
+            use crate::ir::Packed::*;
+            let mut from = *i;
+            f(&mut from, false);
+            f(i, true);
+            f(end, false);
+            for op in ops {
+                if let Load(r) | Splat(r) | Store(r, _) = op {
+                    f(r, false);
+                }
+            }
+        }
         Inst::Rounds(a, b) => {
             f(a, false);
             f(b, false);
@@ -952,7 +964,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 out.push(Inst::Given(outs, f, args, site));
             }
             // These come after this walk.
-            Inst::Cores { .. } | Inst::Rounds(..) => unreachable!(),
+            Inst::Cores { .. } | Inst::Wide { .. } | Inst::Rounds(..) => unreachable!(),
             Inst::Return(v) => out.push(Inst::Return(v.into_iter().map(|r| self.best(r)).collect())),
         }
     }
@@ -1590,6 +1602,7 @@ pub fn written(code: &[Inst]) -> Vec<R> {
         Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
         | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
         Inst::Call(outs, ..) | Inst::Given(outs, ..) => v.extend(outs),
+        Inst::Wide { i, .. } => v.push(*i),
         _ => {}
     });
     v.sort_unstable();

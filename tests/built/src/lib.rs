@@ -282,3 +282,14 @@ fn compare(what: &str, got: &str) -> Result<(), String> {
 pub fn check() -> String {
     run().unwrap_or_else(|e| format!("FAILED: {e}"))
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn host_failure_names_the_call_in_the_loop() {
+    let mut e = engine();
+    e.give("raycast", |_: (Vec3, [f32; 3], f64)| -> f64 { panic!("on purpose") });
+    let s = Script::built(built!("parts"), e).unwrap();
+    let w = s.call("start", []).unwrap();
+    let error = s.call("update", [w, 1.0.into()]).unwrap_err();
+    assert!(error.contains(&format!("parts.{}:23:", koob::NAME)), "{error}");
+}

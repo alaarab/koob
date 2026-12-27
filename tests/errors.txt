@@ -620,3 +620,183 @@ type Large = { data: Eight<Eight<Eight<Eight<Eight<int>>>>> }
 function swap<T>(ref a: T, ref b: T) { const x = a; a = b; b = x }
 function run(xs: Large[]) { let x = xs[0]; let y = xs[1]; swap(x, y) }
 => 3: this parameter list needs more than 65535 values including nested fields. Put some of them in a list
+---
+function main() { console.log("Hi") }
+=> 1: `console.log` uses Console, but `main` doesn't say so. Add `uses Console` after its parameters and return type
+---
+function main() { let name = readInput() }
+=> 1: `readInput` uses Console, but `main` doesn't say so. Add `uses Console` after its parameters and return type
+---
+function main() { let s = readFile("scores") }
+=> 1: `readFile` uses Files, but `main` doesn't say so. Add `uses Files` after its parameters and return type
+---
+function main() { let n = Math.random() }
+=> 1: `Math.random` uses Random, but `main` doesn't say so. Add `uses Random` after its parameters and return type
+---
+function main() { let x = Date.now() }
+=> 1: `Date.now` uses Clock, but `main` doesn't say so. Add `uses Clock` after its parameters and return type
+---
+function f() { let x: int = "42" }
+=> 1: this value should be int, but it is string. Use `parseInt(s)` for a whole number
+---
+function f() { const x: number = "2.5" }
+=> 1: this value should be number, but it is string. Use `parseFloat(s)` for a number
+---
+function f() { const b: boolean = 1 }
+=> 1: this value should be boolean, but it is int. Compare it with a number, as in `x != 0`
+---
+function f() { let n = 1; n = 1.5 }
+=> 1: `n` is an int, because it starts as one, and this is a number. Declare it with `let n: number`
+---
+function f() { var x = 0 }
+=> 1: there is no `var` here: use `let`
+---
+function f() { let x: int }
+=> 1: give the variable a starting value, as in `let n: int = 0`. Expected `=`, found `}`
+---
+function f() { const x = 1; x++ }
+=> 1: `x` can't change, and neither can anything in it. Declare it with `let`
+---
+function f() { let xs = []; xs.push(1) }
+=> 1: say what it holds, as in `xs: int[] = []` or `xs: Record<string, int> = {}`
+---
+function f() { const m = {} }
+=> 1: say what it holds, as in `m: int[] = []` or `m: Record<string, int> = {}`
+---
+function f() { const xs = [1, "2"] }
+=> 1: this item should be int, but it is string. Use `parseInt(s)` for a whole number
+---
+function f() { let xs = [1]; xs.push("2") }
+=> 1: the new item should be int, but it is string. Use `parseInt(s)` for a whole number
+---
+function f() { let xs = [1]; xs.append(2) }
+=> 1: there is no function `append`. Use `list.push(x)`
+---
+function f() { const xs = [1]; const n = xs.length() }
+=> 1: there is no function `length`. Did you mean `.length`? It has no parentheses
+---
+function f() { const xs = [1]; const n = xs.size }
+=> 1: int[] has no field `size`. Did you mean `length`?
+---
+function f() { let xs = [1]; xs.map(x => x + 1) }
+=> 1: `map` gives back int[], and nothing uses it. It doesn't change `xs` itself, so write `xs = map(xs, ...)`
+---
+function f() { const xs = [1]; const ys = xs.map((x,i) => x+i) }
+=> 1: `map` gives its function one value, so it is `x => value`
+---
+function f() { let xs = [1]; const a = xs.filter(x => x) }
+=> 1: `filter` needs a boolean for each item, not int. Return a comparison, as in `x => x != 0`
+---
+function f() { let xs = [1]; const n = xs["0"] }
+=> 1: the index should be int, but it is string. Use `parseInt(s)` for a whole number
+---
+function f() { const xs = [1]; const a = xs.at("last") }
+=> 1: the index should be int, but it is string. Use `parseInt(s)` for a whole number
+---
+function f() { const v = null }
+=> 1: there is no `null` here: use an `enum` with a case for nothing, such as `enum Target { None, At(number, number) }`
+---
+function f() { const x = undefined }
+=> 1: there is no `undefined` here: use an `enum` with a case for nothing, such as `enum Target { None, At(number, number) }`
+---
+function f() { const n = NaN }
+=> 1: there is no variable `NaN`. Write `0 / 0` for NaN and `Number.isNaN(x)` to test for it
+---
+function f() { const a = Infinity }
+=> 1: there is no variable `Infinity`. Write `1 / 0` for infinity
+---
+function f() { const s = "abc"; if (s) return }
+=> 1: the condition should be boolean, but it is string. To check for text, write `s != ""`
+---
+function f(x: int) { if (x) return }
+=> 1: the condition should be boolean, but it is int. Compare it with a number, as in `x != 0`
+---
+function f(x: int) { if (x = 1) return }
+=> 1: use `==` to compare values. Expected `)` or a comparison, found `=`
+---
+function f(x: int) { if x > 1 { return } }
+=> 1: expected `(`, found `x`
+---
+function f() { break }
+=> 1: `break` only works inside a loop. To leave a function, use `return`
+---
+function f() { continue }
+=> 1: `continue` only works inside a loop. To leave a function, use `return`
+---
+function f() { for (const n in [1,2]) {} }
+=> 1: expected `of`. For the keys of a map, use `for (const key of Object.keys(map))`, found `in`
+---
+function f() { for (i = 0; i < 2; i++) {} }
+=> 1: expected `const` or `let`, found `i`
+---
+function f(x) { return x }
+=> 1: say which type `x` is, as in `x: int`, found `)`
+---
+function f(x: int) { return x }
+=> 1: this returns int, so write `: int` after the parameters
+---
+function f(): int { return }
+=> 1: the returned value should be int, but it is nothing. Put a value after `return` on the same line
+---
+function f(): int { if (true) return 1 }
+=> 1: this has to return int at its end too
+---
+function f(): int { return 5 / 2 }
+=> 1: the returned value should be int, and a division gives a number. Round it, as in `Math.floor(a / b)`
+---
+function f(): Boolean { return true }
+=> 1: there is no type `Boolean`. Write `boolean`
+---
+function f(): float { return 1.0 }
+=> 1: there is no type `float`. Write `number`
+---
+function f(s: String) {}
+=> 1: there is no type `String`. Write `string`
+---
+function f(xs: List<int>) {}
+=> 1: a list is `int[]`, and starts as `[]`
+---
+function f(x: int?) {}
+=> 1: there are no optional types. Use an enum, as in `enum Amount { None, Some(int) }`, found `?`
+---
+function f(x: number): int { return x | 0 }
+=> 1: `|` doesn't work on number. Use `int(x)` to drop the fractional part first
+---
+function f(x: string): int { return x * 2 }
+=> 1: `*` needs two values of one type, not string and int. Use `parseInt(s)` for a whole number
+---
+function f() { const n = "3" == 3 }
+=> 1: `==` needs two values of one type, not string and int. Use `parseInt(s)` for a whole number
+---
+function f() { const x = Math.sqrt("9") }
+=> 1: this argument should be number, but it is string. Use `parseFloat(s)` for a number
+---
+function f() { const x = [1,2].reduce((a,b) => a+b) }
+=> 1: `reduce` needs a starting value after the function, as in `list.reduce((sum, x) => sum + x, 0)`
+---
+function f() { const a = "hi }
+=> 1: this text has no closing quote
+---
+function f() { const a = "C:\q" }
+=> 1: unknown escape `\q`. Write `\\` for a backslash
+---
+function f() { const p = { age: 3 } }
+=> 1: no type has just these fields. Say which type this is, as in `const x: Name = { ... }`
+---
+type Point = { x: int, y: int }; function f(): Point { return { x: 0 } }
+=> 1: `Point` also needs `y`
+---
+type Point = { x: int }; function f(p: Point): int { return p.y }
+=> 1: Point has no field `y`. Its fields are `x`
+---
+enum Side { Left, Right } function f(s: Side): int { return match (s) { Left => 1 } }
+=> 1: this `match` also has to cover `Right`
+---
+enum Side { Left, Right } function f(s: Side): int { return match (s) { Left: 1, Right: 2 } }
+=> 1: expected `=>`, found `:`
+---
+function f() { const a = [1,2].find(n => n > 1) }
+=> 1: there is no function `find`. Use `list.filter(x => ...)[0]`, or `findIndex`, which gives -1 if there is none
+---
+function f() { const m: Record<string,int> = {}; const a = m.keys() }
+=> 1: there is no function `keys`. Use `Object.keys(map)` and `Object.values(map)`

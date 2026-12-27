@@ -826,6 +826,17 @@ def conditions():
         return "60 shared conditions"
 
 
+def long_sum():
+    """An unoptimized compiler used to exhaust an 8 MB stack before the parser's limit."""
+    with tempfile.TemporaryDirectory() as d:
+        path = pathlib.Path(d) / f"main.{name}"
+        path.write_text("function f(): int { return " + "1+" * 999 + "1 }")
+        tests(path)
+        path.write_text("function f(): int { return " + "1+" * 1000 + "1 }")
+        assert ":1: this expression is too long" in run(compiler, "test", path, "--no-cache", code=1)
+    return "the last accepted sum and the first rejected one"
+
+
 def errors():
     """What the compiler says about programs with a mistake."""
     all_of_it = (root / "tests/errors.txt").read_text().split("\n---\n")[1:]
@@ -959,6 +970,7 @@ for s in (seed, seed + 1):
 jobs[f"random maps {seed}"] = lambda: run(sys.executable, "tests/fuzz_maps.py", compiler, seed, seconds).strip()
 jobs[f"random texts {seed}"] = lambda: run(sys.executable, "tests/fuzz_texts.py", compiler, seed, seconds).strip()
 jobs[f"stable sorts and nested lists {seed}"] = lambda: run(sys.executable, "tests/fuzz_collections.py", compiler, seed, seconds).strip()
+jobs[f"results across builds {seed}"] = lambda: run(sys.executable, "tests/fuzz_results.py", compiler, seed).strip()
 jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/fuzz_numbers.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
 jobs["copy coverage limits"] = copy_coverage
@@ -1009,6 +1021,7 @@ for f in ("trees", "change", "generics", "functions", "numbers"):
     jobs[f"optimized {f}"] = lambda f=f: optimized(f)
 jobs["the guide"] = guide
 jobs["what errors say"] = errors
+jobs["long sum"] = long_sum
 jobs["shared conditions"] = conditions
 jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack

@@ -98,6 +98,10 @@ int main(int argc, char **argv) {
         assert(group_memory(argv[1], argv[2], want / 2) == want / 2);
         return 0;
     }
+    // A process can be restricted to fewer CPUs than the machine has.
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) == 0)
+        assert(core_count() == CPU_COUNT(&allowed));
 #endif
     short_loop();
     retained_sort();

@@ -85,3 +85,13 @@ test("an empty first branch takes its type from the other one", () => {
     expect((m[1] ?? []).length == xs.length)
   }
 })
+
+test("indexOf counts a negative start back from the end", () => {
+  const xs = [1, 2, 1]
+  expect(xs.indexOf(1, -1) == 2)
+  expect(xs.indexOf(2, -1) == -1)
+  expect(xs.indexOf(1, -9223372036854775808) == 0)
+  expect(xs.indexOf(1, 9223372036854775807) == -1)
+  const empty: int[] = []
+  expect(empty.indexOf(1, -1) == -1)
+})

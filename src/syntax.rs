@@ -223,6 +223,8 @@ pub enum Kind {
     Object(Option<Box<Expr>>, Vec<Entry>),
     Bin(Op, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
+    /// A descending numeric sort key, even for the smallest int.
+    Descending(Box<Expr>),
     Not(Box<Expr>),
     If(Box<Expr>, Block, Option<Block>),
     Block(Block),
@@ -487,7 +489,7 @@ fn unescape(s: &str, mut line: u32) -> Res<Rc<str>> {
                     c
                 }
                 c => {
-                    let msg = format!("unknown escape `\\{}`", c.unwrap_or(' '));
+                    let msg = format!("unknown escape `\\{}`. Write `\\\\` for a backslash", c.unwrap_or(' '));
                     return Err(Error { line, msg });
                 }
             },
@@ -842,7 +844,7 @@ impl Expr {
                     e.value.each_mut(f);
                 }
             }
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.each_mut(f),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Descending(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.each_mut(f),
             Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
                 a.each_mut(f);
                 b.each_mut(f);
@@ -927,7 +929,7 @@ impl Expr {
             Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter().any(|e| e.ends(what)),
             Kind::Component(_, v) => v.iter().any(|e| e.1.ends(what)),
             Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.ends(what)) || v.iter().any(|e| e.key.ends(what) || e.value.ends(what)),
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => e.ends(what),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Descending(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => e.ends(what),
             Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.ends(what) || b.ends(what),
             Kind::If(c, a, b) => c.ends(what) || a.ends(what) || b.as_ref().is_some_and(|b| b.ends(what)),
             Kind::Block(b) => b.ends(what),
@@ -955,7 +957,7 @@ impl Expr {
             Kind::Handler(h) => h.captures.iter().any(|c| c.1.touches(n, how)),
             Kind::Each(names, _) if names.contains(&n) => false,
             Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.touches(n, how)) || v.iter().any(|e| e.key.touches(n, how) || e.value.touches(n, how)),
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.touches(n, how),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Descending(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.touches(n, how),
             Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.touches(n, how) || b.touches(n, how),
             Kind::If(c, a, b) => c.touches(n, how) || a.touches(n, how) || b.as_ref().is_some_and(|b| b.touches(n, how)),
             Kind::Block(b) => b.touches(n, how),
@@ -1728,6 +1730,9 @@ impl<'a> Parser<'a, '_> {
             self.need("]")?;
             t = list(t);
         }
+        if self.at("?") && self.alone {
+            return self.fail("there are no optional types. Use an enum, as in `enum Amount { None, Some(int) }`");
+        }
         if self.at("|") && self.alone {
             return self.fail("a value has one type. For one of several, use an enum, such as `enum Found { None, At(int) }`. Expected the end of the type");
         }
@@ -1964,6 +1969,9 @@ impl<'a> Parser<'a, '_> {
     fn condition(&mut self) -> Res<Expr> {
         self.need("(")?;
         let e = self.expr()?;
+        if self.at("=") {
+            return self.fail("use `==` to compare values. Expected `)` or a comparison");
+        }
         self.need(")")?;
         Ok(e)
     }
@@ -2009,6 +2017,9 @@ impl<'a> Parser<'a, '_> {
             }
             let name = self.new_name()?;
             let ty = if self.eat(":") { Some(self.ty()?) } else { None };
+            if self.at(";") || self.at("}") || self.peek() == Tok::End {
+                return self.fail("give the variable a starting value, as in `let n: int = 0`. Expected `=`");
+            }
             self.need("=")?;
             let value = self.expr()?;
             self.end()?;
@@ -2254,7 +2265,7 @@ impl<'a> Parser<'a, '_> {
                     x.iter_mut().for_each(|x| any |= expr(p, x, left));
                     v.iter_mut().for_each(|e| any |= expr(p, &mut e.key, left) | expr(p, &mut e.value, left));
                 }
-                Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => any |= expr(p, e, left),
+                Kind::Field(e, _) | Kind::Neg(e) | Kind::Descending(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => any |= expr(p, e, left),
                 Kind::Index(a, b, _) | Kind::Bin(_, a, b) => any |= expr(p, a, left) | expr(p, b, left),
                 Kind::If(c, a, b) => {
                     any |= expr(p, c, left) | block(p, a, left);
@@ -2636,8 +2647,8 @@ impl<'a> Parser<'a, '_> {
         while let Kind::Bin(Op::Or, x, y) = &parts[0].kind {
             parts.splice(0..1, [&**x, &**y]);
         }
-        // Sorting once per key would run calls and index lookups even when
-        // earlier keys differ. Compare those keys in order during the merge.
+        // Only precompute plain fields. Calls and lookups must wait for
+        // an actual pair, even with just one key.
         fn field(e: &Expr) -> bool {
             match &e.kind {
                 Kind::Var(_) => true,
@@ -2664,7 +2675,7 @@ impl<'a> Parser<'a, '_> {
             lazy |= !field(x);
             keys.push((x, y, desc));
         }
-        if lazy && keys.len() > 1 {
+        if lazy {
             let order = self.made_up();
             let mut stmts = vec![Stmt { line, kind: StmtKind::Let {
                 name: order, mutable: true, ty: None, value: *new(Kind::Int(0)),
@@ -2695,7 +2706,7 @@ impl<'a> Parser<'a, '_> {
         let mut list = args[0].clone();
         for (x, _, desc) in keys.into_iter().rev() {
             let key = if desc {
-                Kind::Each(vec![b], new(Kind::Neg(Box::new(x.clone()))))
+                Kind::Each(vec![b], new(Kind::Descending(Box::new(x.clone()))))
             } else {
                 Kind::Each(vec![a], Box::new(x.clone()))
             };
@@ -3033,7 +3044,7 @@ impl Replace<'_> {
                 names.iter_mut().for_each(|n| self.bind(n));
                 self.expr(body);
             }
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => self.expr(e),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Descending(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => self.expr(e),
             Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
                 self.expr(a);
                 self.expr(b);

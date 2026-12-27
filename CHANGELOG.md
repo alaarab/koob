@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Results that can change after updating.** A negative start in a list's `indexOf` counts back from the end.
+  A comparison passed to `sort` runs only for pairs, and descending integer keys work at the smallest integer.
+  `toFixed` keeps the low digits when a large decimal scale would lose precision.
+- In Rust, `Script::make` reports ambiguous type names. Passing an invalid enum number to a quick call or
+  a list write gives an error. A failed callback points to the line that called it.
 - **Objects and enums can hold more than 64 values.** The new limit is 65,535 slots, counting nested fields and the tag of an enum.
   The same limit applies separately to a call's arguments and to its results, including updated `ref` parameters.
 - **New: `koob run --profile PATH` and `koob test --profile PATH`** show which functions and lines take the CPU time, library work included. Some systems take

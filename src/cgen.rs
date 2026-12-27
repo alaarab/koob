@@ -1,7 +1,7 @@
 //! Writes a program as C, for clang to optimize: native executables, and WebAssembly.
 use crate::check::{Cell, Global, Program, Slot, Ty};
 use crate::opt;
-use crate::ir::{given_body, kind, runtime_functions, Bin, Body, Inst, Locs, Lower, Un, R};
+use crate::ir::{kind, runtime_functions, Bin, Body, Inst, Locs, Lower, Un, R};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use crate::page::Page;
@@ -111,10 +111,11 @@ fn keep_state(p: &Program, f: usize) -> String {
 /// Returns the C code, and the table that turns a location's number into a file and line.
 pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String]) -> (String, Locs) {
     let mut locs = Locs::default();
-    let bodies: Vec<Body> = funcs.iter().map(|&i| match &target {
-        Target::Part(given) if given.contains(&i) => given_body(p, i, given.iter().position(|&g| g == i).unwrap() as i64),
-        _ => Lower::func(p, &mut locs, i),
-    }).collect();
+    let host = match &target {
+        Target::Part(given) => Some(given.iter().enumerate().map(|(k, &i)| (i, k as i64)).collect()),
+        _ => None,
+    };
+    let bodies: Vec<Body> = funcs.iter().map(|&i| Lower::with_host(p, &mut locs, i, host.as_ref())).collect();
     let (bodies, funcs) = opt::program(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false);
     let funcs = &funcs;
     let mut o = Out::new(p);
@@ -722,7 +723,7 @@ impl Out {
                 let how = if self.part && ["retain", "release", "unique"].contains(name) { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))
             }
-            Inst::Given(outs, f, args) => {
+            Inst::Given(outs, f, args, site) => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
                 let n = args.len();
                 let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
@@ -730,7 +731,8 @@ impl Out {
                     let round = if self.single && b.regs[*r as usize] { "(double)(float)" } else { "" };
                     format!(" r{r} = {round}a[{}].{};", n + k, part(r))
                 }).collect();
-                format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, self.line)
+                let loc = if *site == crate::ir::NO_CALL { self.line } else { *site as usize };
+                format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, loc)
             }
             Inst::Cores { f, args, from, to, outs } => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };

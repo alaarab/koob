@@ -587,3 +587,93 @@ fn what_goes_into_set_can_come_from_the_same_script() {
     });
     wait.recv_timeout(std::time::Duration::from_secs(60)).expect("it waits for itself");
 }
+
+#[test]
+fn looking_up_a_type_never_picks_the_first_of_two_files() {
+    let rules = Rules::new("two-types", r#"
+        import { one } from "./a"
+        type A = { x: int }
+        enum Color { Blue }
+        function f(a: A): int { return a.x + one() }
+    "#);
+    std::fs::write(rules.0.join(format!("a.{NAME}")), r#"
+        type A = { y: int }
+        enum Color { Red }
+        export function one(): int { return 1 }
+    "#).unwrap();
+    let s = rules.load();
+    let why = s.make("A").unwrap_err();
+    assert!(why.contains("a.") && why.contains("main."), "{why}");
+    assert!(s.fields("A").is_none());
+    assert!(s.cases("Color").is_none());
+}
+
+#[test]
+fn adopting_a_deep_list_of_children_uses_no_call_stack_per_level() {
+    let rules = Rules::new("deep-adopt", r#"
+        type Node = { children: Node[] }
+        function chain(n: int): Node {
+            let t: Node = { children: [] }
+            for (let i = 0; i < n; i++) t = { children: [t] }
+            return t
+        }
+        function depth(t: Node): int {
+            let n = 0
+            while (t.children.length > 0) { t = t.children[0]; n++ }
+            return n
+        }
+    "#);
+    let old = rules.load().call("chain", [10000.into()]).unwrap();
+    let next = rules.load();
+    let new = next.adopt(&old).unwrap();
+    assert_eq!(next.call("depth", [new]).unwrap().int(), 10000);
+}
+
+#[test]
+fn quick_rejects_an_out_of_range_case_before_running_the_match() {
+    let rules = Rules::new("bad-case", r#"
+        enum Side { Left, Right }
+        function side(x: Side): int { return match (x) { Left => 1, Right => 2 } }
+    "#);
+    let s = rules.load();
+    let side = s.quick::<koob::UncheckedCase, i64>("side").unwrap();
+    assert!(side.call(koob::UncheckedCase(200)).is_err());
+    assert_eq!(side.call(koob::UncheckedCase(1)).unwrap(), 2);
+}
+
+#[test]
+fn raw_cases_in_lists_and_fields_must_exist() {
+    use koob::UncheckedCase as Case;
+    let rules = Rules::new("bad-rows", r#"
+        enum Side { Left, Right }
+        type Row = { side: Side }
+        function initial(): Row[] { return [{ side: Side.Left }] }
+        function count(xs: Side[]): int { return xs.length }
+    "#);
+    let s = rules.load();
+    let count = s.quick::<&[Case], i64>("count").unwrap();
+    assert!(count.call(&[Case(0), Case(2)]).is_err());
+    let mut rows = s.call("initial", []).unwrap();
+    assert!(rows.write("", "", vec![Case(2)]).is_err());
+    assert!(rows.write("", "side", vec![Case(2)]).is_err());
+    assert_eq!(rows.read::<Case>("", "side").unwrap(), [Case(0)]);
+}
+
+#[test]
+fn raw_cases_after_sixty_four_values() {
+    use koob::UncheckedCase as Case;
+    let rules = Rules::new("wide-cases", r#"
+        enum Side { Left, Right }
+        type Eight<T> = { a: T, b: T, c: T, d: T, e: T, f: T, g: T, h: T }
+        type Row = { grid: Eight<Eight<int>>, side: Side }
+        function initial(): Row[] { return [] }
+    "#);
+    let s = rules.load();
+    let mut rows = s.call("initial", []).unwrap();
+    let good = vec![([1i64; 64], Case(0)), ([2; 64], Case(1))];
+    rows.write("", "", good.clone()).unwrap();
+    let before = rows.save().unwrap();
+    assert!(rows.write("", "", vec![([3i64; 64], Case(1)), ([4; 64], Case(2))]).is_err());
+    assert_eq!(rows.read::<([i64; 64], Case)>("", "").unwrap(), good);
+    assert_eq!(rows.save().unwrap(), before);
+}

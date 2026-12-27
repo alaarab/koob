@@ -239,7 +239,7 @@ number!(bool, Byte, Some(Cell::Byte), |x| x != 0, |x: &bool| *x as i64);
 number!(String, Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
 
 /// The number of an enum's case, counted from 0, for a program that doesn't know the code's enums. **Nothing notices when two
-/// cases change places in the code**, or whether there is a case with this number. `cases!` compares the names.
+/// cases change places in the code**. `quick` and `write` check the range. `cases!` compares the names too.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct UncheckedCase(pub u8);
@@ -550,6 +550,7 @@ fn runs<T: Flat>(cells: &[(u32, Cell)]) -> Option<Vec<Same>> {
 /// The items of a list type, to make lists out of many `T`.
 #[doc(hidden)]
 pub struct Rows {
+    raw_cases: bool,
     desc: i64,
     kinds: Vec<Slot>,
     cells: Arc<[(u32, Cell)]>,
@@ -560,10 +561,10 @@ pub struct Rows {
 impl Rows {
     fn new<T: Flat>(v: &Version, list: u32) -> Result<Rows, String> {
         let item = v.lists[list as usize];
-        v.fits::<T>(item)?;
+        let raw_cases = v.fits::<T>(item)?;
         let kinds = v.slots(item);
         let l = layout(&kinds, v.single);
-        Ok(Rows { desc: v.code().desc(list), runs: runs::<T>(&l.cells), kinds: kinds.into_owned(), cells: l.cells.into(), step: l.size as usize })
+        Ok(Rows { raw_cases, desc: v.code().desc(list), runs: runs::<T>(&l.cells), kinds: kinds.into_owned(), cells: l.cells.into(), step: l.size as usize })
     }
     /// The items of a list at `x`. This is for the `T` that `new` had.
     unsafe fn read<T: Flat>(&self, x: i64) -> Vec<T> {
@@ -645,15 +646,42 @@ impl Column<'_> {
 }
 
 impl Version {
-    /// Checks that a `T` can stand for a value of a type.
-    fn fits<T: Flat>(&self, ty: Ty) -> Result<(), String> {
+    // Only inspect the active case. The same slot can describe different
+    // enums, or no enum at all, depending on the enclosing case.
+    fn cases_fit(&self, ty: Ty, at: usize, get: &dyn Fn(usize) -> i64) -> bool {
+        match ty {
+            Ty::Struct(s) => self.structs[s as usize].fields.iter().all(|f| self.cases_fit(f.1, at + f.2, get)),
+            Ty::Enum(e) => self.enums[e as usize].cases.get(get(at) as usize).is_some_and(|case|
+                case.1.iter().all(|f| self.cases_fit(f.0, at + f.1, get))),
+            _ => true,
+        }
+    }
+
+    // Validate the whole column before replacing any of its old items.
+    unsafe fn check_cases<T: Flat>(&self, ty: Ty, items: &[T]) -> Result<(), String> {
+        let kinds = self.slots(ty);
+        with_slots::<64, _>(kinds.len(), |slots| {
+            for item in items {
+                item.give(&mut Sink(slots.iter_mut()));
+                let valid = self.cases_fit(ty, 0, &|i| slots[i]);
+                release(&kinds, slots);
+                if !valid {
+                    return Err(BAD_CASE.into());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Checks that a `T` fits and says whether it gives raw case numbers.
+    fn fits<T: Flat>(&self, ty: Ty) -> Result<bool, String> {
         let (code, rust) = (self.slots(ty).iter().map(|&s| part(s)).collect::<Vec<_>>(), parts::<T>());
         let (here, there) = (self.paths(ty), names::<T>());
         if code != rust {
             let other = other_type((&code, &here), (&rust, &there)).map(|other| format!("{} has {other}", self.show(ty)));
             return Err(other.unwrap_or_else(|| format!("{} is {code:?}, not {rust:?}", self.show(ty))));
         }
-        other_name(&here, &there).map_or(Ok(()), |other| Err(format!("{} has {other}", self.show(ty))))
+        other_name(&here, &there).map_or(Ok(there.iter().any(|n| n.number)), |other| Err(format!("{} has {other}", self.show(ty))))
     }
     /// For each slot of a type the type of the items, if the slot is a list and not a part of a map.
     fn lists_in(&self, t: Ty) -> Vec<Option<u32>> {
@@ -676,7 +704,7 @@ impl Lookup<'_> {
         if let Ty::List(l) = ty { Ok((l, at)) } else { Err(format!("{} is {}, not a list", place(path), self.version.show(ty))) }
     }
     /// Reaches a field of a list's items. `field` can be "" for whole items.
-    unsafe fn column<T: Flat, R>(&self, list: &str, field: &str, f: impl FnOnce(Column) -> Result<R, String>) -> Result<R, String> {
+    unsafe fn column<T: Flat, R>(&self, list: &str, field: &str, f: impl FnOnce(Option<Ty>, Column) -> Result<R, String>) -> Result<R, String> {
         let (l, at) = self.list(list)?;
         let v = self.version;
         if self.access == Access::Write {
@@ -691,10 +719,10 @@ impl Lookup<'_> {
             let f = s.iter().find(|f| f.0 == name).ok_or_else(|| format!("{} has no `{name}`", v.show(ty)))?;
             (ty, at) = (f.1, at.part(f.2));
         }
-        v.fits::<T>(ty)?;
+        let raw_cases = v.fits::<T>(ty)?;
         let kinds = v.slots(ty);
         let runs = runs::<T>(&at.cells[at.first..][..kinds.len()]);
-        f(Column { at, kinds: &kinds, len: len_of(x), step, runs: runs.as_deref() })
+        f(raw_cases.then_some(ty), Column { at, kinds: &kinds, len: len_of(x), step, runs: runs.as_deref() })
     }
 }
 
@@ -716,7 +744,7 @@ impl Value {
     pub fn read<T: Flat>(&self, list: &str, field: &str) -> Result<Vec<T>, String> {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
-        unsafe { o.lookup().column::<T, _>(list, field, |c| Ok(c.read())) }
+        unsafe { o.lookup().column::<T, _>(list, field, |_, c| Ok(c.read())) }
     }
     /// Changes one field of all items of a list. If the field's name is empty, the items take
     /// the place of what the list had. Otherwise there has to be one for each item.
@@ -729,14 +757,21 @@ impl Value {
         unsafe { o.change(|o| {
             if field.is_empty() {
                 let (l, at) = o.list(list)?;
-                let new = Rows::new::<T>(&version, l)?.list(&items);
+                let rows = Rows::new::<T>(&version, l)?;
+                if rows.raw_cases {
+                    version.check_cases(version.lists[l as usize], &items)?;
+                }
+                let new = rows.list(&items);
                 rt_release(at.get(0));
                 at.set(0, new);
                 return Ok(());
             }
-            o.column::<T, _>(list, field, |c| {
+            o.column::<T, _>(list, field, |ty, c| {
                 if c.len != items.len() {
                     return Err(format!("{} has {} items, not {}", place(list), c.len, items.len()));
+                }
+                if let Some(ty) = ty {
+                    version.check_cases(ty, &items)?;
                 }
                 c.fill(&items, true);
                 Ok(())
@@ -780,7 +815,7 @@ impl Value {
 impl Script {
     /// The names and types of a struct's fields.
     pub fn fields(&self, name: &str) -> Option<Vec<(String, String)>> {
-        let s = self.version.structs.iter().find(|s| s.name == name)?;
+        let s = &self.version.structs[self.struct_index(name).ok()?];
         Some(s.fields.iter().map(|f| (f.0.clone(), self.version.show(f.1))).collect())
     }
     /// Whether the code has `const FLOAT_BITS = 32`.
@@ -789,7 +824,8 @@ impl Script {
     }
     /// The names of an enum's cases.
     pub fn cases(&self, name: &str) -> Option<Vec<String>> {
-        let e = self.version.enums.iter().find(|e| e.name == name)?;
+        let i = Self::type_index(name, "enum", self.version.enums.iter().map(|e| (e.name.as_str(), e.home[0].as_str()))).ok()?;
+        let e = &self.version.enums[i];
         Some(e.cases.iter().map(|c| c.0.clone()).collect())
     }
     /// The types of a function's parameters, and what it returns. The new values of `ref` parameters come after that.
@@ -811,6 +847,8 @@ fn with_slots<const N: usize, R>(n: usize, f: impl FnOnce(&mut [i64]) -> R) -> R
     f(zeros(&mut local[..n]))
 }
 
+const BAD_CASE: &str = "this enum has no case with that number. Use `cases!` to match the names";
+
 /// A function whose types were compared with Rust's once, so that a call only copies numbers.
 /// It stays the function of the code that it came from, also after a reload.
 pub struct Quick<A, R> {
@@ -820,6 +858,9 @@ pub struct Quick<A, R> {
     held: Vec<usize>,
     /// Which argument slots need rounding before the call, even without optimization.
     singles: Vec<usize>,
+    /// Only arguments supplied through UncheckedCase need a range check.
+    checks: Vec<(usize, Ty)>,
+    refs: Vec<usize>,
     params: usize,
     gives: usize,
     /// The arguments that are lists or whole values, in order, and the same for the results.
@@ -870,16 +911,19 @@ impl Script {
         A::takes(&mut a);
         R::gives(&mut r);
         let params: Vec<_> = f.params.iter().map(|p| p.0).collect();
-        let (takes, _, _) = v.matching(&params, a).map_err(|why| format!("`{name}` takes {why}"))?;
-        let (gives, ret, whole) = v.matching(&f.gives, r).map_err(|why| format!("`{name}` returns {why}"))?;
+        let mut checks = vec![];
+        let (takes, mut refs, owned) = v.matching(&params, a, &mut checks).map_err(|why| format!("`{name}` takes {why}"))?;
+        let (gives, ret, whole) = v.matching(&f.gives, r, &mut vec![]).map_err(|why| format!("`{name}` returns {why}"))?;
+        // If a check fails, the call has yet to take ownership of any argument.
+        refs.extend(owned);
         let [params, all] = [&params, &f.gives].map(|types| types.iter().map(|&t| v.count(t)).sum());
-        Ok(Quick { version: v.clone(), call: f.call, held, singles, params, gives: all, bigs: [takes, gives], ret, whole, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
+        Ok(Quick { version: v.clone(), call: f.call, held, singles, checks, refs, params, gives: all, bigs: [takes, gives], ret, whole, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
     }
 }
 impl Version {
     /// Compares what the code has with what Rust has. Gives the lists and whole values among it, and which of the slots are
     /// texts and lists outside of whole values.
-    fn matching(self: &Arc<Self>, types: &[Ty], rust: Takes) -> Result<(Vec<Big>, Vec<usize>, Vec<usize>), String> {
+    fn matching(self: &Arc<Self>, types: &[Ty], rust: Takes, checks: &mut Vec<(usize, Ty)>) -> Result<(Vec<Big>, Vec<usize>, Vec<usize>), String> {
         let kinds: Vec<Slot> = types.iter().flat_map(|&t| self.slots(t).into_owned()).collect();
         let code: Vec<Part> = kinds.iter().map(|&s| part(s)).collect();
         let here: Vec<Name> = types.iter().flat_map(|&t| self.paths(t)).collect();
@@ -918,10 +962,25 @@ impl Version {
         if let Some(other) = other_name(&here, &names) {
             return Err(other);
         }
+        let mut start = 0;
+        for &ty in types {
+            let end = start + self.count(ty);
+            if names[start..end].iter().any(|n| n.number) {
+                checks.push((start, ty));
+            }
+            start = end;
+        }
         let items: Vec<_> = types.iter().flat_map(|&t| self.lists_in(t)).collect();
         let bigs = bigs.into_iter().map(|(at, big)| Ok(match big {
             Err(ty) => Big(Kind::Value(self.clone(), ty, self.slots(ty).into_owned())),
-            Ok(fitting) => Big(Kind::List(fitting(self, items[at].ok_or("a map, not a list")?).map_err(|why| format!("a list: {why}"))?)),
+            Ok(fitting) => {
+                let list = items[at].ok_or("a map, not a list")?;
+                let rows = fitting(self, list).map_err(|why| format!("a list: {why}"))?;
+                if rows.raw_cases {
+                    checks.push((at, Ty::List(list)));
+                }
+                Big(Kind::List(rows))
+            }
         })).collect::<Result<_, String>>()?;
         let (whole, ret) = (0..kinds.len()).filter(|&k| kinds[k].is_ref()).partition(|k| whole.contains(k));
         Ok((bigs, ret, whole))
@@ -947,6 +1006,27 @@ impl<A: Args, R: Gives> Quick<A, R> {
         let _heap = self.version.heap.lock();
         let mut bigs = Bigs { next: self.bigs[0].iter(), spare: None };
         A::fill(args, &mut bigs, &mut Sink(from.iter_mut()));
+        for &(at, ty) in &self.checks {
+            let v = &self.version;
+            let valid = if let Ty::List(l) = ty {
+                let item = v.lists[l as usize];
+                let list = from[at];
+                unsafe {
+                    let row = v.items(list, item);
+                    (0..len_of(list)).all(|i| {
+                        let p = row(i);
+                        v.cases_fit(item, 0, &|j| p.get(j))
+                    })
+                }
+            } else {
+                v.cases_fit(ty, at, &|i| from[i])
+            };
+            if !valid {
+                // No arguments have passed to the function yet.
+                self.refs.iter().for_each(|&i| unsafe { rt_release(from[i]) });
+                return Err(BAD_CASE.into());
+            }
+        }
         for &k in &self.singles {
             from[k] = (f64::from_bits(from[k] as u64) as f32 as f64).to_bits() as i64;
         }

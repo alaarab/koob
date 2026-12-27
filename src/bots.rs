@@ -713,7 +713,7 @@ impl Project {
         dir.join(FOLDER)
     }
 
-    fn replay_paths(&self) -> Vec<PathBuf> {
+    pub(crate) fn replay_paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<_> = std::fs::read_dir(self.replays()).into_iter().flatten().flatten().map(|e| e.path()).collect();
         paths.retain(|p| p.extension().is_some_and(|x| x == END));
         paths.sort();

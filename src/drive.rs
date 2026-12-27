@@ -244,13 +244,17 @@ impl Writer {
             }
             "draw" | "picture" if !self.draws => return Err("this game has no `function draw(world: ...) uses Canvas`".into()),
             "draw" => writeln!(self.main, "draw(world)").unwrap(),
-            "picture" if !self.sample.is_empty() => writeln!(self.main, "draw(world)").unwrap(),
             "picture" => {
                 needs("the name of a file, such as `now.png`")?;
                 if !rest.ends_with(".png") {
                     return Err("a picture's name has to end in .png".into());
                 }
-                writeln!(self.main, "Play.record(); draw(world); Play.picture({:?})", rest).unwrap();
+                if self.sample.is_empty() {
+                    writeln!(self.main, "Play.record(); draw(world); Play.picture({:?})", rest).unwrap();
+                } else {
+                    // Compare the simulation without replacing the user's pictures on each save.
+                    writeln!(self.main, "draw(world)").unwrap();
+                }
             }
             "random" => {
                 self.game = rest.parse().map_err(|_| "this is `random NUMBER`, and each number gives other input")?;

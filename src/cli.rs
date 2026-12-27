@@ -12,6 +12,7 @@ const USAGE: &str = concat!(
     "  test PATH [--no-cache] [--list]   run the tests that an edit could affect\n",
     "  watch PATH                        run them again on every save\n",
     "  impact PATH                       compare saved replays to the first run on every save\n",
+    "  impact PATH --against BASE        compare two versions once\n",
     "  run PATH [ARGUMENTS]              run main() right away\n",
     "  build PATH -o FILE                make an optimized executable (needs clang)\n",
     "  play PATH                         play a game that changes on every save (needs clang and lld)\n",
@@ -408,9 +409,20 @@ pub fn main() {
         }
     };
     let code = match (cmd.as_str(), rest) {
+        ("impact", [flag, base]) if flag == "--against" => {
+            let mut old = Project::open(base, false);
+            old.refresh().unwrap_or_else(|e| fail(&format!("{base}: {e}")));
+            refresh(&mut p);
+            let mut baseline = None;
+            if crate::impact::report(&mut old, &mut baseline) == 0 {
+                crate::impact::report(&mut p, &mut baseline)
+            } else {
+                2
+            }
+        }
         ("impact", []) => {
             let mut baseline = None;
-            match on_save(&mut p, |_| (), |p, _| crate::impact::report(p, &mut baseline)) {
+            match on_save(&mut p, |_| (), |p, _| { crate::impact::report(p, &mut baseline); }) {
                 Ok(()) => 0,
                 Err(e) => fail(&format!("{path}: {e}")),
             }

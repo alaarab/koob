@@ -16,7 +16,7 @@ function step(w: int, input: int): int {
 
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
-    code = root / ("main." + Path(compiler).name)
+    code = root / ("main." + Path(compiler).stem)
     replays = root / "replays"
     replays.mkdir()
     (replays / "idle.play").write_text("input 0\n1\n")
@@ -61,3 +61,37 @@ with tempfile.TemporaryDirectory() as folder:
         finally:
             watcher.kill()
             watcher.wait(timeout=5)
+
+    # Compare two trees once, without changing the baseline or writing pictures.
+    old = root / "old"
+    old.mkdir()
+    (old / code.name).write_text(source.replace("RATE", "1"))
+    (old / "replays").mkdir()
+    for path in replays.iterdir():
+        (old / "replays" / path.name).write_text(path.read_text())
+
+    def compare(status, expected):
+        r = subprocess.run([compiler, "impact", code, "--against", old], capture_output=True, text=True, timeout=20)
+        out = r.stdout + r.stderr
+        assert r.returncode == status and expected in out, out
+        return out
+
+    compare(0, "0 of 3 replays changed")
+    save("2")
+    out = compare(1, "2 of 3 replays changed")
+    assert f"{code}:2: edited function step" in out, out
+    save("0")
+    assert "FAIL " in compare(2, "1 not compared")
+    save("1")
+    (replays / "run.play").unlink()
+    (replays / "reset.play").write_text("input 1\n1\n")
+    (replays / "new.play").write_text("input 2\n1\n")
+    out = compare(2, "3 not compared")
+    assert "replay removed" in out and "new or edited replay" in out, out
+
+    draw = source.replace("RATE", "1") + "function draw(w: int) uses Canvas { clear(0) }\n"
+    code.write_text(draw)
+    (old / code.name).write_text(draw)
+    for directory in (replays, old / "replays"):
+        (directory / "idle.play").write_text("picture missing_extension\n")
+    compare(2, "has to end in .png")

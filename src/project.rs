@@ -256,6 +256,11 @@ impl Project {
     pub fn outside_read(&self) -> Vec<(PathBuf, [u8; 32])> {
         self.files.iter().filter(|(p, s)| !s.added && self.imported.contains(p)).map(|f| (f.0.clone(), *f.1.content.as_bytes())).collect()
     }
+    /// User-written definitions, before linking and specialization.
+    pub(crate) fn parsed_files(&self) -> impl Iterator<Item = (usize, &File)> {
+        self.files.iter().enumerate().filter_map(|(i, (_, s))| Some((i + 1, s.parsed.as_ref().ok()?)))
+    }
+
     /// The name of a file as errors show it. The first one is the prelude.
     pub fn file_names(&self) -> Vec<String> {
         let own = self.files.iter().map(|f| f.0.display().to_string());

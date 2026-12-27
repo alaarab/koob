@@ -2,36 +2,69 @@
 //! run so that a broken edit or an undo cannot silently move the baseline.
 use crate::{drive, project::Project};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::ffi::OsString;
 
 type Trace = Vec<[i64; 2]>;
-pub(crate) type Baseline = BTreeMap<PathBuf, (blake3::Hash, Trace)>;
+#[derive(Default)]
+pub(crate) struct Baseline {
+    replays: BTreeMap<OsString, (blake3::Hash, Trace)>,
+    definitions: BTreeMap<(String, String), [u8; 32]>,
+}
 
-fn first(a: &Trace, b: &Trace) -> Option<i64> {
+fn first(a: &[[i64; 2]], b: &[[i64; 2]]) -> Option<i64> {
     let same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     a.get(same).or_else(|| b.get(same)).map(|x| x[0])
 }
 
-pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) {
+// Show edits as navigation hints. A changed definition need not have run.
+fn edits(p: &Project, old: Option<&Baseline>, next: &mut Baseline) {
+    let paths = p.inside();
+    let names = p.file_names();
+    for (i, file) in p.parsed_files() {
+        let mut see = |kind, name, line, tokens| {
+            let key = (paths[i].clone(), format!("{kind} {}", p.names.plain(name)));
+            if let Some(old) = old {
+                if old.definitions.get(&key) != Some(&tokens) {
+                    println!("{}:{line}: edited {}", names[i], key.1);
+                }
+            } else {
+                next.definitions.insert(key, tokens);
+            }
+        };
+        for f in &file.funcs { see("function", f.name, f.line, f.print.tokens); }
+        for c in &file.consts { see("const", c.name, c.line, c.print.tokens); }
+        for t in &file.structs { see("type", t.name, t.line, t.print.tokens); }
+        for e in &file.enums { see("enum", e.name, e.line, e.print.tokens); }
+    }
+}
+
+/// Status for a one-shot comparison. Incomplete evidence takes precedence over changes.
+pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
     let game = match drive::game(p) {
         Ok(game) => game,
-        Err(e) => return println!("{e}"),
+        Err(e) => {
+            println!("{e}");
+            return 2;
+        }
     };
-    let mut next = Baseline::new();
+    let mut next = Baseline::default();
+    edits(p, baseline.as_ref(), &mut next);
     let (mut changed, mut compared, mut skipped) = (0, 0, 0);
-    let paths = p.replay_hashes();
+    let paths = p.replay_paths();
     if let Some(old) = baseline.as_ref() {
-        for path in old.keys() {
-            if paths.binary_search_by_key(&path, |(p, _)| p).is_err() {
-                println!("{}: replay removed", path.display());
+        for name in old.replays.keys() {
+            if paths.binary_search_by(|path| path.file_name().unwrap().cmp(name)).is_err() {
+                println!("{}: replay removed", name.to_string_lossy());
                 skipped += 1;
             }
         }
     } else if paths.is_empty() {
-        return println!("waiting for a replay in replays/*.play");
+        println!("no baseline, need a replay in replays/*.play");
+        return 2;
     }
     let mut total = 0;
-    for (path, _) in paths {
+    for path in paths {
+        let key = path.file_name().unwrap();
         let name = path.display().to_string();
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
@@ -42,7 +75,7 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) {
             }
         };
         let hash = blake3::hash(text.as_bytes());
-        let before = baseline.as_ref().and_then(|old| old.get(&path));
+        let before = baseline.as_ref().and_then(|old| old.replays.get(key));
         if baseline.is_some() && before.map(|b| b.0) != Some(hash) {
             println!("{name}: new or edited replay");
             skipped += 1;
@@ -66,9 +99,10 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) {
         } else {
             total += now.len();
             if total > 4_000_000 {
-                return println!("too many samples for a baseline");
+                println!("too many samples for a baseline");
+                return 2;
             }
-            next.insert(path, (hash, now));
+            next.replays.insert(key.to_owned(), (hash, now));
         }
     }
     if baseline.is_some() {
@@ -76,7 +110,8 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) {
     } else if skipped > 0 {
         println!("no baseline, {skipped} failed");
     } else {
-        println!("baseline: {} replays", next.len());
+        println!("baseline: {} replays", next.replays.len());
         *baseline = Some(next);
     }
+    if skipped > 0 { 2 } else { i32::from(changed > 0) }
 }

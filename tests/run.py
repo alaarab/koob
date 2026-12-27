@@ -907,6 +907,7 @@ jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/
 jobs["comparing fuzz results"] = fuzz_output.check
 jobs["copy coverage limits"] = copy_coverage
 jobs[f"contact counts {seed}"] = lambda: run(sys.executable, "tests/fuzz_contacts.py", compiler, seed).strip()
+jobs[f"neighbor rows {seed}"] = lambda: run(sys.executable, "tests/fuzz_neighbors.py", compiler, seed).strip()
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()

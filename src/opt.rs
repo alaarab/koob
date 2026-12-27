@@ -15,6 +15,8 @@ use std::rc::Rc;
 
 #[path = "field_ranges.rs"]
 mod fields;
+#[path = "neighbors.rs"]
+mod neighbors;
 
 /// The number of a value.
 type V = u32;
@@ -1372,9 +1374,9 @@ impl<'p, 'a> Opt<'p, 'a> {
                     for &r in &guarded {
                         o.make_unique(o.get(r));
                     }
-                    o.block(code)
+                    o.neighbors(code)
                 });
-                out.push(Inst::Loop(code));
+                out.extend(code);
             }
         }
     }

@@ -56,9 +56,10 @@ impl Case {
     }
 }
 
-pub fn run(cases: &[Case], gpu: Option<&str>) -> Result<()> {
+pub fn run(cases: &[Case], gpu: Option<&str>, first_only: bool) -> Result<()> {
     let workers = rayon::current_num_threads();
-    println!("CPU workers {workers}, one first batch and one repeat per case");
+    let batches = if first_only { 1 } else { 2 };
+    println!("CPU workers {workers}, {batches} batch(es) per case");
     let mut references = Vec::new();
     for case in cases {
         let size = case.count.div_ceil(workers);
@@ -73,14 +74,14 @@ pub fn run(cases: &[Case], gpu: Option<&str>) -> Result<()> {
         let start = Instant::now();
         rust(&mut expected);
         let first = start.elapsed();
-        let start = Instant::now();
-        rust(&mut out);
-        let repeat = start.elapsed();
-        verify("Rust", &out, &expected);
-        println!(
-            "Rust first {first:.3?}, repeat {repeat:.3?}, sum {}",
-            expected.iter().sum::<i64>()
-        );
+        println!("Rust first {first:.3?}, sum {}", expected.iter().sum::<i64>());
+        if !first_only {
+            let start = Instant::now();
+            rust(&mut out);
+            let repeat = start.elapsed();
+            verify("Rust", &out, &expected);
+            println!("Rust repeat {repeat:.3?} checked");
+        }
         for live in [false, true] {
             let label = if live { "Koob live" } else { "Koob built" };
             let start = Instant::now();
@@ -96,7 +97,7 @@ pub fn run(cases: &[Case], gpu: Option<&str>) -> Result<()> {
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(anyhow::Error::msg)?;
-            for batch in ["first", "repeat"] {
+            for batch in ["first", "repeat"].into_iter().take(batches) {
                 let begin = if batch == "first" { start } else { Instant::now() };
                 out.par_chunks_mut(size).enumerate().for_each(|(i, part)| {
                     fill(part, i * size, |s| {
@@ -115,7 +116,7 @@ pub fn run(cases: &[Case], gpu: Option<&str>) -> Result<()> {
         }
     }
     if let Some(card) = gpu {
-        super::vulkan::contests(card, cases, &references)?;
+        super::vulkan::contests(card, cases, &references, batches)?;
     }
     Ok(())
 }
@@ -128,7 +129,7 @@ fn compare_cooldowns_across_word_boundaries() {
         units,
         bonus: 11,
     });
-    run(&cases, None).unwrap();
+    run(&cases, None, false).unwrap();
 }
 
 #[test]

@@ -127,9 +127,11 @@ fn main() -> anyhow::Result<()> {
     let mut gpu = None;
     let mut rules = None;
     let mut cases = Vec::new();
+    let mut first_only = false;
     let mut time = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--first-only" => first_only = true,
             "--contest" => cases.push(contest::Case::parse(&mut args)?),
             "--emit-contest" => {
                 print!("{}", koob::compute::tournament(CONTEST).map_err(anyhow::Error::msg)?);
@@ -168,8 +170,9 @@ fn main() -> anyhow::Result<()> {
             rules.is_none() && !time && !std::env::args().any(|a| a == "--count"),
             "use --contest MATCHES TICKS UNITS BONUS [--gpu CARD]"
         );
-        return contest::run(&cases, gpu.as_deref());
+        return contest::run(&cases, gpu.as_deref(), first_only);
     }
+    anyhow::ensure!(!first_only, "--first-only requires --contest");
     if let Some(path) = rules {
         let name = gpu
             .as_deref()

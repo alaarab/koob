@@ -251,7 +251,8 @@ A series keeps one pipeline and one 160,000-byte buffer while changing
 parameters and recording commands. Each submission processes at most
 10,000 seeds and 400 million unit visits, then waits for its fence. A fresh
 idle check precedes each submission. Every case starts at seed one and
-runs twice. The first Vulkan time includes setup, the rest reuse it.
+runs twice by default. Use `--first-only` for expensive cases to run once
+on each path and still compare every seed. The first Vulkan time includes setup, the rest reuse it.
 Use the elapsed times **including waits** when deciding where to run.
 The dispatch sum includes recording, output invalidation, submission,
 synchronization and readback. Reference comparisons are outside both.

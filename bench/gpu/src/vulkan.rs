@@ -165,14 +165,14 @@ pub fn run(path: &str, name: &str, time: bool, reference: Option<&[i64]>) -> Res
     })
 }
 
-pub fn contests(name: &str, cases: &[Case], references: &[Vec<i64>]) -> Result<()> {
+pub fn contests(name: &str, cases: &[Case], references: &[Vec<i64>], batches: usize) -> Result<()> {
     let start = Instant::now();
     with_pipeline(super::CONTEST, name, true, |card, _, launch| {
         for (index, (&case, expected)) in cases.iter().zip(references).enumerate() {
             // Bound the work submitted at once and recheck the card between slices.
             let size = MATCHES.min((400_000_000 / (case.ticks * case.units)) as usize);
             let mut got = vec![0; case.count];
-            for batch in 0..2 {
+            for batch in 0..batches {
                 let cold = index == 0 && batch == 0;
                 let begin = if cold { start } else { Instant::now() };
                 let mut submitted = std::time::Duration::ZERO;

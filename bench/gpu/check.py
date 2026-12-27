@@ -12,8 +12,9 @@ def run(*args, failure=None, contests=0):
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "driver version" in proc.stdout, proc.stdout
         if contests:
-            assert proc.stdout.count("including waits") == 2 * contests, proc.stdout
-            assert proc.stdout.count("retained") == 2 * contests - 1, proc.stdout
+            batches = contests if "--first-only" in args else 2 * contests
+            assert proc.stdout.count("including waits") == batches, proc.stdout
+            assert proc.stdout.count("retained") == batches - 1, proc.stdout
         else:
             assert "checked all 10000 margins" in proc.stdout, proc.stdout
     else:
@@ -23,6 +24,7 @@ def run(*args, failure=None, contests=0):
 run()
 # A partial workgroup, new balance values, unit 192 and a second seed slice.
 run("--contest", "65", "25", "200", "0", "--contest", "10003", "4", "20", "8", contests=2)
+run("--first-only", "--contest", "1", "20000", "200", "8", contests=1)
 run("--rules", str(Path(__file__).with_name("fixed.koob")))
 with tempfile.TemporaryDirectory() as root:
     path = Path(root) / "rules.koob"

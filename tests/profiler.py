@@ -153,6 +153,16 @@ function main() uses Console {
 }
 function main() uses Console { console.log(work(parseInt(args()[0]))) }
 """),
+    "a computed comparison uses the line of sort": (30000, """function main() uses Console {
+  const n = parseInt(args()[0])
+  let xs: int[] = []
+  for (let q = 0; q < 60; q++) xs.push(q)
+  for (let i = 0; i < n; i++) { // hot
+    xs.sort((a, b) => (a * 7 + i) % 61 - (b * 7 + i) % 61) // hot
+  }
+  console.log(xs)
+}
+"""),
     # Calls that ended leave their return addresses on the stack, where a later one has room that it hasn't used yet.
     "a sort after deep calls": (2000, LEAVE + MAIN + """  for (let k = 0; k < n; k++) {
     t += leave(20, u, v)

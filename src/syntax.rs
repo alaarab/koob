@@ -2594,8 +2594,17 @@ impl<'a> Parser<'a, '_> {
         struct Own<'n> {
             names: &'n mut Names,
             new: HashMap<Sym, Sym>,
+            line: u32,
         }
         impl rewrite::Rewrite for Own<'_> {
+            // Both the generated statements and their expressions belong to
+            // the sort call. The user's comparison keeps its original lines.
+            fn statement_line(&mut self, line: &mut u32) {
+                *line = self.line;
+            }
+            fn whole(&mut self, e: &mut Expr) {
+                e.line = self.line;
+            }
             fn name(&mut self, n: &mut Sym) {
                 if self.names.get(*n).starts_with("sort") {
                     let names = &mut *self.names;
@@ -2608,12 +2617,11 @@ impl<'a> Parser<'a, '_> {
         code.tail = Some(Box::new(Expr::new(line, Kind::Var(from))));
         // The two items have the names from the comparison, and all else a new one, so that the comparison can use any name.
         let new = [("sortA", a), ("sortB", b)].map(|(n, own)| (self.names.intern(n), own));
-        let mut own = Own { names: self.names, new: new.into_iter().collect() };
+        let mut own = Own { names: self.names, new: new.into_iter().collect(), line };
         rewrite::Rewrite::block(&mut own, &mut code);
         let [these, comparison, from] = [these, comparison, from].map(|n| own.new[&n]);
         self.merged.push(from);
         code.each_mut(&mut |e| {
-            e.line = line;
             match e.kind {
                 Kind::Var(n) if n == these => *e = list.clone(),
                 Kind::Var(n) if n == comparison => *e = compare.clone(),

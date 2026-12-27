@@ -34,6 +34,10 @@ extern "C" {
     fn jit_symbol(i: i64, address: *mut *const u8) -> *const c_char;
 }
 
+// A part may be the first code in a host, or run inside the command.
+// Install the signal handlers exactly once, before either can trap.
+static START: std::sync::Once = std::sync::Once::new();
+
 /// `args` are what the program sees as its arguments.
 pub fn init(args: &[String]) {
     crate::script::shared();
@@ -41,13 +45,13 @@ pub fn init(args: &[String]) {
         .iter()
         .map(|a| std::ffi::CString::new(a.as_str()).unwrap().into_raw() as *const c_char)
         .collect();
-    unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr(), 1) }
+    START.call_once(|| unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr(), 1) });
 }
 
 /// Embedded calls count steps and never arm the command's wall-clock timer.
 pub fn init_script() {
     crate::script::shared();
-    unsafe { jit_init(0, std::ptr::null(), 0) }
+    START.call_once(|| unsafe { jit_init(0, std::ptr::null(), 0) });
 }
 
 pub enum Outcome {
@@ -323,6 +327,15 @@ pub struct Embed {
 #[cfg(test)]
 thread_local! {
     static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn arithmetic_failure_in_a_part() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("rules", "function rule(n: int): int { return 10 % n }");
+    let script = crate::Script::part(&project, "rule").unwrap();
+    assert!(script.call("rule", [0.into()]).is_err());
+    assert_eq!(script.call("rule", [3.into()]).unwrap().int(), 1);
 }
 
 #[test]

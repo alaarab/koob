@@ -1105,11 +1105,9 @@ fn outside(path: &PathBuf, more: &[(PathBuf, [u8; 32])]) -> Result<Vec<Stamp>, S
     Ok(all.filter_map(|s| more.iter().find(|m| m.0 == s.path).map(|m| Stamp { content: Some(m.1), ..s })).collect())
 }
 #[cfg(live)]
-static START: Once = Once::new();
-#[cfg(live)]
 /// The code, and the files that it is from which aren't at `path`.
 fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Version>, Vec<(PathBuf, [u8; 32])>), String> {
-    START.call_once(jit::init_script);
+    jit::init_script();
     roomy(|| {
         let mut p = Project::open(&path.to_string_lossy(), false);
         p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1167,7 +1165,7 @@ impl Script {
     /// what they need. This can't be reloaded.
     #[cfg(live)]
     pub(crate) fn part(p: &Project, space: &str) -> Result<Script, String> {
-        START.call_once(|| ());
+        jit::init_script();
         let engine = Engine::default();
         let mut version = None;
         p.checked(|program| {

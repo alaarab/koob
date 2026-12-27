@@ -226,14 +226,15 @@ pub fn contests(name: &str, cases: &[Case], references: &[Vec<i64>], batches: us
                 let mut submitted = std::time::Duration::ZERO;
                 for (i, out) in got.chunks_mut(size).enumerate() {
                     card.idle()?;
-                    let params = [(i * size) as u32, out.len() as u32, case.ticks, case.units, case.bonus];
+                    let base = case.offset as usize + i * size;
+                    let params = [base as u32, out.len() as u32, case.ticks, case.units, case.bonus];
                     let submit = Instant::now();
                     let bytes = params.map(u32::to_ne_bytes);
-                    launch(out, i * size, bytes.as_flattened())?;
+                    launch(out, base, bytes.as_flattened())?;
                     submitted += submit.elapsed();
                 }
                 let elapsed = begin.elapsed();
-                verify("Vulkan", &got, expected);
+                super::verify_range("Vulkan", &got, expected, case.offset as usize);
                 let kind = if cold { "source" } else { "retained" };
                 println!("Vulkan {case:?} {kind} {elapsed:.3?} including waits, dispatches {submitted:.3?}, checked");
             }

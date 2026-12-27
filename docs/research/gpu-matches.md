@@ -257,8 +257,11 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json "$bin" --gpu cpu \
 A series keeps one pipeline and one 160,000-byte buffer while changing
 parameters and recording commands. Each submission processes at most
 10,000 seeds and 400 million unit visits, then waits for its fence. A fresh
-idle check precedes each submission. Every case starts at seed one and
-runs twice by default. Use `--first-only` for expensive cases to run once
+idle check precedes each submission. By default each case starts at seed one and
+runs twice. Put `--offset N` before the first `--contest` to start at seed
+N + 1 in each case. For example, two 5,000-match processes with offsets
+0 and 5,000 cover seeds 1 through 10,000. This repeats setup, so do not
+add those timings to approximate a single process. Use `--first-only` for expensive cases to run once
 on each path and still compare every seed. The first Vulkan time includes setup, the rest reuse it.
 Use the elapsed times **including waits** when deciding where to run.
 The dispatch sum includes recording, output invalidation, submission,

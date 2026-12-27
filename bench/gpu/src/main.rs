@@ -44,9 +44,13 @@ fn fill(out: &mut [i64], first: usize, play: impl Fn(i64) -> i64) {
 }
 
 fn verify(label: &str, got: &[i64], expected: &[i64]) {
+    verify_range(label, got, expected, 0)
+}
+
+fn verify_range(label: &str, got: &[i64], expected: &[i64], offset: usize) {
     assert_eq!(got.len(), expected.len());
     for (i, (a, b)) in got.iter().zip(expected).enumerate() {
-        assert_eq!(a, b, "{label} seed {}", i + 1);
+        assert_eq!(a, b, "{label} seed {}", offset + i + 1);
     }
 }
 
@@ -128,17 +132,22 @@ fn main() -> anyhow::Result<()> {
     let mut rules = None;
     let mut cases = Vec::new();
     let mut first_only = false;
+    let mut offset = None;
     let mut time = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--edits" => {
-                anyhow::ensure!(rules.is_none() && cases.is_empty() && !time && !first_only,
+                anyhow::ensure!(rules.is_none() && cases.is_empty() && offset.is_none() && !time && !first_only,
                     "use --gpu CARD --edits PATH ...");
                 let card = gpu.as_deref().ok_or_else(|| anyhow::anyhow!("use --gpu CARD --edits PATH ..."))?;
                 return vulkan::edits(card, args);
             }
+            "--offset" => {
+                anyhow::ensure!(cases.is_empty() && offset.is_none(), "put one --offset before --contest");
+                offset = Some(args.next().ok_or_else(|| anyhow::anyhow!("expected seed offset"))?.parse()?);
+            }
             "--first-only" => first_only = true,
-            "--contest" => cases.push(contest::Case::parse(&mut args)?),
+            "--contest" => cases.push(contest::Case::parse(&mut args, offset.unwrap_or(0))?),
             "--emit-contest" => {
                 print!("{}", koob::compute::tournament(CONTEST).map_err(anyhow::Error::msg)?);
                 return Ok(());
@@ -167,7 +176,7 @@ fn main() -> anyhow::Result<()> {
             #[cfg(target_os = "linux")]
             "--count" => (),
             _ => anyhow::bail!(
-                "use --contest MATCHES TICKS UNITS BONUS, --emit-contest, --emit [PATH] or [--gpu CARD] [--count] [--time] or --gpu CARD --rules PATH"
+                "use [--offset N] [--first-only] --contest MATCHES TICKS UNITS BONUS [--gpu CARD], --emit-contest, --emit [PATH], [--gpu CARD] [--count] [--time], --gpu CARD --rules PATH or --gpu CARD --edits PATH ..."
             ),
         }
     }
@@ -178,7 +187,10 @@ fn main() -> anyhow::Result<()> {
         );
         return contest::run(&cases, gpu.as_deref(), first_only);
     }
-    anyhow::ensure!(!first_only, "--first-only requires --contest");
+    anyhow::ensure!(
+        !first_only && offset.is_none(),
+        "--first-only and --offset require --contest"
+    );
     if let Some(path) = rules {
         let name = gpu
             .as_deref()

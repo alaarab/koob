@@ -24,6 +24,7 @@ def run(*args, failure=None, contests=0):
 run()
 # A partial workgroup, new balance values, unit 192 and a second seed slice.
 run("--contest", "65", "25", "200", "0", "--contest", "10003", "4", "20", "8", contests=2)
+run("--offset", "4294967293", "--contest", "2", "100", "65", "7", contests=1)
 run("--first-only", "--contest", "1", "20000", "200", "8", contests=1)
 run("--rules", str(Path(__file__).with_name("fixed.koob")))
 with tempfile.TemporaryDirectory() as root:

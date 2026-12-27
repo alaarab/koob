@@ -179,6 +179,8 @@ pub enum Limit {
 #[derive(Clone)]
 pub struct Expr {
     pub line: u32,
+    /// One-based index of a field's token in the editor, zero for generated code.
+    pub site: u32,
     pub kind: Kind,
     /// Filled in by the checker: the type, and how the value becomes that.
     pub ty: Cell<Ty>,
@@ -205,7 +207,7 @@ pub enum Cast {
 
 impl Expr {
     pub fn new(line: u32, kind: Kind) -> Expr {
-        Expr { line, kind, ty: Cell::new(Ty::Unit), cast: Cell::new(Cast::None), made: Cell::new(0), by: Cell::new(0) }
+        Expr { line, site: 0, kind, ty: Cell::new(Ty::Unit), cast: Cell::new(Cast::None), made: Cell::new(0), by: Cell::new(0) }
     }
 }
 
@@ -743,7 +745,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations, s
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("{")?;
-            let fields = p.fields()?;
+            let fields = p.fields(Some(name))?;
             file.structs.push(Struct { name, line, types, fields, print: p.print(start) });
         } else if p.word("type") {
             let name = p.new_name()?;
@@ -752,7 +754,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations, s
             let types = p.type_params()?;
             p.need("=")?;
             if p.eat("{") {
-                let fields = p.fields()?;
+                let fields = p.fields(Some(name))?;
                 p.end()?;
                 file.structs.push(Struct { name, line, types, fields, print: p.print(start) });
                 continue;
@@ -1677,13 +1679,16 @@ impl<'a> Parser<'a, '_> {
         Ok(v)
     }
     /// The fields of a type, with commas, semicolons or line breaks between them.
-    fn fields(&mut self) -> Res<Vec<(Sym, TypeExpr)>> {
+    fn fields(&mut self, owner: Option<Sym>) -> Res<Vec<(Sym, TypeExpr)>> {
         let mut v = vec![];
         while !self.eat("}") {
+            let pos = self.pos;
             let s = self.member()?;
             let n = self.names.intern(s);
             self.need(":")?;
-            v.push((n, self.ty()?));
+            let ty = self.ty()?;
+            if let Some(owner) = owner { self.field_definition(owner, n, &ty, pos); }
+            v.push((n, ty));
             if !self.eat(",") {
                 self.end()?;
             }
@@ -1831,7 +1836,7 @@ impl<'a> Parser<'a, '_> {
             let limit = if !p.word("extends") {
                 Limit::Any
             } else if p.eat("{") {
-                Limit::Fields(p.fields()?)
+                Limit::Fields(p.fields(None)?)
             } else {
                 p.eat("|");
                 let mut all = vec![p.limit_type()?];
@@ -2132,19 +2137,20 @@ impl<'a> Parser<'a, '_> {
     fn take_apart(&mut self, line: u32, mutable: bool, b: &mut Block) -> Res<()> {
         let list = self.eat("[");
         self.pos += !list as usize;
-        let first = self.count();
         let parts = self.list(if list { "]" } else { "}" }, |p| {
+            let pos = p.pos;
             let field = p.member()?;
             let field = p.names.intern(field);
             let alias = !list && p.eat(":");
             let name = if alias { p.new_name()? } else { field };
-            p.binding(name, !list && !alias);
-            Ok((field, name))
+            let id = p.binding(name, !list && !alias);
+            let site = if list { 0 } else { p.field(pos, field, !alias) };
+            Ok((field, name, id, site))
         })?;
         self.need("=")?;
         let value = self.expr()?;
         self.end()?;
-        for id in first..first + parts.len() { self.bind(id, false); }
+        for &(_, _, id, _) in &parts { self.bind(id, false); }
         // `const [a, b] = [b, a]` needs no list. All values are there before the first name is.
         let value = match value.kind {
             Kind::List(items) if list && items.len() == parts.len() && !items.iter().any(|i| matches!(i.kind, Kind::Spread(_))) => {
@@ -2153,7 +2159,7 @@ impl<'a> Parser<'a, '_> {
                     let name = self.made_up();
                     b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
                 }
-                for (i, (_, own)) in parts.into_iter().enumerate() {
+                for (i, (_, own, _, _)) in parts.into_iter().enumerate() {
                     let StmtKind::Let { name, .. } = b.stmts[first + i].kind else { unreachable!() };
                     let value = Expr::new(line, Kind::Var(name));
                     b.stmts.push(Stmt { line, kind: StmtKind::Let { name: own, mutable, ty: None, value } });
@@ -2165,10 +2171,10 @@ impl<'a> Parser<'a, '_> {
         let whole = self.made_up();
         let mut name = |name, mutable, value| b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty: None, value } });
         name(whole, false, value);
-        for (i, (field, own)) in parts.into_iter().enumerate() {
+        for (i, (field, own, _, site)) in parts.into_iter().enumerate() {
             let from = Box::new(Expr::new(line, Kind::Var(whole)));
             let part = if list { Kind::Index(from, Box::new(Expr::new(line, Kind::Int(i as i64))), false) } else { Kind::Field(from, field) };
-            name(own, mutable, Expr::new(line, part));
+            name(own, mutable, Expr { site, ..Expr::new(line, part) });
         }
         Ok(())
     }
@@ -2558,6 +2564,7 @@ impl<'a> Parser<'a, '_> {
                     if call && space.is_none() {
                         self.method(pos, name, if let Kind::Var(n) = e.kind { Some(n) } else { None });
                     }
+                    let site = if !call && space.is_none() { self.field(pos, name, false) } else { 0 };
                     let kind = if !call {
                         if space.is_some() { Kind::Var(name) } else { Kind::Field(Box::new(e), name) }
                     } else {
@@ -2575,7 +2582,7 @@ impl<'a> Parser<'a, '_> {
                             Kind::Method(name, args)
                         }
                     };
-                    e = Expr::new(line, kind);
+                    e = Expr { site, ..Expr::new(line, kind) };
                     self.comparator(&mut e)?;
                     self.from_end(&mut e);
                     if let Some(types) = types {
@@ -2883,7 +2890,7 @@ impl<'a> Parser<'a, '_> {
                 }
                 rest = Some(Box::new(self.expr()?));
             } else {
-                let (name, key) = if self.eat("[") {
+                let (name, mut key) = if self.eat("[") {
                     let k = self.expr()?;
                     self.need("]")?;
                     (None, k)
@@ -2897,11 +2904,13 @@ impl<'a> Parser<'a, '_> {
                     let s = self.member()?;
                     (Some(self.names.intern(s)), Expr::new(line, Kind::Text(s.into())))
                 };
+                if let Some(n) = name {
+                    let short = !self.at(":");
+                    if short { self.used(n, false, true); }
+                    key.site = self.field(self.pos - 1, n, short);
+                }
                 let value = match name {
-                    Some(n) if !self.at(":") => {
-                        self.used(n, false, true);
-                        Expr::new(line, Kind::Var(n))
-                    }
+                    Some(n) if !self.at(":") => Expr::new(line, Kind::Var(n)),
                     _ => {
                         self.need(":")?;
                         self.expr()?

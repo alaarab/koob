@@ -27,6 +27,7 @@ struct Program {
     checked: bool,
     baseline: Option<changes::Checked>,
     types: HashMap<(usize, u32, syntax::Sym), String>,
+    fields: HashMap<(usize, usize), (usize, syntax::Sym)>,
 }
 
 #[derive(Default)]
@@ -186,6 +187,7 @@ impl Server {
             checked: false,
             baseline: None,
             types: HashMap::new(),
+            fields: HashMap::new(),
             hints: HashMap::new(),
             fixes: HashMap::new(),
         }))
@@ -331,8 +333,21 @@ impl Program {
         self.project.spelling_suggestions(active.as_deref());
         let checked = self.project.problems_in(active.as_deref(), |p| {
             match &active {
-                Some(a) => self.types.retain(|(file, _, _), _| a.get(*file) == Some(&false)),
-                None => self.types.clear(),
+                Some(a) => {
+                    self.types.retain(|(file, _, _), _| a.get(*file) == Some(&false));
+                    self.fields.retain(|(file, _), _| a.get(*file) == Some(&false));
+                }
+                None => {
+                    self.types.clear();
+                    self.fields.clear();
+                }
+            }
+            if let Some(fields) = &p.fields {
+                for &(file, id, owner, name) in fields.borrow().iter() {
+                    if let Some(n) = self.project.names.find(&p.names.plain(name)) {
+                        self.fields.insert((file, id), (owner, n));
+                    }
+                }
             }
             if let Some(locals) = &p.locals {
                 for &(file, line, name, ty) in locals.borrow().iter() {

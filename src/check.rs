@@ -353,6 +353,8 @@ pub struct Program<'a> {
     pub changing: Changing,
     /// Inferred local types for editor hovers, before the checked program goes away.
     pub locals: Option<RefCell<Vec<(usize, u32, Sym, Ty)>>>,
+    /// (file, occurrence, record file, record name) before specializations disappear.
+    pub fields: Option<RefCell<Vec<(usize, usize, usize, Sym)>>>,
     pub names: &'a Names,
     pub types: Types,
     pub len: Sym,
@@ -1002,6 +1004,7 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
         sees: files.iter().enumerate().filter_map(|(i, f)| Some((f.file.unwrap_or(i), f.sees.as_ref()?))).collect(),
         changing: Changing::new(files),
         locals: names.locate.then(RefCell::default),
+        fields: names.locate.then(RefCell::default),
         names,
         types: Types::default(),
         len: names.find("length").unwrap(),
@@ -1557,7 +1560,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             Kind::Field(x, f) => {
                 let t = self.place(x)?;
-                self.field(t, *f, e.line)
+                self.field(t, *f, e.line, e.site)
             }
             Kind::Index(x, i, _) => {
                 let (key, what, item) = match self.place(x)? {
@@ -1571,10 +1574,14 @@ impl<'p, 'a> Checker<'p, 'a> {
             _ => err(e.line, "this can't be changed".into()),
         }
     }
-    fn field(&self, t: Ty, f: Sym, line: u32) -> Res<Ty> {
+    fn field(&self, t: Ty, f: Sym, line: u32, site: u32) -> Res<Ty> {
         let name = self.p.names.get(f);
         if let Ty::Struct(s) = t {
             if let Some((t, _)) = self.p.types.field(s, f) {
+                if let (Some(fields), Some(id)) = (&self.p.fields, site.checked_sub(1)) {
+                    let (file, record) = &self.p.structs[s as usize];
+                    fields.borrow_mut().push((self.file, id as usize, *file, record.name));
+                }
                 return Ok(t);
             }
         }
@@ -2699,7 +2706,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         _ => {}
                     }
                 }
-                self.field(t, *f, e.line)?
+                self.field(t, *f, e.line, e.site)?
             }
             Kind::Index(x, i, _) => {
                 let t = self.expr(x, Ty::Unit)?;
@@ -2796,7 +2803,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 let name = p.names.get(p.types.structs[s as usize].name);
                 for (i, x) in given.iter().enumerate() {
                     let Some(f) = x.name else { return err(x.key.line, format!("`{name}` has fixed fields, so this can't be a key")) };
-                    let t = self.field(Ty::Struct(s), f, x.value.line)?;
+                    let t = self.field(Ty::Struct(s), f, x.value.line, x.key.site)?;
                     let f_name = p.names.get(f);
                     if given[..i].iter().any(|g| g.name == x.name) {
                         return err(x.value.line, format!("`{f_name}` is given twice"));

@@ -16,6 +16,7 @@ struct Document<'a> {
 struct View<'a> {
     docs: Vec<Document<'a>>,
     names: &'a Names,
+    program: &'a Program,
     modules: bool,
 }
 
@@ -33,12 +34,13 @@ struct Symbol {
 }
 
 impl<'a> View<'a> {
-    fn new(project: &'a Project) -> Self {
+    fn new(program: &'a Program) -> Self {
+        let project = &program.project;
         let docs: Vec<_> = project.documents().map(|(number, path, file, sites, text)| {
             Document { number, path, file, sites, text }
         }).collect();
         let modules = docs.iter().any(|d| !d.file.imports.is_empty());
-        Self { docs, names: &project.names, modules }
+        Self { docs, names: &project.names, modules, program }
     }
 
     fn site(&self, place: Place) -> &Site {
@@ -96,7 +98,15 @@ impl<'a> View<'a> {
         let doc = place.doc;
         let site = self.site(place);
         let definition = match site.role {
-            Role::Definition => place,
+            Role::Definition | Role::FieldDefinition(_) => place,
+            Role::Field => {
+                if !self.program.checked { return None; }
+                let &(number, owner) = self.program.fields.get(&(self.docs[doc].number, place.index))?;
+                let doc = self.docs.iter().position(|d| d.number == number)?;
+                let sites = self.docs[doc].sites;
+                let &index = sites.named.get(&site.name)?.iter().find(|&&i| sites.all[i].role == Role::FieldDefinition(owner))?;
+                Place { doc, index }
+            }
             Role::Local(index) => Place { doc, index },
             Role::Import(i) => {
                 let import = self.docs[doc].file.imports.get(i)?;
@@ -116,7 +126,7 @@ impl<'a> View<'a> {
         Some(Symbol { definition, alias: None })
     }
 
-    fn description(&self, def: Place, program: &Program) -> String {
+    fn description(&self, def: Place) -> String {
         let d = &self.docs[def.doc];
         let site = self.site(def);
         let name = self.names.get(site.name);
@@ -124,7 +134,7 @@ impl<'a> View<'a> {
             return format!("{name}: {}", map::ty(t, self.names));
         }
         if matches!(site.role, Role::Local(_)) {
-            if let Some(ty) = program.types.get(&(d.number, site.line, site.name)).filter(|_| program.checked) {
+            if let Some(ty) = self.program.types.get(&(d.number, site.line, site.name)).filter(|_| self.program.checked) {
                 return format!("{name}: {ty}");
             }
         } else if let Some(f) = d.file.funcs.iter().find(|f| f.name == site.name) {
@@ -184,7 +194,12 @@ impl<'a> View<'a> {
                     }
                 }
             }
-            let replacement = if self.site(place).shorthand { format!("{old}: {new}") } else { new.into() };
+            let site = self.site(place);
+            let replacement = match (site.shorthand, site.role) {
+                (true, Role::Field) => format!("{new}: {old}"),
+                (true, _) => format!("{old}: {new}"),
+                _ => new.into(),
+            };
             let edits = &mut changes[uri_of(doc.path)];
             if edits.is_null() { *edits = json!([]); }
             edits.as_array_mut().unwrap().push(json!({"range": self.range(place), "newText": replacement}));
@@ -195,7 +210,7 @@ impl<'a> View<'a> {
 
 impl Program {
     pub(super) fn navigate(&self, method: &str, path: &Path, q: &Value) -> Result<Value, String> {
-        let view = View::new(&self.project);
+        let view = View::new(self);
         let Some((place, symbol)) = view.at(path, &q["position"]).and_then(|p| Some((p, view.resolve(p)?))) else {
             return Ok(Value::Null);
         };
@@ -203,7 +218,7 @@ impl Program {
         Ok(match method {
             "textDocument/definition" => json!([view.location(def)]),
             "textDocument/hover" => {
-                let text = view.description(def, self);
+                let text = view.description(def);
                 json!({"range": view.range(place), "contents": {"kind": "markdown", "value": format!("```{NAME}\n{text}\n```")}})
             }
             "textDocument/references" => view.occurrences(symbol, false).into_iter()

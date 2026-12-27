@@ -216,3 +216,41 @@ with tempfile.TemporaryDirectory() as folder:
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+
+# Identically named fields on one line belong to their respective records.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    shapes, play = [root / f"{n}.{ext}" for n in ("shapes", "play")]
+    shapes.write_text("type Player = { hp: int }\ntype Block = { hp: number }\n")
+    play.write_text("""function player(hp: int): Player { return { hp } }
+function sum(p: Player, b: Block): number { return p.hp + b.hp }
+function tick(ref p: Player) { p.hp-- }
+function life(p: Player): int { const { hp } = p; return hp }
+test("life", () => {
+  let p: Player = { hp: 3 }
+  tick(p)
+  expect(life(p) == 2)
+})
+""")
+    e = Editor(compiler, root)
+    where = at(play, 1, play.read_text().splitlines()[1].index("p.hp") + 2)
+    target = e.ask("textDocument/definition", where)
+    assert not any(e.marks.values()), e.marks
+    assert target and target[0]["range"]["start"] == {"line": 0, "character": 16}, target
+    assert "hp: int" in e.ask("textDocument/hover", where)["contents"]["value"]
+    refs = e.ask("textDocument/references", {**where, "context": {"includeDeclaration": True}})
+    assert len(refs) == 6, refs
+    change = e.ask("textDocument/rename", {**where, "newName": "health"})
+    assert edits(change, shapes) == [(0, 16, 18, "health")]
+    assert [edit[-1] for edit in edits(change, play)] == ["health: hp", "health", "health", "health: hp", "health"], change
+    # Applying the server's edits is a client operation. Check the resulting program.
+    for path in (play, shapes):
+        lines = path.read_text().splitlines(True)
+        for i, first, last, value in reversed(edits(change, path)):
+            lines[i] = lines[i][:first] + value + lines[i][last:]
+        e.tell("textDocument/didOpen", {"textDocument": {"uri": path.as_uri(), "version": 1, "text": "".join(lines)}})
+    assert "health: int" in e.ask("textDocument/hover", where)["contents"]["value"]
+    assert not any(e.marks.values()), e.marks
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0

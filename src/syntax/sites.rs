@@ -5,6 +5,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Definition,
+    FieldDefinition(Sym),
+    Field,
     /// Index into the file's imports, before any local alias.
     Import(usize),
     Global,
@@ -66,6 +68,15 @@ impl Parser<'_, '_> {
     }
     pub(super) fn imported(&mut self, name: Sym, index: usize) {
         self.record(self.pos - 1, name, Role::Import(index), false);
+    }
+    pub(super) fn field(&mut self, pos: usize, name: Sym, shorthand: bool) -> u32 {
+        self.record(pos, name, Role::Field, shorthand);
+        self.count() as u32
+    }
+    pub(super) fn field_definition(&mut self, owner: Sym, name: Sym, ty: &TypeExpr, pos: usize) {
+        let id = self.count();
+        self.record(pos, name, Role::FieldDefinition(owner), false);
+        if let Some(s) = &mut self.sites { s.annotations.insert(id, ty.clone()); }
     }
     pub(super) fn method(&mut self, pos: usize, name: Sym, receiver: Option<Sym>) {
         self.record(pos, name, Role::Method(receiver), false);

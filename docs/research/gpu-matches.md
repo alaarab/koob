@@ -1,10 +1,18 @@
 # Running 10,000 matches from one set of rules
 
+**Yes, for a small pure integer step.** One Radeon AI PRO R9700 ran 10,000
+matches from the same Koob file as the CPU. Every signed margin agreed bit for
+bit with live Koob, built Koob and release Rust. For this question I would
+**use live Koob while editing**. It took about 9 ms to load the source and
+produce all the answers on one CPU thread. Preparing and running the shader
+took about 421 ms. A prepared GPU pipeline won the repeated batches here.
+
 Does a steady three points per turn beat a streak bonus? [The rules](../../bench/gpu/rules.koob)
-give the other player 0, 0, 4 or 7 points with equal probability, plus one from the
+choose from four scores (0, 0, 4 and 7) for the other player, plus one from the
 third consecutive scoring turn onwards. A match lasts 64 turns. Its signed result
 is the streak player's lead. Every match has a separate xorshift32 state, seeded
-from 1 through 10,000. This is a reproducible workload, not a statistical test of the generator.
+from 1 through 10,000. The steady player won 6,214 times, the streak player 3,642 times,
+and 144 matches tied. Those counts describe this seed range only.
 
 Run `cargo run --release --manifest-path bench/gpu/Cargo.toml` from the repository root.
 This checks each signed 64-bit margin against an independent Rust implementation,
@@ -12,13 +20,74 @@ first serially and then with the Rayon pool. Each parallel chunk has its own
 script so the script heap lock cannot serialize calls across chunks.
 The Rust loop uses a four-element array. Koob uses a list literal once per match.
 
-Pass `-- --count` for retired user instructions on Linux. One warmed serial batch
-on a Ryzen 9 9950X used 16.20 million in Rust, 25.21 million built (+56%) and
-29.89 million live (+84%). This includes the call into Koob for each match,
-its checks and its list management. Rust can inline the entire loop. These counts
-do not isolate the costs. All 10,000 margins agreed in both configurations (1
-and 32 workers). Pass `-- --time` for the median of 51 warm batches. Script setup,
-pool startup and comparison are outside the timer. Each result is checked.
+## What took the time
+
+On 27 December 2026, with benchmark revision `9653134`, a Ryzen 9 9950X
+(16 cores, 32 hardware threads) and one R9700, I ran the release binary three
+times with `RAYON_NUM_THREADS=32` and `--gpu card0 --count --time`. The runs
+held the shared measurement lock and ran at low priority on a busy machine.
+Every timed batch was checked afterwards. Each column below is a separate
+process. Warm times are medians of 51 batches in microseconds.
+
+| 10,000 matches, µs | Run 1 | Run 2 | Run 3 |
+| --- | ---: | ---: | ---: |
+| Rust, one thread | 738.3 | 781.8 | 919.8 |
+| Koob built, one thread | 3065.9 | 3222.8 | 3984.0 |
+| Koob live, one thread | 3316.5 | 3294.5 | 3985.3 |
+| Rust, 32 workers | 194.1 | 204.0 | 4922.4 |
+| Koob built, 32 workers | 500.5 | 397.0 | 10772.1 |
+| Koob live, 32 workers | 455.7 | 482.5 | 963.6 |
+| Vulkan, submit through readback | 126.0 | 130.2 | 122.9 |
+
+Across the three medians the GPU took 126 µs against 204 µs for parallel Rust
+(1.62× throughput), 501 µs for built Koob and 483 µs live. The processor results
+varied sharply in run 3 despite similar instruction counts. The lock serialized
+measurements but did not reserve the cores. This does not establish an advantage
+over an idle CPU. An earlier capture before adding first-batch and worker counts
+gave 119 µs for Vulkan and 167 µs for parallel Rust.
+
+| First batch, ms | Run 1 | Run 2 | Run 3 |
+| --- | ---: | ---: | ---: |
+| Rust, already compiled | 0.76 | 0.87 | 4.93 |
+| Koob built, load and run | 3.44 | 3.64 | 6.06 |
+| Koob live, source to result | 8.32 | 8.76 | 30.43 |
+| Vulkan, source to result | 411.22 | 421.24 | 428.46 |
+
+First CPU results use one script and one thread. First Vulkan results include
+Koob checking, GLSL compilation, SPIR-V validation, driver and pipeline setup,
+any wait for the card to settle after setup, dispatch, synchronization and readback.
+Driver caches may already be warm. No first result includes Cargo compilation,
+process startup or checking against the reference. Rust and built Koob need a
+rebuild to change these rules. Live Koob and the GPU can take an edited file.
+The GPU setup cost dominates a single question. For many questions per edit,
+the useful next experiment is a reusable pipeline with different seeds and
+balance parameters supplied as data. These repeats use the same seeds.
+
+Warm CPU runs reuse the worker pool and scripts. Warm Vulkan runs reuse the pipeline,
+buffer and recorded commands. They include submission, waiting for the fence,
+checking error records and copying margins. They exclude checking whether the
+card is free. No match state is uploaded because the invocation index supplies
+the seed. A workload with large input states would need a separate measurement.
+
+| Retired user instructions per 10,000 matches, millions | Serial | Sum over 32 chunks |
+| --- | ---: | ---: |
+| Rust | 16.20 | 16.22 |
+| Koob built | 25.49 | 25.55 |
+| Koob live | 30.17 | 30.23 |
+
+Linux `perf_event_open` counted a separate warm batch. The parallel count sums
+counters opened inside each chunk and excludes scheduling between chunks.
+These are CPU instructions. There is no hardware GPU instruction count here.
+Static SPIR-V size cannot answer that question.
+
+Serial built and live Koob retired 57% and 86% more instructions than Rust and
+took 4.12× and 4.24× as long by the middle warm times. At 32 workers the time
+ratios were 2.45× and 2.37×. The generated C inlined the step but still called
+`rt_list` for the four scores on every match and kept overflow checks inside
+the loop. Both Koob paths also pay for 10,000 [quick calls](../../src/script/flat.rs)
+with a heap lock and a [runtime failure handler](../../src/runtime.c). Rust
+can inline its direct call and use a fixed array. The counters include all these
+differences and cannot assign the gap to any one of them.
 
 ## From the checked program to SPIR-V
 
@@ -79,8 +148,7 @@ Hardware selection matches the DRM device by
 [PCI address](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDevicePCIBusInfoPropertiesEXT.html).
 Identical cards can appear in a different Vulkan order. There is no automatic fallback.
 The Linux guard checks AMD's busy and VRAM counters before each dispatch. It requires
-zero reported activity, under 512 MiB in use and at least 128 MiB free. This is an
-admission check, not a reservation. The shader is vendor-independent. The hardware
+zero reported activity, under 512 MiB in use and at least 128 MiB free. These readings cannot reserve the device. The shader is vendor-independent. The hardware
 guard currently requires those Linux counters.
 
 The test submits 157 groups of 64 and ignores 48 excess invocations. The output fits

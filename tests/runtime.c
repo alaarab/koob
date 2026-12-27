@@ -44,6 +44,42 @@ static void searches(void) {
     rt_put(t);
 }
 
+static void hash_rows(void) {
+    // Order matters, including each length and the incoming hash. A shared row
+    // is visited twice and costs the same number of steps each time.
+    const SlotKind fields[] = {{0, 0, {NULL}}, {0, 8, {NULL}}};
+    const Desc pair = {2, 0, 16, fields};
+    const SlotKind child[] = {{3, 0, {&pair}}};
+    const Desc rows = {1, 1, 8, child};
+    int64_t row = rt_list(VAL(&pair), 3), table = rt_list(VAL(&rows), 3);
+    for (int i = 0; i < 6; i++) SLOTS(OBJ(row))[i] = i - 4;
+    rt_retain(row);
+    SLOTS(OBJ(table))[0] = SLOTS(OBJ(table))[2] = row;
+    SLOTS(OBJ(table))[1] = rt_empty_list();
+    int64_t want = rt_hash_int(17, 3);
+    for (int i = 0; i < 3; i++) {
+        want = rt_hash_int(want, i == 1 ? 0 : 3);
+        if (i != 1) for (int j = 0; j < 6; j++) want = rt_hash_int(want, j - 4);
+    }
+    int64_t left = 13;
+    assert(walk_lists(OBJ(table), NULL, 17, 1, &left) == want && left == 0);
+    left = 12;
+    walk_lists(OBJ(table), NULL, 17, 1, &left);
+    assert(left < 0);
+    rt_release(table);
+
+    // The same stride as a pair of ints, but one byte comes first in
+    // declaration order. Neither storage order nor padding belongs in the hash.
+    const SlotKind packed[] = {{4, 8, {NULL}}, {0, 0, {NULL}}};
+    const Desc flags = {2, 0, 16, packed};
+    row = rt_list(VAL(&flags), 1);
+    SLOTS(OBJ(row))[0] = 42;
+    memset(BYTES(OBJ(row)) + 8, 1, 8);
+    want = rt_hash_int(rt_hash_int(rt_hash_int(17, 1), 1), 42);
+    assert(rt_hash_list(17, row) == want);
+    rt_release(row);
+}
+
 static void retained_sort(void) {
     const SlotKind number[] = {{0, 0, {NULL}}};
     const Desc ints = {1, 0, 8, number};
@@ -104,6 +140,7 @@ int main(int argc, char **argv) {
         assert(core_count() == CPU_COUNT(&allowed));
 #endif
     short_loop();
+    hash_rows();
     retained_sort();
     searches();
     assert(first.live == 0);

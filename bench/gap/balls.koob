@@ -1,0 +1,36 @@
+type Ball = { x: number, y: number, vx: number, vy: number }
+
+// Independent balls in a box, with gravity, restitution and floor friction.
+function run(seed: int): int {
+  let balls: Ball[] = []
+  let rng = seed
+  for (let i = 0; i < 256; i++) {
+    rng = (rng * 48271) % 2147483647
+    balls.push({
+      x: rng % 640, y: 64 + (rng >> 10) % 256,
+      vx: (rng >> 18) % 97 * 0.125 - 6, vy: (rng >> 24) * 0.0625
+    })
+  }
+  for (let tick = 0; tick < 240; tick++) {
+    for (const b of balls) {
+      b.vy -= 0.25
+      b.x += b.vx
+      b.y += b.vy
+      if (b.x < 0 || b.x > 640) {
+        b.x = b.x < 0 ? -b.x : 1280 - b.x
+        b.vx *= -0.875
+      }
+      if (b.y < 0) {
+        b.y = -b.y
+        b.vy *= -0.75
+        b.vx *= 0.9375
+      }
+    }
+  }
+  let result = 0
+  for (const b of balls) {
+    result += int(b.x * 1024) + int(b.y * 1024) * 1048576
+    result += int(b.vx * 1024) * 31 + int(b.vy * 1024) * 127
+  }
+  return result
+}

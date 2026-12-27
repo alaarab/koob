@@ -1,0 +1,34 @@
+type Client = { id: int, x: int, y: int, ack: int }
+
+// Apply one input per client, then build each recipient's nearby updates.
+function run(seed: int): int {
+  let clients: Client[] = []
+  let draw = seed
+  for (let id = 0; id < 200; id++) {
+    draw = draw * 48271 % 2147483647
+    const x = draw & 1023
+    const y = (draw >> 10) & 1023
+    clients.push({ id, x, y, ack: draw >> 20 })
+  }
+  for (const c of clients) {
+    draw = draw * 48271 % 2147483647
+    const x = c.x + draw % 9 - 4
+    c.x = x < 0 ? 0 : x > 1023 ? 1023 : x
+    const y = c.y + (draw >> 8) % 9 - 4
+    c.y = y < 0 ? 0 : y > 1023 ? 1023 : y
+    c.ack++
+  }
+  let result = 0
+  for (const receiver of clients) {
+    let packet = [receiver.ack]
+    for (const c of clients) {
+      const dx = c.x - receiver.x
+      const dy = c.y - receiver.y
+      if (c.id != receiver.id && dx * dx + dy * dy <= 192 * 192) {
+        packet.push((c.id << 20) | (c.x << 10) | c.y)
+      }
+    }
+    for (const word of packet) result = (result * 31 + word) & 0xffffffff
+  }
+  return result
+}

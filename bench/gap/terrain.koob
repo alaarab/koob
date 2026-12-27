@@ -1,0 +1,32 @@
+// Turn a random wall mask into a cave, preserving the solid border.
+function run(seed: int): int {
+  const side = 128
+  let cells: int[] = []
+  let next: int[] = []
+  let draw = seed
+  for (let y = 0; y < side; y++) {
+    for (let x = 0; x < side; x++) {
+      draw = draw * 48271 % 2147483647
+      const border = x == 0 || y == 0 || x == side - 1 || y == side - 1
+      cells.push(border || draw % 100 < 46 ? 1 : 0)
+      next.push(1)
+    }
+  }
+  for (let pass = 0; pass < 6; pass++) {
+    for (let y = 1; y < side - 1; y++) {
+      for (let x = 1; x < side - 1; x++) {
+        const i = y * side + x
+        const above = cells[i - side - 1] + cells[i - side] + cells[i - side + 1]
+        const row = cells[i - 1] + cells[i] + cells[i + 1]
+        const below = cells[i + side - 1] + cells[i + side] + cells[i + side + 1]
+        next[i] = above + row + below >= 5 ? 1 : 0
+      }
+    }
+    const old = cells
+    cells = next
+    next = old
+  }
+  let walls = 0
+  for (let i = 0; i < cells.length; i++) walls += (i + 1) * cells[i]
+  return walls
+}

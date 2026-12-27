@@ -1417,12 +1417,15 @@ static inline int64_t cell_get(const char *at, int64_t kind) {
 
 // A list is equal to itself, except for a NaN in it. That one is equal to nothing.
 static int same_list(const Obj *a, const Obj *b) { return a == b && (a->len == 0 || !a->desc->floats); }
-RT int64_t rt_hash_int(int64_t h, int64_t x) {
+// Keep the mixing constants in registers across a run of integer fields,
+// even when rt_hash_int must be callable from another compilation unit.
+static inline __attribute__((always_inline)) int64_t hash_word(int64_t h, int64_t x) {
     uint64_t z = ((uint64_t)h ^ (uint64_t)x) + 0x9e3779b97f4a7c15;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
     z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
     return z ^ (z >> 31);
 }
+RT int64_t rt_hash_int(int64_t h, int64_t x) { return hash_word(h, x); }
 // Numbers that are equal hash alike, so both zeros do, and so does every NaN.
 RT int64_t rt_hash_float(int64_t h, double x) {
     return rt_hash_int(h, x == 0 ? 0 : x != x ? 0x7ff8000000000000 : from_float(x));
@@ -1463,6 +1466,15 @@ static Equal *equal_slot(Equal *table, size_t cap, Obj *a, Obj *b) {
     return &table[k];
 }
 
+// Can hashing read straight through this list in declaration order?
+// A packed field and its padding can take as much space as an integer.
+static int dense_ints(const Desc *d) {
+    if (d->size != d->slots * 8 || d->refs || d->floats) return 0;
+    for (int64_t k = 0; k < d->slots; k++)
+        if (d->kinds[k].kind != 0 || d->kinds[k].at != k * 8) return 0;
+    return 1;
+}
+
 // With a second list this compares, otherwise it hashes, in the original slot order.
 // A shared subtree compares just once per pair. Its hash depends on everything that
 // preceded it, so count each visit instead: against the script's steps, or against what
@@ -1499,6 +1511,11 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
             } else {
                 if (left && (*left -= a->len + 1) < 0) goto over;
                 h = rt_hash_int(h, a->len);
+                if (a->len && dense_ints(d)) {
+                    int64_t n = a->len * d->slots;
+                    for (int64_t i = 0; i < n; i++) h = hash_word(h, SLOTS(a)[i]);
+                    v->i = a->len;
+                }
             }
         }
         if (v->i == a->len || !d->slots) {

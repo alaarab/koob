@@ -1,0 +1,35 @@
+// Each shopper sees five cards per visit. Bought cards leave the pool.
+function run(seed: int): int {
+  let draw = seed
+  let receipts = 0
+  for (let shopper = 0; shopper < 96; shopper++) {
+    let pool: int[] = []
+    for (let id = 0; id < 96; id++) pool.push(id)
+    let coins = 0
+    for (let visit = 0; visit < 32; visit++) {
+      coins += 3
+      let best = -1
+      let value = -1
+      for (let i = 0; i < 5; i++) {
+        draw = draw * 48271 % 2147483647
+        const j = i + draw % (pool.length - i)
+        const card = pool[j]
+        pool[j] = pool[i]
+        pool[i] = card
+        const power = (card * 13 + shopper) % 31
+        if (1 + card % 6 <= coins && power > value) {
+          best = i
+          value = power
+        }
+      }
+      if (best >= 0) {
+        const bought = pool[best]
+        coins -= 1 + bought % 6
+        const last = pool.pop()
+        pool[best] = last
+        receipts = (receipts * 31 + bought * 100 + coins) & 0xffffffff
+      }
+    }
+  }
+  return receipts
+}

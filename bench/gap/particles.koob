@@ -1,0 +1,30 @@
+// A smoke trail. Emit a burst, drift in a crosswind and cull expired particles.
+type Puff = { x: number, y: number, vx: number, vy: number, life: int }
+
+function run(seed: int): int {
+  let smoke: Puff[] = []
+  let emitted = seed
+  let visible = 0
+  for (let frame = 0; frame < 96; frame++) {
+    for (let i = 0; i < 32; i++) {
+      emitted = emitted * 48271 % 2147483647
+      smoke.push({
+        x: frame * 0.5, y: 0.0,
+        vx: (emitted % 17 - 8) / 8, vy: (emitted % 13 + 1) / 8,
+        life: 12 + emitted % 32
+      })
+    }
+    const wind = (frame % 16 - 8) / 256
+    for (const p of smoke) {
+      p.vx += wind
+      p.vy += 0.015625
+      p.x += p.vx
+      p.y += p.vy
+      p.life--
+    }
+    smoke = smoke.filter(p => p.life > 0)
+    visible += smoke.length
+  }
+  for (const p of smoke) visible += int((p.x + p.y) * p.life * 256)
+  return visible
+}

@@ -1,0 +1,15 @@
+// Build a combat log for export, then checksum every output byte.
+function run(seed: int): int {
+  let log = ""
+  let draw = seed
+  for (let tick = 0; tick < 2048; tick++) {
+    draw = draw * 48271 % 2147483647
+    const source = draw % 250
+    const target = 250 + (draw >> 8) % 250
+    const damage = 1 + (draw >> 16) % 100
+    log += `[${tick}] #${source} hit #${target} for ${damage}\n`
+  }
+  let result = 0
+  for (let i = 0; i < log.length; i++) result = (result * 31 + log.charCodeAt(i)) & 0xffffffff
+  return result
+}

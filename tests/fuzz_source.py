@@ -30,6 +30,8 @@ def nest():
     k = rnd.random()
     if k < 0.6:
         a, b, c = rnd.choice(NESTS)
+        if rnd.random() < 0.2:
+            return f"const TABLE: int[] = [{a * n}{b}{c * rnd.choice([0, n, n - 1])}]\n"
         # A part of it, so that some have no end.
         return f'enum G<T> {{ None, Some(T) }}\nfunction g<T>(x: T): T[] {{ return [x] }}\nfunction h<T>(f: () => T): T {{ return f() }}\nfunction i(x: int, f: (x: int) => int): int {{ return f(x) }}\nfunction f(x: int): int {{ return 1 }}\ntest("a", () => {{\n  const v = {a * n}{b}{c * rnd.choice([n, n, n, 0, n - 1])}\n}})\n'
     if k < 0.9:

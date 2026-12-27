@@ -152,7 +152,41 @@ function f(x: int) -> int { return x }
 => 1: the type that a function returns comes after `:`, as in `function f(x: int): int`. Expected `:`, found `-`
 ---
 const COLORS = [1, 2]
-=> 1: a constant outside of a function has to be a number, a string, `true` or `false`. For a list, write a function, as in `function colors(): string[] { return ["red"] }`
+function f() { COLORS[0] = 3 }
+=> 2: `COLORS` is a constant. Make a copy with `let` to change it
+---
+const SEED = roll()
+function roll(): int uses Random { return randomInt(5) }
+=> 1: `roll` uses Random. A constant can only use functions without effects
+---
+const FIRST = SECOND + 1
+const SECOND = FIRST + 1
+=> 1: the value of `FIRST` depends on itself
+---
+const A = next()
+const B = A + 1
+function next(): int { return B }
+=> 1: the value of `A` depends on itself
+---
+const COLORS = [1, 2]
+const MISSING = COLORS[2]
+=> 2: while computing `MISSING`: there is no item 2 in a list or string of 2
+---
+const MAX = 9223372036854775807
+const NEXT = MAX + 1
+=> 2: while computing `NEXT`: integer overflow, or division by zero
+---
+const COST: Record<string, int> = { tea: 5 }
+const TOTAL = COST["milk"]
+=> 2: while computing `TOTAL`: there is no such key in the map
+---
+const COUNT = count()
+function count(): int {
+  let n = 1
+  while (true) { n++ }
+  return n
+}
+=> 4: while computing `COUNT`: took too long
 ---
 function f(m: Record<string, int>): int { return m.get("a") }
 => 1: a map's value is `map[key]`, or `map[key] ?? other` if the key can be missing

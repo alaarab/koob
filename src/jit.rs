@@ -36,6 +36,7 @@ extern "C" {
 
 /// `args` are what the program sees as its arguments.
 pub fn init(args: &[String]) {
+    crate::script::START.call_once(|| ());
     crate::script::shared();
     let list: Vec<*const c_char> = args
         .iter()
@@ -201,6 +202,7 @@ pub struct Code {
 #[derive(Default)]
 struct Data {
     texts: HashMap<Rc<str>, Box<[u64]>>,
+    frozen: Vec<Box<[u64]>>,
     descs: HashMap<u32, Box<DescData>>,
     kinds: Vec<Box<[Kind]>>,
 }
@@ -325,6 +327,7 @@ thread_local! {
     static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(live)]
 #[test]
 fn contexts_are_reused_for_call_wrappers_too() {
     let mut project = crate::project::Project::open("", false);
@@ -449,6 +452,20 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     }
 
     let mut data = Data::default();
+    // Allocate every object before filling in pointers to the other objects.
+    for object in &p.tables.objects {
+        let mut words = vec![0u64; 4 + object.words.len()].into_boxed_slice();
+        let len = object.len as i64;
+        let desc = object.list.map_or(0, |l| data.desc(p, l)) as *const c_void;
+        unsafe { (words.as_mut_ptr() as *mut Literal).write(Literal { count: -(1 << 62), len, cap: len, desc }) };
+        words[4..].copy_from_slice(&object.words);
+        data.frozen.push(words);
+    }
+    for (i, object) in p.tables.objects.iter().enumerate() {
+        for &(k, to) in &object.refs {
+            data.frozen[i][4 + k] = data.frozen[to].as_ptr() as u64;
+        }
+    }
     let mut fcx = FunctionBuilderContext::new();
     let all: Vec<FuncId> = funcs.iter().map(|i| ids.funcs[i]).chain(test_ids.iter().copied()).collect();
     // Cranelift takes most of the time, and can work on many functions at once.
@@ -516,7 +533,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
                 g.find_place();
             }
             g.stack(&body.code);
-            g.step();
+            g.step(None);
             g.code(&body.code);
             // Every way through the body has returned by now.
             g.b.ins().trap(TrapCode::unwrap_user(1));
@@ -582,7 +599,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             data.desc(p, l);
         }
     }
-    let _texts = data.texts.into_values().collect();
+    let _texts = data.texts.into_values().chain(data.frozen).collect();
     Code { module, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs }
 }
 
@@ -671,11 +688,11 @@ impl Gen<'_, '_, '_> {
         self.b.ins().store(MemFlagsData::trusted().with_volatile(true), n, at, 0);
     }
     /// Counts a call or a round of a loop, and fails when there were too many.
-    fn step(&mut self) {
+    fn step(&mut self, at: Option<u32>) {
         if self.watch == Watch::Nothing {
             return;
         }
-        let line = self.line.unwrap_or(-1);
+        let line = at.map(i64::from).or(self.line).unwrap_or(-1);
         let flags = MemFlagsData::trusted();
         let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
         let n = self.b.ins().load(I64, flags, at, 0);
@@ -757,6 +774,18 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Float(r, n) => {
                 let v = self.b.ins().f64const(*n);
+                self.set(*r, v);
+            }
+            Inst::Table(r, i, k) => {
+                let tables = &self.p.tables;
+                let v = if tables.ready {
+                    let at = self.data.frozen[tables.values[*i][*k] as usize].as_ptr();
+                    self.b.ins().iconst(I64, at as i64)
+                } else {
+                    let at = self.b.ins().iconst(I64, tables.values[*i].as_ptr() as i64);
+                    let kind = if self.body.regs[*r as usize] { F64 } else { I64 };
+                    self.b.ins().load(kind, flags, at, 8 * *k as i32)
+                };
                 self.set(*r, v);
             }
             Inst::Text(r, s) => {
@@ -902,7 +931,7 @@ impl Gen<'_, '_, '_> {
                 if *name == "retain" {
                     let n = self.b.ins().load(I64, flags, args[0], 0);
                     // Threads share some literals, which have counts below 0.
-                    let shared = self.watch == Watch::Count;
+                    let shared = self.watch == Watch::Count || !self.p.tables.objects.is_empty();
                     let after = shared.then(|| {
                         let (counts, after) = (self.b.create_block(), self.b.create_block());
                         let literal = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
@@ -956,12 +985,12 @@ impl Gen<'_, '_, '_> {
                     self.rounds(i, end);
                 }
             }
-            Inst::Loop(code) => {
+            Inst::Loop(code, at) => {
                 let (head, after) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
                 if !std::mem::take(&mut self.counted) {
-                    self.step();
+                    self.step(*at);
                 }
                 self.loops.push((head, after));
                 let place = self.b.srcloc();

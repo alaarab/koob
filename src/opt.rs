@@ -138,7 +138,7 @@ pub fn each(code: &[Inst], f: &mut impl FnMut(&Inst)) {
                 each(x, f);
                 each(y, f);
             }
-            Inst::Loop(x) => each(x, f),
+            Inst::Loop(x, _) => each(x, f),
             _ => {}
         }
     }
@@ -165,7 +165,7 @@ pub fn size(code: &[Inst]) -> usize {
 /// instructions inside it don't count.
 pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
     match i {
-        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) => f(r, true),
+        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) => f(r, true),
         Inst::Copy(r, a) | Inst::Un(_, r, a) | Inst::Load(r, a, _) | Inst::Len(r, a) => {
             f(a, false);
             f(r, true);
@@ -197,7 +197,7 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
         }
         Inst::If(c, ..) => f(c, false),
         Inst::Return(v) => v.iter_mut().for_each(|r| f(r, false)),
-        Inst::Loop(_) | Inst::Break | Inst::Continue => {}
+        Inst::Loop(..) | Inst::Break | Inst::Continue => {}
     }
 }
 /// Whether the code never gets to its end.
@@ -213,7 +213,7 @@ fn leaves(code: &[Inst]) -> bool {
 
 fn many_calls(code: &[Inst]) -> bool {
     const MANY: usize = 64;
-    if code.len() < MANY || code.iter().any(|i| matches!(i, Inst::Loop(_) | Inst::If(..))) {
+    if code.len() < MANY || code.iter().any(|i| matches!(i, Inst::Loop(..) | Inst::If(..))) {
         return false;
     }
     let mut seen = HashSet::new();
@@ -269,7 +269,7 @@ fn guard_calls(code: &mut Vec<Inst>, f: usize, op: Bin, bound: i64) {
                 guard_calls(x, f, op, bound);
                 guard_calls(y, f, op, bound);
             }
-            Inst::Loop(x) => guard_calls(x, f, op, bound),
+            Inst::Loop(x, _) => guard_calls(x, f, op, bound),
             Inst::Call(out, g, args, _) if *g == f && out.len() == 1 && args.len() == 1 => {
                 let (r, a) = (out[0], args[0]);
                 // The destination is free until the call writes its answer.
@@ -303,7 +303,7 @@ fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, origins: &mut Vec<u32
                 let x = inline_block(x, regs, origins, total, locs, find);
                 out.push(Inst::If(c, x, inline_block(y, regs, origins, total, locs, find)));
             }
-            Inst::Loop(x) => out.push(Inst::Loop(inline_block(x, regs, origins, total, locs, find))),
+            Inst::Loop(x, at) => out.push(Inst::Loop(inline_block(x, regs, origins, total, locs, find), at)),
             Inst::Call(outs, f, args, site) => {
                 let copy = find(f).filter(|g| {
                     let n = size(&g.code);
@@ -359,7 +359,7 @@ fn inside(code: &mut [Inst], site: u32, locs: &mut Locs, last: &mut (u32, u32)) 
                 inside(x, site, locs, last);
                 inside(y, site, locs, last);
             }
-            Inst::Loop(x) => inside(x, site, locs, last),
+            Inst::Loop(x, _) => inside(x, site, locs, last),
             Inst::Runtime(_, _, _, at) if *at == NO_CALL => *at = site,
             Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, _, _, _, at)
             | Inst::Item(_, _, _, _, at) | Inst::Call(_, _, _, at) | Inst::Runtime(_, _, _, at) => {
@@ -403,13 +403,13 @@ fn without_return(code: &[Inst], outs: &[R], first: R) -> Option<Vec<Inst>> {
                 out.push(Inst::If(c + first, without_return(&x, outs, first)?, without_return(&y, outs, first)?));
                 return Some(out);
             }
-            Inst::Loop(x) => {
+            Inst::Loop(x, at) => {
                 let mut returns = false;
                 each(x, &mut |i| returns |= matches!(i, Inst::Return(_)));
                 if returns {
                     return None;
                 }
-                out.push(Inst::Loop(without_return(x, outs, first)?));
+                out.push(Inst::Loop(without_return(x, outs, first)?, *at));
             }
             i => {
                 let mut i = i.clone();
@@ -481,7 +481,7 @@ fn count(code: &mut [Inst], uses: &mut [u32]) {
                 count(x, uses);
                 count(y, uses);
             }
-            Inst::Loop(x) => count(x, uses),
+            Inst::Loop(x, _) => count(x, uses),
             _ => {}
         }
     }
@@ -522,14 +522,14 @@ fn sweep(code: &mut Vec<Inst>, uses: &mut [u32]) -> bool {
                 any |= sweep(y, uses);
                 x.is_empty() && y.is_empty()
             }
-            Inst::Loop(x) => {
+            Inst::Loop(x, _) => {
                 any |= sweep(x, uses);
                 false
             }
             Inst::Copy(a, b) if a == b => true,
             Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..) | Inst::Item(..) => false,
             Inst::Runtime(Some(r), name, _, _) => uses[*r as usize] == 0 && (SAME_AGAIN.contains(name) || NO_EFFECT.contains(name)),
-            Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _)
+            Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _)
             | Inst::Load(r, ..) | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::KnownItem(r, ..) => uses[*r as usize] == 0,
             _ => false,
         };
@@ -577,6 +577,7 @@ enum Key {
     Int(i64),
     Float(u64),
     Text(Rc<str>),
+    Table(usize, usize),
     Desc(u32),
     Bin(Bin, V, V),
     Un(Un, V),
@@ -851,6 +852,10 @@ impl<'p, 'a> Opt<'p, 'a> {
                 let v = self.number(Key::Float(n.to_bits()));
                 self.give(out, r, v, i);
             }
+            Inst::Table(r, index, slot) => {
+                let v = self.number(Key::Table(index, slot));
+                self.give(out, r, v, i);
+            }
             Inst::Text(r, ref s) => {
                 let v = self.number(Key::Text(s.clone()));
                 self.give(out, r, v, i);
@@ -936,7 +941,7 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             Inst::Runtime(r, name, args, site) => self.runtime(out, r, name, args, site),
             Inst::If(c, x, y) => self.branch(out, c, x, y),
-            Inst::Loop(code) => self.repeat(out, code),
+            Inst::Loop(code, at) => self.repeat(out, code, at),
             Inst::Break | Inst::Continue => out.push(i),
             Inst::Given(outs, f, args, site) => {
                 let args = args.into_iter().map(|a| self.best(a)).collect();
@@ -1271,7 +1276,7 @@ impl<'p, 'a> Opt<'p, 'a> {
         Some(names.get(c).copied().unwrap_or(*c))
     }
 
-    fn repeat(&mut self, out: &mut Vec<Inst>, code: Vec<Inst>) {
+    fn repeat(&mut self, out: &mut Vec<Inst>, code: Vec<Inst>, at: Option<u32>) {
         let watch = written(&code);
         let mut defs: Map<R, Vec<Def>> = Map::default();
         let mut spots: HashSet<Spot, BuildHasherDefault<Mix>> = HashSet::default();
@@ -1363,7 +1368,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                     }
                     o.block(code)
                 });
-                out.push(Inst::Loop(code));
+                out.push(Inst::Loop(code, at));
             }
         }
     }
@@ -1512,7 +1517,7 @@ fn continues(i: &Inst) -> bool {
 fn nested_writes(code: &[Inst], nested: &mut HashSet<R>) {
     for i in code {
         match i {
-            Inst::Loop(x) => nested.extend(written(x)),
+            Inst::Loop(x, _) => nested.extend(written(x)),
             Inst::If(_, x, y) => {
                 nested_writes(x, nested);
                 nested_writes(y, nested);
@@ -1569,7 +1574,7 @@ impl Early {
                         x.into_iter().filter(|r| y.contains(r)).for_each(|r| self.write(r));
                     }
                 },
-                Inst::Loop(x) => drop(self.aside(x)),
+                Inst::Loop(x, _) => drop(self.aside(x)),
                 Inst::Break | Inst::Continue | Inst::Return(_) => return true,
                 _ => {}
             }
@@ -1582,7 +1587,7 @@ impl Early {
 pub fn written(code: &[Inst]) -> Vec<R> {
     let mut v = vec![];
     each(code, &mut |i| match i {
-        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
+        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
         | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
         Inst::Call(outs, ..) | Inst::Given(outs, ..) => v.extend(outs),
         _ => {}

@@ -102,7 +102,7 @@ pub(super) fn first_place(code: &[Inst], body: &Body) -> Option<u32> {
     for i in code {
         match i {
             // What comes after these can run less often.
-            Inst::If(..) | Inst::Loop(_) | Inst::Break | Inst::Continue | Inst::Return(_) => return None,
+            Inst::If(..) | Inst::Loop(..) | Inst::Break | Inst::Continue | Inst::Return(_) => return None,
             _ => if let Some(l) = place(i, body) { return Some(l) },
         }
     }

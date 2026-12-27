@@ -17,7 +17,7 @@ pub(super) struct Facts(Vec<Uses>);
 impl Facts {
     pub(super) fn new(b: &Body) -> Option<Self> {
         let mut any = false;
-        each(&b.code, &mut |i| any |= matches!(i, Inst::Loop(_)));
+        each(&b.code, &mut |i| any |= matches!(i, Inst::Loop(..)));
         if !any { return None; }
         let mut uses: Vec<Uses> = b.regs.iter().map(|_| Uses::default()).collect();
         for u in &mut uses[..b.params] { u.writes = 1; }

@@ -414,6 +414,7 @@ pub struct Enum {
 
 #[derive(Clone)]
 pub struct Const {
+    pub ty: Option<TypeExpr>,
     pub name: Sym,
     pub line: u32,
     pub value: Expr,
@@ -782,9 +783,10 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
                 name = p.names.intern(&full);
             }
             file.exports.extend(export.then_some(name));
+            let ty = if p.eat(":") { Some(p.ty()?) } else { None };
             p.need("=")?;
             // `const double = (x: int): int => x * 2` is a function like any other.
-            if p.at("(") && (p.after() == Tok::P(")") || matches!(p.ahead(2), Tok::P(":"))) {
+            if ty.is_none() && p.at("(") && (p.after() == Tok::P(")") || matches!(p.ahead(2), Tok::P(":"))) {
                 let mut f = p.func(name, line, true)?;
                 p.end()?;
                 f.export = export;
@@ -794,7 +796,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
             }
             let value = p.expr()?;
             p.end()?;
-            file.consts.push(Const { name, line, value, print: p.print(start) });
+            file.consts.push(Const { name, line, ty, value, print: p.print(start) });
         } else {
             return p.fail("expected `function`, `test`, `never`, `type`, `enum` or `const`");
         }

@@ -101,6 +101,15 @@ fn wide(s: &Script) -> Result<(), String> {
 
 fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     wide(s)?;
+    assert!(s.call("unknownNumber", [])?.float().is_nan());
+    let rows = s.call("samples", [])?;
+    let (name, changed) = s.quick::<Value, (String, Value)>("changed")?.call(rows.clone())?;
+    assert_eq!(name, "é");
+    assert_eq!(changed.get("0.points.0")?.float(), 1.25);
+    assert_eq!(rows.get("0.points.0")?.float(), 0.25);
+    assert_eq!(rows.get("0.points.1")?.float(), 16_777_216.0);
+    let other = Script::built(built!("parts"), engine())?;
+    assert_eq!(other.adopt(&rows)?.hash(), rows.hash());
     assert_eq!(s.quick::<f64, f64>("identity")?.call(16_777_217.0)?, 16_777_216.0);
     let mut expr = s.call("negative", [])?;
     // A fixed file shared by live code, built code and WebAssembly. The payload

@@ -506,6 +506,15 @@ def imports():
         write("app/main", 'import { b } from "../lib"\nconst FLOAT_BITS = 32\ntest("x", () => { expect(16777217.0 == 16777216.0) })\n')
         check("0 failed, 1 passed", d / "app")
 
+        def table(n):
+            write("lib", f"type Row = {{ value: int }}\nexport const ROWS: Row[] = [{{ value: cost() }}]\nfunction cost(): int {{ return {n} }}\n")
+        table(7)
+        write("app/main", 'import { ROWS as DATA } from "../lib"\ntest("price", () => { expect(DATA[0].value).toBe(7) })\n')
+        check("1 passed, 0 cached", d / "app")
+        check("1 cached", d / "app")
+        table(8)
+        check("1 failed", d / "app")
+
         write("lib", "export const answer = 1\n")
         write("app/main", 'import { answer } from "../lib"\ntest("x", () => { expect(answer).toBe(1) })\n')
         results = queue.Queue()
@@ -588,6 +597,9 @@ def browser(game, steps):
             play = play.replace("w = update(", "update(")
         (d / f"main.{name}").write_text(play + f"const STEPS = {steps}\n")
         run(compiler, "web", d, "-o", d / "page")
+        if game == "tests/tables":
+            html = (d / "page/index.html").read_text()
+            assert "<title>Costs 5</title>" in html and "WIDTH = 500, HEIGHT = 360" in html
         run(compiler, "build", d, "-o", d / "native")
         got = {run(compiler, "run", d), run(d / "native"), run("node", "tests/browser.mjs", d / "page/index.html", steps)}
     assert len(got) == 1, got
@@ -991,6 +1003,8 @@ jobs["profiler"] = lambda: run(sys.executable, "tests/profiler.py", compiler).st
 jobs["samples at the end of the stack"] = lambda: runtime_work("profile")
 jobs[f"lines of a profile {seed}"] = lambda: run(sys.executable, "tests/fuzz_profile.py", compiler, seed, seconds).strip()
 jobs["zero bytes in file paths"] = file_paths
+jobs["tests in tests/tables"] = lambda: tests("tests/tables")
+jobs["constant tables in the browser"] = lambda: browser("tests/tables", 12)
 jobs["tests in tests/wide"] = lambda: tests("tests/wide")
 jobs["wide state in the browser"] = lambda: browser("tests/wide", 12)
 jobs["wide recursive calls in the browser"] = lambda: browser("tests/wide-call", 12)

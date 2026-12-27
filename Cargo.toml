@@ -14,9 +14,9 @@ default-run = "koob"
 [features]
 default = ["compiler"]
 # The command, the editor support, and `Script::load`, which compiles code while a program runs.
-compiler = ["build", "dep:ab_glyph", "dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native", "dep:notify", "dep:resvg", "dep:serde_json", "dep:tiny-skia"]
+compiler = ["build", "dep:ab_glyph", "dep:notify", "dep:resvg", "dep:serde_json", "dep:tiny-skia"]
 # Only `build`, for the build script of a program that has code built in.
-build = ["dep:blake3", "dep:cc"]
+build = ["dep:blake3", "dep:cc", "dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
 
 [dependencies]
 blake3 = { version = "1", optional = true }

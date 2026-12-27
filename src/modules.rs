@@ -279,6 +279,7 @@ impl Change<'_> {
         for c in &mut f.consts {
             let old = c.name;
             self.name(&mut c.name);
+            c.ty.iter_mut().for_each(|t| self.ty(t));
             self.expr(&mut c.value);
             self.print(&mut c.print, old, c.name);
         }

@@ -48,6 +48,8 @@ pub enum Inst {
     Float(R, f64),
     /// The address of a literal.
     Text(R, Rc<str>),
+    /// One slot of an outside constant, by declaration and position.
+    Table(R, usize, usize),
     /// The address of the description of a list type.
     Desc(R, u32),
     Copy(R, R),
@@ -74,7 +76,7 @@ pub enum Inst {
     /// Counts all rounds of the loop right after it at once, from the first number up to the
     /// second. Only code that counts its steps needs it.
     Rounds(R, R),
-    Loop(Vec<Inst>),
+    Loop(Vec<Inst>, Option<u32>),
     Break,
     Continue,
     Return(Vec<R>),
@@ -492,6 +494,12 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn emit(&mut self, i: Inst) {
         self.code.push(i);
+    }
+    fn repeat(&mut self, code: Vec<Inst>, line: u32) {
+        // While evaluating constants a loop can be inlined into the initializer.
+        // Keep its own line for the step limit even in that case.
+        let at = (!self.p.tables.ready && !self.p.tables.values.is_empty()).then(|| self.loc(line));
+        self.emit(Inst::Loop(code, at));
     }
     fn loc(&mut self, line: u32) -> u32 {
         let at = (self.file, line);
@@ -957,10 +965,10 @@ impl<'p, 'a> Lower<'p, 'a> {
                     }
                 });
                 if !self.left.contains(&left) {
-                    return self.emit(Inst::Loop(code));
+                    return self.repeat(code, s.line);
                 }
                 self.emit(Inst::Int(left, 0));
-                self.emit(Inst::Loop(code));
+                self.repeat(code, s.line);
                 for ends in [false, true] {
                     let n = self.int(1 + ends as i64);
                     let hit = self.bin(Bin::Eq, left, n, 0);
@@ -1043,7 +1051,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             l.live.pop();
         });
-        self.emit(Inst::Loop(code));
+        self.repeat(code, line);
         self.release_from(self.live.len() - 1);
         self.live.pop();
         self.lent.truncate(lent);
@@ -1594,8 +1602,22 @@ impl<'p, 'a> Lower<'p, 'a> {
                 None if self.p.written(e).is_some() => self.named_argument(e, want),
                 None => {
                     let Global::Const(i) = self.p.by_name[n] else { unreachable!() };
-                    let c: &'p Expr = &self.p.consts[i].1.value;
-                    self.expr(c, want)
+                    let tables = &self.p.tables;
+                    if tables.init[i].is_none() {
+                        return self.expr(&self.p.consts[i].1.value, want);
+                    }
+                    let ty = tables.types[i].get().unwrap();
+                    let regs = self.fresh(ty);
+                    for (k, (&r, slot)) in regs.iter().zip(self.p.types.slots(ty)).enumerate() {
+                        self.emit(if !tables.ready || slot.is_ref() {
+                            Inst::Table(r, i, k)
+                        } else if slot == Slot::Float {
+                            Inst::Float(r, f64::from_bits(tables.values[i][k] as u64))
+                        } else {
+                            Inst::Int(r, tables.values[i][k])
+                        });
+                    }
+                    Val { ty, regs, owned: false }
                 }
             },
             // The name of a function, such as `Math.sqrt`.
@@ -2182,7 +2204,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             let next = m.bin(Bin::Add, i, one, loc);
             m.emit(Inst::Copy(i, next));
         });
-        self.emit(Inst::Loop(code));
+        self.repeat(code, line);
         self.movable = old;
         let all = self.live.pop().unwrap();
         if s == Special::SortBy {
@@ -2248,7 +2270,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             let next = m.bin(Bin::Add, i, one, loc);
             m.emit(Inst::Copy(i, next));
         });
-        self.emit(Inst::Loop(code));
+        self.repeat(code, line);
         self.live.truncate(at - 1);
         self.movable = old;
         self.done(&xs);
@@ -2334,7 +2356,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let next = m.bin(Bin::Add, i, one, loc);
                     m.emit(Inst::Copy(i, next));
                 });
-                self.emit(Inst::Loop(code));
+                self.repeat(code, line);
                 self.val(Ty::Int, at)
             }
             // `[]` has nothing in it.

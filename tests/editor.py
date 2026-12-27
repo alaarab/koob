@@ -86,6 +86,10 @@ with tempfile.TemporaryDirectory(prefix="é ") as d:
     assert marks == [(2, 'the test "falls" failed: this expectation is false: the left side is 4, and the right is 2')], marks
     marks, _ = e.change(main, CODE.replace("+ 1 }", ""))
     assert len(marks) == 1 and "expected" in marks[0][1], marks
+    table = "const COLORS: int[] = [1, 2]\nfunction first(): int { return COLORS[0] }\n"
+    assert e.change(main, table)[0] == []
+    marks, _ = e.change(main, table + "function bad() { COLORS[0]++ }\n")
+    assert any("COLORS` is a constant" in m[1] for m in marks), marks
     wide = "type Stats = { " + ", ".join(f"n{i}: int" for i in range(65)) + " }\n"
     wide += "function last(s: Stats): int { return s.n64 }\n"
     assert e.change(main, wide)[0] == []

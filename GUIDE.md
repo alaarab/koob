@@ -45,7 +45,12 @@ and in folders inside it, is one program without imports (or [with them](#generi
   with an `error: string`, or an enum.
 - Conditions are booleans: `if (s != "")`, not `if (s)`.
 - **Effects are declared**: `function save(): string uses Files, Console`. Every function that calls such a function needs them too.
-- A `const` outside of a function can only be a number, a string, `true` or `false`.
+- A `const` outside a function can hold any value, including a table like `const COLORS = [1, 2]`.
+  As in TypeScript, give the name a type when the value alone doesn't say enough, as in
+  `const COST: Record<string, int> = { tea: 5 }`. The compiler computes it once. It can call functions
+  without effects and use constants declared later. A cycle or a failed calculation stops the build.
+  To change a copy, write `let colors = COLORS`. Saving an edit changes what the running game reads
+  from `COLORS`. Copies already in the state keep their old values.
 - One `let` for each variable. No `for ... in`, `do`, or destructuring of lists.
 - Strings are UTF-8 and **count bytes**. `s[i]` is the character that starts at byte i, or `""` in the middle of one. A slice takes the characters
   that start in its byte range, so `"é".slice(0, 1)` is `"é"`. `String.fromCodePoint` gives `"�"` for an invalid Unicode scalar.

@@ -112,7 +112,7 @@ typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t 
 // A literal's count starts here, and always stays below 0.
 #define FOREVER (-((int64_t)1 << 62))
 
-enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT, NOT_TEXT };
+enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT, NOT_TEXT, ARRAY_INDEX };
 
 // Threads share literals, and code inside a program in Rust can run on several. So it leaves
 // their counts alone.
@@ -220,8 +220,8 @@ static const char *rt_reason(int64_t code) {
     switch (code) {
     case EXPECT: return "this expectation is false";
     case ARITHMETIC: return "integer overflow, or division by zero";
-    case INDEX:
-        put_int(put_text(put_int(put_text(b, "there is no item "), fail_a), " in a list or string of "), fail_b);
+    case INDEX: case ARRAY_INDEX:
+        put_int(put_text(put_int(put_text(b, "there is no item "), fail_a), code == INDEX ? " in a list or string of " : " in an array of "), fail_b);
         return b;
     case STACK: return "ran out of stack, which often means that a function calls itself forever";
     case TIMEOUT: return "took too long";
@@ -390,6 +390,10 @@ static void come_back(void) {
 #define come_back() ((void)0)
 #endif
 
+RT COLD void rt_fail_array(int64_t i, int64_t len, int64_t loc) {
+    fail_a = i, fail_b = len;
+    rt_fail(ARRAY_INDEX, loc);
+}
 RT COLD void rt_fail_index(int64_t i, int64_t len, int64_t loc) {
     fail_a = i, fail_b = len;
     rt_fail(INDEX, loc);
@@ -3351,7 +3355,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(given), F(unique), F(push), F(remove), F(last),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(fail_array), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(given), F(unique), F(push), F(remove), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),

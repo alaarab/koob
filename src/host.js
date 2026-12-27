@@ -30,7 +30,7 @@ function shorten(x) {
 }
 const env = {
   fail(code, loc, a, b) {
-    const at = LOCS[loc], why = code === 3 ? `there is no item ${a} in a list or string of ${b}` : REASONS[code] || "unknown failure";
+    const at = LOCS[loc], why = code === 13 ? `there is no item ${a} in an array of ${b}` : code === 3 ? `there is no item ${a} in a list or string of ${b}` : REASONS[code] || "unknown failure";
     throw new Error((at ? `${FILES[at[0]]}:${at[1]}: ` : "") + why);
   },
   float_text(x, out, single) {

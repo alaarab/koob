@@ -16,6 +16,8 @@ pub struct Tables {
     pub values: Vec<Vec<i64>>,
     pub objects: Vec<Object>,
     pub ready: bool,
+    /// Sizes that had to be computed before laying out a type.
+    pub numbers: std::cell::RefCell<HashMap<usize, i64>>,
 }
 
 #[derive(Default)]
@@ -126,6 +128,10 @@ pub fn evaluate(p: &mut Program) -> Result<(), Problem> {
     let result = (|| {
         for i in order {
             let (file, c) = p.consts[i];
+            if let Some(&n) = p.tables.numbers.borrow().get(&i) {
+                p.tables.values[i][0] = n;
+                continue;
+            }
             let f = code.call(funcs.binary_search(&p.tables.init[i].unwrap()).unwrap());
             let mut report = script::Report::empty();
             let out = p.tables.values[i].as_mut_ptr();

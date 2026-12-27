@@ -370,6 +370,7 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
     let mut ids = Ids { funcs: HashMap::new(), runtime: HashMap::new() };
     let mut runtime = ir::runtime_functions();
     runtime.push(("fail_index", vec![false; 3], None));
+    runtime.push(("fail_array", vec![false; 3], None));
     runtime.push(("out_of_steps", vec![false], None));
     runtime.push(("out_of_stack", vec![false], None));
     runtime.push(("given", vec![false; 4], None));
@@ -693,7 +694,7 @@ impl Gen<'_, '_, '_> {
         let b = self.b.create_block();
         self.b.switch_to_block(b);
     }
-    fn bounds(&mut self, i: Value, len: Value, loc: u32) {
+    fn bounds(&mut self, i: Value, len: Value, loc: u32, fail: &str) {
         let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
         let (bad, after) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(bad);
@@ -701,7 +702,7 @@ impl Gen<'_, '_, '_> {
         self.b.switch_to_block(bad);
         self.b.set_srcloc(SourceLoc::new(loc));
         let loc = self.b.ins().iconst(I64, loc as i64);
-        self.call(self.ids.runtime["fail_index"], &[i, len, loc], &[]);
+        self.call(self.ids.runtime[fail], &[i, len, loc], &[]);
         self.b.set_srcloc(SourceLoc::default());
         self.b.ins().trap(TrapCode::unwrap_user(1));
         self.b.switch_to_block(after);
@@ -846,7 +847,7 @@ impl Gen<'_, '_, '_> {
             Inst::Array { out, values, index, put, loc } => {
                 let i = self.get(*index);
                 let len = self.b.ins().iconst(I64, values.len() as i64);
-                self.bounds(i, len, *loc);
+                self.bounds(i, len, *loc, "fail_array");
                 let bytes = 8 * values.len() as u32;
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
                 let start = self.b.ins().stack_addr(I64, slot, 0);
@@ -872,7 +873,7 @@ impl Gen<'_, '_, '_> {
             Inst::Item(r, list, i, slots, loc) => {
                 let (list, i) = (self.get(*list), self.get(*i));
                 let len = self.b.ins().load(I64, flags, list, 8);
-                self.bounds(i, len, *loc);
+                self.bounds(i, len, *loc, "fail_index");
                 let v = self.item(list, i, *slots);
                 self.set(*r, v);
             }

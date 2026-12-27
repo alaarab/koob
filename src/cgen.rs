@@ -13,6 +13,7 @@ pub const RUNTIME: &str = include_str!("runtime.c");
 const PART: &str = r#"
 typedef union { int64_t i; double f; } Slot;
 _Noreturn void rt_fail(int64_t, int64_t);
+_Noreturn void rt_fail_array(int64_t, int64_t, int64_t);
 _Noreturn void rt_fail_index(int64_t, int64_t, int64_t);
 _Noreturn void rt_out_of_steps(int64_t);
 _Noreturn void rt_out_of_stack(int64_t);
@@ -679,7 +680,7 @@ impl<'a> Out<'a> {
                 } else {
                     format!("r{} = a[r{index}];", out[0])
                 };
-                format!("{{ if (__builtin_expect((uint64_t)r{index} >= {n}, 0)) rt_fail_index(r{index}, {n}, {loc}); {ty} a[{n}] = {{{}}}; {access} }}", list(values))
+                format!("{{ if (__builtin_expect((uint64_t)r{index} >= {n}, 0)) rt_fail_array(r{index}, {n}, {loc}); {ty} a[{n}] = {{{}}}; {access} }}", list(values))
             }
             Inst::Table(r, i, k) => {
                 let id = self.tables.values[*i][*k] as usize;

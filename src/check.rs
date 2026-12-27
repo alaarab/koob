@@ -169,6 +169,7 @@ impl Types {
         }
         seen.push(t);
         match t {
+            Ty::Array(i) => self.contains(self.array(i).item, part, seen),
             Ty::List(l) => self.contains(self.item(l), part, seen),
             Ty::Map(m) => self.contains(self.map(m).0, part, seen) || self.contains(self.map(m).1, part, seen),
             Ty::Struct(s) => self.structs[s as usize].fields.iter().any(|f| self.contains(f.1, part, seen)),
@@ -394,6 +395,8 @@ pub struct Program<'a> {
     sees: HashMap<usize, &'a HashMap<Sym, Sym>>,
     pub changing: Changing,
     pub names: &'a Names,
+    sources: Vec<&'a File>,
+    sizing: bool,
     pub types: Types,
     pub len: Sym,
     /// Types that a definition uses without naming them: whether it is a test, its number, and
@@ -573,16 +576,12 @@ impl<'a> Program<'a> {
         Ok(())
     }
     // Sizes are needed before function signatures or table initializers exist.
-    pub fn fixed_int(&self, e: &Expr, depth: usize) -> Option<i64> {
-        if depth > 100 { return None }
-        let value = |e| self.fixed_int(e, depth + 1);
+    fn fixed_int(e: &Expr, name: &impl Fn(Sym) -> Option<i64>) -> Option<i64> {
+        let value = |e| Self::fixed_int(e, name);
         match &e.kind {
             Kind::Int(n) => Some(*n),
             Kind::Neg(x) => value(x)?.checked_neg(),
-            Kind::Var(n) => match *self.by_name.get(n)? {
-                Global::Const(i) => value(&self.consts[i].1.value),
-                _ => None,
-            },
+            Kind::Var(n) => name(*n),
             Kind::Bin(op, x, y) => {
                 let (a, b) = (value(x)?, value(y)?);
                 match op {
@@ -595,6 +594,50 @@ impl<'a> Program<'a> {
             }
             _ => None,
         }
+    }
+    /// Types can depend on a computed constant before any signatures exist.
+    /// Check just its dependencies, using the ordinary evaluator. A program that
+    /// in turn needs this layout cannot determine its own size.
+    fn integer_constant(&self, i: usize) -> Option<i64> {
+        let c = self.consts[i].1;
+        if c.ty.is_none() {
+            if let Kind::Int(n) = c.value.kind { return Some(n); }
+        }
+        if let Some(&n) = self.tables.numbers.borrow().get(&i) { return Some(n); }
+        if self.sizing { return None; }
+        let mut names = HashSet::new();
+        let mut todo = vec![c.name];
+        todo.extend(self.consts.iter().filter(|(_, c)| self.names.plain(c.name) == "FLOAT_BITS").map(|(_, c)| c.name));
+        while let Some(n) = todo.pop() {
+            if !names.insert(n) { continue; }
+            let print = match self.by_name.get(&n) {
+                Some(&Global::Func(f)) => &self.funcs[f].1.print,
+                Some(&Global::Generic(g)) => self.generics[g].1.print(),
+                Some(&Global::Struct(s)) => &self.structs[s as usize].1.print,
+                Some(&Global::Enum(e)) => &self.enums[e as usize].1.print,
+                Some(&Global::Const(i)) => &self.consts[i].1.print,
+                _ => continue,
+            };
+            todo.extend(&print.names);
+        }
+        let files: Vec<_> = self.sources.iter().map(|f| File {
+            file: f.file,
+            funcs: f.funcs.iter().filter(|x| names.contains(&x.name)).cloned().collect(),
+            structs: f.structs.iter().filter(|x| names.contains(&x.name)).cloned().collect(),
+            enums: f.enums.iter().filter(|x| names.contains(&x.name)).cloned().collect(),
+            consts: f.consts.iter().filter(|x| names.contains(&x.name)).cloned().collect(),
+            ..File::default()
+        }).collect();
+        let p = check_program(&files.iter().collect::<Vec<_>>(), self.names, None, true).ok()?;
+        let mut numbers = self.tables.numbers.borrow_mut();
+        for (k, (_, source)) in p.consts.iter().enumerate() {
+            if p.tables.types[k].get() == Some(Ty::Int) && p.tables.init[k].is_some() {
+                if let Some(&Global::Const(j)) = self.by_name.get(&source.name) {
+                    numbers.insert(j, p.tables.values[k][0]);
+                }
+            }
+        }
+        numbers.get(&i).copied()
     }
     fn array_width(&self, t: Ty) -> usize {
         match t {
@@ -621,7 +664,7 @@ impl<'a> Program<'a> {
                             }
                             (Ty::Enum(e), info.cases.len() as i64)
                         }
-                        Some(&Global::Const(i)) => (Ty::Int, self.fixed_int(&self.consts[i].1.value, 0)
+                        Some(&Global::Const(i)) => (Ty::Int, self.integer_constant(i)
                             .ok_or_else(|| Error { line, msg: format!("`{}` needs to be a whole-number constant to size an array", self.names.get(n)) })?),
                         _ => return err(line, format!("`{}` is not a constant or an enum for an array size", self.names.get(n))),
                     },
@@ -1106,8 +1149,14 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names) -> Result<Program<'a>, Ve
 }
 /// The same for a page, whose state has this name.
 pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) -> Result<Program<'a>, Vec<(usize, Error)>> {
+    check_program(files, names, state, false)
+}
+
+fn check_program<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, sizing: bool) -> Result<Program<'a>, Vec<(usize, Error)>> {
     let mut errors = vec![];
     let mut p = Program {
+        sizing,
+        sources: files.to_vec(),
         funcs: Grow::default(),
         signatures: Grow::default(),
         tests: vec![],
@@ -1353,6 +1402,7 @@ struct Checker<'p, 'a> {
     file: usize,
     /// Name, type, and whether it can change.
     vars: Vec<(Sym, Ty, bool)>,
+    integers: Vec<(usize, i64)>,
     /// Names for the items of a list, each of which is a copy.
     items: Vec<Sym>,
     ret: Ty,
@@ -1460,7 +1510,7 @@ impl<'a> Program<'a> {
 
 impl<'p, 'a> Checker<'p, 'a> {
     fn new(p: &'p Program<'a>, file: usize, ret: Ty, allowed: Effects, owner: String) -> Self {
-        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, constant: 0, loops: 0, of: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
+        Checker { p, file, vars: vec![], integers: vec![], items: vec![], ret, allowed, owner, constant: 0, loops: 0, of: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
     }
     fn matches(&self, got: Ty, want: Ty) -> bool {
         got == want || got == Ty::Never || got == Ty::Empty && matches!(want, Ty::List(_) | Ty::Map(_))
@@ -1558,6 +1608,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             None => Ty::Unit,
         };
         self.vars.truncate(depth);
+        while self.integers.last().is_some_and(|x| x.0 >= depth) { self.integers.pop(); }
         Ok(if ends { Ty::Never } else { t })
     }
     fn stmt(&mut self, s: &Stmt, ends: &mut bool) -> Res<()> {
@@ -1578,7 +1629,12 @@ impl<'p, 'a> Checker<'p, 'a> {
                         let n = self.p.names.get(*name);
                         return err(s.line, format!("say what it holds, as in `{n}: int[] = []` or `{n}: Record<string, int> = {{}}`"));
                     }
-                    _ => self.vars.push((*name, t, *mutable)),
+                    _ => {
+                        if !mutable && t == Ty::Int {
+                            if let Some(n) = self.integer(value, false) { self.integers.push((self.vars.len(), n)); }
+                        }
+                        self.vars.push((*name, t, *mutable));
+                    }
                 }
             }
             StmtKind::Assign(place, op, e) => {
@@ -1749,16 +1805,22 @@ impl<'p, 'a> Checker<'p, 'a> {
             _ => err(e.line, "this can't be changed".into()),
         }
     }
+    fn integer(&self, e: &Expr, compute: bool) -> Option<i64> {
+        Program::fixed_int(e, &|n| {
+            if let Some(k) = self.vars.iter().rposition(|v| v.0 == n) {
+                return self.integers.iter().rev().find(|x| x.0 == k).map(|x| x.1);
+            }
+            let Global::Const(i) = *self.p.by_name.get(&n)? else { return None };
+            if compute || matches!(self.p.consts[i].1.value.kind, Kind::Int(_)) { self.p.integer_constant(i) } else { None }
+        })
+    }
     fn array_index(&mut self, i: u32, index: &Expr) -> Res<Ty> {
         let a = self.p.types.array(i);
         self.value(index, a.index, "the array index")?;
         if a.index == Ty::Int {
-            let local = matches!(index.kind, Kind::Var(n) if self.vars.iter().any(|v| v.0 == n));
-            if !local {
-                if let Some(n) = self.p.fixed_int(index, 0) {
-                    if n < 0 || n as usize >= a.len {
-                        return err(index.line, format!("index {n} is outside {}. Its indexes go from 0 to {}", self.p.show(Ty::Array(i)), a.len - 1));
-                    }
+            if let Some(n) = self.integer(index, true) {
+                if n < 0 || n as usize >= a.len {
+                    return err(index.line, format!("index {n} is outside {}. Its indexes go from 0 to {}", self.p.show(Ty::Array(i)), a.len - 1));
                 }
             }
         }

@@ -104,3 +104,33 @@ with tempfile.TemporaryDirectory() as folder:
     assert not Path("frame.png").exists() and not (root / "frame.png").exists()
     (old / "replays" / "idle.play").write_text("input 1\n1092.27\n")
     compare(2, "too many samples")
+
+    # The second script can fail in generated code. Its source line, clock
+    # and partial trace must belong to it. The third starts clean either way.
+    for directory in (replays, old / "replays"):
+        for path in directory.glob("*.play"):
+            path.unlink()
+        (directory / "a.play").write_text("input 1\n1 show world\n")
+        (directory / "b.play").write_text("input 1\n0.5 show world\nexpect world == 30\n")
+        (directory / "c.play").write_text("input 0\n1 expect world == 0\n")
+    (old / code.name).write_text(source.replace("RATE", "1"))
+    save("2")
+    out = compare(2, "1 of 2 replays changed, 1 not compared")
+    assert "b.play:3: this expectation is false" in out and "after 0.50 s" in out, out
+    assert "b.play: first difference at tick 1, replay failed" in out, out
+
+    # A compilation error cannot suppress or duplicate either neighbour.
+    (old / "replays" / "b.play").write_text("input 1\nexpect ghostValue\n")
+    (old / "replays" / "c.play").write_text("input 7\n1 show world\n")
+    out = compare(2, "no baseline, 1 failed")
+    assert "b.play:2: there is no variable `ghostValue`" in out, out
+    assert out.count("1.00 s  60") == out.count("1.00 s  420") == 1, out
+
+    # Overflow inside the shared random input helper has the same location
+    # whether a recording is played alone or with others.
+    (old / code.name).write_text("function start(): int { return 0 }\n"
+                                 "function step(x: int, i: Input): int { return x + 1 }\n")
+    for path in (old / "replays").glob("*.play"):
+        path.write_text("random 9223372036854775807\n0.1\n")
+    out = compare(2, "no baseline, 3 failed")
+    assert out.count("page:1: integer overflow") == 3, out

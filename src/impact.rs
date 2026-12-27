@@ -63,51 +63,73 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
         return 2;
     }
     let mut total = 0;
-    for path in paths {
-        let key = path.file_name().unwrap();
-        let name = path.display().to_string();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) => {
-                println!("{name}: {e}");
-                skipped += 1;
-                continue;
-            }
-        };
-        let hash = blake3::hash(text.as_bytes());
-        let before = baseline.as_ref().and_then(|old| old.replays.get(key));
-        if baseline.is_some() && before.map(|b| b.0) != Some(hash) {
-            println!("{name}: new or edited replay");
-            skipped += 1;
-            continue;
-        }
-        let (now, result) = drive::samples(p, &game, &name, &text);
-        if let Err(e) = result {
-            if let Some((_, old)) = before {
-                // A truncated run says nothing about the missing steps.
-                let n = old.len().min(now.len());
-                if let Some(tick) = first(&old[..n], &now[..n]) {
-                    println!("{name}: first difference at tick {tick}, replay failed");
+    let mut paths = paths.iter().peekable();
+    while paths.peek().is_some() {
+        // Bound the amount of generated code held at once. Stop at an
+        // unreadable or edited replay to keep the output in filename order.
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        let mut skip = None;
+        for path in paths.by_ref().take(512) {
+            let key = path.file_name().unwrap();
+            let name = path.display().to_string();
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    skip = Some(format!("{name}: {e}"));
+                    break;
                 }
+            };
+            let hash = blake3::hash(text.as_bytes());
+            let before = baseline.as_ref().and_then(|old| old.replays.get(key));
+            if baseline.is_some() && before.map(|b| b.0) != Some(hash) {
+                skip = Some(format!("{name}: new or edited replay"));
+                break;
             }
-            println!("FAIL {name}\n  {e}");
-            skipped += 1;
-            continue;
+            bytes += text.len();
+            batch.push((key, name, text, hash, before));
+            if bytes >= 256 * 1024 {
+                break;
+            }
         }
-        if let Some((_, old)) = before {
-            compared += 1;
-            if let Some(tick) = first(old, &now) {
-                let end = if old.last().map(|x| x[1]) == now.last().map(|x| x[1]) { "same" } else { "different" };
-                println!("{name}: first difference at tick {tick}, {end} final state");
-                changed += 1;
+        let scripts: Vec<_> = batch.iter().map(|(_, name, text, ..)| (name.as_str(), text.as_str())).collect();
+        let mut items = batch.iter();
+        if !scripts.is_empty() && !drive::samples(p, &game, &scripts, &mut |now, result| {
+            let &(key, ref name, _, hash, before) = items.next().unwrap();
+            if let Err(e) = result {
+                if let Some((_, old)) = before {
+                    // A truncated run says nothing about the missing steps.
+                    let n = old.len().min(now.len());
+                    if let Some(tick) = first(&old[..n], &now[..n]) {
+                        println!("{name}: first difference at tick {tick}, replay failed");
+                    }
+                }
+                println!("FAIL {name}\n  {e}");
+                skipped += 1;
+                return true;
             }
-        } else {
-            total += now.len();
-            if total > 4_000_000 {
-                println!("too many samples for a baseline");
-                return 2;
+            if let Some((_, old)) = before {
+                compared += 1;
+                if let Some(tick) = first(old, &now) {
+                    let end = if old.last().map(|x| x[1]) == now.last().map(|x| x[1]) { "same" } else { "different" };
+                    println!("{name}: first difference at tick {tick}, {end} final state");
+                    changed += 1;
+                }
+            } else {
+                total += now.len();
+                if total > 4_000_000 {
+                    println!("too many samples for a baseline");
+                    return false;
+                }
+                next.replays.insert(key.to_owned(), (hash, now));
             }
-            next.replays.insert(key.to_owned(), (hash, now));
+            true
+        }) {
+            return 2;
+        }
+        if let Some(message) = skip {
+            println!("{message}");
+            skipped += 1;
         }
     }
     if baseline.is_some() {

@@ -265,6 +265,7 @@ and supply a deterministic `start()`, `step(world, event)` and `valid(world)` un
 those names for the replay. Use two or three distinct, plain enum cases and a limit
 from one through the event count. Return false from `valid` for a bad state.
 A different recording with the same name gets a numbered suffix.
+See [what could belong in the test runner](examples/orders/README.md) for a design sketch.
 
 ### Which replays changed?
 
@@ -290,6 +291,11 @@ The baseline stays in memory until you stop the command. An added, removed or ed
 is reported separately. A failure can still show the first difference up to that point.
 Each script has the replay test's two-second run limit and room for 65,536 samples.
 The baseline holds up to four million samples in all.
+
+Short scripts share a compiled driver in batches of up to 512. Each still starts a fresh
+game. A script that fails to compile is isolated so its neighbours can still run.
+On Linux, `python3 bench/impact_many.py target/release/koob 5 rocks` times the baseline
+and five edits through the final report for 500 two-second recordings.
 
 For a single comparison, `koob impact . --against ../before` runs the earlier version first.
 Each version has its own `replays` folder beside the source file or inside the project folder.

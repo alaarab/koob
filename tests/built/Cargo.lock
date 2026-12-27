@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "koob"
-version = "0.1.5"
+version = "0.1.4"
 dependencies = [
  "ab_glyph",
  "blake3",

@@ -3,6 +3,8 @@
 #![cfg_attr(not(live), allow(dead_code))]
 #[cfg(feature = "build")]
 pub mod build;
+#[cfg(feature = "compute")]
+pub mod compute;
 mod built;
 mod layout;
 mod script;

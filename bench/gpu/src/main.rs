@@ -93,6 +93,17 @@ fn cpu<T: Sync>(
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--emit") {
+        let path = std::env::args().nth(2).unwrap_or_else(|| RULES.to_string());
+        match koob::compute::shader(&path) {
+            Ok(source) => print!("{source}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let time = std::env::args().any(|a| a == "--time");
     let mut expected = vec![0; MATCHES];
     fill(&mut expected, 0, rust);

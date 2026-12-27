@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-koob = { path = "../.." }
+koob = { path = "../..", features = ["compute"] }
 rayon = "1"
 libc = "0.2"
 

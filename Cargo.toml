@@ -13,6 +13,8 @@ default-run = "koob"
 
 [features]
 default = ["compiler"]
+# Experimental GLSL output for the headless match benchmark.
+compute = ["build"]
 # The command, the editor support, and `Script::load`, which compiles code while a program runs.
 compiler = ["build", "dep:ab_glyph", "dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native", "dep:notify", "dep:resvg", "dep:serde_json", "dep:tiny-skia"]
 # Only `build`, for the build script of a program that has code built in.

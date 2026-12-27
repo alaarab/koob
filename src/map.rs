@@ -134,10 +134,11 @@ impl View {
                     imports.push(Import { file, line: import.line, target, name: names.plain(name), alias: names.plain(alias) });
                 }
             }
+            let rules: HashMap<_, _> = source.rules.iter().map(|r| (r.func, &r.title)).collect();
             let mut add = |line, name, description| definitions.push(Definition { file, line, name: names.plain(name), description });
             for f in &source.funcs {
                 let desc = if names.get(f.name).starts_with(RULE) {
-                    format!("rule {:?}", names.get(f.name).trim_start_matches(RULE))
+                    format!("rule {:?}", rules[&f.name])
                 } else {
                     signature(f, names)
                 };
@@ -155,26 +156,70 @@ impl View {
         let files = self.tests.len();
         let funcs = self.definitions.iter().filter(|d| d.description.starts_with("function ")).count();
         let tests = self.tests.iter().sum::<usize>();
-        let mut out = format!("{files} files · {funcs} functions · {} other declarations · {tests} tests\n", self.definitions.len() - funcs);
+        let count = |n, word| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        let mut out = format!("{} · {} · {} · {}\n", count(files, "file"), count(funcs, "function"),
+            count(self.definitions.len() - funcs, "other declaration"), count(tests, "test"));
+        // Show the entry points even when a long file starts with a table.
+        let entry = |d: &&Definition| matches!(d.name.as_str(), "main" | "start" | "step" | "update" | "draw" | "view" | "bot" | "sound");
+        let mut lines = 1;
+        for d in self.definitions.iter().filter(entry).take(8) {
+            let row = format!("{}:{}  {}\n", self.paths[d.file], d.line, d.description);
+            if out.len() + row.len() > 1400 { break; }
+            out += &row;
+            lines += 1;
+        }
         let mut all = self.definitions.as_slice();
-        for (i, count) in self.tests.iter().enumerate() {
+        if files > 20 {
+            out += "Files (declarations/tests)\n";
+            lines += 1;
+        }
+        let mut column = 0;
+        for (i, &cases) in self.tests.iter().enumerate() {
             let n = all.partition_point(|d| d.file == i + 1);
             let (here, rest) = all.split_at(n);
             all = rest;
-            let mut row = format!("{}  ", self.paths[i + 1]);
-            let mut listed = 0;
-            for d in here {
-                if row.len() + d.name.len() > 145 { break; }
-                write!(row, "{}:{} ", d.name, d.line).unwrap();
-                listed += 1;
+            let mut row = self.paths[i + 1].clone();
+            if files > 20 {
+                write!(row, " ({n}/{cases})").unwrap();
+            } else {
+                let mut width = row.len();
+                let mut listed = 0;
+                let budget = ((3900usize.saturating_sub(out.len())) / (files - i)).max(80);
+                let height = (30usize.saturating_sub(lines) / (files - i)).max(1);
+                let mut rows = 1;
+                for d in here {
+                    let label = if d.description.starts_with("rule ") { &d.description } else { &d.name };
+                    let piece = format!(" {label}:{}", d.line);
+                    if row.len() + piece.len() > budget || piece.len() > 128 { break; }
+                    if width + piece.len() > 128 {
+                        if rows == height { break; }
+                        row += "\n ";
+                        width = 1;
+                        rows += 1;
+                    }
+                    row += &piece;
+                    width += piece.len();
+                    listed += 1;
+                }
+                if listed < n { write!(row, " +{}", n - listed).unwrap(); }
+                if cases > 0 { write!(row, " ({})", count(cases, "test")).unwrap(); }
             }
-            if listed < n { write!(row, "+{} ", n - listed).unwrap(); }
-            if *count > 0 { write!(row, "({count} tests)").unwrap(); }
-            if out.len() + row.len() > 3950 || i >= 30 {
+            let same = files > 20 && column > 0 && column + row.len() < 128;
+            let extra = row.lines().count() - usize::from(same);
+            if out.len() + row.len() > 3990 || lines + extra > 31 {
                 writeln!(out, "… {} more files", files - i).unwrap();
                 break;
             }
-            writeln!(out, "{}", row.trim_end()).unwrap();
+            if same {
+                out.pop();
+                out += "  ";
+                column += 2;
+            } else {
+                column = 0;
+            }
+            column += row.len();
+            lines += extra;
+            writeln!(out, "{row}").unwrap();
         }
         out
     }
@@ -182,8 +227,11 @@ impl View {
     fn lookup(&self, mut scripts: Option<&mut Project>, graph: &Graph, query: &str, tests: bool) -> Result<String, String> {
         let mut out = String::new();
         let aliases: BTreeSet<_> = self.imports.iter().filter(|m| m.alias == query).map(|m| (m.target, &m.name)).collect();
+        let rule = format!("rule {query:?}");
+        let rules: HashMap<_, _> = self.definitions.iter().filter(|d| d.description.starts_with("rule "))
+            .map(|d| (d.name.as_str(), d.description.as_str())).collect();
         for d in &self.definitions {
-            if d.name != query && !aliases.contains(&(d.file, &d.name)) {
+            if d.name != query && !aliases.contains(&(d.file, &d.name)) && d.description != rule {
                 continue;
             }
             writeln!(out, "{}:{}  {}", self.paths[d.file], d.line, d.description).unwrap();
@@ -194,8 +242,9 @@ impl View {
             for i in graph.definitions(d.file, &d.name) {
                 for &(j, line) in &graph.nodes[i].users {
                     let n = &graph.nodes[j];
-                    if (1..=self.tests.len()).contains(&n.file) && !graph.tests.contains(&j) {
-                        users.insert((n.file, n.line, &n.name, line));
+                    if (1..=self.tests.len()).contains(&n.file) && !graph.tests.contains(&j) && n.name != "function" {
+                        let label = rules.get(n.name.as_str()).copied().unwrap_or(&n.name);
+                        users.insert((n.file, n.line, label, line));
                     }
                 }
             }

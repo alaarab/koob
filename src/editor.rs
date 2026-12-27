@@ -3,6 +3,7 @@
 //! protocol that most editors know: https://microsoft.github.io/language-server-protocol
 mod changes;
 mod navigation;
+mod repair;
 
 use crate::project::{Problem, Project};
 use crate::{jit, syntax, NAME};
@@ -295,31 +296,6 @@ impl Program {
         let from = units(text) - units(text.trim_start());
         json!({ "start": { "line": line, "character": from }, "end": { "line": line, "character": units(text) } })
     }
-    /// Only concrete compiler suggestions make edits. Never substitute an
-    /// example with placeholders, or guess which of two identical words to fix.
-    fn repair(&self, problem: &Problem) -> Option<(Value, String)> {
-        let (word, replacement) = match problem.text.as_str() {
-            "there is no `var` here: use `let`" => ("var", "let"),
-            "there is no `fn` here: use `function`" => ("fn", "function"),
-            message => {
-                let (before, after) = message.split_once(". Did you mean `")?;
-                let replacement = after.strip_suffix("`?")?;
-                let word = before.strip_suffix('`')?.rsplit_once('`')?.1;
-                if word.contains('.') || replacement.starts_with('.') {
-                    return None;
-                }
-                (word, replacement)
-            }
-        };
-        let start = syntax::identifier(self.project.source_text(problem.file), problem.line, word)?;
-        let line = problem.line.saturating_sub(1);
-        let range = json!({
-            "start": {"line": line, "character": start},
-            "end": {"line": line, "character": start + word.encode_utf16().count()},
-        });
-        Some((range, replacement.into()))
-    }
-
     /// Checks the program, runs the tests, and sends the marks for each file.
     fn update(&mut self) {
         self.changed = false;
@@ -408,12 +384,12 @@ impl Program {
                 Some(t) => format!("the test \"{t}\" failed: {}", p.text),
                 None => p.text,
             };
-            let range = repair.as_ref().map_or_else(|| self.range(p.file, p.line), |r| r.0.clone());
+            let range = repair.as_ref().and_then(|r| r.mark.clone()).unwrap_or_else(|| self.range(p.file, p.line));
             let mark = json!({ "range": range, "severity": 1, "source": NAME, "message": text });
-            if let Some((_, replacement)) = repair {
+            if let Some(fix) = repair {
                 self.fixes.entry(file.clone()).or_default().push(json!({
-                    "title": format!("Replace with `{replacement}`"), "kind": "quickfix", "diagnostics": [mark],
-                    "edit": { "changes": { (uri_of(file)): [{ "range": range, "newText": replacement }] } },
+                    "title": fix.title, "kind": "quickfix", "diagnostics": [mark],
+                    "edit": { "changes": { (uri_of(file)): [fix.edit] } },
                 }));
             }
             marks.entry(file.clone()).or_default().push(mark);

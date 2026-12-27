@@ -325,3 +325,36 @@ with tempfile.TemporaryDirectory() as folder:
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+
+
+# Request a repair at the diagnostic, apply its edit and check the new buffer.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    main, other = [root / f"{n}.{ext}" for n in ("main", "other")]
+    other.write_text("export function move(): int { return 5 }\n")
+    main.write_text("")
+    e = Editor(compiler, root)
+    doc = {"uri": main.as_uri()}
+    for bad, line, good in [
+        ("function tick() {\n  const x = 0\n  x++\n}", 2, "function tick() {\n  let x = 0\n  x++\n}"),
+        ("function tick(x: int) { x++ }", 0, "function tick(ref x: int) { x++ }"),
+        ('function say() {\n  console.log("hi")\n}', 1, 'function say() uses Console {\n  console.log("hi")\n}'),
+        ('function say() uses Clock { console.log("hi") }', 0, 'function say() uses Clock, Console { console.log("hi") }'),
+        ('import {} from "./other"\nfunction go(): int { return move() }', 1,
+         'import { move } from "./other"\nimport {} from "./other"\nfunction go(): int { return move() }'),
+    ]:
+        e.tell("textDocument/didChange", {"textDocument": doc, "contentChanges": [{"text": bad}]})
+        span = {"start": {"line": line, "character": 0}, "end": {"line": line + 1, "character": 0}}
+        actions = e.ask("textDocument/codeAction", {"textDocument": doc, "range": span, "context": {"diagnostics": []}})
+        assert len(actions) == 1, (bad, e.marks, actions)
+        edit, = actions[0]["edit"]["changes"][main.as_uri()]
+        lines = bad.splitlines(True)
+        start, end = edit["range"]["start"], edit["range"]["end"]
+        row = start["line"]
+        assert end["line"] == row
+        lines[row] = lines[row][:start["character"]] + edit["newText"] + lines[row][end["character"]:]
+        assert "".join(lines) == good, (lines, edit)
+        assert not e.change(main, good)[0], good
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0

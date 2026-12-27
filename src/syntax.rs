@@ -1942,6 +1942,7 @@ impl<'a> Parser<'a, '_> {
             ret
         };
         let uses = self.uses()?;
+        self.signature(name);
         if arrow {
             self.need("=>")?;
         }
@@ -2054,6 +2055,7 @@ impl<'a> Parser<'a, '_> {
             }
             let name = self.new_name()?;
             let id = self.binding(name, false);
+            if !mutable { self.constant(id); }
             let ty = if self.eat(":") { Some(self.ty()?) } else { None };
             self.need("=")?;
             let value = self.expr()?;

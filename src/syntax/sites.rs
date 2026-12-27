@@ -36,6 +36,9 @@ pub struct Sites {
     pub all: Vec<Site>,
     pub definitions: HashMap<Sym, usize>,
     pub annotations: HashMap<usize, TypeExpr>,
+    /// Line and column of a local const and the end of a function signature.
+    pub constants: HashMap<usize, (u32, u32)>,
+    pub signatures: HashMap<Sym, (u32, u32)>,
     pub named: HashMap<Sym, Vec<usize>>,
     /// Only used while parsing.
     pub(super) owner: usize,
@@ -72,6 +75,19 @@ impl Parser<'_, '_> {
     }
     pub(super) fn imported(&mut self, name: Sym, index: usize) {
         self.record(self.pos - 1, name, Role::Import(index), false);
+    }
+    pub(super) fn constant(&mut self, id: usize) {
+        if let Some(s) = &mut self.sites {
+            let pos = self.pos - 2;
+            s.constants.insert(id, (self.toks[pos].1, s.columns[pos]));
+        }
+    }
+    pub(super) fn signature(&mut self, name: Sym) {
+        if let Some(s) = &mut self.sites {
+            let pos = self.pos - 1;
+            let (Tok::P(token) | Tok::Ident(token), line) = self.toks[pos] else { return };
+            s.signatures.insert(name, (line, s.columns[pos] + token.len() as u32));
+        }
     }
     pub(super) fn component_name(&mut self, name: Sym) {
         self.record(self.pos, name, Role::Component, false);

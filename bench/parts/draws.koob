@@ -1,0 +1,16 @@
+import { bag, draw } from "../../examples/parts/draws"
+
+// Deal 16 full decks. Include the order in the checksum.
+export function draws(seed: int): int {
+  let deck: int[] = []
+  for (let i = 0; i < 52; i++) deck.push(i)
+  let total = 0
+  for (let table = 0; table < 16; table++) {
+    let cards = bag((seed & 0xffffffff) + table, deck)
+    for (let turn = 1; turn <= 52; turn++) {
+      const card = match (draw(cards)) { Pick(value) => value, Empty => -1 }
+      total += card * turn * (table + 1)
+    }
+  }
+  return total
+}

@@ -62,4 +62,12 @@ test("other", () => { expect(unrelated(1)).toBe(1) })
     game.write_text(game.read_text() + "".join(f"function f{i}(): int {{ return {i} }}\n" for i in range(1000)))
     page = run()
     assert len(page.encode()) <= 4096 and "1002 functions" in page and page == run(), page
-print("map finds declarations, effects, users and tests")
+
+# Importing a namespace renames its members too.
+project = Path(__file__).resolve().parent / "own" / "names"
+for name in ["Vec", "v", "v.zz", "Vec.zz", "Object.keys"]:
+    full = "Ops.keys" if name == "Object.keys" else "Vec.zz"
+    member = subprocess.check_output([compiler, "map", project, name, "--tests"], text=True, timeout=15)
+    assert full in member and "what an import brings in" in member and f"main.{ext}:1" in member, member
+    assert "imported as " + ("Object.keys" if full == "Ops.keys" else "v.zz") in member, member
+print("map finds declarations, effects, users, namespace aliases and tests")

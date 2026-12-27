@@ -245,17 +245,22 @@ impl View {
 
     fn lookup(&self, mut scripts: Option<&mut Project>, graph: &Graph, query: &str, tests: bool) -> Result<String, String> {
         let mut out = String::new();
-        let aliases: BTreeSet<_> = self.imports.iter().filter(|m| m.alias == query).map(|m| (m.target, &m.name)).collect();
+        // An import renames every member with its namespace. A query for
+        // the namespace alone should show all of those definitions.
+        let (base, member) = query.split_once('.').unwrap_or((query, ""));
+        let aliases: BTreeSet<_> = self.imports.iter().filter(|m| m.alias == base)
+            .map(|m| (m.target, m.name.as_str())).collect();
         let rule = format!("rule {query:?}");
         let rules: HashMap<_, _> = self.definitions.iter().filter(|d| d.description.starts_with("rule "))
             .map(|d| (d.name.as_str(), d.description.as_str())).collect();
         for d in &self.definitions {
-            if d.name != query && !aliases.contains(&(d.file, &d.name)) && d.description != rule {
-                continue;
-            }
+            let (holder, part) = d.name.split_once('.').unwrap_or((&d.name, ""));
+            let matches = (member.is_empty() || part == member) && (holder == base || aliases.contains(&(d.file, holder)));
+            if !matches && d.description != rule { continue; }
             writeln!(out, "{}:{}  {}", self.paths[d.file], d.line, d.description).unwrap();
-            for m in self.imports.iter().filter(|m| m.target == d.file && m.name == d.name) {
-                writeln!(out, "  imported as {}  {}:{}", m.alias, self.paths[m.file], m.line).unwrap();
+            for m in self.imports.iter().filter(|m| m.target == d.file && m.name == holder) {
+                let suffix = &d.name[holder.len()..];
+                writeln!(out, "  imported as {}{suffix}  {}:{}", m.alias, self.paths[m.file], m.line).unwrap();
             }
             let mut users = BTreeSet::new();
             for i in graph.definitions(d.file, &d.name) {

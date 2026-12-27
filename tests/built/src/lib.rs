@@ -64,7 +64,34 @@ fn play(out: &mut String, name: &str, s: &mut Script) -> Result<(), String> {
     Ok(())
 }
 
+fn wide(s: &Script) -> Result<(), String> {
+    type Sheet = ([i64; 64], String);
+    let cells = std::array::from_fn(|i| i as i64 + 10);
+    let page = (cells, String::from("first"));
+    let mut edited = page.clone();
+    edited.0[63] += 1;
+    edited.1.push('!');
+    let edit = s.quick::<Sheet, (i64, Sheet)>("edit")?;
+    assert_eq!(edit.call(page.clone())?, (10, edited.clone()));
+    let mut book = s.make("Book")?;
+    book.write("pages", "", vec![page.clone()])?;
+    let old = book.clone();
+    let book = s.call("annotate", [book])?;
+    assert_eq!(book.read::<Sheet>("pages", "")?, [edited]);
+    assert_eq!(book.get("notes.0")?.text(), "first!");
+    assert_eq!(old.read::<Sheet>("pages", "")?, [page]);
+    let sheet = book.get("pages.0")?;
+    let (_, next) = s.quick::<Value, (i64, Value)>("edit")?.call(sheet.clone())?;
+    assert_eq!(next.get("title")?.text(), "first!!");
+    assert_eq!(sheet.get("title")?.text(), "first!");
+    let other = Script::built(built!("parts"), engine())?;
+    let selection = s.call("selected", [next])?;
+    assert_eq!(other.call("title", [other.adopt(&selection)?])?.text(), "first!!");
+    Ok(())
+}
+
 fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
+    wide(s)?;
     assert_eq!(s.quick::<f64, f64>("identity")?.call(16_777_217.0)?, 16_777_216.0);
     let mut expr = s.call("negative", [])?;
     assert!(expr.arrange("0", &[]).is_err());

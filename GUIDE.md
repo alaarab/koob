@@ -28,6 +28,9 @@ and in folders inside it, is one program without imports (or [with them](#generi
 
 - **Lists, objects and maps are values.** `let b = a` is a copy (cheap: memory is shared until one changes). So undo is a list of old states:
   `history.push(state)`. To return two things, return an object.
+- **Large objects use the same syntax as small ones.** Group fields by what belongs together, as in TypeScript.
+  A value, a call's arguments and its results can each use up to 65,535 slots, including nested fields. A list takes one slot,
+  a map takes two, and a result includes the new values of `ref` parameters. Lists are useful for many items of the same type.
 - **A function that changes what it is given says `ref`**, in its definition only: `function next(ref p: Parser): string { p.at++; return ... }`, and the call
   is just `next(p)` or `p.next()`. The argument is a `let` variable, a `ref` parameter, or a part of one: `hurt(w.enemies[i], 5)`. Without `ref`, a function has its own copy. Changing
   a part of that is an error if the function doesn't give it back, because the caller would never see it. To work on a copy, write `let own = p` first.

@@ -987,12 +987,11 @@ impl Gen<'_, '_, '_> {
             Right => return i.sshr(a, b),
             Div | DivFast => return i.sdiv(a, b),
             Rem => {
-                // Signed remainder alone gives zero for the overflowing division.
-                let min = i.icmp_imm_s(IntCC::Equal, a, i64::MIN);
-                let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
-                let over = self.b.ins().band(min, minus_one);
-                self.b.ins().trapnz(over, TrapCode::INTEGER_OVERFLOW);
-                return self.b.ins().srem(a, b);
+                // Signed remainder alone accepts MIN % -1. Division traps
+                // there and at zero, and the product fits whenever it succeeds.
+                let quotient = i.sdiv(a, b);
+                let whole = self.b.ins().imul(quotient, b);
+                return self.b.ins().isub(a, whole);
             }
             RemFast => return i.srem(a, b),
             FAdd => return i.fadd(a, b),

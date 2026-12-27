@@ -41,7 +41,8 @@ function show(a: int, b: int, x: number) uses Console {{
   let v = [a, a]
   v[0] <<= b
   v[1] >>= b
-  console.log(v[0], v[1], remainder(a, b | 1), Math.floor(a / 64), a % 64)
+  const divisor = b == 0 || (b == -1 && a == -9223372036854775807 - 1) ? 1 : b
+  console.log(v[0], v[1], remainder(a, b | 1), Math.floor(a / 64), a % 64, a % divisor)
   console.log(Math.sin(x), Math.cos(x), Math.hypot(x, 0), parseFloat(String(x)) == x)
 }}
 function main() uses Console {{
@@ -58,7 +59,8 @@ function main() uses Console {{
         left = ((a << (b & 63)) - low) % (1 << 64) + low
         right = a >> (b & 63)
         rem = abs(a) % 64 * (-1 if a < 0 else 1)
-        want.append(f"{left} {right} {a % abs(b | 1)} {a // 64} {rem}")
+        signed = abs(a) % abs(b or 1) * (-1 if a < 0 else 1)
+        want.append(f"{left} {right} {a % abs(b | 1)} {a // 64} {rem} {signed}")
         want.append((math.sin(x), math.cos(x), abs(x)))
     for n in rnd.sample(range(len(lines)), 6):
         a, b, x = lines[n].split()
@@ -94,6 +96,19 @@ count = built = 0
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / ("numbers." + pathlib.Path(compiler).name)
     exe = pathlib.Path(d) / "built"
+    # Remainder must still fail on the overflowing division, even though
+    # the mathematical remainder would be zero.
+    path.write_text("""function main() uses Console {
+  const words = readInput().words()
+  console.log(parseInt(words[0]) % parseInt(words[1]))
+}
+""")
+    run(compiler, "build", path, "-o", exe)
+    for cmd in ([compiler, "run", path], [exe]):
+        for a, b in [(low, -1), (low, 0), (17, 0), (0, 0)]:
+            p = subprocess.run(cmd, input=f"{a} {b}", text=True, capture_output=True, timeout=20)
+            assert p.returncode and ":3: integer overflow" in p.stderr + p.stdout, (seed, a, b, p)
+
     while enough.more(programs=count, built=built):
         bits = 32 if count % 2 else 64
         source, data, want = program(bits)

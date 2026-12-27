@@ -202,7 +202,7 @@ impl Special {
         matches!(self, Special::Map | Special::Filter | Special::Any | Special::All | Special::Position | Special::Sum | Special::SortBy)
     }
     /// Whether a program can have its own function with this name.
-    fn replaceable(self) -> bool {
+    pub(crate) fn replaceable(self) -> bool {
         self.each() || self as u8 >= Special::Reduce as u8
     }
     fn rounds(self) -> bool {
@@ -221,6 +221,10 @@ pub const SPECIALS: [(&str, Special); 29] = [
     ("includes", Special::Includes), ("indexOf", Special::IndexOf), ("slice", Special::Slice),
     ("reverse", Special::Reverse), ("charCodeAt", Special::CharCode), ("toString", Special::Text),
 ];
+
+pub fn builtin_type(name: &str) -> bool {
+    matches!(name, "int" | "number" | "boolean" | "string")
+}
 
 pub fn belongs(name: &str) -> String {
     format!("`{name}` belongs to the language, so this needs another name, such as `{name}_`")
@@ -1047,10 +1051,9 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
         let added = fi == 0 || f.file.is_some();
         let fi = f.file.unwrap_or(fi);
         let mut define = |name: Sym, line: u32, g: Global| {
-            let builtin_type = matches!(names.get(name), "int" | "number" | "boolean" | "string");
             let (n, old) = (name, by_name.insert(name, g));
             // A program can have its own function with the name of a list function.
-            if old.is_some_and(|o| !matches!(o, Global::Special(s) if s.replaceable())) || builtin_type {
+            if old.is_some_and(|o| !matches!(o, Global::Special(s) if s.replaceable())) || builtin_type(names.get(name)) {
                 let name = names.get(name);
                 let msg = if name.starts_with(RULE) { "there are two rules with this name".into() } else if library.contains(&n) && !added { belongs(name) } else { format!("`{name}` is already defined") };
                 errors.push((fi, Error { line, msg }));
@@ -1108,7 +1111,7 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
     let mut stand_ins = vec![];
     for (fi, g) in &p.generics {
         let all = p.stand_ins(*fi, g).and_then(|all| {
-            let own = |g| matches!(p.names.get(g), "int" | "number" | "boolean" | "string");
+            let own = |g| builtin_type(p.names.get(g));
             if let Some(q) = g.types().iter().find(|q| own(q.name)) {
                 return err(g.line(), format!("`{}` is a type already, so a type parameter needs another name", names.get(q.name)));
             }

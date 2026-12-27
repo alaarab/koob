@@ -366,6 +366,11 @@ with tempfile.TemporaryDirectory() as folder:
     code.write_text("function score(): int { return 1 }\n")
     tests.write_text('test("score", () => { expect(score() == 1) })\n')
     e = Editor(compiler, root, {"workspace": {"inlayHint": {"refreshSupport": True}}})
+    call = at(code, 0, 11)
+    for word in ("int", "string", "number", "boolean", "String", "sleep"):
+        assert "error" in e.request("textDocument/rename", {**call, "newName": word}), word
+    # A program may supply its own list operation.
+    assert e.ask("textDocument/rename", {**call, "newName": "sortBy"})["changes"]
     req = {"textDocument": {"uri": tests.as_uri()}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}}
     assert e.ask("textDocument/inlayHint", req)[0]["label"] == "passed"
     before = e.refreshes

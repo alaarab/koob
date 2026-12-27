@@ -3,7 +3,7 @@
 use super::*;
 use crate::syntax::sites::{valid_name, Role, Site, Sites};
 use crate::syntax::{File, Names, Sym};
-use crate::{map, modules};
+use crate::{check, map, modules};
 
 struct Document<'a> {
     number: usize,
@@ -214,6 +214,15 @@ impl<'a> View<'a> {
         }
         let def = self.site(symbol.definition);
         let local = matches!(def.role, Role::Local(_));
+        // Module linking allows a file to give a library function a private
+        // meaning. Without imports the whole program has one namespace.
+        if def.role == Role::Definition && !self.names.get(def.name).contains('.')
+            && (check::builtin_type(new) || !self.modules && (
+                check::BUILTINS.iter().any(|b| b.0 == new) ||
+                check::SPECIALS.iter().any(|&(n, s)| n == new && !s.replaceable())
+            )) {
+            return Err(check::belongs(new));
+        }
         let mut changes = json!({});
         let mut visited = HashSet::new();
         for place in self.occurrences(symbol, true) {

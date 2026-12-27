@@ -35,8 +35,7 @@ impl Gen<'_, '_, '_> {
             return false;
         }
         let step = self.get(*by);
-        let Some(def) = self.b.func.dfg.value_def(step).inst() else { return false };
-        if !matches!(self.b.func.dfg.insts[def], InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if imm.bits() == 1) {
+        if self.constant(step) != Some(1) {
             return false;
         }
 

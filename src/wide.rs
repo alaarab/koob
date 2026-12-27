@@ -166,13 +166,60 @@ impl Gen<'_, '_, '_> {
         self.b.switch_to_block(after);
     }
 
+    // In a nested loop the outer blocks are not sealed yet. A constant
+    // from an outer scope still looks like a block argument to Cranelift.
+    // Recover only literals with a single definition in the entire body.
+    fn scalar(&mut self, r: R) -> Value {
+        let b = self.body;
+        let literals = self.literals.get_or_insert_with(|| {
+            let mut literals = vec![None; b.regs.len()];
+            let mut seen = vec![false; b.regs.len()];
+            seen[..b.params].fill(true);
+            opt::each(&b.code, &mut |i| {
+                opt::registers(&mut crate::cores::shallow(i), &mut |r, write| {
+                    if write {
+                        let k = *r as usize;
+                        literals[k] = match i {
+                            Inst::Int(_, n) if !seen[k] => Some(*n),
+                            _ => None,
+                        };
+                        seen[k] = true;
+                    }
+                });
+            });
+            literals
+        });
+        if let Some(k) = literals[r as usize] { self.b.ins().iconst(I64, k) } else { self.get(r) }
+    }
+
+    // Fold a chain such as (i - row) + 1 into a byte displacement.
+    // Leave the rest of the address alone if the displacement won't fit.
+    fn column(&self, mut x: Value, size: u32) -> (Value, i32) {
+        let dfg = &self.b.func.dfg;
+        let mut displacement = 0i32;
+        while let Some(def) = dfg.value_def(x).inst() {
+            let InstructionData::Binary { opcode, args: [a, b] } = dfg.insts[def] else { break };
+            let Some(k) = self.constant(b) else { break };
+            let bytes = i128::from(k) * i128::from(size);
+            let shift = match opcode {
+                Opcode::Iadd => bytes,
+                Opcode::Isub => -bytes,
+                _ => break,
+            };
+            let Ok(n) = i32::try_from(i128::from(displacement) + shift) else { break };
+            displacement = n;
+            x = a;
+        }
+        (x, displacement)
+    }
+
     fn pack(&mut self, p: &Plan, index: Value, offset: i32) {
         let mut values: HashMap<R, Value> = HashMap::new();
         // A list or worker's first item may start partway through a vector.
         let flags = MemFlagsData::new().with_notrap();
         values.insert(p.index, index);
         for inst in p.work {
-            let scalar = |g: &mut Self, r: R| values.get(&r).copied().unwrap_or_else(|| g.get(r));
+            let scalar = |g: &mut Self, r: R| values.get(&r).copied().unwrap_or_else(|| g.scalar(r));
             let value = |g: &mut Self, r: R| values.get(&r).copied().unwrap_or_else(|| {
                 let [x] = g.get_all([r]);
                 g.b.ins().splat(p.ty, x)
@@ -181,7 +228,9 @@ impl Gen<'_, '_, '_> {
                 Inst::KnownItem(r, list, x, size) => {
                     let list = self.get(list);
                     let column = scalar(self, x);
-                    (r, self.item(list, column, size))
+                    let (column, bytes) = self.column(column, size);
+                    let at = self.item(list, column, size);
+                    (r, self.b.ins().iadd_imm_s(at, i64::from(bytes)))
                 }
                 Inst::Load(r, at, _) => (r, self.b.ins().load(p.ty, flags, values[&at], offset)),
                 Inst::Store(at, _, r) => {
@@ -205,6 +254,14 @@ impl Gen<'_, '_, '_> {
                                 Bin::Eq => IntCC::Equal,
                                 Bin::Ne => IntCC::NotEqual,
                                 _ => unreachable!(),
+                            };
+                            // Packed signed greater-than is a single instruction.
+                            let (cc, b) = match (cc, self.constant(b)) {
+                                (IntCC::SignedGreaterThanOrEqual, Some(k)) if k > i64::MIN =>
+                                    (IntCC::SignedGreaterThan, self.b.ins().iconst(I64, k - 1)),
+                                (IntCC::SignedLessThanOrEqual, Some(k)) if k < i64::MAX =>
+                                    (IntCC::SignedLessThan, self.b.ins().iconst(I64, k + 1)),
+                                _ => (cc, b),
                             };
                             let b = self.b.ins().splat(I64X2, b);
                             // True is an all-ones mask in each lane.

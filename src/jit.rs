@@ -491,7 +491,7 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
             // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
-            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run };
+            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, loops: vec![], line, watch, counted: false, run };
             g.stack(&body.code);
             g.step();
             g.code(&body.code);
@@ -572,6 +572,7 @@ struct Gen<'x, 'p, 'a> {
     refs: HashMap<FuncId, FuncRef>,
     vars: Vec<Variable>,
     body: &'x Body,
+    literals: Option<Vec<Option<i64>>>,
     /// Where `continue` and `break` go.
     loops: Vec<(Block, Block)>,
     /// The location of the function, if its steps count.
@@ -928,11 +929,15 @@ impl Gen<'_, '_, '_> {
             }
         }
     }
+    fn constant(&self, v: Value) -> Option<i64> {
+        let dfg = &self.b.func.dfg;
+        let made_by = dfg.value_def(dfg.resolve_aliases(v)).inst()?;
+        let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = dfg.insts[made_by] else { return None };
+        Some(imm.bits())
+    }
     /// k, if `v` is known to be 2^k and k isn't 0.
     fn power(&self, v: Value) -> Option<u32> {
-        let made_by = self.b.func.dfg.value_def(v).inst()?;
-        let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = self.b.func.dfg.insts[made_by] else { return None };
-        let n = imm.bits();
+        let n = self.constant(v)?;
         (n > 1 && n.count_ones() == 1).then(|| n.trailing_zeros())
     }
     fn bin(&mut self, op: ir::Bin, a: Value, b: Value) -> Value {

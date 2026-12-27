@@ -2553,8 +2553,16 @@ impl<'p, 'a> Lower<'p, 'a> {
             return out;
         }
         if let (Special::Floor, Kind::Bin(Op::Div, a, b), Ty::Int) = (s, &es[0].kind, want) {
-            // Goes down also when the result is negative.
             let v = self.pair(a, b);
+            // A signed right shift already rounds down, including for negative odd inputs.
+            // A positive divisor cannot cause either division failure.
+            if let Kind::Int(n) = b.kind {
+                if n > 0 && n.count_ones() == 1 {
+                    let by = self.int(n.trailing_zeros() as i64);
+                    let r = self.bin(Bin::Right, v[0].regs[0], by, 0);
+                    return self.val(Ty::Int, r);
+                }
+            }
             let loc = self.loc(line);
             let out = self.arithmetic(Op::Div, &v[0], &v[1], line);
             let rest = self.bin(Bin::Rem, v[0].regs[0], v[1].regs[0], loc);

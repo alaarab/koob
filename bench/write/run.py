@@ -1,5 +1,6 @@
 """Check the six pairs. Add --runs 5 on Linux to count instructions and measure elapsed time."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import platform
@@ -14,6 +15,7 @@ root = here.parents[1]
 name = re.search(r'^name = "(.+)"', (root / "Cargo.toml").read_text(), re.M)[1]
 compiler = root / "target/release" / name
 env = {**os.environ, "MAX_CORES": "1"}
+cpu = ["-Ctarget-cpu=x86-64-v2"] if platform.machine() in ("x86_64", "AMD64") else []
 programs = ("fight", "shop", "ball", "chat", "units", "bot")
 
 
@@ -42,14 +44,38 @@ def workload(case, scale):
 
 
 def run(cmd, data=b""):
-    return subprocess.run(cmd, input=data, env=env, stdout=subprocess.PIPE, check=True, timeout=60).stdout
+    p = subprocess.run(cmd, input=data, env=env, stdout=subprocess.PIPE, timeout=60)
+    if p.returncode:
+        raise RuntimeError(f"{cmd} exited with {p.returncode}\n{p.stdout.decode(errors='replace')}")
+    return p.stdout
+
+
+def open_pipe(cmd):
+    """A batch transcript alone lets a server that waits for EOF pass."""
+    turns = [(b"join A", b"joined A"), (b"join B", b"joined B"), (b"drop A", b"dropped A"),
+             (b"say B hi", b"to B 1 B hi"), (b"join A", b"joined A\nto A 1 B hi")]
+    with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p, ThreadPoolExecutor(1) as pool:
+        try:
+            for command, replies in turns:
+                p.stdin.write(command + b"\n")
+                p.stdin.flush()
+                for reply in replies.splitlines():
+                    try:
+                        got = pool.submit(p.stdout.readline).result(timeout=5)
+                    except TimeoutError:
+                        raise RuntimeError(f"{cmd} did not answer {command!r} with stdin open") from None
+                    check("chat", cmd, got, reply + b"\n")
+            tail, _ = p.communicate(timeout=5)
+            if tail or p.returncode:
+                raise RuntimeError(f"{cmd} on disconnect, output {tail!r}, status {p.returncode}")
+        finally:
+            p.kill()
 
 
 def build(case, temp):
     folder = here / case
     built, rust, tests = (temp / suffix for suffix in ("built", "rust", "tests"))
-    flags = ["-Ctarget-cpu=x86-64-v2"] if platform.machine() in ("x86_64", "AMD64") else []
-    rs = ["rustc", "--edition=2021", "-O", *flags, folder / "main.rs"]
+    rs = ["rustc", "--edition=2021", "-O", *cpu, folder / "main.rs"]
     run([compiler, "test", folder, "--no-cache"])
     run([compiler, "build", folder, "-o", built])
     run([*rs, "--test", "-o", tests])
@@ -59,6 +85,8 @@ def build(case, temp):
     data, expected = [(folder / f"{file}.txt").read_bytes() for file in ("input", "expected")]
     for mode, cmd in commands.items():
         check(case, mode, run(cmd, data), expected)
+        if case == "chat":
+            open_pipe(cmd)
     print(f"{case} tests and transcript passed", flush=True)
     return commands
 
@@ -98,20 +126,48 @@ def measure(case, commands, count, runs):
               f"extra {large - small:12,.0f}, large {ms:8.3f} ms", flush=True)
 
 
+def test_cost(case, temp, count, runs):
+    """Time a fresh test invocation. Include compilation and linking in each trial."""
+    folder = here / case
+    tests = temp / "tests"
+    steps = {"live": [[compiler, "test", folder, "--no-cache"]]}
+    for mode, flags in (("Rust", []), ("Rust -O", ["-O"])):
+        steps[mode] = [["rustc", "--edition=2021", *cpu, *flags, "--test", folder / "main.rs", "-o", tests],
+                       [tests, "--test-threads=1"]]
+    for mode, commands in steps.items():
+        times, totals = [], []
+        for _ in range(runs):
+            start = perf_counter_ns()
+            for cmd in commands:
+                run(cmd)
+            times.append((perf_counter_ns() - start) / 1e6)
+            total = 0
+            for cmd in commands:
+                p = subprocess.run([count, *cmd], env=env, capture_output=True, timeout=60)
+                if p.returncode:
+                    raise RuntimeError(p.stderr.decode())
+                total += int(p.stderr)
+            totals.append(total)
+        print(f"{case:6} {mode:7} tests {median(totals):13,.0f} instructions, {median(times):8.3f} ms", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=0)
+    parser.add_argument("--test-cost", type=int, default=0, metavar="N", help="measure N fresh test invocations per mode")
     parser.add_argument("cases", nargs="*", help=", ".join(programs))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as d:
         temp = Path(d)
         count = temp / "count"
-        if args.runs:
+        if args.runs or args.test_cost:
             run(["cc", "-O2", here / "count.c", "-o", count])
         for case in args.cases or programs:
             if case not in programs:
                 parser.error(f"unknown program {case}")
             commands = build(case, temp)
+            if args.test_cost:
+                test_cost(case, temp, count, args.test_cost)
             if args.runs:
                 measure(case, commands, count, args.runs)
 

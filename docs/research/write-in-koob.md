@@ -93,6 +93,7 @@ the new library calls and explicit output buffering in Rust.
 
 ### Cost of running the tests again
 
+Use `python3 bench/write/run.py --test-cost 3` to repeat this check.
 Median of three fresh invocations on one CPU, with the source already on
 disk. Each cell gives millions of retired user instructions / elapsed ms.
 Koob runs `test --no-cache`. Rust compiles `main.rs` with `rustc --test`
@@ -145,7 +146,7 @@ byte, malformed UTF-8, blank lines, a final line without a newline, mixing
 the two read calls, and keeping a pipe open between turns. A later Linux
 check attached a directory to stdin. Both operations silently returned EOF
 on a failed read. They now report `can't read standard input` at the call.
-The speed measurements below predate this last error check.
+The first measurement predates this last error check.
 
 ### Read a checked integer once
 
@@ -224,6 +225,15 @@ means a fresh `koob run` including compilation.
 | 2,000 disconnect and catch-up cycles | 72.67 | 51.39 (0.71) | 96.53 (1.33) | 10.68 / 8.62 / 15.67 |
 | 16,000 unit rows | 42.49 | 50.15 (1.18) | 116.38 (2.74) | 3.95 / 4.14 / 9.87 |
 | 320 bot searches | 127.98 | 249.14 (1.95) | 446.37 (3.49) | 9.50 / 14.85 / 27.17 |
+
+I repeated the comparison at `c91c928` after adding the input error check.
+Large instruction counts changed by less than 0.01% outside the room.
+The room took 51.57 M built and 96.72 M live, up 0.36% and 0.20%.
+All six counted comparisons kept the same ordering. Elapsed time varied
+substantially even under the lock. The second fight medians were 14.35 /
+22.64 / 45.58 ms and the room took 21.10 / 16.43 / 25.90 ms. The shop
+was effectively tied at 4.65 ms for Rust and built Koob. Fresh tests took
+5.5–9.4 ms in Koob and 69–130 ms with default Rust compilation.
 
 To estimate work after startup, subtract the median for half the input
 from the large median. This also captures the effect of larger data

@@ -85,3 +85,14 @@ test("an empty first branch takes its type from the other one", () => {
     expect((m[1] ?? []).length == xs.length)
   }
 })
+
+test("positions of text keys change when a large map grows and shrinks", () => {
+  let values: Record<string, int> = {}
+  for (let i = 0; i < 65536; i++) values[String(100000 + i)] = i
+  expect(values["165535"] == 65535)
+  values["0"] = -1
+  expect(values["165535"] == 65535)
+  expect(values["100000"] == 0)
+  delete values["0"]
+  for (let i = 0; i < 65536; i++) expect(values[String(100000 + i)] == i)
+})

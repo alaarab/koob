@@ -1855,16 +1855,22 @@ RT int64_t rt_find_int(int64_t keys, int64_t key) {
 RT int64_t rt_find_text(int64_t keys, int64_t key) {
     int64_t *k = SLOTS(OBJ(keys)), a = 0, b = OBJ(keys)->len;
     uint32_t *g = NULL;
+    // Two common words can share a bucket. For larger maps keep one full index.
+    // Both halves can be stale, including after crossing the size limit.
+    int pair = b <= 65536;
     if (b >= GUESS_FROM) {
         g = guess(keys, quick_hash(OBJ(key)));
-        if (*g < b && (k[*g] == key || rt_text_eq(k[*g], key))) return *g;
+        uint32_t first = pair ? *g & 65535 : *g;
+        if (first < b && rt_text_eq(k[first], key)) return first;
+        uint32_t second = *g >> 16;
+        if (pair && second < b && rt_text_eq(k[second], key)) return second;
         // Keys that come in order go at the end.
         if (rt_text_cmp(k[b - 1], key) < 0) return -1 - b;
     }
     while (a < b) {
         int64_t m = (a + b) >> 1, c = rt_text_cmp(k[m], key);
         if (c == 0) {
-            if (g) *g = m;
+            if (g) *g = pair ? (*g << 16) | (uint32_t)m : (uint32_t)m;
             return m;
         }
         if (c < 0) a = m + 1;

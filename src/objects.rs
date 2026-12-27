@@ -7,8 +7,6 @@ use std::time::{Duration, SystemTime};
 
 /// What is kept: nothing that wasn't used for this long, and the newest of the rest up to this many bytes.
 const KEEP: (Duration, u64) = (Duration::from_secs(14 * 24 * 60 * 60), 500 << 20);
-/// What changes the result of clang besides its version and its arguments.
-const SETTINGS: [&str; 7] = ["CPATH", "C_INCLUDE_PATH", "COMPILER_PATH", "DEVELOPER_DIR", "INCLUDE", "MACOSX_DEPLOYMENT_TARGET", "SDKROOT"];
 
 /// The folder for this in the user's own cache. Without one, nothing is kept.
 fn folder() -> Option<PathBuf> {
@@ -34,23 +32,41 @@ fn start<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> blake3::Hasher {
     }
     h
 }
-fn tool(program: &str, flags: &[&str]) -> Option<blake3::Hasher> {
-    let version = Command::new(program).arg("--version").stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?.stdout;
-    // It can be a script that calls clang with flags of its own.
-    let file = std::fs::metadata(program).ok().map(|m| format!("{} {:?}", m.len(), m.modified().ok())).unwrap_or_default();
-    let settings: Vec<_> = SETTINGS.iter().map(|name| std::env::var_os(name).unwrap_or_default()).collect();
-    let parts = [env!("BUILD_ID").as_bytes(), program.as_bytes(), &version, file.as_bytes()];
-    Some(start(parts.into_iter().chain(settings.iter().map(|s| s.as_encoded_bytes())).chain(flags.iter().map(|f| f.as_bytes()))))
+/// Asks clang itself what it would do, as settings in the environment, files of its own and a script in its place can all change that. The first
+/// answer has its version and all arguments in the end, the second one everything that the system's headers say.
+fn tool(program: &str, flags: &[&str], own: &Path) -> Option<blake3::Hasher> {
+    let source = own.join("runtime.c");
+    std::fs::write(&source, format!("#define PIECE\n{}", crate::cgen::RUNTIME)).ok()?;
+    let ask = |more: &[&str]| {
+        let out = Command::new(program).args(flags).args(more).arg(&source).args(["-o", "-"]).stdin(Stdio::null()).output().ok()?;
+        out.status.success().then_some(out)
+    };
+    let (does, headers) = std::thread::scope(|s| {
+        let headers = s.spawn(|| ask(&["-E", "-P", "-dD"]));
+        (ask(&["-###"]), headers.join().unwrap())
+    });
+    // Each build has another folder for its files, and where it was started makes no difference.
+    let mut does = String::from_utf8(does?.stderr).ok()?.replace("\\\\", "\\");
+    for dir in [Some(own.to_path_buf()), std::env::current_dir().ok()].into_iter().flatten() {
+        does = does.replace(dir.to_str()?, "");
+    }
+    // The program that does the work comes first, in quotes. It can change without a new version.
+    let file = |path: &str| std::fs::metadata(path).ok().map(|m| format!("{} {:?}", m.len(), m.modified().ok())).unwrap_or_default();
+    let real = does.lines().find_map(|l| l.trim_start().strip_prefix('"')?.split('"').next()).map(file)?;
+    let parts = [env!("BUILD_ID"), program, &file(program), &real, &does];
+    Some(start(parts.into_iter().map(|p| p.as_bytes()).chain([&headers?.stdout[..]]).chain(flags.iter().map(|f| f.as_bytes()))))
 }
 
 /// Compiles each piece with `clang FLAGS FILE.c -o FILE.o`, and calls `link` with the results.
 pub fn build(program: &str, flags: &[&str], pieces: &[String], link: impl Fn(&[PathBuf]) -> bool) -> bool {
-    let own = std::env::temp_dir().join(format!("{NAME}-{}", std::process::id()));
-    if let Err(e) = std::fs::create_dir_all(&own) {
+    // A folder that nobody else has, also if a temporary folder is shared by systems that count their processes on their own.
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
+    let own = std::env::temp_dir().join(format!("{NAME}-{}-{now}", std::process::id()));
+    if let Err(e) = std::fs::create_dir(&own) {
         println!("{}: {e}", own.display());
         return false;
     }
-    let kept = folder().and_then(|dir| Some((dir, tool(program, flags)?)));
+    let kept = folder().and_then(|dir| Some((dir, tool(program, flags, &own)?)));
     let ok = objects(program, flags, pieces, &own, kept.as_ref()).is_some_and(|files| link(&files));
     let _ = std::fs::remove_dir_all(&own);
     if let Some((dir, _)) = kept {

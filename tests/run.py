@@ -593,6 +593,8 @@ def in_pieces():
         env = {**os.environ, "XDG_CACHE_HOME": str(d / "kept"), "PIECE": "20"}
         code, exe = d / "code", d / "native"
         code.mkdir()
+        # Each of these needs more memory than there is so far, and most are in pieces of their own.
+        big = [f"function big{i}(n: int): int[] {{ let xs: int[] = []; for (let i = 0; i < n; i++) xs.push(i * {i + 1}); return xs }}\n" for i in range(8)]
         funcs = [f"""function f{i}(xs: int[], n: int): int {{
   let all = 0
   for (const x of xs) {{ all = (all * {i + 3} + x) % 1000003 }}
@@ -600,9 +602,10 @@ def in_pieces():
 }}
 """ for i in range(40)]
         def write():
-            (code / f"a.{name}").write_text("".join(funcs[:20]))
-            (code / f"b.{name}").write_text("".join(funcs[20:]))
-            (code / f"main.{name}").write_text("function main() uses Console { const xs = args().map(a => parseInt(a)); console.log(f3(xs, 30)); console.log(xs[1]) }\n")
+            (code / f"a.{name}").write_text("".join(funcs[:20] + big[::2]))
+            (code / f"b.{name}").write_text("".join(funcs[20:] + big[1::2]))
+            (code / f"main.{name}").write_text("function main() uses Console { const xs = args().map(a => parseInt(a)); console.log(f3(xs, 30)); "
+                "const all = [" + ", ".join(f"big{i}({200_000 * (i + 1)})" for i in range(8)) + "]; for (const b of all) console.log(b.length + b[b.length - 1]); console.log(xs[1]) }\n")
         def build():
             """How many pieces were compiled. The program has to do the same as with `run`, and fail on the same line."""
             before = {f: f.stat().st_ino for f in d.glob("kept/*/objects/*.o")}
@@ -657,6 +660,23 @@ def in_pieces():
                 env["CLANG"] = str(clang)
                 assert (changed := build()) >= first, (says, more, changed)
                 assert build() == 0
+            # The same script, found by its name.
+            del env["CLANG"]
+            env["PATH"] = f"{d}{os.pathsep}{os.environ['PATH']}"
+            real = shutil.which(os.environ.get("CLANG", "clang"))
+            for more in ("-DONE", "-DTWO"):
+                clang.write_text(f'#!/bin/sh\nexec {real} {more} "$@"\n')
+                assert (changed := build()) >= first, (more, changed)
+                assert build() == 0
+            # What clang itself takes from the environment, and a header that changes in its place.
+            env["CCC_OVERRIDE_OPTIONS"] = "# +-DTHREE"
+            assert (changed := build()) >= first, changed
+            env["CPATH"] = str(d / "headers")
+            (d / "headers").mkdir()
+            for more in ("", "#define FOUR 4\n"):
+                (d / "headers" / "stdio.h").write_text("#include_next <stdio.h>\n" + more)
+                assert (changed := build()) >= first or not more, changed
+                assert build() == 0
         # Several builds at once, of two programs that differ in one function, with nothing kept at first.
         shutil.rmtree(d / "kept")
         shutil.copytree(code, d / "other")
@@ -670,13 +690,9 @@ def in_pieces():
                 assert p.returncode == 0, said
                 assert run(exe_, "5", "6", "7") == run(compiler, "run", folder, "5", "6", "7")
         # What changes while it runs is there only once. Without `static`, everything that a piece has of its own shows.
-        if sys.platform != "win32":
-            run(os.environ.get("CLANG", "clang"), "-std=gnu11", "-w", "-DPIECE", "-Dstatic=", "-D_Thread_local=", "-c", "src/runtime.c", "-o", d / "own.o")
-            if sys.platform == "darwin":
-                own = set(re.findall(r"\(__DATA,__(?:data|bss|common|thread_vars)\) .*?external _(\w+)", run("nm", "-m", d / "own.o")))
-            else:
-                own = {l.split()[-1] for l in run("nm", d / "own.o").splitlines() if l.split()[-2] in "BDC"}
-            assert "rt_empty" in own and own <= {"rt_empty", "chars", "guesses"}, own
+        code = run(os.environ.get("CLANG", "clang"), "-std=gnu11", "-w", "-DPIECE", "-Dstatic=", "-D_Thread_local=", "-S", "-emit-llvm", "src/runtime.c", "-o", "-")
+        own = {n for n, how in re.findall(r"^@(\w+) = (.*?)\bglobal ", code, re.M) if "external" not in how}
+        assert "rt_empty" in own and own <= {"rt_empty", "chars", "guesses"}, own
     return f"{first} pieces"
 
 
@@ -711,7 +727,7 @@ def memory():
         all_ = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGESIZE")
 
     def says(limit):
-        gb = lambda b: f"{(b >> 20) * 10 // 1024 / 10:g} GB"
+        gb = lambda b: f"{((b >> 20) * 10 + 512) // 1024 / 10:g} GB"
         more = min(2 * limit, 64 << 30)
         return f"ran out of memory. A program may use {gb(limit)}" + (f" here. MAX_MEMORY={gb(more)[:-3]} allows {gb(more)}" if limit < 64 << 30 else "")
 
@@ -729,7 +745,7 @@ test("t", () => { let s = "x"; while (s != "") { s = s + s } })
 """)
         run(compiler, "build", d, "-o", f"{d}/native")
         for cmd in ([compiler, "run", d], [f"{d}/native"]):
-            for set_, more, want in (("0.125", [], says(1 << 27)), ("0.5", [], says(1 << 29)), (None, ["much"], says(usual)), ("none", ["much"], says(usual)), ("64", ["much"], says(64 << 30)), ("1000", ["much"], says(64 << 30))):
+            for set_, more, want in (("0.125", [], says(1 << 27)), ("0.5", [], says(1 << 29)), (None, ["much"], says(usual)), ("none", ["much"], says(usual)), ("512MB", ["much"], says(usual)), ("0.001", [], says(107374182)), ("0.3", [], says(322122547)), ("64", ["much"], says(64 << 30)), ("1000", ["much"], says(64 << 30))):
                 env = {k: v for k, v in os.environ.items() if k != "MAX_MEMORY"} | ({"MAX_MEMORY": set_} if set_ else {})
                 r = subprocess.run(cmd + more, capture_output=True, text=True, timeout=20, env=env)
                 assert (r.returncode, r.stdout, r.stderr.splitlines()[0]) == (1, "" if more else "before\n", want), (cmd, set_, want, r)

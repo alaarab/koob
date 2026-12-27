@@ -211,7 +211,7 @@ STATE size_t region_limit START(0);
 STATE int over_limit START(0), limit_of_test START(0);
 #define MOST_MEMORY ((size_t)1 << 36)
 static char *put_gigabytes(char *to, size_t bytes) {
-    size_t tenths = (bytes >> 20) * 10 / 1024;
+    size_t tenths = ((bytes >> 20) * 10 + 512) / 1024;
     to = put_int(to, tenths / 10);
     return tenths % 10 ? put_int(put_text(to, "."), tenths % 10) : to;
 }
@@ -497,9 +497,14 @@ static COLD void region_grow(size_t need) {
 // Half of what the computer has, or as many GB as MAX_MEMORY says. A program that never stops asking for more has to fail before the
 // computer has none left for the others.
 static COLD size_t most_memory(void) {
+    // Only a number counts, as 512MB would be 512 GB otherwise.
     const char *own = getenv("MAX_MEMORY");
-    double bytes = own ? atof(own) * (1 << 30) : 0;
-    if (!(bytes >= 1 << 20)) {
+    char *end = NULL;
+    double bytes = own ? strtod(own, &end) * (1 << 30) : 0;
+    if (bytes > 0 && !*end) {
+        // The message has one digit after the point.
+        if (bytes < 0.1 * (1 << 30)) bytes = 0.1 * (1 << 30);
+    } else {
 #ifdef _WIN32
         MEMORYSTATUSEX all = {.dwLength = sizeof all};
         bytes = GlobalMemoryStatusEx(&all) ? (double)all.ullTotalPhys / 2 : 0;
@@ -515,7 +520,7 @@ static COLD _Noreturn void too_much(void) {
     rt_fail(MEMORY, -1);
 }
 #ifdef _WIN32
-static char *region_ready;
+STATE char *region_ready;
 static COLD void region_grow(size_t need) {
 #ifdef JIT
     if (HEAP != &first) return add_region(HEAP, need);

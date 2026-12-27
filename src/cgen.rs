@@ -8,7 +8,7 @@ use crate::page::Page;
 use crate::web::Game;
 use std::rc::Rc;
 
-const RUNTIME: &str = include_str!("runtime.c");
+pub const RUNTIME: &str = include_str!("runtime.c");
 /// What a `Part` uses of the runtime that the program around it has. Its functions follow.
 const PART: &str = r#"
 typedef union { int64_t i; double f; } Slot;

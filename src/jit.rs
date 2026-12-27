@@ -782,7 +782,7 @@ impl Gen<'_, '_, '_> {
         }
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(head);
-        self.step();
+        self.step(None);
         let i = self.get(index);
         let full = self.b.ins().icmp(IntCC::SignedLessThan, i, stop);
         self.b.ins().brif(full, body, &[], after, &[]);

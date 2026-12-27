@@ -16,6 +16,8 @@ modules!(feature = "build": cgen check cores grow hash ir modules opt page proje
 modules!(live: bots drive editor impact jit live objects picture);
 #[cfg(live)]
 pub mod cli;
+#[cfg(live)]
+mod map;
 
 pub use built::Built;
 pub use script::{Args, Engine, Flat, Gives, Object, Quick, Script, UncheckedCase, Value};

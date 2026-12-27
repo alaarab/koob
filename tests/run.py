@@ -920,6 +920,8 @@ jobs["only text from outside"] = only_text
 jobs["programs with input"] = programs
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()
 jobs["late orders"] = lambda: run(sys.executable, "tests/late_orders.py", compiler).strip()
+for case in sorted((root / "tests").glob("map*.py")):
+    jobs[case.stem] = lambda case=case: run(sys.executable, case, compiler).strip()
 jobs["replay impact"] = lambda: run(sys.executable, "tests/impact.py", compiler).strip()
 jobs["watching replays"] = watch_replays
 jobs["imports that change"] = imports

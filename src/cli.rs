@@ -19,6 +19,7 @@ const USAGE: &str = concat!(
     "  drive PATH --random GAMES [--seconds N] [--always EXPRESSION]\n",
     "                                    play many games with random input, to find one that\n",
     "                                    fails or breaks a rule\n",
+    "  map PATH --join LEFT RIGHT        find new names, tags and ids both branches chose\n",
     "  impact PATH                       compare saved replays to the first run on every save\n",
     "  impact PATH --against BASE        compare two versions once\n",
     "  web PATH -o DIR                   make a page that plays the game (needs clang and lld)\n",
@@ -398,6 +399,9 @@ pub fn main() {
     let [cmd, path, rest @ ..] = &args[..] else { fail(USAGE) };
     if !Path::new(path).exists() {
         fail(&format!("there is no file or folder {path}"));
+    }
+    if cmd == "map" {
+        return crate::map::run(path, rest).unwrap_or_else(|e| fail(&e));
     }
     jit::init(rest);
     let flag = |f: &str| rest.iter().any(|a| a == f);

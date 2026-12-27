@@ -8,31 +8,50 @@ use std::fmt::Write;
 
 type Output = Result<String, String>;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Single,
+    Tournament,
+    Tables,
+}
+
+/// GLSL and the 128 bytes to push for a batch after a score table edit.
+pub struct Tables {
+    pub source: String,
+    pub values: [i64; 16],
+}
+
 /// Emit a GLSL compute shader for the runMatch(seed: int): int entry point.
 /// The caller supplies one 16-byte output record per match. Seeds start at one.
 pub fn shader(path: &str) -> Output {
-    generate(path, false)
+    generate(path, Mode::Single).map(|s| s.source)
 }
 
 /// Emit runMatch(seed, ticks, units, bonus) for a series of bounded batches.
 /// Push five u32 words in order: seed offset, count, ticks, units and bonus.
 pub fn tournament(path: &str) -> Output {
-    generate(path, true)
+    generate(path, Mode::Tournament).map(|s| s.source)
 }
 
-fn generate(path: &str, tournament: bool) -> Output {
+/// Move up to sixteen literal list items into push constants. Reuse a
+/// pipeline only when the complete returned shader is unchanged.
+pub fn tables(path: &str) -> Result<Tables, String> {
+    generate(path, Mode::Tables)
+}
+
+fn generate(path: &str, mode: Mode) -> Result<Tables, String> {
     roomy(|| {
         let mut p = Project::open(path, false);
         p.refresh().map_err(|e| format!("{path}: {e}"))?;
-        checked(&p, tournament)
+        checked(&p, mode)
     })
 }
 
-fn checked(p: &Project, tournament: bool) -> Output {
+fn checked(p: &Project, mode: Mode) -> Result<Tables, String> {
     let mut result = Err("compute needs a runMatch(seed: int): int function".into());
     p.checked(|program| {
         if let Some(entry) = (0..program.funcs.len()).find(|&i| program.entry_name(i) == Some("runMatch")) {
-            result = Shader::new(program, entry, tournament).emit();
+            result = Shader::new(program, entry, mode).emit();
         }
     })?;
     result
@@ -46,7 +65,9 @@ struct Shader<'p, 'a> {
     active: Vec<(usize, usize)>,
     done: HashMap<usize, usize>,
     source: String,
-    tournament: bool,
+    mode: Mode,
+    values: [i64; 16],
+    used: usize,
     loops: usize,
     depth: usize,
 }
@@ -73,7 +94,7 @@ fn error(line: u32, why: &str) -> String {
 }
 
 impl<'p, 'a> Shader<'p, 'a> {
-    fn new(p: &'p Program<'a>, entry: usize, tournament: bool) -> Self {
+    fn new(p: &'p Program<'a>, entry: usize, mode: Mode) -> Self {
         Self {
             p,
             entry,
@@ -81,16 +102,18 @@ impl<'p, 'a> Shader<'p, 'a> {
             active: vec![],
             done: HashMap::new(),
             source: include_str!("compute.glsl").into(),
-            tournament,
+            mode,
+            values: [0; 16],
+            used: 0,
             loops: 0,
             depth: 0,
         }
     }
 
-    fn emit(mut self) -> Output {
+    fn emit(mut self) -> Result<Tables, String> {
         let i = self.entry;
         let sig = &self.p.signatures[i];
-        if self.tournament {
+        if self.mode == Mode::Tournament {
             if sig.ret != Ty::Int || sig.params.len() != 4 || sig.params.iter().any(|p| p.1 != Ty::Int) {
                 return Err(error(
                     self.p.funcs[i].1.line,
@@ -120,10 +143,16 @@ void main() {{
 }}"
             )
             .unwrap();
-            return Ok(self.source);
+            return Ok(Tables {
+                source: self.source,
+                values: self.values,
+            });
         }
         if !matches!(&sig.params[..], [(_, Ty::Int, _)]) || sig.ret != Ty::Int {
             return Err(error(self.p.funcs[i].1.line, "expected runMatch(seed: int): int"));
+        }
+        if self.mode == Mode::Tables {
+            self.source += "layout(push_constant) uniform ScoresIn { int64_t items[16]; } inputScores;\n";
         }
         self.function(i)?;
         writeln!(
@@ -137,7 +166,10 @@ void main() {{
 }}"
         )
         .unwrap();
-        Ok(self.source)
+        Ok(Tables {
+            source: self.source,
+            values: self.values,
+        })
     }
 
     fn ty(&mut self, ty: Ty, line: u32) -> Output {
@@ -228,7 +260,19 @@ void main() {{
                         if *mutable || !valid || !(1..=64).contains(&items.len()) {
                             return Err(error(line, "use a const list literal of 1 to 64 ints"));
                         }
-                        let values = self.args(items, scope)?;
+                        let mut values = Vec::new();
+                        for item in items {
+                            if let Kind::Int(value) = item.kind {
+                                if self.mode == Mode::Tables && self.used < self.values.len() {
+                                    values.push(format!("inputScores.items[{}]", self.used));
+                                    self.values[self.used] = value;
+                                    self.used += 1;
+                                    continue;
+                                }
+                            }
+                            values.push(self.expr(item, scope)?);
+                        }
+                        let values = values.join(", ");
                         let n = items.len();
                         let v = scope.bind(*name, Some(n));
                         writeln!(code, "int64_t {v}[{n}] = int64_t[{n}]({values});").unwrap();
@@ -283,7 +327,7 @@ void main() {{
 
     // The parser lowers a for loop to a scoped initializer followed by a while.
     fn counted(&mut self, block: &Block, scope: &mut Scope, line: u32) -> Output {
-        let why = if self.tournament {
+        let why = if self.mode == Mode::Tournament {
             "use one tick loop with one unit loop inside it, both starting at zero and increasing by one"
         } else {
             LOOP
@@ -302,8 +346,8 @@ void main() {{
             return Err(bad());
         };
         let end = match limit.kind {
-            Kind::Int(end @ 1..=4096) if !self.tournament && self.loops == 0 => format!("{end}L"),
-            Kind::Var(n) if self.tournament && self.depth < 2 && self.depth == self.loops => {
+            Kind::Int(end @ 1..=4096) if self.mode != Mode::Tournament && self.loops == 0 => format!("{end}L"),
+            Kind::Var(n) if self.mode == Mode::Tournament && self.depth < 2 && self.depth == self.loops => {
                 // Only the original parameter slot is bounded by the dispatch guard.
                 let slot = scope.0.iter().rposition(|v| v.0 == n).ok_or_else(bad)?;
                 if n == *name || slot != self.depth + 1 {
@@ -458,14 +502,14 @@ mod tests {
     use super::*;
 
     fn compile(text: &str) -> Output {
-        compile_mode(text, false)
+        compile_mode(text, Mode::Single).map(|s| s.source)
     }
 
-    fn compile_mode(text: &str, tournament: bool) -> Output {
+    fn compile_mode(text: &str, mode: Mode) -> Result<Tables, String> {
         roomy(|| {
             let mut p = Project::open(".", false);
             p.add("example.koob", text);
-            checked(&p, tournament)
+            checked(&p, mode)
         })
     }
 
@@ -519,7 +563,7 @@ mod tests {
             return seed
         }";
         assert!(compile(source).is_err());
-        let code = compile_mode(source, true).unwrap();
+        let code = compile_mode(source, Mode::Tournament).unwrap().source;
         assert!(code.contains("push_constant"));
         assert!(code.contains("20000u") && code.contains("200u"));
         for bad in [
@@ -531,8 +575,38 @@ mod tests {
             source.replace("for (let u", "const units = 99999; for (let u"),
             source.replace("return seed", "for (let x = 0; x < units; x++) seed++; return seed"),
         ] {
-            assert!(compile_mode(&bad, true).is_err(), "{bad}");
+            assert!(compile_mode(&bad, Mode::Tournament).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_score_table_data_may_change_without_recompiling() {
+        let emit = |points: i64, cost: i64| {
+            let text = format!(
+                "function runMatch(x: int): int {{
+                const scores = [0, {points}, x]
+                return scores[x & 1] - {cost}
+            }}"
+            );
+            compile_mode(&text, Mode::Tables).unwrap()
+        };
+        let old = emit(4, 3);
+        let new = emit(5, 3);
+        assert_eq!(old.source, new.source);
+        assert_eq!(&old.values[..2], &[0, 4]);
+        assert_eq!(&new.values[..2], &[0, 5]);
+        assert_ne!(old.source, emit(4, 2).source);
+
+        let extra = |last| {
+            let text = format!(
+                "function runMatch(x: int): int {{
+                const a = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,{last}]
+                return a[x & 15]
+            }}"
+            );
+            compile_mode(&text, Mode::Tables).unwrap()
+        };
+        assert_ne!(extra(17).source, extra(18).source);
     }
 
     #[test]

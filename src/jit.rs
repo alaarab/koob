@@ -19,6 +19,10 @@ use std::ffi::{c_char, c_void, CStr};
 use std::rc::Rc;
 use std::sync::{mpsc::Sender, Mutex};
 
+#[cfg(target_os = "linux")]
+#[path = "hot.rs"]
+mod hot;
+
 #[path = "profile.rs"]
 pub(crate) mod profile;
 use profile::Profile;
@@ -186,6 +190,8 @@ unsafe extern "C" fn record(code: *const c_void, trace: &mut Trace, pc: usize) -
 
 pub struct Code {
     module: JITModule,
+    #[cfg(target_os = "linux")]
+    _hot: Vec<Option<std::sync::Arc<hot::Unit>>>,
     funcs: HashMap<usize, FuncId>,
     tests: Vec<FuncId>,
     calls: Vec<FuncId>,
@@ -246,6 +252,11 @@ impl Data {
 }
 
 impl Code {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn promoted(&self) -> Option<usize> {
+        self._hot.iter().flatten().find_map(|unit| unit.address())
+    }
+
     fn entry(&self, id: FuncId) -> Entry {
         unsafe { std::mem::transmute(self.module.get_finalized_function(id)) }
     }
@@ -352,10 +363,14 @@ fn contexts_are_reused_for_call_wrappers_too() {
 
 /// `embed` adds what is needed to call each function from outside.
 pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>) -> Code {
-    compile_inner(p, funcs, tests, optimize, embed, None)
+    compile_inner(p, funcs, tests, optimize, embed, None, false)
 }
 
-fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>, mut profile: Option<&mut Profile>) -> Code {
+pub(crate) fn script(p: &Program, funcs: &[usize], embed: Embed, hot: bool) -> Code {
+    compile_inner(p, funcs, &[], true, Some(embed), None, hot)
+}
+
+fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>, mut profile: Option<&mut Profile>, _hot: bool) -> Code {
     let callable = embed.is_some();
     let (run, given) = embed.map_or_else(|| (unsafe { jit_first() }, HashMap::new()), |e| (e.run, e.given));
     let mut flags = settings::builder();
@@ -463,6 +478,10 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         test_ids.push(module.declare_function(&format!("t{i}"), Linkage::Local, &s).unwrap());
     }
 
+    #[cfg(target_os = "linux")]
+    let _hot = if _hot && std::env::var_os("SKIP_HOT").is_none() {
+        hot::prepare(p, &bodies, callable)
+    } else { vec![] };
     let mut data = Data::default();
     let mut fcx = FunctionBuilderContext::new();
     let all: Vec<FuncId> = funcs.iter().map(|i| ids.funcs[i]).chain(test_ids.iter().copied()).collect();
@@ -517,6 +536,10 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
+            #[cfg(target_os = "linux")]
+            if let Some(Some(unit)) = _hot.get(k) {
+                unit.dispatch(&mut b, entry, run, line);
+            }
             let vars: Vec<Variable> = (0..body.regs.len()).map(|k| b.declare_var(if body.is_single(k as R) { F32 } else if body.regs[k] { F64 } else { I64 })).collect();
             for k in 0..body.params {
                 let v = b.block_params(entry)[k];
@@ -598,7 +621,11 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         }
     }
     let _texts = data.texts.into_values().collect();
-    Code { module, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs }
+    Code {
+        #[cfg(target_os = "linux")]
+        _hot,
+        module, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs,
+    }
 }
 
 struct Ids {

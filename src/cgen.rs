@@ -82,7 +82,8 @@ struct Out {
     /// Whether the code is a `Part`, which counts its steps.
     part: bool,
     /// The place of the function that is being written.
-    line: usize,
+    line: String,
+    hot: bool,
     single: bool,
 }
 
@@ -108,6 +109,57 @@ fn keep_state(p: &Program, f: usize) -> String {
     p.types.slots(ty).iter().enumerate().filter(|(_, slot)| slot.is_ref()).map(|(i, _)| format!("    rt_retain(s{i});\n")).collect()
 }
 
+fn part_header(s: &mut String) {
+    s.push_str("#define PART\n");
+    s.push_str(RUNTIME.split("// ---- Failing ----").next().unwrap());
+    s.push_str(PART);
+    for (name, params, ret) in runtime_functions() {
+        let params: Vec<&str> = params.iter().map(|&f| c_type(f)).collect();
+        let params = if params.is_empty() { "void".into() } else { params.join(", ") };
+        if !["empty_list", "fail", "fail_index", "cores"].contains(&name) {
+            writeln!(s, "{} rt_{name}({params});", ret.map_or("void", c_type)).unwrap();
+        }
+    }
+}
+
+fn invoke(i: usize, b: &Body, first: &str) -> String {
+    let args: Vec<String> = std::iter::once(first.to_string()).chain((0..b.params).map(|k| if b.regs[k] { format!("((const Slot *)a)[{k}].f") } else { format!("a[{k}]") })).collect();
+    let call = format!("f{i}({})", args.join(", "));
+    let set = |k: usize, v: &str| if b.returns[k] { format!(" ((Slot *)r)[{k}].f = {v};") } else { format!(" r[{k}] = {v};") };
+    match b.returns.len() {
+        0 => format!(" {call};"),
+        1 => set(0, &call),
+        n => format!(" {} x = {call};{}", ret_type(&b.returns), (0..n).map(|k| set(k, &format!("x.v{k}"))).collect::<String>()),
+    }
+}
+
+/// One loop from the same optimized body that the JIT saw. The enclosing
+/// version supplies its heap and step location, even after a reload.
+#[cfg(all(live, target_os = "linux"))]
+pub(crate) fn hot(p: &Program, b: &Body, count: bool) -> String {
+    let mut o = Out::new(p);
+    o.hot = true;
+    o.part = count;
+    o.line = "line".into();
+    o.func(0, b);
+    let mut s = String::new();
+    o.shapes([b].into_iter(), &mut s);
+    o.data(p, &mut s);
+    s.push_str(&o.code);
+    let body = invoke(0, b, "run, line");
+    writeln!(s, "void enter(const int64_t *a, int64_t *r, Run *run, int64_t line) {{{body} }}").unwrap();
+    s
+}
+
+#[cfg(all(live, target_os = "linux"))]
+pub(crate) fn hot_header(bindings: &str) -> String {
+    let mut s = String::new();
+    part_header(&mut s);
+    s.push_str(bindings);
+    s.push_str(QUICK);
+    s
+}
+
 /// Returns the C code, and the table that turns a location's number into a file and line.
 pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) {
     let mut locs = Locs::default();
@@ -130,7 +182,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
     }
     for (&i, b) in funcs.iter().zip(&bodies) {
         if o.part {
-            o.line = locs.0.len();
+            o.line = locs.0.len().to_string();
             locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
         }
         o.func(i, b);
@@ -138,16 +190,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
 
     let mut s = String::from(if matches!(target, Target::Page(_)) { "#define PAGE\n" } else { "" });
     if o.part {
-        s.push_str("#define PART\n");
-        s.push_str(RUNTIME.split("// ---- Failing ----").next().unwrap());
-        s.push_str(PART);
-        for (name, params, ret) in runtime_functions() {
-            let params: Vec<&str> = params.iter().map(|&f| c_type(f)).collect();
-            let params = if params.is_empty() { "void".into() } else { params.join(", ") };
-            if !["empty_list", "fail", "fail_index", "cores"].contains(&name) {
-                writeln!(s, "{} rt_{name}({params});", ret.map_or("void", c_type)).unwrap();
-            }
-        }
+        part_header(&mut s);
         s.push_str(QUICK);
     } else {
         s.push_str(RUNTIME);
@@ -176,14 +219,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
     match target {
         Target::Part(_) => {
             for (i, b) in funcs.iter().zip(&bodies) {
-                let args: Vec<String> = std::iter::once("run".into()).chain((0..b.params).map(|k| if b.regs[k] { format!("((const Slot *)a)[{k}].f") } else { format!("a[{k}]") })).collect();
-                let call = format!("f{i}({})", args.join(", "));
-                let set = |k: usize, v: &str| if b.returns[k] { format!(" ((Slot *)r)[{k}].f = {v};") } else { format!(" r[{k}] = {v};") };
-                let body = match b.returns.len() {
-                    0 => format!(" {call};"),
-                    1 => set(0, &call),
-                    n => format!(" {} x = {call};{}", ret_type(&b.returns), (0..n).map(|k| set(k, &format!("x.v{k}"))).collect::<String>()),
-                };
+                let body = invoke(*i, b, "run");
                 writeln!(s, "static void c{i}(const int64_t *a, int64_t *r, Run *restrict run) {{{body} }}").unwrap();
             }
             let calls: Vec<String> = funcs.iter().map(|i| format!("c{i}")).collect();
@@ -510,7 +546,7 @@ impl Out {
     fn new(p: &Program) -> Out {
         Out {
             code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
-            part: false, line: 0, single: p.single,
+            part: false, line: String::new(), hot: false, single: p.single,
         }
     }
     fn name(&self, i: usize) -> String {
@@ -522,7 +558,8 @@ impl Out {
             let run = if self.part { "Run *restrict run, " } else { "" };
             return format!("static {} packed{i}({run}struct args{i} args)", ret_type(&b.returns));
         }
-        let params: Vec<String> = self.part.then(|| "Run *restrict run".into()).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
+        let run = if self.hot { Some("Run *restrict run, int64_t line") } else { self.part.then_some("Run *restrict run") };
+        let params: Vec<String> = run.map(String::from).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
         let params = if params.is_empty() { "void".into() } else { params.join(", ") };
         format!("static {} {}({params})", ret_type(&b.returns), self.name(i))
     }
@@ -704,7 +741,7 @@ impl Out {
             },
             Inst::Runtime(out, name, args, _) => {
                 let set = out.map_or(String::new(), |r| format!("r{r} = "));
-                let how = if self.part && ["retain", "release", "unique"].contains(name) { "quick" } else { "rt" };
+                let how = if (self.part || self.hot) && ["retain", "release", "unique"].contains(name) { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))
             }
             Inst::Given(outs, f, args) => {

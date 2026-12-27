@@ -333,10 +333,10 @@ impl Version {
         Ok((v, a.files))
     }
     #[cfg(live)]
-    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: [&[String]; 2]) -> Result<Version, String> {
+    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: [&[String]; 2], hot: bool) -> Result<Version, String> {
         let name = |s: Sym| names.plain(s);
         let heap = Heap::new()?;
-        let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
+        let code = jit::script(p, &all, engine.embed(p, names, heap.run)?, hot);
         let functions = all.iter().enumerate().filter_map(|(k, &i)| {
             let entry = p.entry_name(i)?;
             let s = &p.signatures[i];
@@ -1137,7 +1137,7 @@ fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Ver
                 }
             }
             let all = (0..program.funcs.len()).filter(|&i| !restricted || program.funcs[i].1.uses == 0).collect();
-            version = Some(Version::new(program, program.names, engine, all, [&files[0], &files[1]]));
+            version = Some(Version::new(program, program.names, engine, all, [&files[0], &files[1]], !restricted));
         })?;
         Ok((Arc::new(version.unwrap()?), p.outside_read()))
     })
@@ -1171,7 +1171,7 @@ impl Script {
         p.checked(|program| {
             let roots: Vec<usize> = (0..program.funcs.len()).filter(|&i| program.names.get(program.funcs[i].1.name).starts_with(space)).collect();
             let funcs = reachable(&hash::hash(program).func_calls, roots.iter());
-            version = Some(Version::new(program, program.names, &engine, funcs, [&[]; 2]));
+            version = Some(Version::new(program, program.names, &engine, funcs, [&[]; 2], false));
         })?;
         let stamps = p.file_names().into_iter().skip(1).map(Stamp::fixed).collect();
         Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
@@ -1550,4 +1550,55 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
         _ => {}
     }
     complete
+}
+
+#[cfg(all(live, test, target_os = "linux"))]
+#[test]
+fn hot_loop_survives_an_unrelated_save() {
+    use std::time::{Duration, Instant};
+    let file = std::env::temp_dir().join(format!("hot-{}.{}", std::process::id(), crate::NAME));
+    let source = "function double(n: int): int { return n * 2 }
+function sum(n: int): int {
+  let result = 0
+  for (let i = 0; i < 100; i++) result += double(i)
+  return result % n
+}\n";
+    let promoted = |s: &Script| match s.version.code() {
+        Code::Jit(code) => code.promoted(),
+        _ => unreachable!(),
+    };
+    std::fs::write(&file, source).unwrap();
+    let mut s = Script::load(&file).unwrap();
+    let bound = s.quick::<i64, i64>("sum").unwrap();
+    assert_eq!(bound.call(10001).unwrap(), 9900);
+    let steps = s.taken();
+    let error = bound.call(0).unwrap_err();
+    assert!(error.contains(":5:"), "{error}");
+    assert_eq!(promoted(&s), None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for _ in 0..64 {
+        assert_eq!(bound.call(10001).unwrap(), 9900);
+    }
+    while promoted(&s).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let entry = promoted(&s).expect("the repeated loop should be compiled in the background");
+    assert_eq!(bound.call(10001).unwrap(), 9900);
+    assert_eq!(s.taken(), steps);
+    assert_eq!(bound.call(0).unwrap_err(), error);
+    s.limit = steps - 1;
+    assert!(s.call("sum", [10001.into()]).is_err());
+    s.limit = steps;
+    assert_eq!(s.call("sum", [10001.into()]).unwrap().int(), 9900);
+
+    std::fs::write(&file, format!("\n{source}function other(): int {{ return 1 }}\n")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(promoted(&s), Some(entry));
+    assert!(s.call("sum", [0.into()]).unwrap_err().contains(":6:"));
+    std::fs::write(&file, source.replace("n * 2", "n * 3")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(promoted(&s), None);
+    assert_eq!(s.call("sum", [20001.into()]).unwrap().int(), 14850);
+    assert_eq!(bound.call(20001).unwrap(), 9900);
+    std::fs::remove_file(file).unwrap();
 }

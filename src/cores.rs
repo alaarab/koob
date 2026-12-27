@@ -121,7 +121,7 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
     }
     let code = std::mem::take(&mut b.code);
     let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code);
-    let code = room(&mut f, code);
+    let code = room(&mut f, code, plain);
     b.code = match first {
         Some(first) => {
             f = Func::new(f.regs, b.params, &code);
@@ -289,17 +289,32 @@ fn never_fails(code: &[Inst]) -> bool {
 
 // ---- Making room ----
 
-fn room(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
+/// Reserving an entire list must not fail before a loop prints, calls
+/// the host or reports an error in the calculation of an item.
+fn can_reserve(code: &[Inst], plain: &Plain) -> bool {
+    let mut safe = true;
+    each(code, &mut |i| match i {
+        Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..)
+        | Inst::Item(..) | Inst::Given(..) => safe = false,
+        Inst::Call(_, f, ..) => safe &= plain.contains_key(f),
+        Inst::Runtime(_, name, ..) => safe &= matches!(*name, "push" | "last" | "retain" | "release")
+            || PLAIN.contains(name) && *name != "fail",
+        _ => {}
+    });
+    safe
+}
+
+fn room(f: &mut Func, code: Vec<Inst>, plain: &Plain) -> Vec<Inst> {
     let mut out = Vec::with_capacity(code.len());
     for i in code {
         match i {
             Inst::If(c, x, y) => {
-                let x = room(f, x);
-                out.push(Inst::If(c, x, room(f, y)));
+                let x = room(f, x, plain);
+                out.push(Inst::If(c, x, room(f, y, plain)));
             }
             Inst::Loop(x, at) => {
-                let mut x = room(f, x);
-                if let Some(l) = counted(f, &x, true) {
+                let mut x = room(f, x, plain);
+                if let Some(l) = counted(f, &x, true).filter(|_| can_reserve(&x, plain)) {
                     let mut end = None;
                     let mut k = l.at;
                     while k + 4 < x.len() {

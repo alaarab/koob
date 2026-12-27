@@ -214,4 +214,5 @@ if __name__ == "__main__":
             except Exception:
                 print(f"seed {n}", source, sep="\n")
                 raise
-    print(f"{count} programs starting at seed {seed} agree with Python and the web state hashes agree")
+    page = ", Chromium" if os.environ.get("PLAYWRIGHT") else ""
+    print(f"{count} programs starting at seed {seed} agree across Python, live, built, Node WebAssembly{page}")

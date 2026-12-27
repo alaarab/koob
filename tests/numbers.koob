@@ -105,3 +105,12 @@ test("recursive calls use the exact base case", () => {
   expect(negativeLeaves(5) == -29)
   expect(weightedLeaves(6) == 21)
 })
+
+function identityKey(x: number): number { return x }
+
+test("taking a sort key through an identity function preserves the order", () => {
+  const xs = [0 / 0, 1.0]
+  const direct = xs.sort((a, b) => a - b)
+  const indirect = xs.sort((a, b) => identityKey(a) - identityKey(b))
+  expect(Number.isNaN(direct[0])).toBe(Number.isNaN(indirect[0]))
+})

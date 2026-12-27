@@ -49,30 +49,37 @@ pub fn hash(p: &Program) -> Hashes {
     for &(test, i, f) in p.calls.borrow().iter() {
         add(test, i, f);
     }
-    // Inferred types and specialized functions of a table belong to its initializer.
+    let type_deps = |out: &mut Vec<usize>, mut types: Vec<Ty>| {
+        while let Some(t) = types.pop() {
+            match t {
+                Ty::Struct(s) => out.push(structs + s as usize),
+                Ty::Enum(e) => out.push(enums + e as usize),
+                Ty::List(l) => types.push(p.types.item(l)),
+                Ty::Map(m) => types.extend([p.types.map(m).0, p.types.map(m).1]),
+                _ => {}
+            }
+        }
+    };
+    // The initializer is checked a second time with a known return type.
+    // The first check can have inferred that type without naming it.
     for (i, init) in p.tables.init.iter().enumerate() {
-        all[consts + i].extend(init);
+        if let Some(f) = *init {
+            all[consts + i].push(f);
+            type_deps(&mut all[f], vec![p.signatures[f].ret]);
+        }
     }
     // What was made out of something with type parameters also depends on the types it was made for.
     let mut own: Vec<Hash> = prints.iter().map(|x| x.tokens).collect();
     let as_made = (0..structs).map(Global::Func).chain((0..p.structs.len()).map(|i| Global::Struct(i as u32))).chain((0..p.enums.len()).map(|i| Global::Enum(i as u32)));
     for (i, g) in as_made.enumerate() {
-        let Some(mut types) = p.made_for(g) else { continue };
+        let Some(types) = p.made_for(g) else { continue };
         let mut h = blake3::Hasher::new();
         h.update(&own[i]);
         for &t in &types {
             h.update(p.tag(t).as_bytes()).update(&[0]);
         }
         own[i] = *h.finalize().as_bytes();
-        while let Some(t) = types.pop() {
-            match t {
-                Ty::Struct(s) => all[i].push(structs + s as usize),
-                Ty::Enum(e) => all[i].push(enums + e as usize),
-                Ty::List(l) => types.push(p.types.item(l)),
-                Ty::Map(m) => types.extend([p.types.map(m).0, p.types.map(m).1]),
-                _ => {}
-            }
-        }
+        type_deps(&mut all[i], types);
     }
     let own: Vec<&Hash> = own.iter().collect();
     let full = combine(&own, &all);

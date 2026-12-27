@@ -3,7 +3,7 @@ do the same with and without the optimizer, and also when clang compiles it.
 Usage: python3 tests/fuzz_opt.py COMPILER SEED SECONDS"""
 import os, pathlib, random, re, subprocess, sys, tempfile, time
 from enough import Enough
-from fuzz_output import same_text
+from fuzz_output import same
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 rnd = random.Random(seed)
@@ -337,11 +337,7 @@ class Gen:
 
 
 def run(*cmd, **env):
-    try:
-        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=20, env={**os.environ, **env})
-    except subprocess.TimeoutExpired:
-        return "slow"
-    return r.stdout + r.stderr
+    return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=20, env={**os.environ, **env})
 
 
 why = ""
@@ -355,24 +351,22 @@ with tempfile.TemporaryDirectory() as d:
         g.func(main=True)
         path.write_text(rnd.choice(["", "const FLOAT_BITS = 32\n"]) + HEAD + "\n".join(g.out) + "\n")
         want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
-        if want == "slow":
-            continue
         count += 1
-        if re.search(r"\d+ errors?\n$", want):
+        if re.search(r"\d+ errors?\n$", want.stdout + want.stderr):
             invalid += 1
-            why = why or want
+            why = why or (want.stdout + want.stderr)
             continue
-        failed += f"{path}:" in want
+        failed += f"{path}:" in want.stderr
         got = {"optimized": run(compiler, "run", path)}
         if count % 20 == 1:
             built += 1
             out = run(compiler, "build", path, "-o", f"{d}/built")
-            got["built"] = out + run(f"{d}/built")
+            assert out.returncode == 0 and not (out.stdout + out.stderr).strip(), out
+            got["built"] = run(f"{d}/built")
         for how, text in got.items():
-            clean = lambda s: re.sub(r"ran out of memory.*", "", s).strip()
-            if not same_text(clean(want), clean(text), how == "built"):
+            if not same(want, text, how == "built"):
                 keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_opt_{seed}_{count}.{pathlib.Path(compiler).name}"
                 keep.write_text(path.read_text())
-                sys.exit(f"{how} differs for {keep}\nwithout the optimizer:\n{want[-600:]}\n{how}:\n{text[-600:]}")
+                sys.exit(f"{how} differs for {keep}\nwithout the optimizer:\n{want.returncode} {(want.stdout + want.stderr)[-600:]}\n{how}:\n{text.returncode} {(text.stdout + text.stderr)[-600:]}")
 print(f"seed {seed}: {count} programs did the same with the optimizer. {failed} stopped with a failure, {invalid} weren't valid, and {built} were also built with clang {enough}")
 assert invalid < count / 5, why

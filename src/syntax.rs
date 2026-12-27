@@ -2690,18 +2690,23 @@ impl<'a> Parser<'a, '_> {
             let mut stmts = vec![Stmt { line, kind: StmtKind::Let {
                 name: order, mutable: true, ty: None, value: *new(Kind::Int(0)),
             } }];
-            for (x, y, _) in keys {
+            for (x, y, desc) in keys {
                 let [l, r] = [self.made_up(), self.made_up()];
                 let mut compare = vec![];
                 for (name, value) in [(l, x), (r, y)] {
                     let kind = StmtKind::Let { name, mutable: false, ty: None, value: value.clone() };
                     compare.push(Stmt { line: value.line, kind });
                 }
-                let choose = |op, n, rest| {
-                    let test = new(Kind::Bin(op, new(Kind::Var(l)), new(Kind::Var(r))));
-                    *new(Kind::If(test, value_block(*new(Kind::Int(n))), Some(value_block(rest))))
+                let choose = |op, a, b, yes, no| {
+                    let test = new(Kind::Bin(op, new(Kind::Var(a)), new(Kind::Var(b))));
+                    *new(Kind::If(test, value_block(yes), Some(value_block(no))))
                 };
-                let sign = choose(Op::Lt, -1, choose(Op::Gt, 1, *new(Kind::Int(0))));
+                let int = |n| *new(Kind::Int(n));
+                let sign = choose(Op::Lt, l, r, int(-1), choose(Op::Gt, l, r, int(1), int(0)));
+                // Match sortBy: NaNs sort last in either direction. Two NaNs
+                // are tied, so the next key still gets a turn.
+                let (a, b) = if desc { (r, l) } else { (l, r) };
+                let sign = choose(Op::Ne, a, a, choose(Op::Ne, b, b, int(0), int(1)), choose(Op::Ne, b, b, int(-1), sign));
                 compare.push(Stmt { line, kind: StmtKind::Assign(*new(Kind::Var(order)), None, sign) });
                 let tied = new(Kind::Bin(Op::Eq, new(Kind::Var(order)), new(Kind::Int(0))));
                 let next = Kind::If(tied, Block { stmts: compare, tail: None }, None);

@@ -1045,7 +1045,7 @@ def needs_node(job):
     return job if shutil.which("node") else lambda: "skipped, because it needs node"
 
 
-jobs[f"nested values across builds {seed}"] = needs_node(lambda: run(sys.executable, "tests/fuzz_torture.py", compiler, seed).strip())
+jobs[f"nested values across builds and web pages {seed}"] = needs_node(lambda: run(sys.executable, "tests/fuzz_torture.py", compiler, seed).strip())
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()

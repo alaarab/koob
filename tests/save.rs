@@ -101,6 +101,7 @@ fn save() {
     expansion();
     compact();
     defaults();
+    removed_key();
     recursive_defaults();
     messages();
     nesting();
@@ -415,4 +416,28 @@ function f(): E { return E.Next(E.A(0, 42)) }");
     assert_eq!(adopted.get("0.1").unwrap().int(), 42);
     let restored = new.restore_into(&value.save().unwrap(), Some(fresh)).unwrap();
     assert_eq!(restored.get("0.1").unwrap().int(), 42);
+}
+
+fn removed_key() {
+    let old = rules("old-key", r#"
+        enum Key { Gone, Keep }
+        enum Entry { Empty, Num(int) }
+        function f(): Record<Key, Entry> {
+            let m: Record<Key, Entry> = {}
+            m[Key.Gone] = Entry.Empty
+            m[Key.Keep] = Entry.Num(7)
+            return m
+        }
+    "#);
+    let new = rules("new-key", r#"
+        enum Key { Keep }
+        enum Entry { Next(Entry), Num(int) }
+        function f(): Record<Key, Entry> {
+            let m: Record<Key, Entry> = {}
+            m[Key.Keep] = Entry.Num(7)
+            return m
+        }
+    "#);
+    let bytes = old.call("f", []).unwrap().save().unwrap();
+    assert_eq!(new.restore(&bytes).unwrap(), new.call("f", []).unwrap());
 }

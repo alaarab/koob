@@ -537,7 +537,7 @@ enum Read<'a> {
     Fields(&'a [Field], Option<Place>, usize),
     Many(usize, usize, Option<Items>, Option<Ty>, usize),
     Check(Ty, Place),
-    Sort(Pairs<'a>, Place),
+    Values(Pairs<'a>, Place, Items, usize, usize, usize),
 }
 impl Reader<'_> {
     unsafe fn read(&mut self, plan: usize, ty: Ty, dest: Place) -> Result<(), String> {
@@ -550,9 +550,20 @@ impl Reader<'_> {
                     if !v.complete(t, at) { return Err(INCOMPLETE.into()); }
                     continue;
                 }
-                Sort(pairs, to) => {
-                    pairs.finish(to)?;
-                    continue;
+                Values(pairs, to, mut items, plan, i, depth) => {
+                    if i == pairs.columns[0].len() {
+                        pairs.finish(to)?;
+                        continue;
+                    }
+                    // Read the bytes of a removed key's value, but don't try
+                    // to construct it with the current program's types.
+                    let [key, value] = v.maps[pairs.m as usize].0;
+                    let keep = !matches!(key, Ty::Enum(_)) || pairs.columns[0][i] >= 0;
+                    let dest = keep.then(|| items.place.clone());
+                    items.next();
+                    work.push(Values(pairs, to, items, plan, i + 1, depth));
+                    if let Some(at) = &dest { work.push(Check(value, at.clone())); }
+                    (plan, dest, depth, false)
                 }
                 Fields(fields, to, depth) => {
                     let Some((&(p, at, boxed), rest)) = fields.split_first() else { continue };
@@ -661,8 +672,7 @@ impl Reader<'_> {
                         let mut pairs = Pairs::new(v, m, len, &mut self.from.1)?;
                         let keys = pairs.items(0);
                         let values = pairs.items(1);
-                        work.push(Sort(pairs, to));
-                        work.push(Many(len, parts[1], Some(values), Some(v.maps[m as usize].0[1]), depth + 1));
+                        work.push(Values(pairs, to, values, parts[1], 0, depth + 1));
                         work.push(Many(len, parts[0], Some(keys), None, depth + 1));
                     } else {
                         for &p in parts.iter().rev() { work.push(Many(len, p, None, None, depth + 1)); }

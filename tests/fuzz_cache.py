@@ -97,6 +97,23 @@ test("plain", () => { expect(1 == 1) })
         assert failures(d, "--no-cache")[0] == {"indirect", "direct"}
 
 
+# The initializer has no type annotation. An edit to the inferred
+# record can round a constant even though its source hasn't changed.
+with tempfile.TemporaryDirectory() as d:
+    path = pathlib.Path(d, f"constant.{pathlib.Path(compiler).name}")
+    body = """
+const POINT = { x: 9007199254740993 }
+test("precision", () => { expect(POINT.x != 9007199254740992) })
+test("plain", () => { expect(1 == 1) })
+"""
+    path.write_text("type P = { x: int }" + body)
+    assert failures(d) == (set(), 0)
+    assert failures(d) == (set(), 2)
+    path.write_text("type P = { x: number }" + body)
+    assert failures(d) == ({"precision"}, 1)
+    assert failures(d, "--no-cache")[0] == {"precision"}
+
+
 edits = reused = flips = 0
 enough = Enough(seconds, edits=80)
 while enough.more(edits=edits):

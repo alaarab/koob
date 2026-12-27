@@ -364,7 +364,7 @@ struct Version {
     /// Where the values of this version are, and nothing else.
     heap: Arc<Heap>,
     code: Option<Code>,
-    types: Types,
+    types: Arc<Types>,
     functions: HashMap<String, Function>,
     /// The code refers to these by address.
     _engine: Engine,
@@ -387,16 +387,19 @@ impl Drop for Version {
 impl Version {
     fn built(b: Built, engine: &Engine) -> Result<(Version, Vec<String>), String> {
         let a: About = b.about();
+        let mut engine = engine.clone();
+        let types = Arc::new(Types { structs: a.structs, enums: a.enums, lists: a.lists, maps: a.maps, single: a.single });
         let mut given = vec![];
         for w in &a.wanted {
-            given.push(engine.find(w)?.ok_or_else(|| format!("the program around the code has to give it the function `{}`", w.name))?);
+            let ret = a.functions.get(&w.name).and_then(|f| f.gives.first()).copied();
+            given.push(engine.find(w, &types, ret)?.ok_or_else(|| format!("the program around the code has to give it the function `{}`", w.name))?);
         }
         let v = Version {
             heap: Heap::new()?,
             code: Some(Code::Built(b, a.locs)),
-            types: Types { structs: a.structs, enums: a.enums, lists: a.lists, maps: a.maps, single: a.single },
+            types,
             functions: a.functions,
-            _engine: engine.clone(),
+            _engine: engine,
             given,
         };
         Ok((v, a.files))
@@ -404,7 +407,9 @@ impl Version {
     #[cfg(live)]
     fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: [&[String]; 2]) -> Result<Version, String> {
         let heap = Heap::new()?;
-        let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
+        let mut engine = engine.clone();
+        let types = Arc::new(Types::new(p, names, files));
+        let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run, &types)?));
         let functions = all.iter().enumerate().filter_map(|(k, &i)| {
             let entry = p.entry_name(i)?;
             let s = &p.signatures[i];
@@ -413,9 +418,9 @@ impl Version {
         });
         Ok(Version {
             heap,
-            _engine: engine.clone(),
+            _engine: engine,
             functions: functions.collect(),
-            types: Types::new(p, names, files),
+            types,
             code: Some(Code::Jit(code)),
             given: vec![],
         })

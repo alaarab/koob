@@ -115,7 +115,7 @@ typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t 
 // A literal's count starts here, and always stays below 0.
 #define FOREVER (-((int64_t)1 << 62))
 
-enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT, NOT_TEXT, INPUT_ERROR };
+enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT, NOT_TEXT, INPUT_ERROR, BAD_CASE };
 
 // Threads share literals, and code inside a program in Rust can run on several. So it leaves
 // their counts alone.
@@ -251,6 +251,7 @@ static const char *rt_reason(int64_t code) {
     case INPUT_ERROR: return "can't read standard input";
     case KEY: return "there is no such key in the map";
     case NOT_TEXT: return not_text;
+    case BAD_CASE: return "a Rust function returned an enum case that does not exist";
     case GIVEN: return "a function of the program around this one failed";
     }
     return "unknown failure";
@@ -3488,7 +3489,7 @@ RT void rt_given(int64_t f, int64_t args, int64_t result, int64_t loc) {
     fail_code = GIVEN, fail_loc = loc;
 #endif
     int failed = given_call(f, (const int64_t *)(uintptr_t)args, (int64_t *)(uintptr_t)result), full = jit_short();
-    if (failed) rt_fail(GIVEN, loc);
+    if (failed) rt_fail(failed == 2 ? BAD_CASE : GIVEN, loc);
     if (full) rt_fail(MEMORY, loc);
 #ifdef __wasm__
     fail_code = 0, fail_loc = -1;

@@ -277,7 +277,7 @@ number!(bool => "boolean", Byte, Some(Cell::Byte), |x| x != 0, |x: &bool| *x as 
 number!(String => "string", Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
 
 /// The number of an enum's case, counted from 0, for a program that doesn't know the code's enums. **Nothing notices when two
-/// cases change places in the code**. `quick` and `write` check the range. `cases!` compares the names too.
+/// cases change places in the code**. `quick`, `write` and Rust callback returns check the range. `cases!` compares the names too.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct UncheckedCase(pub u8);
@@ -503,8 +503,10 @@ fn parts<T: Flat>() -> Vec<Part> {
 
 // ---- Functions in Rust ----
 
-type Run = Box<dyn Fn(&[i64], &mut [i64]) + Send + Sync>;
+type Run = Arc<dyn Fn(&[i64], &mut [i64]) + Send + Sync>;
+#[derive(Clone)]
 struct Given {
+    check: Option<(Arc<Types>, Ty)>,
     name: String,
     params: Vec<Part>,
     ret: Vec<Part>,
@@ -527,14 +529,14 @@ impl Engine {
     /// there, because that isn't done with them. Scripts on several threads can call it at the same time. One that uses
     /// a `Value` of another script waits for that one, so two that do this with each other's can wait forever.
     pub fn give<A: Flat, R: Flat>(&mut self, name: &str, f: impl Fn(A) -> R + Send + Sync + 'static) {
-        let run: Run = Box::new(move |args, out| f(A::take(&mut Source(args.iter()))).give(&mut Sink(out.iter_mut())));
+        let run: Run = Arc::new(move |args, out| f(A::take(&mut Source(args.iter()))).give(&mut Sink(out.iter_mut())));
         self.0.retain(|g| g.name != name);
-        self.0.push(Arc::new(Given { name: name.into(), params: parts::<A>(), ret: parts::<R>(), names: [names::<A>(), names::<R>()], run }));
+        self.0.push(Arc::new(Given { check: None, name: name.into(), params: parts::<A>(), ret: parts::<R>(), names: [names::<A>(), names::<R>()], run }));
     }
 
     /// The address of the function that takes this one's place, if there is one.
-    pub(super) fn find(&self, w: &Wanted) -> Result<Option<i64>, String> {
-        let Some(g) = self.0.iter().find(|g| g.name == w.name) else { return Ok(None) };
+    pub(super) fn find(&mut self, w: &Wanted, types: &Arc<Types>, ret: Option<Ty>) -> Result<Option<i64>, String> {
+        let Some(g) = self.0.iter_mut().find(|g| g.name == w.name) else { return Ok(None) };
         let all = |s: &[Slot]| s.iter().map(|&s| part(s)).collect::<Vec<_>>();
         for (what, code, rust, k) in [("takes", all(&w.params), &g.params, 0), ("returns", all(&w.ret), &g.ret, 1)] {
             if code != *rust {
@@ -549,14 +551,20 @@ impl Engine {
                 return Err(format!("line {}: `{}` {what} {other}", w.line, g.name));
             }
         }
+        // This script's declaration determines the valid cases. A reload can change them
+        // while the previous version is still callable through a Quick.
+        if g.names[1].iter().any(|n| n.number) {
+            let ty = ret.ok_or_else(|| format!("line {}: missing return type for `{}`", w.line, w.name))?;
+            Arc::make_mut(g).check = Some((types.clone(), ty));
+        }
         Ok(Some(&**g as *const Given as usize as i64))
     }
     /// The addresses of all that take another's place, by its number.
     #[cfg(live)]
-    pub(super) fn embed(&self, p: &Program, names: &Names, run: *mut super::Run) -> Result<jit::Embed, String> {
+    pub(super) fn embed(&mut self, p: &Program, names: &Names, run: *mut super::Run, types: &Arc<Types>) -> Result<jit::Embed, String> {
         let mut given = HashMap::new();
         for (i, w) in crate::ir::wanted(p, names) {
-            if let Some(at) = self.find(&w)? {
+            if let Some(at) = self.find(&w, types, Some(p.signatures[i].ret))? {
                 given.insert(i, at);
             }
         }
@@ -564,13 +572,22 @@ impl Engine {
     }
 }
 
-/// Returns whether the function failed. A panic can't go through the code that called it.
+/// rt_given expects 0 on success, 1 for a panic and 2 for an invalid enum case.
+/// A panic can't go through the code that called it.
 #[no_mangle]
 unsafe extern "C" fn given_call(f: i64, args: *const i64, result: *mut i64) -> i64 {
     let f = &*(f as usize as *const Given);
     let args = std::slice::from_raw_parts(args, f.params.len());
     let result = std::slice::from_raw_parts_mut(result, f.ret.len());
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (f.run)(args, result))).is_err() as i64
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (f.run)(args, result);
+        if let Some((types, ty)) = &f.check {
+            if !types.cases_fit(*ty, 0, &|i| result[i]) {
+                return 2;
+            }
+        }
+        0
+    })).unwrap_or(1)
 }
 
 // ---- Whole lists ----
@@ -710,7 +727,7 @@ impl Column<'_> {
     }
 }
 
-impl Version {
+impl Types {
     // Only inspect the active case. The same slot can describe different
     // enums, or no enum at all, depending on the enclosing case.
     fn cases_fit(&self, ty: Ty, at: usize, get: &dyn Fn(usize) -> i64) -> bool {
@@ -721,7 +738,9 @@ impl Version {
             _ => true,
         }
     }
+}
 
+impl Version {
     // Validate the whole column before replacing any of its old items.
     unsafe fn check_cases<T: Flat>(&self, ty: Ty, items: &[T]) -> Result<(), String> {
         let kinds = self.slots(ty);

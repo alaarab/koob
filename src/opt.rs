@@ -32,8 +32,8 @@ const RARE: [&str; 1] = ["Math.scaled"];
 const LARGE: usize = 6000;
 
 /// Runtime functions whose result depends on nothing but their arguments.
-const SAME_AGAIN: [&str; 19] = [
-    "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "to_int", "text_eq", "text_cmp", "is_int", "is_float", "hash_int",
+const SAME_AGAIN: [&str; 20] = [
+    "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "to_int", "text_eq", "text_cmp", "is_int", "parse_int_or", "is_float", "hash_int",
     "hash_float", "hash_text", "empty_list", "find_int", "find_text", "slice_eq",
 ];
 /// The ones that can copy the items of a list, so that two lists hold what is in them. The list's

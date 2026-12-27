@@ -101,6 +101,38 @@ def file_paths():
     return "real and fake files reject paths with a zero byte"
 
 
+def one_line():
+    """An interactive program replies while the writer still has the pipe open."""
+    with tempfile.TemporaryDirectory() as d:
+        code = pathlib.Path(d) / f"main.{name}"
+        code.write_text("""function main() uses Console {
+  const first = console.readLine()
+  console.log(first.length)
+  const second = console.readLine()
+  console.log(second.length)
+  console.log(readInput().length)
+  console.log(console.readLine().length)
+}
+""")
+        run(compiler, "build", code, "-o", f"{d}/built.exe")
+        for program in ([compiler, "run", code], [f"{d}/built.exe"]):
+            with subprocess.Popen(program, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p, concurrent.futures.ThreadPoolExecutor(1) as pool:
+                try:
+                    p.stdin.write(b"\n")
+                    p.stdin.flush()
+                    assert pool.submit(p.stdout.readline).result(timeout=10).rstrip() == b"1"
+                    line = b"\0" + "é".encode() * 8000 + b"\n"
+                    rest, _ = p.communicate(line + b"end", timeout=10)
+                    assert p.returncode == 0 and rest.splitlines() == [b"16002", b"3", b"0"], rest
+                finally:
+                    p.kill()
+            last = subprocess.check_output(program, input=b"no newline", timeout=10)
+            assert last.splitlines() == [b"10", b"0", b"0", b"0"], last
+            bad = subprocess.run(program, input=b"ok\na\xff\n", capture_output=True, timeout=10)
+            assert bad.returncode == 1 and f"main.{name}:4: the input isn't text: byte 2".encode() in bad.stderr, bad
+    return "open pipe, blank line, growth, UTF-8, final line and EOF"
+
+
 def only_text():
     """What comes from outside and isn't UTF-8 stops a program, and says where."""
     bad = {"alone": (b"ab\n\x80c", 4, 2), "cut": (b"12345678\xe2\x82", 9, 1), "long": (b"\xc0\xaf", 1, 1), "half": (b"\n\n\xed\xa0\x80", 3, 3), "far": (b"\xf4\x90\x80\x80", 1, 1), "none": (b"a\xff", 2, 1)}
@@ -1007,6 +1039,7 @@ jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
 jobs["overlapping key presses"] = keys
 jobs["rules that bots try to break"] = bots
+jobs["one line of console input"] = one_line
 jobs["only text from outside"] = only_text
 jobs["programs with input"] = programs
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()

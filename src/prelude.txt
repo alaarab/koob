@@ -250,3 +250,18 @@ function toFixed(x: number, digits: int = 0): string {
   if (digits == 0) return text
   return text + "." + String(fraction).padStart(digits, "0")
 }
+
+// Find a place to update without sorting or copying the list.
+function minIndexBy<T, K extends int | number>(xs: T[], key: (item: T) => K): int {
+  if (xs.length == 0) return -1
+  let best = 0
+  let least = key(xs[0])
+  for (let i = 1; i < xs.length; i++) {
+    const next = key(xs[i])
+    if (next < least) {
+      best = i
+      least = next
+    }
+  }
+  return best
+}

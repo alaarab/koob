@@ -1,0 +1,25 @@
+join Zee
+join Ada
+join Zee
+say Zee   hi   all
+drop Ada
+say Ada offline
+drop Ada
+say Zee café
+join Ada
+drop Ada
+join Ada
+join Mo
+drop Ada
+say Zee a
+say Mo b
+say Zee c
+say Mo d
+say Mo e
+join Ada
+say Ada
+say Ada back
+say Who hello
+drop Zee
+join Zee
+bad

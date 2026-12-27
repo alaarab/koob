@@ -1,0 +1,48 @@
+import { State, fresh, advance, valid, result } from "../fight/rules"
+
+type Plan = { moves: string, state: State }
+
+function search(schedule: string, s: State, ref moves: string[], ref best: Plan) {
+  if (s.hp == 0 || s.wave == schedule.length) {
+    const tied = s.hp == best.state.hp
+    if (best.moves == "" || s.hp > best.state.hp || (tied && s.wave > best.state.wave)) {
+      best = { moves: moves.join(""), state: s }
+    }
+    return
+  }
+  for (const upgrade of "LR") {
+    moves.push(upgrade)
+    const next = advance(s, schedule[s.wave], upgrade)
+    search(schedule, next, moves, best)
+    moves.pop()
+  }
+}
+
+function plan(schedule: string): string {
+  if (!valid(schedule)) return "invalid"
+  let best: Plan = { moves: "", state: fresh() }
+  let moves: string[] = []
+  search(schedule, fresh(), moves, best)
+  return best.moves + " " + result(best.state, schedule)
+}
+
+function main() uses Console {
+  for (const row of readInput().lines()) {
+    const schedule = row.trim()
+    if (schedule != "") console.log(plan(schedule))
+  }
+}
+
+test("alphabetical tie", () => {
+  expect(plan("R")).toBe("L 1 8 won")
+})
+
+test("plan ahead", () => {
+  expect(plan("RRL")).toBe("LRL 3 8 won")
+  expect(plan("LRRLRLLR")).toBe("LRRLLRLR 8 3 won")
+})
+
+test("invalid schedules", () => {
+  expect(plan("LL L")).toBe("invalid")
+  expect(plan("LLLLLLLLL")).toBe("invalid")
+})

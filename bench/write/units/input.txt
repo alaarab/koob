@@ -1,0 +1,12 @@
+id	hp	cost	upgrade
+scout	30	3	guard
+guard	80	8	-
+bridge	4	9	guard
+scout	12	4	-
+owl	0	8	-
+wisp	1	5	ghost
+
+mage	21	1	-
+missing	21
+steel	3	10	bad-id
+bear	8	1000001	-

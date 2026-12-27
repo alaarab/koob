@@ -172,7 +172,7 @@ test("find", () => {
 Everything there is. A name from JavaScript that isn't here doesn't exist. Your own function can have the name of most of these, and then takes its place in your code. Taken are `String`, `Number`, `sort`, `hash`, `has`, `get`, `int`, `isInt`, `parseInt`, `isNumber`, `parseFloat`, `noise`, `toString`, and all that need an effect, such as `line`, `rect`, `label`, `clear`, `args` and `sleep`, also in a program that doesn't draw. In a program with imports, a file can have any name.
 
 - **Lists**: `length`, `push(x)`, `pop()`, `shift()`, `splice(i, count, ...items)` (a statement; `splice(i, 0, x)` inserts, and past the end nothing is left to remove), `slice(from, to)`, `at(-1)` (the last item), `map`, `filter`, `some`, `every`,
-  `findIndex(x => ...)` (or -1), `indexOf(x)` or `indexOf(x, from)`, `includes(x)` (only this one finds `NaN`), `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
+  `findIndex(x => ...)` (or -1), `minIndexBy(x => x.steps)` (the first least numeric key, or -1 for an empty list), `indexOf(x)` or `indexOf(x, from)`, `includes(x)` (only this one finds `NaN`), `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
   `join(",")`. The functions in them take one value, never the index.
 - **Sorting** gives a new list and keeps the order of equal items. `sortBy(x => key)`, where the key is a number or a string; `-key` for high to low.
   `sort()` for numbers and strings. For several keys: `ps.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))`. Any other comparison works too.
@@ -184,10 +184,12 @@ Everything there is. A name from JavaScript that isn't here doesn't exist. Your 
   `trim()`, `replace` (the first), `replaceAll` (an empty string is in front of each character and at the end; both put in the new text as it is, also `$&`), `repeat(n)`, `padStart(n, " ")`, `padEnd`, `toLowerCase`, `toUpperCase` (both for a to z only), `charCodeAt(i)`,
   `String.fromCodePoint(n)`, and for one character `isDigit(c)`, `isLetter(c)` (a to z), `isSpace(c)`.
 - **Numbers**: `isInt(s)` and `isNumber(s)` say if a string is one, then `parseInt(s)` and `parseFloat(s)` read it.
-  Both stop the program at a string that is none. For one, `Number("bad")` gives `NaN` instead.
+  Both stop the program at a string that is none. `Number.parseIntOr(s, fallback)` reads once and gives the fallback for invalid text or overflow.
+  For a floating-point number, `Number("bad")` gives `NaN` instead.
   `String(x)`, `x.toFixed(2)`, `int(x)`, `Math.floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `atan2`, `exp`, `log`, `hypot`, `sign`, `imul`, `PI`,
   `clamp(x, low, high)`, `remainder(a, b)` (never negative).
-- **Console**: `console.log(a, b)`, `console.error(s)`, `readInput()` (all of standard input as a string), `args()`.
+- **Console**: `console.log(a, b)`, `console.error(s)`, `readInput()` (all remaining standard input as a string), `args()`.
+  `console.readLine()` flushes output and reads one line, including its line break if present. Only end of input gives `""`.
   **Files**: `readFile(path)`, `writeFile(path, text)`, `fileExists(path)`, `listFiles(folder)`.
   Strings are always UTF-8. Input, arguments and files that aren't stop the program, with the place of the first wrong byte. `isTextFile(path)` says if `readFile` can read it.
   **Clock**: `Date.now()`, `sleep(ms)`. **Random**: `Math.random()`, `randomInt(n)`.

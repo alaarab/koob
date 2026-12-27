@@ -255,7 +255,7 @@ const F: Ty = Ty::Float;
 /// Builtins whose result is a list of what the table says.
 pub const LISTS: [&str; 2] = ["args", "list_files"];
 /// (name, parameters, result, effects, the runtime function's name after `rt_`)
-pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 38] = [
+pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 40] = [
     ("Date.now", &[], I, 1, "now"),
     ("sleep", &[I], Ty::Unit, 1, "sleep"),
     ("randomInt", &[I], I, 2, "random"),
@@ -263,6 +263,7 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 38] = [
     ("writeFile", &[T, T], Ty::Unit, 4, "write_file"),
     ("fileExists", &[T], Ty::Bool, 4, "file_exists"),
     ("isTextFile", &[T], Ty::Bool, 4, "text_file"),
+    ("console.readLine", &[], T, 8, "read_line"),
     ("readInput", &[], T, 8, "read_input"),
     ("listFiles", &[T], T, 4, "list_files"),
     ("args", &[], T, 8, "args"),
@@ -292,6 +293,7 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 38] = [
     ("String.fromCodePoint", &[I], T, 0, "char"),
     ("isInt", &[T], Ty::Bool, 0, "is_int"),
     ("parseInt", &[T], I, 0, "parse_int"),
+    ("Number.parseIntOr", &[T, I], I, 0, "parse_int_or"),
     ("isNumber", &[T], Ty::Bool, 0, "is_float"),
     ("parseFloat", &[T], F, 0, "checked_float"),
     ("Number.parseFloat", &[T], F, 0, "checked_float"),
@@ -1981,6 +1983,9 @@ impl<'p, 'a> Checker<'p, 'a> {
         }
         if ["console", "output", "out", "stdout", "io", "process"].contains(&&*of) && !low.starts_with("read") && low != "input" && low != "error" {
             return ". Use `console.log(x)`".into();
+        }
+        if matches!(&*low, "readline" | "getline") {
+            return ". Use `console.readLine()` for one line or `readInput()` for all of the input".into();
         }
         if of == "input" || of == "stdin" {
             return ". Use `readInput()` for all of the input, and `readInput().lines()` for its lines".into();

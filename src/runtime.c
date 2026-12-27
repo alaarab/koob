@@ -1059,6 +1059,10 @@ static int parse_int(const Obj *o, int64_t *out) {
     return 1;
 }
 RT int64_t rt_is_int(int64_t x) { int64_t n; return parse_int(OBJ(x), &n); }
+RT int64_t rt_parse_int_or(int64_t x, int64_t fallback) {
+    int64_t n;
+    return parse_int(OBJ(x), &n) ? n : fallback;
+}
 RT int64_t rt_parse_int(int64_t x, int64_t loc) {
     int64_t n;
     if (!parse_int(OBJ(x), &n)) rt_fail(NUMBER, loc);
@@ -2684,6 +2688,7 @@ RT int64_t rt_read_file(int64_t p, int64_t loc) { (void)p; rt_fail(IO, loc); }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) { (void)p, (void)s; rt_fail(IO, loc); }
 RT int64_t rt_file_exists(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
 RT int64_t rt_text_file(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
+RT int64_t rt_read_line(int64_t loc) { (void)loc; return VAL(&rt_empty); }
 RT int64_t rt_read_input(int64_t loc) { (void)loc; return VAL(&rt_empty); }
 RT int64_t rt_args(int64_t loc, int64_t d) { (void)loc, (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
@@ -2824,13 +2829,21 @@ static void check_text(const char *what, const char *s, int64_t len, int64_t loc
     put_text(put_int(to, line), ", isn't UTF-8");
     rt_fail(NOT_TEXT, loc);
 }
-static int64_t read_all(FILE *f) {
-    Obj *o = text_new(4000);
+static int64_t read_stream(FILE *f, int one_line) {
+    Obj *o = text_new(one_line ? 128 : 4000);
     o->len = 0;
     for (;;) {
-        size_t n = fread(BYTES(o) + o->len, 1, o->cap - o->len, f);
-        o->len += n;
-        if (n == 0) return VAL(o);
+        if (one_line) {
+            // Keep the newline so even a blank line differs from EOF. A zero byte is text too.
+            int c = getc(f);
+            if (c == EOF) return VAL(o);
+            BYTES(o)[o->len++] = (char)c;
+            if (c == '\n') return VAL(o);
+        } else {
+            size_t n = fread(BYTES(o) + o->len, 1, o->cap - o->len, f);
+            o->len += n;
+            if (n == 0) return VAL(o);
+        }
         if (o->len == o->cap) {
             Obj *b = text_new(o->cap * 2);
             b->len = o->len;
@@ -2840,14 +2853,20 @@ static int64_t read_all(FILE *f) {
         }
     }
 }
-RT int64_t rt_read_input(int64_t loc) {
+static int64_t read_input(int64_t loc, int one_line) {
     if (FAKED(3)) return VAL(&rt_empty);
     go_away();
 #ifdef _WIN32
     // Otherwise byte 26 is the end.
     _setmode(_fileno(stdin), _O_BINARY);
 #endif
-    int64_t s = read_all(stdin);
+    // A client connected by a pipe may be waiting for our reply.
+    if (one_line) {
+        PRINTING(1);
+        fflush(stdout);
+        PRINTING(0);
+    }
+    int64_t s = read_stream(stdin, one_line);
     come_back();
     check_text("the input", BYTES(OBJ(s)), OBJ(s)->len, loc);
 #ifdef _WIN32
@@ -2860,6 +2879,8 @@ RT int64_t rt_read_input(int64_t loc) {
 #endif
     return s;
 }
+RT int64_t rt_read_input(int64_t loc) { return read_input(loc, 0); }
+RT int64_t rt_read_line(int64_t loc) { return read_input(loc, 1); }
 #if defined(_WIN32) && !defined(JIT) && !defined(HOSTED)
 #define WIDE_ARGS
 #endif
@@ -2926,7 +2947,7 @@ RT int64_t rt_read_file(int64_t p, int64_t loc) {
     go_away();
     FILE *f = open_file(path_of(p, loc), "rb");
     if (!f) rt_fail(IO, loc);
-    int64_t s = read_all(f);
+    int64_t s = read_stream(f, 0);
     int bad = ferror(f);
     fclose(f);
     if (bad) rt_fail(IO, loc);
@@ -2943,7 +2964,7 @@ RT int64_t rt_text_file(int64_t p, int64_t loc) {
     if (OBJ(p)->len >= 4096) return 0;
     go_away();
     FILE *f = open_file(path_of(p, loc), "rb");
-    int64_t s = f ? read_all(f) : 0;
+    int64_t s = f ? read_stream(f, 0) : 0;
     int text = f && !ferror(f) && wrong_byte(BYTES(OBJ(s)), OBJ(s)->len) < 0;
     if (f) fclose(f), rt_release(s);
     come_back();
@@ -3473,9 +3494,9 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
-    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
+    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
-    F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),
+    F(now), F(sleep), F(random), F(print), F(read_input), F(read_line), F(args), F(read_file), F(write_file),
     F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_sample), F(play_record), F(play_picture), F(expect), F(expect_values),
 };
 const char *jit_symbol(int64_t i, void **address) {

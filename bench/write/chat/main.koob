@@ -1,0 +1,77 @@
+type Member = { online: boolean, seen: int }
+type Message = { id: int, body: string }
+type Room = { members: Record<string, Member>, history: Message[], last: int }
+
+function room(): Room {
+  return { members: {}, history: [], last: 0 }
+}
+
+function connect(ref r: Room, name: string): string[] {
+  const member = r.members[name] ?? { online: false, seen: r.last }
+  if (member.online) return ["already connected"]
+  let replies = ["joined " + name]
+  const missed = r.last - member.seen
+  if (missed > r.history.length) replies.push(`gap ${name} ${missed - r.history.length}`)
+  for (const m of r.history) {
+    if (m.id > member.seen) replies.push(`to ${name} ${m.id} ${m.body}`)
+  }
+  r.members[name] = { online: true, seen: r.last }
+  return replies
+}
+
+function say(ref r: Room, sender: string, words: string[]): string[] {
+  if (!(sender in r.members) || !r.members[sender].online) return ["offline"]
+  r.last++
+  const body = sender + " " + words.join(" ")
+  let replies: string[] = []
+  for (const name of Object.keys(r.members)) {
+    if (r.members[name].online) {
+      replies.push(`to ${name} ${r.last} ${body}`)
+      r.members[name].seen = r.last
+    }
+  }
+  r.history.push({ id: r.last, body })
+  if (r.history.length > 3) r.history.shift()
+  return replies
+}
+
+function handle(ref r: Room, command: string): string[] {
+  const w = command.words()
+  if (w.length == 0) return []
+  if (w.length == 2 && w[0] == "join") return connect(r, w[1])
+  if (w.length == 2 && w[0] == "drop") {
+    const name = w[1]
+    if (!(name in r.members) || !r.members[name].online) return ["offline"]
+    r.members[name].online = false
+    return ["dropped " + name]
+  }
+  if (w.length >= 3 && w[0] == "say") return say(r, w[1], w.slice(2))
+  return ["invalid command"]
+}
+
+function main() uses Console {
+  let r = room()
+  while (true) {
+    const command = console.readLine()
+    if (command == "") break
+    for (const reply of handle(r, command)) console.log(reply)
+  }
+}
+
+test("reconnect replays only once", () => {
+  let r = room()
+  for (const cmd of ["join A", "join B", "say B one", "drop A", "say B two"]) handle(r, cmd)
+  expect(handle(r, "join A")).toBe(["joined A", "to A 2 B two"])
+  handle(r, "drop A")
+  expect(handle(r, "join A")).toBe(["joined A"])
+  expect(handle(r, "join C")).toBe(["joined C"])
+})
+
+test("offline rejections leave no gap", () => {
+  let r = room()
+  handle(r, "join A")
+  handle(r, "drop A")
+  expect(handle(r, "say A no")).toBe(["offline"])
+  expect(handle(r, "join A")).toBe(["joined A"])
+  expect(handle(r, "say A a" + String.fromCodePoint(11) + "b")).toBe(["to A 1 A a b"])
+})

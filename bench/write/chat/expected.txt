@@ -1,0 +1,38 @@
+joined Zee
+joined Ada
+already connected
+to Ada 1 Zee hi all
+to Zee 1 Zee hi all
+dropped Ada
+offline
+offline
+to Zee 2 Zee café
+joined Ada
+to Ada 2 Zee café
+dropped Ada
+joined Ada
+joined Mo
+dropped Ada
+to Mo 3 Zee a
+to Zee 3 Zee a
+to Mo 4 Mo b
+to Zee 4 Mo b
+to Mo 5 Zee c
+to Zee 5 Zee c
+to Mo 6 Mo d
+to Zee 6 Mo d
+to Mo 7 Mo e
+to Zee 7 Mo e
+joined Ada
+gap Ada 2
+to Ada 5 Zee c
+to Ada 6 Mo d
+to Ada 7 Mo e
+invalid command
+to Ada 8 Ada back
+to Mo 8 Ada back
+to Zee 8 Ada back
+offline
+dropped Zee
+joined Zee
+invalid command

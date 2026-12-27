@@ -1,0 +1,93 @@
+const HEADER = "id\thp\tcost\tupgrade"
+type Upgrade = { row: int, cost: int, target: string }
+
+function validId(s: string): boolean {
+  for (const c of s) if (!(isLetter(c) || isDigit(c) || c == "_")) return false
+  return s != ""
+}
+
+function stat(s: string): int {
+  const n = Number.parseIntOr(s, 0)
+  return n >= 1 && n <= 1000000 && !s.startsWith("+") ? n : 0
+}
+
+function check(input: string): string {
+  const lines = input.lines()
+  if (lines.length == 0 || lines[0] != HEADER) return "1: header"
+  let costs: Record<string, int> = {}
+  let upgrades: Upgrade[] = []
+  let errors: string[] = []
+  let totalHp = 0
+  let totalCost = 0
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i] == "") continue
+    const n = i + 1
+    const fields = lines[i].split("\t")
+    if (fields.length != 4) {
+      errors.push(`${n}: fields`)
+      continue
+    }
+    const id = fields[0]
+    if (!validId(id)) {
+      errors.push(`${n}: id`)
+      continue
+    }
+    if (id in costs) {
+      errors.push(`${n}: duplicate ${id}`)
+      continue
+    }
+    const hp = stat(fields[1])
+    if (hp == 0) {
+      errors.push(`${n}: hp`)
+      continue
+    }
+    const cost = stat(fields[2])
+    if (cost == 0) {
+      errors.push(`${n}: cost`)
+      continue
+    }
+    const upgrade = fields[3]
+    if (upgrade != "-" && !validId(upgrade)) {
+      errors.push(`${n}: upgrade`)
+      continue
+    }
+    costs[id] = cost
+    totalHp += hp
+    totalCost += cost
+    if (upgrade != "-") upgrades.push({ row: n, cost, target: upgrade })
+  }
+  for (const u of upgrades) {
+    if (!(u.target in costs)) errors.push(`${u.row}: unknown ${u.target}`)
+    else if (costs[u.target] <= u.cost) errors.push(`${u.row}: ${u.target} must cost more`)
+  }
+  if (errors.length > 0) return errors.join("\n")
+  return `${costs.length} units, ${totalHp} hp, ${totalCost} cost`
+}
+
+function main() uses Console {
+  console.log(check(readInput()))
+}
+
+test("header and forward reference", () => {
+  expect(check("")).toBe("1: header")
+  expect(check(HEADER)).toBe("0 units, 0 hp, 0 cost")
+  const data = `${HEADER}\r\nA_2\t1\t1\tB\r\nB\t1000000\t3\t-\r\n`
+  expect(check(data)).toBe("2 units, 1000001 hp, 4 cost")
+})
+
+test("malformed numbers do not reserve IDs", () => {
+  for (const bad of ["", "0", "-1", "+1", " 2", "1.5", "1000001", "9223372036854775808"]) {
+    const data = `${HEADER}\na\t${bad}\t1\t-\na\t2\t1\t-`
+    expect(check(data)).toBe("2: hp")
+  }
+})
+
+test("row diagnostics precede references", () => {
+  const data = `${HEADER}\na\t1\t1\tb\n\nb\t3\t0\t-\na\t1\t1\t-`
+  expect(check(data)).toBe("4: cost\n5: duplicate a\n2: unknown b")
+})
+
+test("ID syntax and self upgrade", () => {
+  const data = `${HEADER}\né\t5\t2\t-\na\t4\t3\ta\nb\t1\t8\t\nb\t8`
+  expect(check(data)).toBe("2: id\n4: upgrade\n5: fields\n3: a must cost more")
+})

@@ -505,8 +505,16 @@ fn parts<T: Flat>() -> Vec<Part> {
 
 type Run = Arc<dyn Fn(&[i64], &mut [i64]) + Send + Sync>;
 #[derive(Clone)]
+// An explicit tag lets the usual case skip validation with a single comparison.
+#[repr(u8)]
+enum CaseCheck {
+    None,
+    Single(usize),
+    Nested(Arc<Types>, Ty),
+}
+#[derive(Clone)]
 struct Given {
-    check: Option<(Arc<Types>, Ty)>,
+    check: CaseCheck,
     name: String,
     params: Vec<Part>,
     ret: Vec<Part>,
@@ -531,7 +539,7 @@ impl Engine {
     pub fn give<A: Flat, R: Flat>(&mut self, name: &str, f: impl Fn(A) -> R + Send + Sync + 'static) {
         let run: Run = Arc::new(move |args, out| f(A::take(&mut Source(args.iter()))).give(&mut Sink(out.iter_mut())));
         self.0.retain(|g| g.name != name);
-        self.0.push(Arc::new(Given { check: None, name: name.into(), params: parts::<A>(), ret: parts::<R>(), names: [names::<A>(), names::<R>()], run }));
+        self.0.push(Arc::new(Given { check: CaseCheck::None, name: name.into(), params: parts::<A>(), ret: parts::<R>(), names: [names::<A>(), names::<R>()], run }));
     }
 
     /// The address of the function that takes this one's place, if there is one.
@@ -554,8 +562,13 @@ impl Engine {
         // This script's declaration determines the valid cases. A reload can change them
         // while the previous version is still callable through a Quick.
         if g.names[1].iter().any(|n| n.number) {
-            let ty = ret.ok_or_else(|| format!("line {}: missing return type for `{}`", w.line, w.name))?;
-            Arc::make_mut(g).check = Some((types.clone(), ty));
+            Arc::make_mut(g).check = if let [one] = w.names[1].as_slice() {
+                // A single slot has no surrounding case that can change its meaning.
+                CaseCheck::Single(one.cases.len())
+            } else {
+                let ty = ret.ok_or_else(|| format!("line {}: missing return type for `{}`", w.line, w.name))?;
+                CaseCheck::Nested(types.clone(), ty)
+            };
         }
         Ok(Some(&**g as *const Given as usize as i64))
     }
@@ -581,12 +594,11 @@ unsafe extern "C" fn given_call(f: i64, args: *const i64, result: *mut i64) -> i
     let result = std::slice::from_raw_parts_mut(result, f.ret.len());
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         (f.run)(args, result);
-        if let Some((types, ty)) = &f.check {
-            if !types.cases_fit(*ty, 0, &|i| result[i]) {
-                return 2;
-            }
+        match &f.check {
+            CaseCheck::Single(n) if result[0] as usize >= *n => 2,
+            CaseCheck::Nested(types, ty) if !types.cases_fit(*ty, 0, &|i| result[i]) => 2,
+            _ => 0,
         }
-        0
     })).unwrap_or(1)
 }
 

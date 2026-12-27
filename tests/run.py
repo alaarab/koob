@@ -308,6 +308,12 @@ def bots():
         replay.write_text("+0.1 show world\n")
         assert "begin with what the player does" in call("drive", d, replay, code=1)
         shutil.rmtree(d / "replays")
+        # A bot that fails itself has given no input to play again, but its seed.
+        with tempfile.TemporaryDirectory() as own:
+            bot = pathlib.Path(own) / f"main.{name}"
+            bot.write_text('function start(): int { return 0 }\nfunction bot(s: int, seed: int): int { return [1][s] }\nfunction step(s: int, by: int): int { return s + by }\nnever("negative", (s: int) => s < 0)\n')
+            out = call("test", own, code=1)
+            assert f"{bot}:2: there is no item 1 in a list or string of 1, on turn 2 of game 1, with the seed 1000067" in out and not (bot.parent / "replays").exists(), out
         # A bot that fails cannot supply a move for a replay.
         write("", far)
         code.write_text(code.read_text().replace("return { by:", "expect(false); return { by:"))
@@ -554,6 +560,19 @@ def browser(game, steps):
         got = {run(compiler, "run", d), run(d / "native"), run("node", "tests/browser.mjs", d / "page/index.html", steps)}
     assert len(got) == 1, got
     return f"{steps} steps are the same in all three"
+
+
+def save_web():
+    with tempfile.TemporaryDirectory() as d:
+        folder = root / "tests/save_web"
+        pages = []
+        for version in ("old", "new"):
+            path = pathlib.Path(d) / version
+            run(compiler, "web", folder / f"{version}.{name}", "-o", path)
+            pages.append(path / "index.html")
+        got = run("node", folder / "test.mjs", *pages).strip()
+        assert got == (folder / "start.txt").read_text().strip(), got
+        return "the same bytes as Rust, and a changed program played on"
 
 
 def decimal_cache():
@@ -1011,11 +1030,12 @@ jobs["line breaks of Windows"] = windows_lines
 jobs["speed of an executable"] = speed
 jobs["runtime work"] = runtime_work
 if shutil.which("node"):
+    jobs["saving in a web page"] = save_web
     jobs["numbers as text"] = lambda: run("node", "tests/numbers.mjs", compiler, name).strip()
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save").strip().splitlines()[-1]
 
 
 def timed(name, job):

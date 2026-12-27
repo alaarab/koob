@@ -109,7 +109,7 @@ fn keep_state(p: &Program, f: usize) -> String {
 }
 
 /// Returns the C code, and the table that turns a location's number into a file and line.
-pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) {
+pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String]) -> (String, Locs) {
     let mut locs = Locs::default();
     let bodies: Vec<Body> = funcs.iter().map(|&i| match &target {
         Target::Part(given) if given.contains(&i) => given_body(p, i, given.iter().position(|&g| g == i).unwrap() as i64),
@@ -154,6 +154,18 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
     }
     s.push_str("\n// ---- The program ----\n\n");
     o.shapes(bodies.iter(), &mut s);
+    let root = match &target {
+        Target::Page(app) => Some(app.start),
+        Target::Web(game) => Some(game.start),
+        Target::Part(_) => None,
+    };
+    let page = matches!(target, Target::Page(_));
+    let save = root.map(|i| {
+        let ty = p.signatures[i].ret;
+        let (info, lists) = crate::script::save::web(p, inside, ty);
+        let desc = lists.into_iter().map(|l| format!("&d{},", o.list(l))).collect::<String>();
+        (ty, info, desc)
+    });
     o.data(p, &mut s);
     for (&i, b) in funcs.iter().zip(&bodies) {
         if o.packed.contains(&i) {
@@ -266,6 +278,9 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
             }
             s.push_str("    return h;\n}\n");
         }
+    }
+    if let Some((ty, info, desc)) = save {
+        web_state(&mut s, &p.types.slots(ty), &info, &desc, page);
     }
     (s, locs)
 }
@@ -846,4 +861,42 @@ fn cell_type(cell: Cell) -> &'static str {
         Cell::Single => "float",
         Cell::Byte => "uint8_t",
     }
+}
+
+/// A save borrows the state. A restore owns a fresh value until every byte
+/// has checked out, so an error can release it and leave the program alone.
+fn web_state(s: &mut String, slots: &[Slot], info: &[u8], desc: &str, page: bool) {
+    let data = info.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    writeln!(s, "static const uint8_t schema[] = {{{data}}};\nstatic const Desc *columns[] = {{{desc}NULL}};").unwrap();
+    writeln!(s, "static int64_t state[{}];", slots.len().max(1)).unwrap();
+    s.push_str(r#"
+#define EXPORT(name) __attribute__((export_name(#name)))
+EXPORT(state_info) const void *state_info(void) { return schema; }
+EXPORT(state_size) int state_size(void) { return sizeof schema; }
+EXPORT(state_text) Obj *state_text(int n) { return text_new(n); }
+EXPORT(state_list) Obj *state_list(int i, int n) {
+    const Desc *d = columns[i];
+    Obj *o = OBJ(rt_list(VAL(d), n));
+    if (n) memset(BYTES(o), 0, n * d->size);
+    for (int k = 0; k < d->slots; k++) if (IS_REF(d->kinds[k].kind))
+        for (int j = 0; j < n; j++) REF(ITEM(o, d, j), d->kinds[k]) = VAL(&rt_empty);
+    return o;
+}
+EXPORT(state_begin) int64_t *state_begin(int fresh) {
+"#);
+    for (i, slot) in slots.iter().enumerate() {
+        let empty = if slot.is_ref() { "VAL(&rt_empty)" } else { "0" };
+        let get = if *slot == Slot::Float { format!("from_float(s{i})") } else { format!("s{i}") };
+        writeln!(s, "    state[{i}] = fresh ? {empty} : {get};").unwrap();
+    }
+    s.push_str("    return state;\n}\nEXPORT(state_end) void state_end(int commit) {\n");
+    for (i, slot) in slots.iter().enumerate() {
+        if slot.is_ref() {
+            writeln!(s, "    rt_release(commit ? s{i} : state[{i}]);").unwrap();
+        }
+        let get = if *slot == Slot::Float { format!("as_float(state[{i}])") } else { format!("state[{i}]") };
+        writeln!(s, "    if (commit) s{i} = {get};").unwrap();
+    }
+    if page { s.push_str("    if (commit) show();\n"); }
+    s.push_str("}\n");
 }

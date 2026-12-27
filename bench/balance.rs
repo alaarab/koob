@@ -101,6 +101,17 @@ fn main() {
     match env::args().nth(1).as_deref() {
         Some("volley") => measure(volley),
         Some("race") => measure(race),
-        _ => panic!("expected volley or race"),
+        Some("margins") => {
+            for seed in 1..=500 {
+                for opponent in 0..4 {
+                    for play in [volley, race] {
+                        let old = play(seed, opponent, false);
+                        let new = play(seed, opponent, true);
+                        println!("{seed} {opponent} {old} {new}");
+                    }
+                }
+            }
+        }
+        _ => panic!("expected volley, race or margins"),
     }
 }

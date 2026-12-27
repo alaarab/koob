@@ -36,6 +36,18 @@ def check_replays(game, report):
         assert [line.split("/")[-1] for line in turns.splitlines()] == [old, new], (row, turns)
 
 
+# Agreement on total wins alone could hide offsetting mistakes. Check
+# another 250 seeds as well, outside the timing loop.
+reference, _ = run([rust, "margins"])
+margins, _ = run([compiler, "run", "bench/balance.koob"])
+assert len(reference.splitlines()) == 4000
+if reference != margins:
+    for row, (expected, got) in enumerate(zip(reference.splitlines(), margins.splitlines()), 1):
+        if expected != got:
+            raise AssertionError((row, expected, got))
+    raise AssertionError("incomplete or extra rows in the margin comparison")
+print("8,000 margins and recorded endings agree")
+
 for game in ("volley", "race"):
     expected, _ = run([rust, game], MAX_CORES="1")
     print(game, expected, sep="\n", end="")

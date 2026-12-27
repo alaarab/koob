@@ -197,3 +197,26 @@ single-precision rules. Even for binary32, division allows 2.5 units in the
 last place for divisor magnitudes from 2⁻¹²⁶ to 2¹²⁶. Transcendentals have
 their own tolerances. Do not depend on NaN payloads. A tolerance on the
 final score cannot undo a different branch taken earlier.
+
+## How much to trust the warning
+
+In [Mesa 26.3.1's RADV device setup](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-26.3.1/src/amd/vulkan/radv_physical_device.c#L2600-2601)
+the warning is issued for GFX12 and later during enumeration, before running
+any shader. It can even come from a different enumerated device. It says
+that implementation makes no conformance claim. It does not diagnose a
+numerical fault. The original hardware run didn't record a driver build.
+The R9700 appears in [Khronos submission 970](https://www.khronos.org/conformance/adopters/conformant-products/vulkan)
+for AMD on Ubuntu. That does not establish coverage for this RADV stack.
+
+Keep stderr with the selected device, API and driver versions. The runner
+prints the driver's own [CTS version](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceDriverProperties.html)
+when the extension is available. That field alone cannot establish certification.
+SPIR-V validation checks the module. It cannot check driver code generation.
+The original 10,000 comparisons are evidence for those inputs and that build.
+For consequential results, repeat on a matching conformant stack, compare
+every seed against an independent reference after driver or rule changes,
+and discard a batch on any error or disagreement.
+
+The runner now fills all records with an invalid error code **before every
+submission**, inside the timer, so a missing write cannot pass by reusing
+yesterday's answer. The earlier timings only included this fill at setup.

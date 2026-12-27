@@ -10,6 +10,7 @@ def run(*args, failure=None):
     proc = subprocess.run(command, text=True, capture_output=True, timeout=30)
     if failure is None:
         assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "driver version" in proc.stdout, proc.stdout
         assert "checked all 10000 margins" in proc.stdout, proc.stdout
     else:
         assert proc.returncode != 0 and failure in proc.stderr, proc.stdout + proc.stderr

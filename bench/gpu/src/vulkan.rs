@@ -136,6 +136,31 @@ pub fn run(path: &str, name: &str, time: bool, reference: Option<&[i64]>) -> Res
         let physical = card.choose(&instance)?;
         let props = instance.get_physical_device_properties(physical);
         let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+        println!(
+            "Vulkan {name} {device_name}, API {}.{}.{}, driver version {:#x}, vendor:device {:04x}:{:04x}",
+            vk::api_version_major(props.api_version),
+            vk::api_version_minor(props.api_version),
+            vk::api_version_patch(props.api_version),
+            props.driver_version, props.vendor_id, props.device_id,
+        );
+        // This application requests Vulkan 1.1. Query the optional extension
+        // only if the driver advertises it, even with a newer device API.
+        if instance.enumerate_device_extension_properties(physical)?.iter()
+            .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::driver_properties::NAME)
+        {
+            let mut driver = vk::PhysicalDeviceDriverProperties::default();
+            instance.get_physical_device_properties2(
+                physical,
+                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver),
+            );
+            let v = driver.conformance_version;
+            println!(
+                "Vulkan driver {} ({}), reported CTS {}.{}.{}.{}",
+                CStr::from_ptr(driver.driver_name.as_ptr()).to_string_lossy(),
+                CStr::from_ptr(driver.driver_info.as_ptr()).to_string_lossy(),
+                v.major, v.minor, v.subminor, v.patch,
+            );
+        }
         ensure!(props.api_version >= vk::API_VERSION_1_1, "Vulkan 1.1 required");
         ensure!(
             instance.get_physical_device_features(physical).shader_int64 != 0,
@@ -238,7 +263,6 @@ unsafe fn dispatch(
         .map_memory(storage, 0, BYTES, vk::MemoryMapFlags::empty())?
         .cast::<Outcome>();
     defer! { d.unmap_memory(storage); }
-    mapped.write_bytes(0xff, MATCHES);
 
     let kind = vk::DescriptorType::STORAGE_BUFFER;
     let bindings = [vk::DescriptorSetLayoutBinding::default()
@@ -320,6 +344,9 @@ unsafe fn dispatch(
     let list = [cmd];
     let submit = [vk::SubmitInfo::default().command_buffers(&list)];
     batches(&mut |out| {
+        // After the previous fence, invalidate every error slot. An unwritten
+        // record must fail even when two consecutive runs use identical seeds.
+        mapped.write_bytes(0xff, MATCHES);
         d.reset_fences(&[fence])?;
         d.queue_submit(queue, &submit, fence)?;
         d.wait_for_fences(&[fence], true, u64::MAX)?;

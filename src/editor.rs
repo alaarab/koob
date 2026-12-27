@@ -171,7 +171,7 @@ impl Server {
             if !self.top.as_ref().is_some_and(|t| up.starts_with(t)) {
                 break;
             }
-            if holds_code(up) {
+            if holds_code(up) || self.programs.get(up).is_some_and(|p| p.project.open.keys().any(|f| f.parent() == Some(up))) {
                 root = up;
             }
         }
@@ -279,13 +279,10 @@ impl Server {
 }
 
 impl Program {
-    fn text(&self, file: &Path) -> String {
-        self.project.open.get(file).cloned().unwrap_or_else(|| std::fs::read_to_string(file).unwrap_or_default())
-    }
     /// All of a line, without the spaces before and after it.
-    fn range(&self, file: &Path, line: u32) -> Value {
+    fn range(&self, file: usize, line: u32) -> Value {
         let line = line.saturating_sub(1);
-        let text = self.text(file);
+        let text = self.project.source_text(file);
         let text = text.lines().nth(line as usize).unwrap_or("").trim_end();
         let units = |s: &str| s.encode_utf16().count();
         let from = units(text) - units(text.trim_start());
@@ -293,7 +290,7 @@ impl Program {
     }
     /// Only concrete compiler suggestions make edits. Never substitute an
     /// example with placeholders, or guess which of two identical words to fix.
-    fn repair(&self, file: &Path, problem: &Problem) -> Option<(Value, String)> {
+    fn repair(&self, problem: &Problem) -> Option<(Value, String)> {
         let (word, replacement) = match problem.text.as_str() {
             "there is no `var` here: use `let`" => ("var", "let"),
             "there is no `fn` here: use `function`" => ("fn", "function"),
@@ -307,7 +304,7 @@ impl Program {
                 (word, replacement)
             }
         };
-        let start = syntax::identifier(&self.text(file), problem.line, word)?;
+        let start = syntax::identifier(self.project.source_text(problem.file), problem.line, word)?;
         let line = problem.line.saturating_sub(1);
         let range = json!({
             "start": {"line": line, "character": start},
@@ -373,7 +370,7 @@ impl Program {
                 for (file, line, failure) in results {
                     let path = &files[file];
                     let mut hint = json!({
-                        "position": self.range(path, line)["end"], "paddingLeft": true,
+                        "position": self.range(file, line)["end"], "paddingLeft": true,
                         "label": if failure.is_some() { "failed" } else { "passed" },
                     });
                     if let Some(why) = failure {
@@ -386,12 +383,12 @@ impl Program {
         }
         for (p, test) in problems {
             let file = &files[p.file];
-            let repair = test.is_none().then(|| self.repair(file, &p)).flatten();
+            let repair = test.is_none().then(|| self.repair(&p)).flatten();
             let text = match test {
                 Some(t) => format!("the test \"{t}\" failed: {}", p.text),
                 None => p.text,
             };
-            let range = repair.as_ref().map_or_else(|| self.range(file, p.line), |r| r.0.clone());
+            let range = repair.as_ref().map_or_else(|| self.range(p.file, p.line), |r| r.0.clone());
             let mark = json!({ "range": range, "severity": 1, "source": NAME, "message": text });
             if let Some((_, replacement)) = repair {
                 self.fixes.entry(file.clone()).or_default().push(json!({

@@ -197,3 +197,22 @@ with tempfile.TemporaryDirectory() as folder:
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+
+# A named buffer can be open before the first save. Closing it must put
+# the missing import back, and neither navigation nor rename writes files.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    main, rules = [root / f"{n}.{ext}" for n in ("main", "rules")]
+    main.write_text('import { doubleIt } from "./rules"\ntest("double", () => { expect(doubleIt(2) == 4) })\n')
+    e = Editor(compiler, root)
+    call = at(main, 1, 32)
+    doc = {"uri": rules.as_uri(), "text": "export function doubleIt(x: int): int { return x * 2 }", "version": 1}
+    e.tell("textDocument/didOpen", {"textDocument": doc})
+    assert e.ask("textDocument/definition", call)[0]["uri"] == rules.as_uri(), e.marks
+    assert not any(e.marks.values()) and not rules.exists()
+    e.tell("textDocument/didClose", {"textDocument": {"uri": rules.as_uri()}})
+    assert e.ask("textDocument/definition", call) is None
+    assert "no file" in e.marks[main.as_uri()][0][1] and not rules.exists()
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0

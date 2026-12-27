@@ -129,7 +129,10 @@ impl Project {
     pub fn refresh(&mut self) -> std::io::Result<bool> {
         let mut paths = vec![];
         find(&self.dir, &mut paths)?;
+        // An editor can open a named buffer before creating it on disk.
+        paths.extend(self.open.keys().filter(|p| p.starts_with(&self.dir)).cloned());
         paths.sort();
+        paths.dedup();
         let mut seen: HashSet<PathBuf> = paths.iter().map(|p| modules::normal(p)).collect();
         let mut old: HashMap<_, _> = self.files.drain(..).collect();
         let mut changed = false;
@@ -149,7 +152,7 @@ impl Project {
             changed |= new;
             for i in &s.shared.imports {
                 let to = modules::target(&p, &i.from);
-                if !seen.contains(&to) && to.is_file() {
+                if !seen.contains(&to) && (self.open.contains_key(&to) || to.is_file()) {
                     seen.insert(to.clone());
                     self.imported.insert(to.clone());
                     paths.push_back(to);
@@ -183,8 +186,6 @@ impl Project {
     }
     /// A file as it is now, and whether it is different from before.
     fn read(&mut self, p: &Path, old: Option<Source>) -> std::io::Result<(Source, bool)> {
-        let m = std::fs::metadata(p)?;
-        let stamp = (m.modified()?, m.len(), moved(&m));
         if let Some(text) = self.open.get(p) {
             let content = blake3::hash(text.as_bytes());
             return Ok(match old {
@@ -192,6 +193,8 @@ impl Project {
                 _ => (Source::new(None, text.clone(), Operations::new(), &mut self.names), true),
             });
         }
+        let m = std::fs::metadata(p)?;
+        let stamp = (m.modified()?, m.len(), moved(&m));
         if let Some(s) = old.as_ref().filter(|s| s.stamp == Some(stamp)) {
             debug_assert!(!s.added);
             return Ok((old.unwrap(), false));
@@ -288,6 +291,11 @@ impl Project {
                 }
             }
         }
+    }
+
+    #[cfg(live)]
+    pub(crate) fn source_text(&self, file: usize) -> &str {
+        file.checked_sub(1).and_then(|i| self.files.get(i)).map_or("", |(_, s)| &s.text)
     }
 
     /// Keep editor queries on precisely the snapshots read by the parser.

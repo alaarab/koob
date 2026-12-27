@@ -340,6 +340,33 @@ fn contexts_are_reused_for_call_wrappers_too() {
     assert!(CONTEXTS.get() <= 11);
 }
 
+/// The program around the compiler can give its threads small stacks, and those that compile still need enough.
+#[test]
+fn helpers_have_their_own_stack_size() {
+    const INNER: &str = "HELPER_STACK_TEST";
+    if std::env::var_os(INNER).is_none() {
+        // The default is read once in a program, so this needs a new one. Its test is on the main thread.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "jit::helpers_have_their_own_stack_size", "--test-threads=1"])
+            .env(INNER, "1").env("RUST_MIN_STACK", "65536").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{}\n{said}{}", out.status, String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    crate::project::roomy(|| {
+        let mut project = crate::project::Project::open("", false);
+        let code: String = (0..200).map(|i| format!("function rule{i}(n: int): int {{ return (n + {i}) * 3 - (n & 7) }}\n")).collect();
+        project.add("rules", &code);
+        let script = crate::Script::part(&project, "rule").unwrap();
+        assert_eq!(script.call("rule199", [1.into()]).unwrap().int(), 599);
+    });
+}
+
+/// The stack of each thread that helps to compile. Cranelift's `simplify` calls itself up to five times, however
+/// deep the code is. That takes 0.3 MiB in a normal build, but with address checks and no optimizer one
+/// of its frames is 0.5 MiB, and all of them don't fit into the 2 MiB that a thread gets by default.
+const HELPER_STACK: usize = 8 << 20;
+
 /// `embed` adds what is needed to call each function from outside.
 pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>) -> Code {
     compile_inner(p, funcs, tests, optimize, embed, None)
@@ -506,7 +533,9 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     };
     let mut calls = vec![];
     let mut compiled = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..helpers).map(|_| give_back.clone()).map(|g| scope.spawn(|| work(g))).collect();
+        let threads: Vec<_> = (0..helpers).map(|_| give_back.clone()).map(|g| {
+            std::thread::Builder::new().stack_size(HELPER_STACK).spawn_scoped(scope, || work(g)).expect("a thread to compile in")
+        }).collect();
         // When the queue fills, help compile instead of building up contexts. With no
         // helpers the queue has no slots and this thread compiles every function.
         let mut done = vec![];

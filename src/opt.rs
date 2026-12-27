@@ -1328,7 +1328,11 @@ impl<'p, 'a> Opt<'p, 'a> {
             let (d, u) = (self.reg(false), self.reg(false));
             self.inst(Inst::Desc(d, l), out);
             let make = vec![Inst::Runtime(Some(u), "unique", vec![r, d], NO_CALL), Inst::Copy(r, u)];
+            // Both the untouched and the copied list still have the length
+            // that the entry test just read.
+            let len = self.len(self.get(r));
             self.branch(out, c, make, vec![]);
+            self.made.insert(Key::Len(self.get(r)), len);
             guarded.push(r);
             !shrinks
         });
@@ -1656,5 +1660,22 @@ fn one_check_for_a_loop_that_shortens_a_list() {
         assert_eq!(checks, 1);
         let code = b.code.iter().find_map(|i| if let Inst::Loop(code) = i { Some(code) } else { None }).unwrap();
         each(code, &mut |i| assert!(!matches!(i, Inst::Runtime(_, "unique", ..))));
+    }).unwrap();
+}
+
+#[test]
+fn field_updates_read_the_length_once() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("movement", "type Unit = { x: number, vx: number }
+        function moveAll(ref units: Unit[]) {
+            for (const u of units) u.x += u.vx
+        }");
+    project.checked(|p| {
+        let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == "moveAll").unwrap();
+        let mut b = crate::ir::Lower::func(p, &mut Default::default(), i);
+        body(p, &mut b);
+        let mut lengths = 0;
+        each(&b.code, &mut |i| lengths += matches!(i, Inst::Len(..)) as u32);
+        assert_eq!(lengths, 1);
     }).unwrap();
 }

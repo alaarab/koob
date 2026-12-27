@@ -10,6 +10,7 @@ fn main() {
     {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         for (name, source) in [
+            ("tables", koob::compute::tables("rules.koob").map(|t| t.source)),
             ("rules", koob::compute::shader("rules.koob")),
             ("contest", koob::compute::tournament("contest.koob")),
         ] {

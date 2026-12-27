@@ -24,6 +24,10 @@ const _: () = assert!(std::mem::size_of::<Outcome>() == 16);
 fn prepared(glsl: &str) -> Option<&'static [u8]> {
     for (source, bytes) in [
         (
+            include_str!(concat!(env!("OUT_DIR"), "/tables.glsl")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/tables.spv")).as_slice(),
+        ),
+        (
             include_str!(concat!(env!("OUT_DIR"), "/rules.glsl")),
             include_bytes!(concat!(env!("OUT_DIR"), "/rules.spv")).as_slice(),
         ),
@@ -120,17 +124,66 @@ impl Card {
     }
 }
 
+// The first file starts a pipeline. Recheck every subsequent file before
+// deciding whether only the push constants changed.
+pub fn edits(name: &str, paths: impl Iterator<Item = String>) -> Result<()> {
+    let mut edits = paths.map(|path| {
+        let start = Instant::now();
+        let tables = koob::compute::tables(&path).map_err(anyhow::Error::msg)?;
+        Ok::<_, anyhow::Error>((start, path, tables))
+    });
+    let mut next = edits.next().context("expected --edits PATH ...")??;
+    loop {
+        let (mut start, mut path, mut tables) = next;
+        let mut got = vec![0; MATCHES];
+        let pending = with_pipeline(name, &tables.source, start, 128, |card, _, launch| {
+            let mut kind = "new";
+            loop {
+                card.idle()?;
+                let bytes = tables.values.map(i64::to_ne_bytes);
+                launch(&mut got, 0, bytes.as_flattened())?;
+                let elapsed = start.elapsed();
+                verify_live(&path, &got)?;
+                println!("Edit {path}, {kind} pipeline to readback {elapsed:.3?} checked");
+                super::report(&got);
+                let Some(edit) = edits.next().transpose()? else {
+                    return Ok(None);
+                };
+                if edit.2.source != tables.source {
+                    return Ok(Some(edit));
+                }
+                (start, path, tables.values) = (edit.0, edit.1, edit.2.values);
+                kind = "retained";
+            }
+        })?;
+        let Some(edit) = pending else { return Ok(()) };
+        next = edit;
+    }
+}
+
+fn verify_live(path: &str, got: &[i64]) -> Result<()> {
+    let script = koob::Script::load(path).map_err(anyhow::Error::msg)?;
+    let call = script.quick::<i64, i64>("runMatch").map_err(anyhow::Error::msg)?;
+    for (i, &margin) in got.iter().enumerate() {
+        let seed = (i + 1) as i64;
+        let expected = call.call(seed).map_err(anyhow::Error::msg)?;
+        ensure!(margin == expected, "seed {seed}: Vulkan {margin}, live {expected}");
+    }
+    Ok(())
+}
+
 pub fn run(path: &str, name: &str, time: bool, reference: Option<&[i64]>) -> Result<()> {
-    let start = time.then(Instant::now);
-    with_pipeline(path, name, false, |card, device_name, launch| {
+    let start = Instant::now();
+    let glsl = koob::compute::shader(path).map_err(anyhow::Error::msg)?;
+    with_pipeline(name, &glsl, start, 0, |card, device_name, launch| {
         let mut got = vec![0; MATCHES];
 
         let mut samples = Vec::new();
         for batch in 0..=if time { 51 } else { 0 } {
             card.idle()?;
             let begin = time.then(Instant::now);
-            launch(&mut got, None)?;
-            if let (Some(begin), Some(start)) = (begin, start) {
+            launch(&mut got, 0, &[])?;
+            if let Some(begin) = begin {
                 if batch == 0 {
                     println!(
                         "Vulkan source to first readback {:.2} ms",
@@ -143,13 +196,7 @@ pub fn run(path: &str, name: &str, time: bool, reference: Option<&[i64]>) -> Res
             if let Some(expected) = reference {
                 verify("Vulkan", &got, expected);
             } else {
-                let script = koob::Script::load(path).map_err(anyhow::Error::msg)?;
-                let call = script.quick::<i64, i64>("runMatch").map_err(anyhow::Error::msg)?;
-                for (i, &margin) in got.iter().enumerate() {
-                    let seed = (i + 1) as i64;
-                    let expected = call.call(seed).map_err(anyhow::Error::msg)?;
-                    ensure!(margin == expected, "seed {seed}: Vulkan {margin}, live {expected}");
-                }
+                verify_live(path, &got)?;
                 super::report(&got);
             }
         }
@@ -167,7 +214,8 @@ pub fn run(path: &str, name: &str, time: bool, reference: Option<&[i64]>) -> Res
 
 pub fn contests(name: &str, cases: &[Case], references: &[Vec<i64>], batches: usize) -> Result<()> {
     let start = Instant::now();
-    with_pipeline(super::CONTEST, name, true, |card, _, launch| {
+    let glsl = koob::compute::tournament(super::CONTEST).map_err(anyhow::Error::msg)?;
+    with_pipeline(name, &glsl, start, 20, |card, _, launch| {
         for (index, (&case, expected)) in cases.iter().zip(references).enumerate() {
             // Bound the work submitted at once and recheck the card between slices.
             let size = MATCHES.min((400_000_000 / (case.ticks * case.units)) as usize);
@@ -180,7 +228,8 @@ pub fn contests(name: &str, cases: &[Case], references: &[Vec<i64>], batches: us
                     card.idle()?;
                     let params = [(i * size) as u32, out.len() as u32, case.ticks, case.units, case.bonus];
                     let submit = Instant::now();
-                    launch(out, Some(params))?;
+                    let bytes = params.map(u32::to_ne_bytes);
+                    launch(out, i * size, bytes.as_flattened())?;
                     submitted += submit.elapsed();
                 }
                 let elapsed = begin.elapsed();
@@ -193,28 +242,22 @@ pub fn contests(name: &str, cases: &[Case], references: &[Vec<i64>], batches: us
     })
 }
 
-fn with_pipeline(
-    path: &str,
+fn with_pipeline<T>(
     name: &str,
-    tournament: bool,
-    batches: impl FnOnce(&Card, &str, &mut Launch<'_>) -> Result<()>,
-) -> Result<()> {
-    let card = Card::open(name)?;
-    let check = Instant::now();
-    let glsl = if tournament {
-        koob::compute::tournament(path)
-    } else {
-        koob::compute::shader(path)
-    }
-    .map_err(anyhow::Error::msg)?;
+    glsl: &str,
+    check: Instant,
+    push_size: u32,
+    batches: impl FnOnce(&Card, &str, &mut Launch<'_>) -> Result<T>,
+) -> Result<T> {
     let checked = check.elapsed();
-    let embedded = prepared(&glsl);
+    let card = Card::open(name)?;
+    let embedded = prepared(glsl);
     card.idle()?;
     std::thread::scope(|scope| {
         let compile = embedded.is_none().then(|| {
             scope.spawn(|| {
                 let start = Instant::now();
-                let bytes = super::spirv::compile(&glsl)?;
+                let bytes = super::spirv::compile(glsl)?;
                 Ok::<_, anyhow::Error>((bytes, start.elapsed()))
             })
         });
@@ -292,7 +335,7 @@ fn with_pipeline(
             let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes))?;
             let path = if embedded.is_some() { "embedded" } else { "compiled" };
             let pipeline = Instant::now();
-            dispatch(&device, family, &memory, &code, tournament, |launch| {
+            dispatch(&device, family, &memory, &code, push_size, |launch| {
                 println!("Shader {path}, check {checked:.3?}, compile and validate {compile_time:.3?} overlapping device {device_time:.3?}, pipeline and buffers {:.3?}", pipeline.elapsed());
                 batches(&card, &device_name, launch)
             })
@@ -300,18 +343,18 @@ fn with_pipeline(
     })
 }
 
-type Launch<'a> = dyn FnMut(&mut [i64], Option<[u32; 5]>) -> Result<()> + 'a;
+type Launch<'a> = dyn FnMut(&mut [i64], usize, &[u8]) -> Result<()> + 'a;
 
 // The command buffer is only resubmitted after its fence has signalled.
 // No references into the mapped range survive a launch.
-unsafe fn dispatch(
+unsafe fn dispatch<T>(
     d: &ash::Device,
     family: u32,
     memory: &vk::PhysicalDeviceMemoryProperties,
     code: &[u32],
-    tournament: bool,
-    batches: impl FnOnce(&mut Launch<'_>) -> Result<()>,
-) -> Result<()> {
+    push_size: u32,
+    batches: impl FnOnce(&mut Launch<'_>) -> Result<T>,
+) -> Result<T> {
     let queue = d.get_device_queue(family, 0);
     let info = vk::BufferCreateInfo::default()
         .size(BYTES)
@@ -375,9 +418,9 @@ unsafe fn dispatch(
 
     let range = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        .size(20)];
+        .size(push_size)];
     let mut pipeline_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
-    if tournament {
+    if push_size > 0 {
         pipeline_info = pipeline_info.push_constant_ranges(&range);
     }
     let pipeline_layout = d.create_pipeline_layout(&pipeline_info, None)?;
@@ -404,25 +447,15 @@ unsafe fn dispatch(
             .command_buffer_count(1)
             .level(vk::CommandBufferLevel::PRIMARY),
     )?[0];
-    let record = |params: Option<[u32; 5]>| -> Result<()> {
+    let record = |count: usize, params: &[u8]| -> Result<()> {
         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
         let compute = vk::PipelineBindPoint::COMPUTE;
         d.cmd_bind_pipeline(cmd, compute, pipeline);
         d.cmd_bind_descriptor_sets(cmd, compute, pipeline_layout, 0, &[set], &[]);
-        let count = if let Some(words) = params {
-            let bytes = words.map(u32::to_ne_bytes);
-            d.cmd_push_constants(
-                cmd,
-                pipeline_layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytes.as_flattened(),
-            );
-            words[1]
-        } else {
-            MATCHES as u32
-        };
-        d.cmd_dispatch(cmd, count.div_ceil(64), 1, 1);
+        if !params.is_empty() {
+            d.cmd_push_constants(cmd, pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, params);
+        }
+        d.cmd_dispatch(cmd, count.div_ceil(64) as u32, 1, 1);
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::HOST_READ);
@@ -438,25 +471,22 @@ unsafe fn dispatch(
         d.end_command_buffer(cmd)?;
         Ok(())
     };
-    if !tournament {
-        record(None)?;
+    if push_size == 0 {
+        record(MATCHES, &[])?;
     }
     let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
     defer! { d.destroy_fence(fence, None); }
     let list = [cmd];
     let submit = [vk::SubmitInfo::default().command_buffers(&list)];
-    batches(&mut |out, params| {
+    batches(&mut |out, base, params| {
         ensure!(out.len() <= MATCHES && !out.is_empty(), "invalid output size");
-        ensure!(params.is_some() == tournament, "incompatible pipeline");
-        let base = if let Some(words) = params {
-            ensure!(words[1] as usize == out.len(), "wrong batch length");
+        ensure!(params.len() == push_size as usize, "incompatible pipeline");
+        if push_size > 0 {
             d.reset_command_pool(commands, vk::CommandPoolResetFlags::empty())?;
-            record(params)?;
-            words[0] as usize
+            record(out.len(), params)?;
         } else {
             ensure!(out.len() == MATCHES, "expected the full batch");
-            0
-        };
+        }
         // After the previous fence, invalidate every error slot. An unwritten
         // record must fail even when two consecutive runs use identical seeds.
         mapped.write_bytes(0xff, out.len());
@@ -487,6 +517,7 @@ unsafe fn dispatch(
 fn prepared_code_requires_the_exact_shader() {
     for glsl in [
         koob::compute::shader(super::RULES).unwrap(),
+        koob::compute::tables(super::RULES).unwrap().source,
         koob::compute::tournament(super::CONTEST).unwrap(),
     ] {
         assert!(prepared(&glsl).is_some());

@@ -267,7 +267,7 @@ cargo build --release --manifest-path bench/gpu/Cargo.toml --features prepare
 ```
 
 With `prepare`, Cargo runs the same `glslc` and `spirv-val` commands on
-both bundled shaders and embeds the results. This adds work to a build
+the bundled shaders and embeds the results. This adds work to a build
 and requires both tools there. At runtime Koob still loads, checks and
 emits the current source. Only an exact match on the **whole generated
 GLSL** can use embedded SPIR-V. This also covers changes to imports and
@@ -295,3 +295,24 @@ subtract 80.67 ms from 421 ms**. The old run included an unmetered
 hardware idle wait and used a different driver. For a single small edit,
 live Koob still looks preferable. To vary a balance value, send several
 `--contest` cases together so later ones need no new pipeline.
+
+### Editing score tables
+
+Use `"$bin" --gpu cpu --edits first.koob second.koob third.koob` with the
+software driver selected. Give it consecutive versions of one-argument
+rules. Koob reads and checks each file. It moves up to sixteen integer
+literal list entries into 128 bytes of push constants. More entries and
+nonliteral expressions stay in the shader. An identical generated shader
+reuses the device and pipeline. A different one triggers fresh setup.
+Ordinary `--rules` still specializes all constants. The tradeoff is a
+possible loss of constant folding in exchange for quicker balance changes.
+
+In two runs of [the edit check](../../bench/gpu/check.py) on llvmpipe,
+the rule `[0, 4][seed & 1] - 3` took 147.32 and 131.54 ms on a new
+pipeline. Changing 4 to 2 took 1.18 and 4.01 ms through readback and
+changed 5,000 wins to zero. Changing the subtracted 3 to 1 required a
+new pipeline and took 122.16 and 139.25 ms. These are individual samples
+for a two-item table, including rechecking source and excluding the
+subsequent live comparison of all 10,000 margins. With the prepared
+original 64-turn rules, two identical inputs took 38.97 then 1.56 ms
+in one process. Only the first experiment changes the answer.

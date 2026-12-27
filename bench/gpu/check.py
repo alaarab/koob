@@ -29,6 +29,21 @@ run("--rules", str(Path(__file__).with_name("fixed.koob")))
 with tempfile.TemporaryDirectory() as root:
     path = Path(root) / "rules.koob"
 
+    # Changed table contents reuse one shader. A changed expression must not.
+    paths = []
+    for i, (points, cost) in enumerate([(4, 3), (2, 3), (2, 1)]):
+        edit = Path(root) / f"edit{i}.koob"
+        edit.write_text("function runMatch(x: int): int {\n"
+                        f"  const table = [0, {points}]\n"
+                        f"  return table[x & 1] - {cost}\n}}\n")
+        paths.append(str(edit))
+    output = subprocess.check_output([sys.argv[1], "--gpu", "cpu", "--edits", *paths],
+                                     text=True, timeout=30)
+    print(output, end="")
+    assert output.count("new pipeline") == 2 and output.count("retained pipeline") == 1, output
+
+    assert "streak wins 0, draws 0, steady wins 10000" in output, output
+
     def check(body, failure=None):
         path.write_text("function runMatch(x: int): int {\n" + body + "\n}\n")
         run("--rules", str(path), failure=failure)

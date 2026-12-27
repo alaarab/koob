@@ -131,6 +131,12 @@ fn main() -> anyhow::Result<()> {
     let mut time = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--edits" => {
+                anyhow::ensure!(rules.is_none() && cases.is_empty() && !time && !first_only,
+                    "use --gpu CARD --edits PATH ...");
+                let card = gpu.as_deref().ok_or_else(|| anyhow::anyhow!("use --gpu CARD --edits PATH ..."))?;
+                return vulkan::edits(card, args);
+            }
             "--first-only" => first_only = true,
             "--contest" => cases.push(contest::Case::parse(&mut args)?),
             "--emit-contest" => {

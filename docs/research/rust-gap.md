@@ -33,3 +33,64 @@ It rotates the order of the three programs between trials.
 - **Bytes** are the sizes of the stripped Rust and built executables and the
   live source including the driver. Live also requires the shared compiler
   executable whose on-disk size appears above the table.
+
+## Which work to tackle first
+
+These are the five largest **starting** gaps, taking the larger instruction
+ratio of the two modes for each workload. The order below estimates likely
+savings for the work involved. The ratios are measured. The effort estimates
+are judgments. The baseline is `bad95a8` with the runner from `6f119d5`.
+
+1. **Snapshots, 4.10× built and 4.01× live.** The generated code retains
+   the list for history and calls `rt_unique` once before updating the 256
+   units. It then calls `rt_hash_list` every tick. For 64 ticks and the
+   final history check, that is 49,920 integer fields. In `walk_lists` each
+   field went through the general stack traversal, slot lookup and type
+   dispatch. This was the largest built gap and a small runtime change could
+   help both modes. See the isolated test below.
+2. **Projectiles, 1.39× and 2.40×.** The surviving-shot branch still calls
+   `rt_unique` before storing five fields, even on a tick with no sharing.
+   Expiry loads the last shot, calls `rt_unique`, `rt_last` and `rt_remove`,
+   then fills the hole. Rust writes through a mutable reference and uses
+   `swap_remove`. Checking the holder count in live code also helps terrain.
+   The four checked position, velocity and lifetime updates remain necessary
+   without a range proof.
+3. **Terrain, 3.61× and 5.15×.** The generated inner loop contains nine
+   input bounds checks, eight checked additions, a uniqueness check and one
+   output bounds check per cell. There are 95,256 cells across six passes.
+   The release Rust inner loop uses packed `paddq` and `pcmpgtq` instructions.
+   A larger compiler change would have to prove the list lengths across buffer
+   swaps and the 0-or-1 range of each input, or preserve the exact failing
+   expression on a slower path. Removing overflow diagnostics would change
+   the language.
+4. **Path, 1.20× and 2.85×.** The live loop reads each of four direction
+   offsets from a list, checks the addition and the predecessor index, then
+   calls `rt_push` and `rt_last` on discovery. Rust has a fixed array of
+   offsets. The build compiler can see the bodies of the runtime functions.
+   In live code the last index is just a length load and a subtraction.
+   A cheap first step is to inline that operation.
+5. **Particles, 1.25× and 2.05×.** After the movement pass, the generated
+   filter calls `rt_reuse`, reads five fields, checks lifetime, writes five
+   fields per survivor and finishes with `rt_cut`. Reuse already avoids a
+   fresh allocation for an unshared buffer. Rust's `retain` can leave the
+   leading survivors in place. Skipping those stores would require keeping
+   both the shared-source and in-place cases correct.
+
+### Isolating the hash
+
+Fill a list with integers 0 through 4095. For 64 rounds set its first element
+to the round plus the seed, then XOR the list hash into the result. The Rust
+control folds the same mixer over the length and all the integers, as in
+[snapshots.rs](../../bench/gap/snapshots.rs). With eight seeds the baseline
+retired 3.81 million instructions per seed in Rust, 20.46 million built and
+19.70 million live. A straight scan brought built to 3.82 million, but live
+still took 6.07 million. `objdump -d --disassemble=walk_lists target/release/koob`
+showed a call to `rt_hash_int` on every word, reloading the mixing constants.
+Inlining the mixer inside the scan brought live to 4.23 million.
+
+The scan checks field kinds, offsets and stride once per nonempty list.
+A byte plus padding can occupy eight bytes too. Empty lists can have no
+descriptor. Ordering, the seed, the per-list step charge and the treatment
+of nested lists stay unchanged. The [runtime test](../../tests/runtime.c)
+checks a shared row, an empty child, an exact step budget, one step short
+and a reordered byte field.

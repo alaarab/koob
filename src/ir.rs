@@ -66,7 +66,7 @@ pub enum Inst {
     Call(Vec<R>, usize, Vec<R>, u32),
     Runtime(Option<R>, &'static str, Vec<R>, u32),
     /// Calls a function of the program around this one, given by its address.
-    Given(Vec<R>, i64, Vec<R>),
+    Given(Vec<R>, i64, Vec<R>, u32),
     /// Calls `f`, which does some of the rounds of a loop, for all of them. The cores share that
     /// work. `outs` are pairs of a sum and its size.
     Cores { f: usize, args: Vec<R>, from: R, to: R, outs: Vec<R> },
@@ -274,13 +274,13 @@ fn paths(p: &Program, names: &Names, t: Ty) -> Vec<Name> {
     }
 }
 /// A function that only calls the one of the program around it that `at` stands for.
-pub fn given_body(p: &Program, i: usize, at: i64) -> Body {
+fn given_body(p: &Program, i: usize, at: i64) -> Body {
     let floats = |t| p.types.slots(t).iter().map(|&s| s == Slot::Float).collect::<Vec<_>>();
     let mut regs: Vec<bool> = p.signatures[i].params.iter().flat_map(|q| floats(q.1)).collect();
     let (params, returns) = (regs.len(), floats(p.signatures[i].ret));
     regs.extend(&returns);
     let outs: Vec<R> = (params as R..regs.len() as R).collect();
-    let code = vec![Inst::Given(outs.clone(), at, (0..params as R).collect()), Inst::Return(outs)];
+    let code = vec![Inst::Given(outs.clone(), at, (0..params as R).collect(), NO_CALL), Inst::Return(outs)];
     Body { regs, single: vec![], params, returns, code }
 }
 
@@ -335,6 +335,7 @@ enum Home {
 pub struct Lower<'p, 'a> {
     p: &'p Program<'a>,
     locs: &'p mut Locs,
+    given: Option<&'p HashMap<usize, i64>>,
     file: usize,
     regs: Vec<bool>,
     code: Vec<Inst>,
@@ -399,13 +400,21 @@ fn literal_operands_are_checked_once() {
 impl<'p, 'a> Lower<'p, 'a> {
     fn new(p: &'p Program<'a>, locs: &'p mut Locs, file: usize, ret: Ty) -> Self {
         Lower {
-            p, locs, file, ret, refs: &[], regs: vec![], code: vec![], live: vec![], params: 0, loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
+            p, locs, file, ret, given: None, refs: &[], regs: vec![], code: vec![], live: vec![], params: 0, loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
         }
     }
     pub fn func(p: &'p Program<'a>, locs: &'p mut Locs, i: usize) -> Body {
+        Self::with_host(p, locs, i, None)
+    }
+    pub fn with_host(p: &'p Program<'a>, locs: &'p mut Locs, i: usize, given: Option<&'p HashMap<usize, i64>>) -> Body {
+        if let Some(&at) = given.and_then(|g| g.get(&i)) {
+            // Rust can also call the declaration itself by name.
+            return given_body(p, i, at);
+        }
         let (file, f) = (p.funcs[i].0, &p.funcs[i].1);
         let sig = &p.signatures[i];
         let mut l = Lower::new(p, locs, file, sig.ret);
+        l.given = given;
         l.refs = &sig.refs;
         l.params = sig.params.len();
         for &(name, ty, mutable) in &sig.params {
@@ -2349,13 +2358,22 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     /// Remembers a call for the trace of a failure.
     fn site(&mut self, i: usize, line: u32) -> u32 {
-        if self.locs.1.is_some() { self.locs.add((self.file, line), Site::Call(i as u32)) } else { NO_CALL }
+        if self.locs.1.is_some() || self.given.is_some() && self.p.funcs[i].1.declared {
+            self.locs.add((self.file, line), Site::Call(i as u32))
+        } else {
+            NO_CALL
+        }
     }
     fn call_with(&mut self, i: usize, vals: Vec<Val>, site: u32) -> Val {
         let sig = &self.p.signatures[i];
         let regs = vals.iter().flat_map(|v| v.regs.clone()).collect();
         let out = self.fresh(sig.ret);
-        self.emit(Inst::Call(out.clone(), i, regs, site));
+        // Keep the call line even if this function is copied into another.
+        if let Some(&at) = self.given.and_then(|g| g.get(&i)) {
+            self.emit(Inst::Given(out.clone(), at, regs, site));
+        } else {
+            self.emit(Inst::Call(out.clone(), i, regs, site));
+        }
         for (v, p) in vals.iter().zip(&sig.params) {
             if !p.2 {
                 self.done(v);

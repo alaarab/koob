@@ -9,7 +9,8 @@ export function ticks(seed: int): int {
     let poison = after(0, phase)
     for (let tick = 0; tick < 600; tick++) {
       if (tryUse(attack, tick, 15 + phase)) score += tick + unit
-      score -= takeDue(poison, tick, 20) * (tick + 1)
+      const hits = takeDue(poison, tick, 20)
+      if (hits > 0) score -= hits * (tick + 1)
     }
   }
   return score

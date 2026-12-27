@@ -36,7 +36,10 @@ pub fn ticks(seed: i64) -> i64 {
             if attack.try_use(tick, 15 + phase) {
                 score += tick + unit;
             }
-            score -= poison.take_due(tick, 20) * (tick + 1);
+            let hits = poison.take_due(tick, 20);
+            if hits > 0 {
+                score -= hits * (tick + 1);
+            }
         }
     }
     score

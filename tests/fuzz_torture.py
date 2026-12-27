@@ -1,6 +1,7 @@
 """Compare generated programs with Python, then check the same state in WebAssembly.
 
 Usage: python3 tests/fuzz_torture.py COMPILER SEED [COUNT]
+Set PLAYWRIGHT to the package folder to check the generated page in Chromium too.
 """
 import json, os, pathlib, random, subprocess, sys, tempfile
 
@@ -195,6 +196,9 @@ def check(compiler, path, want):
     # update checks the entire text against Python before draw and the final state hash.
     hashes = run("node", browser, web / "index.html", "1")
     assert hashes == [live[1], live[1]], ("web", live, hashes)
+    if os.environ.get("PLAYWRIGHT"):
+        page = run("node", browser.with_name("torture.cjs"), web / "index.html")
+        assert page == live, ("chromium", live, page)
 
 
 if __name__ == "__main__":

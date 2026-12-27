@@ -607,3 +607,24 @@ fn looking_up_a_type_never_picks_the_first_of_two_files() {
     assert!(s.fields("A").is_none());
     assert!(s.cases("Color").is_none());
 }
+
+#[test]
+fn adopting_a_deep_list_of_children_uses_no_call_stack_per_level() {
+    let rules = Rules::new("deep-adopt", r#"
+        type Node = { children: Node[] }
+        function chain(n: int): Node {
+            let t: Node = { children: [] }
+            for (let i = 0; i < n; i++) t = { children: [t] }
+            return t
+        }
+        function depth(t: Node): int {
+            let n = 0
+            while (t.children.length > 0) { t = t.children[0]; n++ }
+            return n
+        }
+    "#);
+    let old = rules.load().call("chain", [10000.into()]).unwrap();
+    let next = rules.load();
+    let new = next.adopt(&old).unwrap();
+    assert_eq!(next.call("depth", [new]).unwrap().int(), 10000);
+}

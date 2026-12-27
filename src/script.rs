@@ -623,12 +623,15 @@ unsafe fn release(kinds: &[Slot], slots: &[i64]) {
 /// a call that failed can be cleaned up after. References of the code, and those of the functions
 /// here while they work on something, only count once. Literals have counts below 0 and stay forever.
 const HELD: i64 = 1 << 32;
+#[inline]
 unsafe fn hold(kinds: &[Slot], slots: &[i64]) {
     count_held(kinds, slots, HELD)
 }
+#[inline]
 unsafe fn let_go(kinds: &[Slot], slots: &[i64]) {
     count_held(kinds, slots, -HELD)
 }
+#[inline]
 unsafe fn count_held(kinds: &[Slot], slots: &[i64], by: i64) {
     for (_, &x) in kinds.iter().zip(slots).filter(|(k, _)| k.is_ref()) {
         let count = x as *mut i64;

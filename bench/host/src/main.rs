@@ -154,8 +154,9 @@ fn main() {
         Some("cores") => cores(),
         Some("call") => call(),
         Some("state") => state::race(&ways()),
+        Some("count") => state::count(std::env::args().skip(2)),
         Some("panic") => panic(),
-        _ => println!("matches, fail, long, cores, call, state or panic"),
+        _ => println!("matches, fail, long, cores, call, state, count or panic"),
     }
 }
 

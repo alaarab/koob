@@ -89,10 +89,7 @@ impl Race<'_> {
 /// A state with lists inside of lists, changed by a few events at a time: in place, and with the state before it kept.
 pub fn race(rules: &[(&str, Script)]) {
     for units in [72, 1000] {
-        let mut seed = 7;
-        let kinds = [Kind::Shield, Kind::Mark, Kind::Hit, Kind::Turn, Kind::Turn, Kind::Hit, Kind::Share, Kind::Fall, Kind::Rise];
-        let mut event = |_| Event { kind: kinds[dice(&mut seed, 9) as usize], unit: dice(&mut seed, units), other: dice(&mut seed, units), a: dice(&mut seed, 30) };
-        let ticks: Vec<Vec<Event>> = (0..20_000).map(|i| (0..1 + i % 3).map(&mut event).collect()).collect();
+        let ticks = events(units, 20_000);
         let mut race = Race { ticks: &ticks, best: vec![], sum: None };
         let fresh = || World { units: vec![Unit { alive: true, shields: vec![], marks: vec![] }; units as usize], now: 0 };
         for _ in 0..15 {
@@ -127,4 +124,51 @@ pub fn race(rules: &[(&str, Script)]) {
             println!("{units} units, {name}: {ns:.0} ns a tick");
         }
     }
+}
+
+fn events(units: u64, n: usize) -> Vec<Vec<Event>> {
+    let mut seed = 7;
+    let kinds = [Kind::Shield, Kind::Mark, Kind::Hit, Kind::Turn, Kind::Turn, Kind::Hit, Kind::Share, Kind::Fall, Kind::Rise];
+    let mut event = |_| Event { kind: kinds[dice(&mut seed, 9) as usize], unit: dice(&mut seed, units), other: dice(&mut seed, units), a: dice(&mut seed, 30) };
+    (0..n).map(|i| (0..1 + i % 3).map(&mut event).collect()).collect()
+}
+
+/// One workload per process for perf or Callgrind. The same input prefix gives
+/// the same result in all three, whether or not the last state is still held.
+pub fn count(mut args: impl Iterator<Item = String>) {
+    let usage = "count rust|built|live UNITS TICKS [keep]";
+    let how = args.next().expect(usage);
+    let units: u64 = args.next().expect(usage).parse().unwrap();
+    let ticks = events(units, args.next().expect(usage).parse().unwrap());
+    let keep = match args.next().as_deref() {
+        Some("keep") => true,
+        None => false,
+        _ => panic!("{usage}"),
+    };
+    assert!(args.next().is_none(), "{usage}");
+    let mut total = 0;
+    if how == "rust" {
+        let mut w = World { units: vec![Unit { alive: true, shields: vec![], marks: vec![] }; units as usize], now: 0 };
+        for e in ticks {
+            let old = keep.then(|| w.clone());
+            total += sum(&step(&mut w, &e));
+            std::hint::black_box(old);
+        }
+    } else {
+        let s = match how.as_str() {
+            "built" => super::rules(),
+            "live" if Script::LIVE => Script::load_with(concat!(env!("CARGO_MANIFEST_DIR"), "/rules"), super::engine()).unwrap(),
+            _ => panic!("{usage}"),
+        };
+        let go = s.quick::<(Value, &[Event]), (Vec<Out>, Value)>("step").unwrap();
+        let mut w = s.call("begin", [(units as i64).into()]).unwrap();
+        for e in ticks {
+            let old = keep.then(|| w.clone());
+            let (out, next) = go.call((w, &e)).unwrap();
+            w = next;
+            total += sum(&out);
+            std::hint::black_box(old);
+        }
+    }
+    println!("{total}");
 }

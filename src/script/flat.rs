@@ -185,14 +185,19 @@ unsafe impl Args for Value {
     fn takes(out: &mut Takes) {
         out.big(None);
     }
+    #[inline]
     fn wrong(with: &Value, bigs: &mut Bigs) -> bool {
         let Some(Big(Kind::Value(version, ty, _))) = bigs.next.next() else { unreachable!() };
         !matches!(with, Value::Object(o) if o.ty == *ty && Arc::ptr_eq(&o.version, version))
     }
+    #[inline]
     fn fill(with: Value, bigs: &mut Bigs, to: &mut Sink) {
         let (Some(Big(Kind::Value(_, _, kinds))), Value::Object(mut o)) = (bigs.next.next(), with) else { unreachable!() };
+        let (slots, rest) = std::mem::take(&mut to.0).into_slice().split_at_mut(kinds.len());
+        slots.copy_from_slice(&o.slots);
+        to.0 = rest.iter_mut();
         unsafe { let_go(kinds, &o.slots) };
-        o.slots.drain(..).for_each(|x| to.next(x));
+        o.slots.clear();
         bigs.spare = Some(o);
     }
 }
@@ -200,11 +205,14 @@ unsafe impl Gives for Value {
     fn gives(out: &mut Takes) {
         out.big(None);
     }
+    #[inline]
     fn get(from: &mut Source, bigs: &mut Bigs) -> Value {
         let Some(Big(Kind::Value(version, ty, kinds))) = bigs.next.next() else { unreachable!() };
         let same = |o: &Object| o.ty == *ty && Arc::ptr_eq(&o.version, version);
         let mut o = bigs.spare.take().filter(same).unwrap_or_else(|| Object { version: version.clone(), ty: *ty, slots: vec![] });
-        o.slots.extend(kinds.iter().map(|_| from.next()));
+        let (slots, rest) = from.0.as_slice().split_at(kinds.len());
+        o.slots.extend_from_slice(slots);
+        from.0 = rest.iter();
         unsafe { hold(kinds, &o.slots) };
         Value::Object(o)
     }

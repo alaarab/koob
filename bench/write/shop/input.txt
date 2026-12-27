@@ -1,0 +1,30 @@
+join A
+join A
+pass A
+join B
+join C
+buy B claw
+buy A claw
+buy B rune
+buy A claw
+buy A rune
+buy B rune
+buy B claw
+pass A
+pass B
+again A
+again A
+again B
+buy B rune
+buy A claw
+buy B rune
+buy A shield
+buy B claw
+pass A
+pass B
+again B
+again A
+pass A
+buy B shield
+buy B shield
+pass B

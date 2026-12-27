@@ -1,0 +1,110 @@
+type Player = { name: string, gold: int, score: int, runes: int, passed: boolean, voted: boolean }
+type Card = { name: string, price: int, points: int, left: int }
+type Table = { players: Player[], cards: Card[], round: int, turn: int }
+
+function lobby(): Table {
+  return { players: [], cards: [], round: 0, turn: 0 }
+}
+
+function seat(name: string): Player {
+  return { name, gold: 5, score: 0, runes: 0, passed: false, voted: false }
+}
+
+function openRound(ref t: Table): string {
+  t.turn = t.round % 2
+  t.round++
+  t.players = t.players.map(p => seat(p.name))
+  t.cards = [
+    { name: "claw", price: 3, points: 5, left: 2 },
+    { name: "shield", price: 2, points: 3, left: 2 },
+    { name: "rune", price: 1, points: 1, left: 2 }
+  ]
+  return `round ${t.round} turn ${t.players[t.turn].name}`
+}
+
+function result(t: Table): string {
+  const a = t.players[0]
+  const b = t.players[1]
+  const winner = a.score > b.score ? a.name : b.name
+  const verdict = a.score == b.score ? "draw" : "win " + winner
+  return `round ${t.round} ${a.name} ${a.score} ${b.name} ${b.score} ${verdict}`
+}
+
+function play(ref t: Table, command: string): string {
+  const w = command.words()
+  if (w.length == 0) return ""
+  if (w.length != (w[0] == "buy" ? 3 : 2)) return "invalid command"
+  const name = w[1]
+  const i = t.players.findIndex(p => p.name == name)
+  if (w[0] == "join") {
+    if (i >= 0) return "duplicate"
+    if (t.players.length == 2) return "full"
+    t.players.push(seat(name))
+    if (t.players.length == 1) return "waiting " + name
+    return openRound(t)
+  }
+  if (i < 0) return "unknown player"
+  if (t.players.length < 2) return "waiting for opponent"
+  if (t.players.every(p => p.passed)) {
+    if (w[0] != "again") return "round over"
+    if (t.players[i].voted) return "already voted"
+    t.players[i].voted = true
+    if (t.players[1-i].voted) return openRound(t)
+    return "vote " + name
+  }
+  if (i != t.turn) return "out of turn"
+  let reply = ""
+  if (w[0] == "buy") {
+    const j = t.cards.findIndex(c => c.name == w[2])
+    if (j < 0) return "unknown card"
+    const card = t.cards[j]
+    if (card.left == 0) return "sold out"
+    if (card.price > t.players[i].gold) return "too expensive"
+    t.cards[j].left--
+    t.players[i].gold -= card.price
+    t.players[i].score += card.points
+    if (card.name == "rune") {
+      t.players[i].runes++
+      if (t.players[i].runes == 2) t.players[i].score += 3
+    }
+    reply = `${name} gold ${t.players[i].gold} `
+  } else if (w[0] == "pass") {
+    t.players[i].passed = true
+    if (t.players[1-i].passed) return result(t)
+  } else return "invalid command"
+  if (!t.players[1-i].passed) t.turn = 1-i
+  return reply + "turn " + t.players[t.turn].name
+}
+
+function main() uses Console {
+  let t = lobby()
+  for (const command of readInput().lines()) {
+    const reply = play(t, command)
+    if (reply != "") console.log(reply)
+  }
+}
+
+test("failed purchases keep turn, gold and stock", () => {
+  let t = lobby()
+  play(t, "join A")
+  play(t, "join B")
+  play(t, "buy A claw")
+  play(t, "pass B")
+  const before = t
+  expect(play(t, "buy A claw")).toBe("too expensive")
+  expect(play(t, "buy A cat")).toBe("unknown card")
+  expect(t).toBe(before)
+})
+
+test("only two distinct votes reset the table", () => {
+  let t = lobby()
+  for (const cmd of ["join A", "join B", "pass A", "pass B", "again B"]) play(t, cmd)
+  expect(play(t, "again B")).toBe("already voted")
+  expect(play(t, "again A")).toBe("round 2 turn B")
+  expect(play(t, "buy B claw")).toBe("B gold 2 turn A")
+})
+
+test("vertical tab separates words", () => {
+  let t = lobby()
+  expect(play(t, "join" + String.fromCodePoint(11) + "A")).toBe("waiting A")
+})

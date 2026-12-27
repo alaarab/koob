@@ -1,0 +1,30 @@
+waiting A
+duplicate
+waiting for opponent
+round 1 turn A
+full
+out of turn
+A gold 2 turn B
+B gold 4 turn A
+too expensive
+A gold 1 turn B
+sold out
+B gold 1 turn A
+turn B
+round 1 A 6 B 6 draw
+vote A
+already voted
+round 2 turn B
+B gold 4 turn A
+A gold 2 turn B
+B gold 3 turn A
+A gold 0 turn B
+B gold 0 turn A
+turn B
+round 2 A 8 B 10 win B
+vote B
+round 3 turn A
+turn B
+B gold 3 turn B
+B gold 1 turn B
+round 3 A 0 B 6 win B

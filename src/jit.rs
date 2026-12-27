@@ -784,7 +784,12 @@ impl Gen<'_, '_, '_> {
                         let at = self.item(list, i, cell.size());
                         self.b.ins().load(vector, flags, at, offset)
                     }
-                    Bin(op, a, b) => self.bin(op, values[a], values[b]),
+                    Bin(op, a, b, loc) => {
+                        if self.profile.is_some() && loc != 0 {
+                            self.b.set_srcloc(SourceLoc::new(loc));
+                        }
+                        self.bin(op, values[a], values[b])
+                    }
                     Store(r, v) => {
                         let list = self.get(r);
                         let at = self.item(list, i, cell.size());

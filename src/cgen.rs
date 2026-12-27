@@ -751,7 +751,7 @@ impl Out {
                         Store(r, v) => format!("__builtin_memcpy({}, &v{v}, 16);", at(r)),
                         Splat(r) => format!("Vector v{k} = {{{}}};", splat(format!("r{r}"))),
                         Number(n) => format!("Vector v{k} = {{{}}};", splat(format!("{n:e}"))),
-                        Bin(op, a, b) => {
+                        Bin(op, a, b, _) => {
                             use crate::ir::Bin::*;
                             let sign = match op { FAdd => "+", FSub => "-", FMul => "*", FDiv => "/", _ => unreachable!() };
                             format!("Vector v{k} = v{a} {sign} v{b};")

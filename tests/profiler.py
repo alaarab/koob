@@ -204,6 +204,25 @@ def places():
     return found
 
 
+def packed():
+    """The vector loop and its scalar tail have the same source line."""
+    path.write_text("""function scale(ref xs: number[]) {
+  for (let i = 0; i < xs.length; i++) xs[i] = xs[i] * 0.999 + 0.25
+}
+function main() uses Console {
+  const n = parseInt(args()[0])
+  let xs: number[] = []
+  for (let i = 0; i < 262145; i++) xs.push(i * 0.5)
+  for (let j = 0; j < n; j++) scale(xs)
+  console.log(hash(xs))
+}
+""")
+    _, report, count = profile(6000, 300, cores=1)
+    row = re.search(r"([\d.]+) %  scale .*   line 2: ([\d.]+) %", report)
+    assert row and float(row[2]) > 80, report
+    return f"packed arithmetic: {row[2]} % on its line, {count} samples"
+
+
 def calls():
     """A function that does little but call itself spends much of its time where each call begins, before its first line."""
     path.write_text("""function fib(n: int): int { return n < 2 ? n : fib(n - 1) + fib(n - 2) }
@@ -323,5 +342,5 @@ test("later", () => { expect(longest(1000000) >= 0) })
     assert samples(run("test", "--profile", ".")[1]) == 0
     _, short = run("run", "--profile", ".")
     assert samples(short) < 100 and "longer" in short, short
-    found = [failures(), *places(), calls(), shared()]
+    found = [failures(), *places(), calls(), shared(), packed()]
     print(f"{count} samples, shares {shares}, exit code and failed test preserved, and the right lines:", *found, sep="\n      ")

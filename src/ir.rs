@@ -49,7 +49,7 @@ pub enum Packed {
     Load(R),
     Splat(R),
     Number(f64),
-    Bin(Bin, usize, usize),
+    Bin(Bin, usize, usize, u32),
     Store(R, usize),
 }
 

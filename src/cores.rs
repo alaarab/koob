@@ -689,7 +689,8 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
             }
             Inst::Load(r, at, s) if s.cell == cell && s.from == 0 => (r, Packed::Load(*lists.get(&at)?)),
             Inst::Float(r, n) if n.is_finite() && (!single || n == n as f32 as f64) => (r, Packed::Number(n)),
-            Inst::Bin(op @ (Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv), r, a, b, _) => {
+            Inst::Bin(op @ (Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv), r, a, b, loc) => {
+                let loc = if loc != 0 { loc } else { f.origins.get(r as usize).copied().unwrap_or(0) };
                 let a = input(a, &mut values, &mut ops)?;
                 let b = input(b, &mut values, &mut ops)?;
                 let r = if single {
@@ -700,7 +701,7 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
                     out
                 } else { r };
                 arithmetic = true;
-                (r, Packed::Bin(op, a, b))
+                (r, Packed::Bin(op, a, b, loc))
             }
             Inst::Store(at, s, v) if s.cell == cell && s.from == 0 => {
                 let k = input(v, &mut values, &mut ops)?;

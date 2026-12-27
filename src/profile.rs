@@ -88,7 +88,9 @@ fn code_without_a_location_stays_in_its_block() {
 fn place(i: &Inst, body: &Body) -> Option<u32> {
     let origin = |r: &u32| body.origins.get(*r as usize).copied().filter(|&l| l != 0);
     match i {
-        Inst::Bin(_, _, _, _, loc) | Inst::Item(_, _, _, _, loc) if *loc != 0 => Some(*loc),
+        // A guard before a recursive call reuses the result register. Its
+        // NO_CALL marker has no source line, but the register still has one.
+        Inst::Bin(_, _, _, _, loc) | Inst::Item(_, _, _, _, loc) if *loc != 0 && *loc != crate::ir::NO_CALL => Some(*loc),
         Inst::Bin(_, r, ..) | Inst::Un(_, r, _) | Inst::Load(r, ..) | Inst::Len(r, _)
         | Inst::KnownItem(r, ..) => origin(r),
         Inst::Call(out, ..) => out.first().and_then(origin),
@@ -120,6 +122,7 @@ fn a_line_that_only_made_a_value_is_not_where_it_is_used() {
     assert_eq!(first_place(&[Inst::Copy(1, 0), Inst::If(1, vec![], vec![])], &body), None);
     assert_eq!(first_place(&[store, Inst::Len(2, 1)], &body), Some(7));
     assert_eq!(first_place(&[Inst::Bin(Bin::Lt, 2, 0, 1, 9), Inst::If(2, vec![], vec![])], &body), Some(9));
+    assert_eq!(place(&Inst::Bin(Bin::Lt, 2, 0, 2, crate::ir::NO_CALL), &body), Some(7));
 }
 
 /// Whether there is a call that a sample can be in.

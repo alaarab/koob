@@ -298,6 +298,43 @@ function main() uses Console {
     built_frame = run(f"{d}/built", **env)
     assert built_frame.returncode == 0 and built_frame.stdout == got.stdout, built_frame
 
+    # Count while writing. The guard has to run before any list changes.
+    # On a worker failure, replay would decrement the first item twice
+    # and report overflow there instead of the later bad remainder.
+    path.write_text("""function age(ref hp: int[], lives: int): int {
+  let count = lives
+  let fallen = 0
+  for (const h of hp) {
+    h--
+    if (h > 0) count++
+    else fallen++
+    if (h == 0) h = 1 % h
+  }
+  return count - fallen
+}
+function main() uses Console {
+  const g = args()
+  let a = [parseInt(g[0]), parseInt(g[1]), 4, 8, 16, 32]
+  const t = age(a, parseInt(g[2]))
+  console.log(t, a[0], a[2], a[5])
+}
+""")
+    top = 2**63 - 1
+    runs = [(0, 2, 3), (2, 2, top - 6), (0, 2, top - 5), (2, 2, top - 5), (-top, 1, 0)]
+    got = run(compiler, "run", path, "0", "2", "3", SHOW_CODE="1", **env)
+    assert got.returncode == 0 and got.stdout.strip() == "7 -1 3 31" and "counts: true" in got.stderr, got
+    log = run(compiler, "build", path, "-o", f"{d}/built", **env)
+    assert log.returncode == 0, log
+    for case in runs:
+        args = list(map(str, case))
+        want = run(compiler, "run", path, *args, SKIP_OPTIMIZER="1")
+        assert want.returncode == int(case in runs[-2:]), want
+        for cores in ["1", "4"]:
+            config = dict(env, MAX_CORES=cores)
+            live = run(compiler, "run", path, *args, **config)
+            native = run(f"{d}/built", *args, **config)
+            assert same(want, live) and same(want, native, True), (want, live, native)
+
     while enough.more(programs=count, built=built):
         out = []
         for _ in range(rnd.randrange(1, 7)):

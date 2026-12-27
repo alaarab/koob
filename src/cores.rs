@@ -475,6 +475,8 @@ fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: u
 struct Work {
     /// The registers that the loop only adds to.
     sums: Vec<R>,
+    /// Each sum increases by at most one per round, so check before writing.
+    counts: bool,
     /// Pairs of lists that must be distinct at loop entry.
     apart: Vec<(R, R)>,
 }
@@ -518,12 +520,24 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
         Inst::Call(..) | Inst::Given(..) => has_calls = true,
         _ => {}
     });
+    // Only one increment per counter, and never inside another loop.
+    // A conditional increment is fine. The caller can bound it by the
+    // trip count before the first store, so no failure needs a replay.
+    fn increments(f: &Func, code: &[Inst], sums: &[R], nested: bool) -> bool {
+        code.iter().all(|i| match i {
+            Inst::Copy(s, t) if sums.contains(s) => !nested && next(f, *s, *t),
+            Inst::If(_, x, y) => increments(f, x, sums, nested) && increments(f, y, sums, nested),
+            Inst::Loop(x) => increments(f, x, sums, true),
+            _ => true,
+        })
+    }
+    let counts = !sums.is_empty() && sums.iter().all(|&s| writes[s as usize] == 1) && increments(f, code, &sums, false);
     let mut apart = vec![];
     if stores.is_empty() {
-        return (!sums.is_empty()).then_some(Work { sums, apart });
+        return (!sums.is_empty()).then_some(Work { sums, counts, apart });
     }
-    // If a sum gets too large the loop starts over, which it can't after a change.
-    if !sums.is_empty() {
+    // An unbounded sum may have to start over, which it can't after a change.
+    if !sums.is_empty() && !counts {
         return None;
     }
     let group = |list: R| {
@@ -597,7 +611,7 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
             passes |= args.iter().any(|&a| bases.contains_key(&group(a)));
         }
     });
-    (!passes).then_some(Work { sums, apart })
+    (!passes).then_some(Work { sums, counts, apart })
 }
 /// Whether each round writes the registers in `changed` before it reads them.
 fn new_each_round(code: &[Inst], changed: &HashSet<R>, known: &mut HashSet<R>) -> bool {
@@ -675,7 +689,8 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
             }
             Inst::Load(r, at, s) if s.cell == cell && s.from == 0 => (r, Packed::Load(*lists.get(&at)?)),
             Inst::Float(r, n) if n.is_finite() && (!single || n == n as f32 as f64) => (r, Packed::Number(n)),
-            Inst::Bin(op @ (Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv), r, a, b, _) => {
+            Inst::Bin(op @ (Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv), r, a, b, loc) => {
+                let loc = if loc != 0 { loc } else { f.origins.get(r as usize).copied().unwrap_or(0) };
                 let a = input(a, &mut values, &mut ops)?;
                 let b = input(b, &mut values, &mut ops)?;
                 let r = if single {
@@ -686,7 +701,7 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
                     out
                 } else { r };
                 arithmetic = true;
-                (r, Packed::Bin(op, a, b))
+                (r, Packed::Bin(op, a, b, loc))
             }
             Inst::Store(at, s, v) if s.cell == cell && s.from == 0 => {
                 let k = input(v, &mut values, &mut ops)?;
@@ -754,13 +769,13 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
         *r = n;
     });
     // Next to each sum there is another of how large its parts are, to find overflow.
-    let totals: Vec<(R, R)> = sums.iter().map(|s| {
+    let totals: Vec<(R, R)> = sums.iter().filter(|_| !work.counts).map(|s| {
         regs.push(true);
         let total = regs.len() as R - 1;
         inner.push(Inst::Float(total, 0.0));
         (names[s], total)
     }).collect();
-    if !sums.is_empty() {
+    if !totals.is_empty() {
         body = measure(body, &totals, &mut regs);
     }
     let mut short = vec![];
@@ -773,6 +788,11 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
         }
     }
     inner.push(Inst::Loop(body, None));
+    if work.counts {
+        for (k, s) in sums.iter().enumerate() {
+            inner.push(Inst::Store(args_at, slot(args.len() + k, false), names[s]));
+        }
+    }
     for (k, &(sum, total)) in totals.iter().enumerate() {
         inner.push(Inst::Store(args_at, slot(args.len() + 2 * k, false), sum));
         inner.push(Inst::Store(args_at, slot(args.len() + 2 * k + 1, true), total));
@@ -795,17 +815,39 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
         out.extend([Inst::Bin(Bin::Ne, apart, a, b, 0), Inst::Bin(Bin::And, both, many, apart, 0)]);
         many = both;
     }
-    let outs: Vec<(R, R)> = sums.iter().map(|_| (f.reg(false), f.reg(true))).collect();
-    let flat = outs.iter().flat_map(|&(a, b)| [a, b]).collect();
-    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: flat }];
+    if work.counts {
+        let (max, limit) = (f.reg(false), f.reg(false));
+        // Counts above i64::MAX already fail the signed test above.
+        // Subtraction must still be defined for that case.
+        out.extend([Inst::Int(max, i64::MAX), Inst::Bin(Bin::SubWrap, limit, max, rounds, 0)]);
+        for &s in sums {
+            let (fits, both) = (f.reg(false), f.reg(false));
+            out.extend([Inst::Bin(Bin::Le, fits, s, limit, 0), Inst::Bin(Bin::And, both, many, fits, 0)]);
+            many = both;
+        }
+    }
+    let mut outs = vec![];
+    for _ in sums {
+        outs.push(f.reg(false));
+        if !work.counts {
+            outs.push(f.reg(true));
+        }
+    }
+    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: outs.clone(), counts: work.counts }];
     // The sums only count if none of them could have overflowed on the way.
     let mut fine = f.reg(false);
     shared.push(Inst::Int(fine, 1));
     let yes = f.reg(false);
     let mut commit = vec![Inst::Copy(l.i, end), Inst::Int(yes, 1), Inst::Copy(done, yes)];
-    for (&s, &(sum, total)) in sums.iter().zip(&outs) {
+    for (&s, slots) in sums.iter().zip(outs.chunks(if work.counts { 1 } else { 2 })) {
+        let new = f.reg(false);
+        commit.extend([Inst::Bin(Bin::AddFast, new, s, slots[0], 0), Inst::Copy(s, new)]);
+        if work.counts {
+            continue;
+        }
+        let total = slots[1];
         let [a, b, all, most] = [0; 4].map(|_| f.reg(true));
-        let [small, both, new] = [0; 3].map(|_| f.reg(false));
+        let (small, both) = (f.reg(false), f.reg(false));
         shared.extend([
             Inst::Un(Un::ToFloat, a, s),
             Inst::Un(Un::FAbs, b, a),
@@ -815,7 +857,6 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
             Inst::Bin(Bin::And, both, fine, small, 0),
         ]);
         fine = both;
-        commit.extend([Inst::Bin(Bin::AddFast, new, s, sum, 0), Inst::Copy(s, new)]);
     }
     shared.push(Inst::If(fine, commit, vec![]));
     out.push(Inst::If(many, shared, vec![]));

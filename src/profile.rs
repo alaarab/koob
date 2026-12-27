@@ -119,6 +119,10 @@ fn place(i: &Inst, body: &Body) -> Option<u32> {
         Inst::Bin(_, _, _, _, loc) | Inst::Item(_, _, _, _, loc) if *loc != 0 && *loc != crate::ir::NO_CALL => Some(*loc),
         Inst::Bin(_, r, ..) | Inst::Un(_, r, _) | Inst::Load(r, ..) | Inst::Len(r, _)
         | Inst::KnownItem(r, ..) => origin(r),
+        Inst::Wide { ops, .. } => ops.iter().find_map(|op| match op {
+            crate::ir::Packed::Bin(_, _, _, loc) if *loc != 0 => Some(*loc),
+            _ => None,
+        }),
         Inst::Call(out, ..) => out.first().and_then(origin),
         Inst::Runtime(_, "release", _, at) if *at != crate::ir::NO_CALL => Some(*at),
         Inst::Runtime(out, name, ..) if *name != "retain" => out.as_ref().and_then(origin),

@@ -771,12 +771,13 @@ impl<'a> Out<'a> {
                 let loc = if *site == crate::ir::NO_CALL { self.line } else { *site as usize };
                 format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, loc)
             }
-            Inst::Cores { f, args, from, to, outs } => {
+            Inst::Cores { f, args, from, to, outs, counts } => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
                 let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
                 let n = args.len();
                 let gets: String = outs.iter().enumerate().map(|(k, r)| format!(" r{r} = a[{}].{};", n + k, part(r))).collect();
-                format!("{{ Slot a[{}];{sets} rt_cores(VAL({}), VAL(a), {n}, {}, r{from}, r{to});{gets} }}", n + outs.len() + 1, self.name(*f), outs.len())
+                let counts = *counts as u8;
+                format!("{{ Slot a[{}];{sets} rt_cores(VAL({}), VAL(a), {n}, {}, r{from}, r{to}, {counts});{gets} }}", n + outs.len() + 1, self.name(*f), outs.len())
             }
             Inst::If(c, x, y) => {
                 writeln!(self.code, "if (r{c}) {{").unwrap();
@@ -804,7 +805,7 @@ impl<'a> Out<'a> {
                         Store(r, v) => format!("__builtin_memcpy({}, &v{v}, 16);", at(r)),
                         Splat(r) => format!("Vector v{k} = {{{}}};", splat(format!("r{r}"))),
                         Number(n) => format!("Vector v{k} = {{{}}};", splat(format!("{n:e}"))),
-                        Bin(op, a, b) => {
+                        Bin(op, a, b, _) => {
                             use crate::ir::Bin::*;
                             let sign = match op { FAdd => "+", FSub => "-", FMul => "*", FDiv => "/", _ => unreachable!() };
                             format!("Vector v{k} = v{a} {sign} v{b};")

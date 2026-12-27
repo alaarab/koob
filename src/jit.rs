@@ -928,6 +928,14 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Runtime(out, name, args, site) => {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
+                if let ("last", Some(r)) = (*name, *out) {
+                    // A push returns the list, which may have moved. Read the
+                    // new length there instead of making another runtime call.
+                    let len = self.b.ins().load(I64, flags, args[0], 8);
+                    let last = self.b.ins().iadd_imm_s(len, -1);
+                    self.set(r, last);
+                    return;
+                }
                 if *name == "retain" {
                     let n = self.b.ins().load(I64, flags, args[0], 0);
                     // Threads share some literals, which have counts below 0.

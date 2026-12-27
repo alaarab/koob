@@ -6,6 +6,10 @@ use super::*;
 pub enum Role {
     Definition,
     FieldDefinition(Sym),
+    /// All case names in an arm are matched against the same enum.
+    Pattern(usize),
+    Component,
+    Attribute(Sym),
     Field,
     /// Index into the file's imports, before any local alias.
     Import(usize),
@@ -68,6 +72,18 @@ impl Parser<'_, '_> {
     }
     pub(super) fn imported(&mut self, name: Sym, index: usize) {
         self.record(self.pos - 1, name, Role::Import(index), false);
+    }
+    pub(super) fn component_name(&mut self, name: Sym) {
+        self.record(self.pos, name, Role::Component, false);
+    }
+    pub(super) fn attribute_name(&mut self, component: Sym, name: Sym) {
+        self.record(self.pos, name, Role::Attribute(component), false);
+    }
+    pub(super) fn variant(&mut self, owner: Sym, name: Sym) {
+        self.record(self.pos - 1, name, Role::FieldDefinition(owner), false);
+    }
+    pub(super) fn case_pattern(&mut self, first: usize, name: Sym) {
+        self.record(self.pos - 1, name, Role::Pattern(first), false);
     }
     pub(super) fn field(&mut self, pos: usize, name: Sym, shorthand: bool) -> u32 {
         self.record(pos, name, Role::Field, shorthand);

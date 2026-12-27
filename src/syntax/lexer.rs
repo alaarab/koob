@@ -26,7 +26,7 @@ pub(super) enum Tok<'a> {
     /// Text in HTML, as it was written.
     Words(&'a str),
     /// `</name>`.
-    Close,
+    Close(&'a str),
     End,
 }
 
@@ -291,7 +291,7 @@ pub(super) fn columns(src: &str, toks: &[(Tok, u32)]) -> Vec<u32> {
     let (mut previous, mut column) = (0, 0);
     toks.iter().map(|(tok, _)| {
         let name = match tok {
-            Tok::Ident(n) | Tok::Open(n) | Tok::Attr(n) => n,
+            Tok::Ident(n) | Tok::Open(n) | Tok::Attr(n) | Tok::Close(n) => n,
             _ => return 0,
         };
         let at = name.as_ptr() as usize - src.as_ptr() as usize;

@@ -254,3 +254,52 @@ test("life", () => {
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+
+# A variant and its patterns, including a shared arm and another enum with
+# the same case. Only the matched type decides the owner of a bare pattern.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    src = root / f"main.{ext}"
+    src.write_text("""enum Move { Idle, Walk, Jump(int) }
+enum Other { Idle, Walk }
+function score(m: Move): int {
+  return match (m) { Idle | Walk => 0, Jump(n) => n }
+}
+test("move", () => { expect(score(Move.Jump(2)) == 2); expect(score(Move.Walk) == 0) })
+""")
+    e = Editor(compiler, root)
+    for word, pos, replacement in (("Walk", 18, "Step"), ("Jump", 24, "Leap")):
+        query = at(src, 3, src.read_text().splitlines()[3].index(word))
+        decl = e.ask("textDocument/definition", query)
+        assert not any(e.marks.values()), e.marks
+        assert decl and decl[0]["range"]["start"] == {"line": 0, "character": pos}, decl
+        assert f"Move.{word}" in e.ask("textDocument/hover", query)["contents"]["value"]
+        change = e.ask("textDocument/rename", {**query, "newName": replacement})
+        assert [edit[0] for edit in edits(change, src)] == [0, 3, 5], change
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0
+
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    main, part = [root / f"{n}.{ext}" for n in ("main", "part")]
+    part.write_text("function Panel(title: string, children: Html): Html { return <div>{title}{children}</div> }\n")
+    main.write_text("""type App = { title: string }
+function start(): App { return { title: "abc" } }
+function view(app: App): Html {
+  return <Panel title={app.title}>Panel</Panel>
+}
+""")
+    e = Editor(compiler, root)
+    panel = at(main, 3, 12)
+    change = e.ask("textDocument/rename", {**panel, "newName": "Card"})
+    assert not any(e.marks.values()), e.marks
+    assert change and [x[1] for x in edits(change, main)] == [10, 41], change
+    assert len(edits(change, part)) == 1
+    assert "error" in e.request("textDocument/rename", {**panel, "newName": "card"})
+    change = e.ask("textDocument/rename", {**at(part, 0, 17), "newName": "heading"})
+    assert edits(change, main) == [(3, 16, 21, "heading")], change
+    assert len(edits(change, part)) == 2
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0

@@ -353,7 +353,7 @@ pub struct Program<'a> {
     pub changing: Changing,
     /// Inferred local types for editor hovers, before the checked program goes away.
     pub locals: Option<RefCell<Vec<(usize, u32, Sym, Ty)>>>,
-    /// (file, occurrence, record file, record name) before specializations disappear.
+    /// (file, occurrence, type file, type name) before specializations disappear.
     pub fields: Option<RefCell<Vec<(usize, usize, usize, Sym)>>>,
     pub names: &'a Names,
     pub types: Types,
@@ -1653,6 +1653,10 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             (Pattern::Int(_), Ty::Int) | (Pattern::Bool(_), Ty::Bool) | (Pattern::Text(_), Ty::Text) => Ok(()),
             (Pattern::Case(n, names, of), Ty::Enum(i)) => {
+                if let Some(fields) = &p.fields {
+                    let (file, en) = &p.enums[i as usize];
+                    fields.borrow_mut().push((self.file, arm.first as usize, *file, en.name));
+                }
                 let e = &p.types.enums[i as usize];
                 let f = p.names.get(*n);
                 if let Some(of) = of.filter(|&of| of != e.name) {
@@ -1681,6 +1685,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         if names[..i].contains(&Some(*n)) {
                             return err(arm.line, format!("`{}` is used twice", p.names.get(*n)));
                         }
+                        self.local_type(arm.line, *n, p.types.held(&e.cases[c], i));
                         self.vars.push((*n, p.types.held(&e.cases[c], i), false));
                     }
                 }
@@ -2616,6 +2621,14 @@ impl<'p, 'a> Checker<'p, 'a> {
     /// `Option.Some(x)`.
     fn case_named(&mut self, e: &Expr, g: Global, case: Sym, args: &[Expr], want: Ty) -> Res<Ty> {
         let p = self.p;
+        if let (Some(fields), Some(id)) = (&p.fields, e.site.checked_sub(1)) {
+            let (file, name) = match g {
+                Global::Enum(i) => (p.enums[i as usize].0, p.enums[i as usize].1.name),
+                Global::Generic(k) => (p.generics[k].0, p.generics[k].1.name()),
+                _ => unreachable!(),
+            };
+            fields.borrow_mut().push((self.file, id as usize, file, name));
+        }
         let k = match g {
             Global::Enum(i) => return self.case(i, case, args, &[], e.line),
             Global::Generic(k) => k,

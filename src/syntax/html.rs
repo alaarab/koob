@@ -19,7 +19,7 @@ pub(super) fn can_start(out: &[(Tok, u32)], line: u32) -> bool {
         None => false,
         Some((Tok::Ident("of"), _)) if after_loop_name(out) => true,
         Some(&(Tok::Ident(s), l)) => l != line || KEYWORDS.contains(&s) && !matches!(s, "true" | "false"),
-        Some(&(Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Tock | Tok::P(")" | "]" | "}") | Tok::Close, l)) => l != line,
+        Some(&(Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Tock | Tok::P(")" | "]" | "}") | Tok::Close(_), l)) => l != line,
         _ => true,
     }
 }
@@ -73,7 +73,7 @@ impl<'a> Lexer<'a> {
                     if !self.eat(">") {
                         return self.fail(self.line, format!("`</{name}` needs a `>`"));
                     }
-                    self.push(Tok::Close);
+                    self.out.push((Tok::Close(closes), line));
                     return Ok(());
                 }
                 Some(b'<') => self.deeper(Self::tag)?,
@@ -283,7 +283,7 @@ impl Parser<'_, '_> {
         p.template.push('>');
         if !self.eat("/>") {
             self.need(">")?;
-            while self.peek() != Tok::Close {
+            while !matches!(self.peek(), Tok::Close(_)) {
                 self.child(p)?;
             }
             self.pos += 1;
@@ -352,14 +352,17 @@ impl Parser<'_, '_> {
     fn component(&mut self) -> Res<Expr> {
         let line = self.line();
         let Tok::Open(name) = self.peek() else { unreachable!() };
+        let component = self.names.intern(name);
+        self.component_name(component);
         self.pos += 1;
         let (mut args, mut key): (Vec<(Sym, Expr)>, _) = (vec![], None);
         while let Tok::Attr(a) = self.peek() {
             let line = self.line();
+            let sym = self.names.intern(a);
+            if a != "key" { self.attribute_name(component, sym); }
             self.pos += 1;
             // `row={x => <li>{x}</li>}` is a function for the component, and not something that a page does later.
             let value = self.attribute(line, a.starts_with("on"))?;
-            let sym = self.names.intern(a);
             if a == "key" {
                 key = Some(Expr::new(line, Kind::Part(Place::Key, Box::new(value))));
             } else if args.iter().any(|x| x.0 == sym) {
@@ -371,9 +374,10 @@ impl Parser<'_, '_> {
         if !self.eat("/>") {
             self.need(">")?;
             let mut p = Piece { template: "<div style=\"display:contents\">".into(), ..Piece::default() };
-            while self.peek() != Tok::Close {
+            while !matches!(self.peek(), Tok::Close(_)) {
                 self.child(&mut p)?;
             }
+            self.component_name(component);
             self.pos += 1;
             p.template += "</>";
             let children = self.html(p, line);
@@ -383,7 +387,7 @@ impl Parser<'_, '_> {
             }
             args.push((name, children));
         }
-        let call = Expr::new(line, Kind::Component(self.names.intern(name), args));
+        let call = Expr::new(line, Kind::Component(component, args));
         let Some(key) = key else { return Ok(call) };
         let key = self.entry("key", key);
         Ok(Expr::new(line, Kind::Object(Some(Box::new(call)), vec![key])))
@@ -391,7 +395,13 @@ impl Parser<'_, '_> {
     /// `() => app.count++` or `e => { ... }`.
     pub(super) fn handler(&mut self) -> Res<Expr> {
         let (line, start) = (self.line(), self.pos);
-        let mut names = if self.eat("(") { self.list(")", |p| p.name())? } else { vec![self.name()?] };
+        let outside = self.enter();
+        let parameter = |p: &mut Self| {
+            let n = p.name()?;
+            p.local(n, false);
+            Ok(n)
+        };
+        let mut names = if self.eat("(") { self.list(")", parameter)? } else { vec![parameter(self)?] };
         if names.len() > 1 {
             return Err(Error { line, msg: "a handler gets one value, the event, as in `e => app.text = e.value`".into() });
         }
@@ -404,6 +414,7 @@ impl Parser<'_, '_> {
             let kind = if let StmtKind::Expr(e) = kind { self.discard_expr(e) } else { kind };
             Block { stmts: vec![Stmt { line, kind }], tail: None }
         };
+        self.leave(outside);
         let event = names.pop();
         let mut captures: Vec<(Sym, Expr)> = vec![];
         let names = &mut *self.names;

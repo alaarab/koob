@@ -99,9 +99,14 @@ impl<'a> View<'a> {
         let site = self.site(place);
         let definition = match site.role {
             Role::Definition | Role::FieldDefinition(_) => place,
-            Role::Field => {
-                if !self.program.checked { return None; }
-                let &(number, owner) = self.program.fields.get(&(self.docs[doc].number, place.index))?;
+            Role::Field | Role::Pattern(_) | Role::Method(_) if self.program.checked => {
+                let index = if let Role::Pattern(first) = site.role { first } else { place.index };
+                let Some(&(number, owner)) = self.program.fields.get(&(self.docs[doc].number, index)) else {
+                    if let Role::Method(receiver) = site.role {
+                        return self.method(doc, receiver, site.name);
+                    }
+                    return None;
+                };
                 let doc = self.docs.iter().position(|d| d.number == number)?;
                 let sites = self.docs[doc].sites;
                 let &index = sites.named.get(&site.name)?.iter().find(|&&i| sites.all[i].role == Role::FieldDefinition(owner))?;
@@ -112,26 +117,48 @@ impl<'a> View<'a> {
                 let import = self.docs[doc].file.imports.get(i)?;
                 self.defined(self.target(doc, &import.from)?, site.name)?
             }
-            Role::Global => return self.global(doc, site.name),
-            Role::Method(receiver) => {
-                if let Some(n) = receiver {
-                    let full = format!("{}.{}", self.names.get(n), self.names.get(site.name));
-                    if let Some(s) = self.names.find(&full).and_then(|n| self.global(doc, n)) {
-                        return Some(s);
-                    }
-                }
-                return self.global(doc, site.name);
+            Role::Global | Role::Component => return self.global(doc, site.name),
+            Role::Method(receiver) => return self.method(doc, receiver, site.name),
+            Role::Field | Role::Pattern(_) => return None,
+            Role::Attribute(component) => {
+                let function = self.global(doc, component)?.definition;
+                let sites = self.docs[function.doc].sites;
+                let owner = self.site(function).owner;
+                let &index = sites.named.get(&site.name)?.iter().find(|&&i| {
+                    sites.all[i].owner == owner && sites.annotations.contains_key(&i)
+                })?;
+                Place { doc: function.doc, index }
             }
         };
         Some(Symbol { definition, alias: None })
     }
 
+    fn method(&self, doc: usize, receiver: Option<Sym>, name: Sym) -> Option<Symbol> {
+        if let Some(n) = receiver {
+            let full = format!("{}.{}", self.names.get(n), self.names.get(name));
+            if let Some(s) = self.names.find(&full).and_then(|n| self.global(doc, n)) {
+                return Some(s);
+            }
+        }
+        self.global(doc, name)
+    }
     fn description(&self, def: Place) -> String {
         let d = &self.docs[def.doc];
         let site = self.site(def);
         let name = self.names.get(site.name);
         if let Some(t) = d.sites.annotations.get(&def.index) {
             return format!("{name}: {}", map::ty(t, self.names));
+        }
+        if let Role::FieldDefinition(owner) = site.role {
+            if let Some(en) = d.file.enums.iter().find(|e| e.name == owner) {
+                if let Some((_, args)) = en.cases.iter().find(|c| c.0 == site.name) {
+                    let mut text = format!("{}.{name}", self.names.get(owner));
+                    if !args.is_empty() {
+                        text += &format!("({})", args.iter().map(|a| map::ty(a, self.names)).collect::<Vec<_>>().join(", "));
+                    }
+                    return text;
+                }
+            }
         }
         if matches!(site.role, Role::Local(_)) {
             if let Some(ty) = self.program.types.get(&(d.number, site.line, site.name)).filter(|_| self.program.checked) {
@@ -149,7 +176,7 @@ impl<'a> View<'a> {
         let site = self.site(def);
         let mut places = vec![];
         for (doc, d) in self.docs.iter().enumerate() {
-            if matches!(site.role, Role::Local(_)) && doc != def.doc {
+            if matches!(site.role, Role::Local(_)) && doc != def.doc && !d.file.page {
                 continue;
             }
             let mut names = vec![site.name];
@@ -195,6 +222,9 @@ impl<'a> View<'a> {
                 }
             }
             let site = self.site(place);
+            if matches!(site.role, Role::Component | Role::Pattern(_)) && !new.starts_with(|c: char| c.is_ascii_uppercase()) {
+                return Err("This name needs to start with an uppercase letter here".into());
+            }
             let replacement = match (site.shorthand, site.role) {
                 (true, Role::Field) => format!("{new}: {old}"),
                 (true, _) => format!("{old}: {new}"),

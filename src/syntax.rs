@@ -272,6 +272,8 @@ pub struct Entry {
 #[derive(Clone)]
 pub struct Arm {
     pub line: u32,
+    /// First editor site in this arm, shared by its patterns.
+    pub first: u32,
     /// Any of these leads here.
     pub patterns: Vec<Pattern>,
     pub body: Block,
@@ -782,6 +784,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations, s
             p.need("{")?;
             let cases = p.list("}", |p| {
                 let n = p.new_name()?;
+                p.variant(name, n);
                 let one = |p: &mut Self_| {
                     // A value can have a name, which only tells the reader what it is.
                     if matches!(p.ahead(1), Tok::P(":")) {
@@ -1496,7 +1499,7 @@ impl<'a> Parser<'a, '_> {
                 }
                 Tok::Attr(s) => (10, s.as_bytes()),
                 Tok::Words(s) => (11, s.as_bytes()),
-                Tok::Close => (12, &[]),
+                Tok::Close(_) => (12, &[]),
                 Tok::P(";") => continue,
                 Tok::P(s) => (5, s.as_bytes()),
                 Tok::End => (6, &[]),
@@ -1553,7 +1556,7 @@ impl<'a> Parser<'a, '_> {
             Tok::Open(s) => format!("`<{s}>`"),
             Tok::Attr(s) => format!("`{s}`"),
             Tok::Words(s) => format!("`{}`", s.trim()),
-            Tok::Close => "a closing tag".into(),
+            Tok::Close(_) => "a closing tag".into(),
             Tok::End => "the end of the file".into(),
         };
         Err(Error { line: self.line(), msg: format!("{msg}, found {found}") })
@@ -2561,10 +2564,12 @@ impl<'a> Parser<'a, '_> {
                         _ => None,
                     };
                     let name = self.names.intern(&space.map_or(f.into(), |s| format!("{s}.{f}")));
-                    if call && space.is_none() {
+                    let site = if call && space.is_none() {
                         self.method(pos, name, if let Kind::Var(n) = e.kind { Some(n) } else { None });
-                    }
-                    let site = if !call && space.is_none() { self.field(pos, name, false) } else { 0 };
+                        self.count() as u32
+                    } else if space.is_none() {
+                        self.field(pos, name, false)
+                    } else { 0 };
                     let kind = if !call {
                         if space.is_some() { Kind::Var(name) } else { Kind::Field(Box::new(e), name) }
                     } else {
@@ -2769,9 +2774,10 @@ impl<'a> Parser<'a, '_> {
     fn arm(&mut self) -> Res<Arm> {
         let outside = self.enter();
         let line = self.line();
-        let mut patterns = vec![self.pattern()?];
+        let first = self.count();
+        let mut patterns = vec![self.pattern(first)?];
         while self.eat("|") {
-            patterns.push(self.pattern()?);
+            patterns.push(self.pattern(first)?);
         }
         self.need("=>")?;
         let body = if self.at("{") && !self.object_next() {
@@ -2791,14 +2797,14 @@ impl<'a> Parser<'a, '_> {
             self.end()?;
         }
         self.leave(outside);
-        Ok(Arm { line, patterns, body })
+        Ok(Arm { line, first: first as u32, patterns, body })
     }
     /// Whether the `{` after an arrow starts an object, which then doesn't need parentheses.
     fn object_next(&self) -> bool {
         let third = Some(self.ahead(2));
         matches!((self.after(), third), (Tok::P("..."), _) | (Tok::Ident(_) | Tok::Str(_), Some(Tok::P(":")))) || matches!((self.after(), third), (Tok::Ident(_), Some(Tok::P(","))))
     }
-    fn pattern(&mut self) -> Res<Pattern> {
+    fn pattern(&mut self, first: usize) -> Res<Pattern> {
         let minus = self.eat("-");
         let p = match self.peek() {
             Tok::Int(n) => Pattern::Int(if minus { n.wrapping_neg() } else { n }),
@@ -2817,6 +2823,7 @@ impl<'a> Parser<'a, '_> {
                     self.local(n, false);
                     return Ok(Pattern::Any(Some(n)));
                 }
+                self.case_pattern(first, n);
                 let one = |p: &mut Self| {
                     if p.word("_") { return Ok(None); }
                     let n = p.new_name()?;

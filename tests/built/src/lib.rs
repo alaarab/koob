@@ -148,6 +148,16 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
 }
 
 fn all(load: impl Fn(&str, Built, &str) -> Result<Script, String>) -> Result<String, String> {
+    let old = load("old", built!("old"), "../save_web/old.koob")?;
+    let new = load("new", built!("new"), "../save_web/new.koob")?;
+    let bytes = old.call("start", [])?.save()?;
+    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(hex, include_str!("../../save_web/start.txt").trim());
+    let (state, changes) = new.restore_report(&bytes, None)?;
+    assert_eq!(state.get("hp")?.int(), -17);
+    assert_eq!(state.get("more")?.int(), 0);
+    assert_eq!(state.get("log.Busy.0")?.text(), "b");
+    assert_eq!(changes.len(), 2);
     decimals::check(load("decimals", built!("decimals"), "../decimals")?)?;
     let mut out = String::new();
     play(&mut out, "rocks", &mut load("rocks", built!("rocks"), "../../examples/rocks")?)?;

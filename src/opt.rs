@@ -436,7 +436,32 @@ fn count(code: &mut [Inst], uses: &mut [u32]) {
 fn sweep(code: &mut Vec<Inst>, uses: &mut [u32]) -> bool {
     let mut gone = vec![false; code.len()];
     let mut any = false;
+    let mut release = None;
     for (k, i) in code.iter_mut().enumerate().rev() {
+        // A temporary that only reads an item can borrow it. Match the
+        // same unchanged register in one straight run of reads. A store,
+        // call or branch might change who owns it or observe its count.
+        match i {
+            Inst::Runtime(None, "release", args, _) => release = Some((args[0], k)),
+            Inst::Runtime(None, "retain", args, _) => {
+                if let Some((r, at)) = release.take() {
+                    if r == args[0] {
+                        uses[r as usize] -= 2;
+                        gone[k] = true;
+                        gone[at] = true;
+                        any = true;
+                        continue;
+                    }
+                }
+            }
+            Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _)
+            | Inst::Load(r, ..) | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::KnownItem(r, ..) => {
+                if release.is_some_and(|(held, _)| held == *r) {
+                    release = None;
+                }
+            }
+            _ => release = None,
+        }
         let unused = match i {
             Inst::If(_, x, y) => {
                 any |= sweep(x, uses);
@@ -1502,6 +1527,28 @@ fn only_nonnegative_wrapped_indices_are_in_bounds() {
             assert!(b.code.iter().any(|i| matches!(i, Inst::Bin(Bin::Rem, ..))));
             assert_eq!(b.code.iter().any(|i| matches!(i, Inst::Item(..))), checked);
             assert_eq!(b.code.iter().any(|i| matches!(i, Inst::KnownItem(..))), !checked);
+        }
+    }).unwrap();
+}
+
+#[test]
+fn reading_a_row_borrows_it_until_a_change() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("rows", "function readRow(rows: int[][]): int {
+        const row = rows[0]
+        return row.length + row[0]
+    }
+    function changeRow(ref rows: int[][]): int {
+        const row = rows[0]
+        rows[0][0] = 1
+        return row.length + row[0]
+    }");
+    project.checked(|p| {
+        for (name, keep) in [("readRow", false), ("changeRow", true)] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            let mut b = crate::ir::Lower::func(p, &mut Default::default(), i);
+            body(p, &mut b);
+            assert_eq!(b.code.iter().any(|i| matches!(i, Inst::Runtime(_, "retain", ..))), keep);
         }
     }).unwrap();
 }

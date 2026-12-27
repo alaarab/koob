@@ -85,3 +85,19 @@ test("a zero remainder has no sign", () => {
   expect(-9 % 8 == -1)
   expect(8.5 % 8 != 0)
 })
+
+function negativeLeaves(n: int): int {
+  return n <= -1 ? n : negativeLeaves(n - 1) + negativeLeaves(n - 2)
+}
+
+function weightedLeaves(n: int): int {
+  return n < 2 ? n + 1 : weightedLeaves(n - 1) + weightedLeaves(n - 2)
+}
+
+test("recursive calls use the exact base case", () => {
+  expect(negativeLeaves(-9223372036854775808) == -9223372036854775808)
+  expect(negativeLeaves(-1) == -1)
+  expect(negativeLeaves(0) == -3)
+  expect(negativeLeaves(5) == -29)
+  expect(weightedLeaves(6) == 21)
+})

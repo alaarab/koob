@@ -233,11 +233,54 @@ fn inline_self(b: &mut Body, f: usize, locs: &mut Locs, left: &mut usize) {
     if total > SMALL || n * total > (2 * SMALL).min(*left) {
         return;
     }
+    let room = (2 * SMALL).min(*left) - n * total;
     *left -= n * total;
     let mut regs = b.regs.clone();
     let code = inline_block(b.code.clone(), &mut regs, &mut total, locs, &|g| (g == f).then_some(&*b));
     b.regs = regs;
     b.code = code;
+    // Charge the comparison and branch at each remaining site to the same budget.
+    if let Some((op, bound)) = base_case(b) {
+        let mut cost = 0;
+        calls(&b.code, &mut |g| cost += 4 * usize::from(g == f));
+        if cost <= room {
+            *left -= cost;
+            guard_calls(&mut b.code, f, op, bound);
+        }
+    }
+}
+
+/// A comparison with a constant followed by returning the argument needs no call frame.
+fn base_case(b: &Body) -> Option<(Bin, i64)> {
+    let [Inst::Int(k, bound), Inst::Bin(op, c, 0, by, _), Inst::If(test, yes, _), Inst::Return(result)] = b.code.as_slice() else { return None };
+    if b.params != 1 || *k == 0 || *c == 0 || k != by || c != test || !matches!(op, Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge | Bin::Eq | Bin::Ne) {
+        return None;
+    }
+    matches!(yes.as_slice(), [Inst::Copy(r, 0)] if result.as_slice() == [*r]).then_some((*op, *bound))
+}
+
+fn guard_calls(code: &mut Vec<Inst>, f: usize, op: Bin, bound: i64) {
+    for mut i in std::mem::take(code) {
+        match &mut i {
+            Inst::If(_, x, y) => {
+                guard_calls(x, f, op, bound);
+                guard_calls(y, f, op, bound);
+            }
+            Inst::Loop(x) => guard_calls(x, f, op, bound),
+            Inst::Call(out, g, args, _) if *g == f && out.len() == 1 && args.len() == 1 => {
+                let (r, a) = (out[0], args[0]);
+                // The destination is free until the call writes its answer.
+                if r != a {
+                    code.push(Inst::Int(r, bound));
+                    code.push(Inst::Bin(op, r, a, r, NO_CALL));
+                    code.push(Inst::If(r, vec![Inst::Copy(r, a)], vec![i]));
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        code.push(i);
+    }
 }
 
 fn inline<'b>(b: &mut Body, locs: &mut Locs, find: &impl Fn(usize) -> Option<&'b Body>) {

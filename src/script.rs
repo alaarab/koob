@@ -92,14 +92,15 @@ extern "C" {
     fn jit_chars();
     fn jit_enter(heap: *mut Run) -> *mut Run;
     fn jit_text(s: *const u8, len: i64) -> i64;
+    fn jit_list(desc: i64, len: i64) -> i64;
+    fn jit_unique(x: i64, desc: i64) -> i64;
+    fn jit_short() -> i32;
     fn jit_live() -> i64;
     fn jit_sweep();
     fn rt_retain(x: i64);
     fn rt_release(x: i64);
-    fn rt_list(desc: i64, len: i64) -> i64;
     fn rt_find_int(keys: i64, key: i64) -> i64;
     fn rt_find_text(keys: i64, key: i64) -> i64;
-    fn rt_unique(x: i64, desc: i64) -> i64;
     fn rt_text_eq(x: i64, y: i64) -> i64;
     fn jit_list_eq(x: i64, y: i64) -> i64;
     fn rt_hash_int(h: i64, x: i64) -> i64;
@@ -177,6 +178,22 @@ unsafe extern "C" fn host_memory(size: usize) -> *mut u8 {
 #[no_mangle]
 unsafe extern "C" fn host_memory_back(at: *mut u8, size: usize) {
     std::alloc::dealloc(at, std::alloc::Layout::from_size_align_unchecked(size, 64));
+}
+
+/// `jit_text` and `jit_list` give an empty one if there is no memory, so that all slots stay valid. This has to come after
+/// them, before the heap is unlocked.
+fn enough() -> Result<(), String> {
+    if unsafe { jit_short() } != 0 { Err("ran out of memory".into()) } else { Ok(()) }
+}
+/// The list, or a copy if something else holds it too. Without memory for that, nothing changes.
+unsafe fn unique(x: i64, desc: i64) -> Result<i64, String> {
+    let x = jit_unique(x, desc);
+    enough().map(|_| x)
+}
+/// `==` and hashes can't give back an error. A panic lets go of all locks on its way.
+fn walked<T>(x: T) -> T {
+    enough().unwrap();
+    x
 }
 
 /// Where an object's slots start, after its header.
@@ -609,7 +626,7 @@ impl Value {
                                 h = rt_hash_text(h, x);
                             }
                             Slot::List(_) => {
-                                h = jit_hash_list(h, x, left.as_mut().map_or(std::ptr::null_mut(), |n| n));
+                                h = walked(jit_hash_list(h, x, left.as_mut().map_or(std::ptr::null_mut(), |n| n)));
                                 if left.is_some_and(|n| n < 0) {
                                     return None;
                                 }
@@ -751,7 +768,7 @@ impl Lookup<'_> {
                     if f.2 {
                         let Ty::List(l) = ty else { unreachable!() };
                         if access == Access::Write {
-                            at.set(0, rt_unique(at.get(0), v.code().desc(l)));
+                            at.set(0, unique(at.get(0), v.code().desc(l))?);
                         }
                         ty = v.lists[l as usize];
                         at = v.items(at.get(0), ty)(0);
@@ -762,7 +779,7 @@ impl Lookup<'_> {
                     let i = part.parse().ok().filter(|&i: &usize| i < len);
                     let i = i.ok_or_else(|| format!("there is no item `{part}` in a list of {len}"))?;
                     if access == Access::Write {
-                        at.set(0, rt_unique(at.get(0), v.code().desc(l)));
+                        at.set(0, unique(at.get(0), v.code().desc(l))?);
                     }
                     ty = v.lists[l as usize];
                     at = v.items(at.get(0), ty)(i);
@@ -779,6 +796,7 @@ impl Lookup<'_> {
                     let i = match key {
                         Ty::Text => {
                             let t = jit_text(part.as_ptr(), part.len() as i64);
+                            enough()?;
                             let i = rt_find_text(at.get(0), t);
                             rt_release(t);
                             i
@@ -794,7 +812,7 @@ impl Lookup<'_> {
                     }
                     let values = at.part(1);
                     if access == Access::Write {
-                        values.set(0, rt_unique(values.get(0), v.code().desc(lists[1])));
+                        values.set(0, unique(values.get(0), v.code().desc(lists[1]))?);
                     }
                     ty = item;
                     at = v.items(values.get(0), ty)(i as usize);
@@ -826,9 +844,10 @@ impl Object {
             let (ty, _) = Lookup { access: Access::CheckWrite, ..self.lookup() }.find(path)?;
             let new = lower(&version, ty, to, &mut later)?;
             self.change(|o| {
-                let (dest, at) = o.find(path)?;
+                let kinds = o.version.slots(ty);
+                let (dest, at) = o.find(path).inspect_err(|_| release(&kinds, &new))?;
                 assert_eq!(dest, ty);
-                release(&o.version.slots(ty), &at.all(new.len()));
+                release(&kinds, &at.all(new.len()));
                 at.set_all(&new);
                 Ok(())
             })
@@ -868,7 +887,11 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value, later: &mut Vec<Object>) -> 
         return Ok(vec![n]);
     }
     Ok(vec![match (ty, x) {
-        (Ty::Text, Value::Text(s)) => jit_text(s.as_ptr(), s.len() as i64),
+        (Ty::Text, Value::Text(s)) => {
+            let t = jit_text(s.as_ptr(), s.len() as i64);
+            enough()?;
+            t
+        }
         (Ty::Enum(_), Value::Text(s)) => return lower(v, ty, Value::Case(s, vec![]), later),
         (Ty::Enum(e), Value::Case(s, mut items)) => {
             let e = &v.enums[e as usize];
@@ -902,7 +925,11 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value, later: &mut Vec<Object>) -> 
         }
         (Ty::List(l), Value::List(items)) => {
             let item = v.lists[l as usize];
-            let list = rt_list(v.code().desc(l), items.len() as i64);
+            let list = jit_list(v.code().desc(l), items.len() as i64);
+            if let Err(why) = enough() {
+                items.into_iter().for_each(|x| forget(v, x, later));
+                return Err(why);
+            }
             let at = v.items(list, item);
             let mut wrong = None;
             for (i, x) in items.into_iter().enumerate() {
@@ -991,7 +1018,7 @@ impl PartialEq for Object {
                     Slot::Int | Slot::Byte => a == b,
                     Slot::Float => f64::from_bits(a as u64) == f64::from_bits(b as u64),
                     Slot::Text => rt_text_eq(a, b) != 0,
-                    Slot::List(_) => jit_list_eq(a, b) != 0,
+                    Slot::List(_) => walked(jit_list_eq(a, b)) != 0,
                 }
             })
     }
@@ -1430,9 +1457,10 @@ impl Script {
         };
         unsafe {
             let dest = Place::new(slots.as_mut_ptr(), slots.len());
-            if !carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, dest) {
+            let complete = carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, dest);
+            if let Err(why) = enough().and_then(|_| if complete { Ok(()) } else { Err("a recursive case is missing its child after reload".into()) }) {
                 release(&to.slots(ty), &slots);
-                return Err("a recursive case is missing its child after reload".into());
+                return Err(why);
             }
             Ok(Value::Object(Object::with(&self.version, ty, slots)))
         }
@@ -1566,8 +1594,9 @@ unsafe fn fill(copied: &mut HashMap<(i64, Ty, i64), i64>, pending: &mut Vec<Pend
         (Ty::List(x), Ty::List(y)) => {
             let (x, item) = (a.lists[x as usize], b.lists[y as usize]);
             let len = len_of(from.get(0));
-            let new = rt_list(b.code().desc(y), len as i64);
-            if len > 0 {
+            let new = jit_list(b.code().desc(y), len as i64);
+            // It is also empty if there is no memory for it.
+            if len_of(new) > 0 {
                 pending.push(Pending::List(x, from.get(0), item, new));
             }
             rt_release(to.get(0));
@@ -1617,7 +1646,10 @@ unsafe fn fill(copied: &mut HashMap<(i64, Ty, i64), i64>, pending: &mut Vec<Pend
                             to.set(t.1, new);
                             continue;
                         }
-                        let new = rt_list(b.code().desc(y), 1);
+                        let new = jit_list(b.code().desc(y), 1);
+                        if len_of(new) == 0 {
+                            return;
+                        }
                         let at = b.items(new, item)(0);
                         if len_of(to.get(t.1)) == 1 {
                             let (kinds, base) = (b.slots(item), b.items(to.get(t.1), item)(0));

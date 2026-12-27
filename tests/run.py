@@ -982,6 +982,7 @@ def built_in():
     try:
         out = run(*built, "--features", "live").strip()
         # The same build has the test of values that Rust holds.
+        run("cargo", "test", "-q", "--release", "--lib", "--manifest-path", "tests/built/Cargo.toml", "--features", "live")
         out += ". " + run(*built[:-1], "copies", "--features", "live", "--", str(seed), "3000").splitlines()[0].split(" moved")[0] + " moved"
     finally:
         text = "".join(finish(plain))
@@ -1108,7 +1109,7 @@ if shutil.which("node"):
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "no_memory").strip().splitlines()[-1]
 
 
 def timed(name, job):

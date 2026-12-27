@@ -511,7 +511,8 @@ impl<'a> Pairs<'a> {
         }
         for k in 0..2 {
             let kinds = self.v.slots(types[k]);
-            let new = rt_list(self.v.code().desc(lists[k]), order.len() as i64);
+            let new = jit_list(self.v.code().desc(lists[k]), order.len() as i64);
+            enough()?;
             let mut at = Items::new(self.v, new, types[k]);
             for &i in &order {
                 let row = &self.columns[k][i * kinds.len()..(i + 1) * kinds.len()];
@@ -593,6 +594,7 @@ impl Reader<'_> {
                     self.from.1.spend(1, 2 * (HEADER + s.len()))?;
                     rt_release(to.get(0));
                     to.set(0, jit_text(s.as_ptr(), s.len() as i64));
+                    enough()?;
                     continue;
                 }
                 Plan::Struct(fields) => {
@@ -621,7 +623,8 @@ impl Reader<'_> {
                     let len = self.from.len()?;
                     if let (Some(to), Some((l, t, empty))) = (to, now) {
                         self.from.1.list(len, empty.len())?;
-                        let new = rt_list(v.code().desc(*l), len as i64);
+                        let new = jit_list(v.code().desc(*l), len as i64);
+                        enough()?;
                         rt_release(to.get(0));
                         to.set(0, new);
                         // The root can be released at any point, including after a bad first item.

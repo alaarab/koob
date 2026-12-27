@@ -2,11 +2,6 @@
 
 ## Unreleased
 
-- **Results that can change after updating.** A negative start in a list's `indexOf` counts back from the end.
-  A comparison passed to `sort` runs only for pairs, and descending integer keys work at the smallest integer.
-  `toFixed` keeps the low digits when a large decimal scale would lose precision.
-- In Rust, `Script::make` reports ambiguous type names. Passing an invalid enum number to a quick call or
-  a list write gives an error. A failed callback points to the line that called it.
 - **Objects and enums can hold more than 64 values.** The new limit is 65,535 slots, counting nested fields and the tag of an enum.
   The same limit applies separately to a call's arguments and to its results, including updated `ref` parameters.
 - **New: `koob run --profile PATH` and `koob test --profile PATH`** show which functions and lines take the CPU time, library work included. Some systems take
@@ -25,6 +20,16 @@
 - Counting loops can omit integer overflow checks when the number of iterations and the changes on each iteration prove the result fits.
 - `koob impact PATH` compares recorded games after each save and reports the first tick that changed,
   even if the final state agrees. Add `--against BASE` to compare two versions once.
+- A comparison passed to `sort` now calls functions only when comparing two items. For a costly key that should run once per item, use `sortBy`.
+  Sorting from high to low with `(a, b) => b - a` works even for the smallest `int`.
+- A negative start in a list's `indexOf` counts from the end, as in `at` and `slice`.
+- `toFixed` keeps the last digits at high precision. With `FLOAT_BITS = 32`, `0.5.toFixed(18)` used to give `0.499999992153374720`.
+- In Rust, `make` names both files if a type name is ambiguous. `quick` and `write` reject out-of-range `UncheckedCase` numbers.
+  Deep lists can pass through `adopt` without exhausting the stack. A failed Rust callback points to the line that called it.
+- In Rust, a script that has no memory for an argument or a change now gives back an error, also inside of a callback. Until now that ended the program,
+  or left the script locked forever. `==` and `hash` on deep values panic instead.
+- Loops share only the processors that the process may use, on Linux and Windows.
+- More errors show a repair, including a missing starting value in `reduce`, `=` in a comparison and a misspelled field name.
 
 ## 0.1.4
 

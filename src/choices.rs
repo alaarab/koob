@@ -118,7 +118,7 @@ impl Guard {
     }
 }
 
-impl Out {
+impl Out<'_> {
     pub(super) fn guarded(&mut self, i: &Inst, body: &Body) -> bool {
         let (Some(facts), Inst::If(c, yes, no)) = (&self.choices, i) else { return false };
         if yes.is_empty() || no.is_empty() || yes.len() + no.len() > 12 { return false; }

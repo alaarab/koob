@@ -605,12 +605,13 @@ impl Rows {
         let at = Place { at: (x as usize + HEADER) as *mut u8, cells: self.cells.clone(), first: 0 };
         Column { at, kinds: &self.kinds, len: len_of(x), step: self.step, runs: self.runs.as_deref() }.read()
     }
-    /// A new list. This is for the `T` that `new` had.
+    /// A new list, or a part of one if `enough` says that there is no memory. This is for the `T` that `new` had.
     unsafe fn list<T: Flat>(&self, items: &[T]) -> i64 {
-        let x = rt_list(self.desc, items.len() as i64);
-        if !items.is_empty() {
+        let x = jit_list(self.desc, items.len() as i64);
+        // It is also empty if there is no memory for it.
+        if len_of(x) > 0 {
             let at = Place { at: (x as usize + HEADER) as *mut u8, cells: self.cells.clone(), first: 0 };
-            Column { at, kinds: &self.kinds, len: items.len(), step: self.step, runs: self.runs.as_deref() }.fill(items, false);
+            Column { at, kinds: &self.kinds, len: items.len(), step: self.step, runs: self.runs.as_deref() }.fill(items);
         }
         x
     }
@@ -657,22 +658,38 @@ impl Column<'_> {
         });
         out
     }
-    /// Writes an item to each place, and lets go of what was there if there was something.
-    unsafe fn fill<T: Flat>(mut self, items: &[T], old: bool) {
+    /// Writes an item to each place, where nothing was before.
+    unsafe fn fill<T: Flat>(mut self, items: &[T]) {
         if let Some(runs) = self.runs {
             return self.copy(runs, items.as_ptr() as *mut u8, size_of::<T>(), false);
         }
-        let (count, old) = (self.kinds.len(), old && self.kinds.iter().any(|k| k.is_ref()));
-        with_slots::<64, _>(count, |slots| {
+        with_slots::<64, _>(self.kinds.len(), |slots| {
             for x in items {
                 x.give(&mut Sink(slots.iter_mut()));
-                if old {
-                    release(self.kinds, &self.at.all(count));
-                }
                 self.at.set_all(slots);
                 self.at.at = self.at.at.wrapping_add(self.step);
             }
         });
+    }
+    /// Writes an item to each place, and lets go of what was there. Without memory for all of them, nothing changes.
+    unsafe fn replace<T: Flat>(mut self, items: &[T]) -> Result<(), String> {
+        if !self.kinds.iter().any(|k| k.is_ref()) {
+            self.fill(items);
+            return Ok(());
+        }
+        let count = self.kinds.len();
+        let mut new = vec![0; count * items.len()];
+        items.iter().zip(new.chunks_mut(count)).for_each(|(x, slots)| x.give(&mut Sink(slots.iter_mut())));
+        if let Err(why) = enough() {
+            new.chunks(count).for_each(|slots| release(self.kinds, slots));
+            return Err(why);
+        }
+        for slots in new.chunks(count) {
+            release(self.kinds, &self.at.all(count));
+            self.at.set_all(slots);
+            self.at.at = self.at.at.wrapping_add(self.step);
+        }
+        Ok(())
     }
 }
 
@@ -696,6 +713,7 @@ impl Version {
                 item.give(&mut Sink(slots.iter_mut()));
                 let valid = self.cases_fit(ty, 0, &|i| slots[i]);
                 release(&kinds, slots);
+                enough()?;
                 if !valid {
                     return Err(BAD_CASE.into());
                 }
@@ -754,7 +772,7 @@ impl Lookup<'_> {
         let (l, at) = self.list(list)?;
         let v = self.version;
         if self.access == Access::Write {
-            at.set(0, rt_unique(at.get(0), v.code().desc(l)));
+            at.set(0, unique(at.get(0), v.code().desc(l))?);
         }
         let x = at.get(0);
         let mut ty = v.lists[l as usize];
@@ -845,6 +863,7 @@ impl Value {
                     version.check_cases(version.lists[l as usize], &items)?;
                 }
                 let new = rows.list(&items);
+                enough().inspect_err(|_| rt_release(new))?;
                 rt_release(at.get(0));
                 at.set(0, new);
                 return Ok(());
@@ -856,8 +875,7 @@ impl Value {
                 if let Some(ty) = ty {
                     version.check_cases(ty, &items)?;
                 }
-                c.fill(&items, true);
-                Ok(())
+                c.replace(&items)
             })
         }) }
     }
@@ -875,7 +893,8 @@ impl Value {
                 return Err(format!("there is no item `{i}` in a list of {}", len_of(old)));
             }
             let empty = if rows.contains(&None) { v.default_slots(item)? } else { vec![] };
-            let new = rt_list(v.code().desc(l), rows.len() as i64);
+            let new = jit_list(v.code().desc(l), rows.len() as i64);
+            enough()?;
             let (from, to, kinds) = (v.items(old, item), v.items(new, item), v.slots(item));
             for (k, row) in rows.iter().enumerate() {
                 let slots = match row {
@@ -1097,6 +1116,16 @@ impl<A: Args, R: Gives> Quick<A, R> {
         let _heap = self.version.heap.lock();
         let mut bigs = Bigs { next: self.bigs[0].iter(), spare: None };
         A::fill(args, &mut bigs, &mut Sink(from.iter_mut()));
+        // Until the call, the arguments that the heap has still belong to this function.
+        let give_up = |from: &[i64], why| {
+            self.refs.iter().for_each(|&i| unsafe { rt_release(from[i]) });
+            Err(why)
+        };
+        if !self.refs.is_empty() {
+            if let Err(why) = enough() {
+                return give_up(from, why);
+            }
+        }
         for &(at, ty) in &self.checks {
             let v = &self.version;
             let valid = if let Ty::List(l) = ty {
@@ -1113,9 +1142,7 @@ impl<A: Args, R: Gives> Quick<A, R> {
                 v.cases_fit(ty, at, &|i| from[i])
             };
             if !valid {
-                // No arguments have passed to the function yet.
-                self.refs.iter().for_each(|&i| unsafe { rt_release(from[i]) });
-                return Err(BAD_CASE.into());
+                return give_up(from, BAD_CASE.into());
             }
         }
         for &k in &self.singles {

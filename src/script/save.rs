@@ -9,6 +9,26 @@ use super::*;
 const START: &[u8] = b"state\x01";
 /// How many lists, structs and enums can be inside of each other.
 const DEEPEST: usize = 500;
+// Limit both the file and the space it can ask for. A length that fits in
+// the file may still describe wide items, or be nested inside another list.
+const MAX_BYTES: usize = 64 << 20;
+const TOO_BIG: &str = "this saved value is damaged or would need too much memory";
+struct Budget(usize);
+impl Budget {
+    fn spend(&mut self, n: usize, size: usize) -> Result<(), String> {
+        let bytes = n.checked_mul(size).ok_or(TOO_BIG)?;
+        self.0 = self.0.checked_sub(bytes).ok_or(TOO_BIG)?;
+        Ok(())
+    }
+    fn list(&mut self, n: usize, slots: usize) -> Result<(), String> {
+        // Blocks include a header and round up to a power of two.
+        if n > 0 {
+            self.spend(1, HEADER * 2)?;
+            self.spend(n, (slots * 8).max(1) * 2)?;
+        }
+        Ok(())
+    }
+}
 /// The types that are not in the table. What comes after them is the first one in it.
 const PLAIN: [Ty; 4] = [Ty::Int, Ty::Float, Ty::Bool, Ty::Text];
 const STRUCT: u64 = 0;
@@ -45,6 +65,7 @@ struct Writer<'a> {
     v: &'a Version,
     out: Vec<u8>,
     types: Vec<Ty>,
+    room: Budget,
 }
 impl Writer<'_> {
     /// Seven bits in each byte, and the highest says whether more follow.
@@ -123,13 +144,20 @@ impl Writer<'_> {
         if deep > DEEPEST {
             return Err(format!("this can't be saved, because more than {DEEPEST} values are inside of each other"));
         }
+        if self.out.len() >= MAX_BYTES {
+            return Err(TOO_BIG.into());
+        }
         let v = self.v;
         match t {
             Ty::Int => self.number((slots[0] << 1 ^ slots[0] >> 63) as u64),
             Ty::Float if v.single => self.out.extend((f64::from_bits(slots[0] as u64) as f32).to_le_bytes()),
             Ty::Float => self.out.extend(slots[0].to_le_bytes()),
             Ty::Bool => self.out.push(slots[0] as u8),
-            Ty::Text => self.bytes(std::slice::from_raw_parts((slots[0] as usize + HEADER) as *const u8, len_of(slots[0]))),
+            Ty::Text => {
+                let text = bytes_of(slots[0]);
+                self.room.spend(1, 2 * (HEADER + text.len()))?;
+                self.bytes(text);
+            }
             Ty::Struct(s) => {
                 let fields = &v.structs[s as usize].fields;
                 if fields.is_empty() {
@@ -151,6 +179,8 @@ impl Writer<'_> {
             }
             Ty::Map(m) => {
                 self.number(len_of(slots[0]) as u64);
+                let types = v.maps[m as usize].0;
+                self.room.spend(len_of(slots[0]), 256 + 8 * (v.count(types[0]) + v.count(types[1])))?;
                 for k in 0..2 {
                     self.items(slots[k], v.maps[m as usize].0[k], deep)?;
                 }
@@ -160,6 +190,7 @@ impl Writer<'_> {
         Ok(())
     }
     unsafe fn items(&mut self, list: i64, item: Ty, deep: usize) -> Result<(), String> {
+        self.room.list(len_of(list), self.v.count(item))?;
         let mut slots = vec![0; self.v.count(item)];
         let mut at = Items::new(self.v, list, item);
         for _ in 0..len_of(list) {
@@ -187,7 +218,7 @@ impl Items {
 }
 
 /// The bytes that are left to read.
-struct Bytes<'a>(&'a [u8]);
+struct Bytes<'a>(&'a [u8], Budget);
 impl<'a> Bytes<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         if n > self.0.len() {
@@ -201,7 +232,7 @@ impl<'a> Bytes<'a> {
         let mut x = 0;
         for k in 0..10 {
             let b = self.take(1)?[0];
-            if k == 9 && b > 1 {
+            if k == 9 && b > 1 || k != 0 && b == 0 {
                 break;
             }
             x |= (b as u64 & 127) << (7 * k);
@@ -218,10 +249,26 @@ impl<'a> Bytes<'a> {
     }
     fn text(&mut self) -> Result<&'a [u8], String> {
         let n = self.len()?;
-        self.take(n)
+        let bytes = self.take(n)?;
+        std::str::from_utf8(bytes).map_err(|_| DAMAGED)?;
+        Ok(bytes)
+    }
+    fn flag(&mut self) -> Result<bool, String> {
+        match self.take(1)?[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(DAMAGED.into()),
+        }
     }
     fn many<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T, String>) -> Result<Vec<T>, String> {
-        (0..self.len()?).map(|_| f(self)).collect()
+        let n = self.len()?;
+        // Also allow for checking distinct names and planning both a read and a skip.
+        self.1.spend(n, 256)?;
+        let mut result = Vec::with_capacity(n);
+        for _ in 0..n {
+            result.push(f(self)?);
+        }
+        Ok(result)
     }
 }
 
@@ -233,21 +280,27 @@ enum Saved<'a> {
     List(usize),
     Map([usize; 2]),
 }
+fn distinct<T>(parts: &[(&[u8], T)]) -> Result<(), String> {
+    let mut names: Vec<_> = parts.iter().map(|f| f.0).collect();
+    names.sort_unstable();
+    if names.windows(2).any(|w| w[0] == w[1]) { Err(DAMAGED.into()) } else { Ok(()) }
+}
 fn table<'a>(from: &mut Bytes<'a>) -> Result<Vec<Saved<'a>>, String> {
     let count = from.len()?;
+    from.1.spend(count, 1024)?;
     let ty = |from: &mut Bytes| from.number().and_then(|k| if k < (PLAIN.len() + count) as u64 { Ok(k as usize) } else { Err(DAMAGED.into()) });
     (0..count).map(|_| Ok(match from.number()? {
         STRUCT => {
             let (name, fields) = (from.text()?, from.many(|b| Ok((b.text()?, ty(b)?)))?);
-            let mut names: Vec<_> = fields.iter().map(|f| f.0).collect();
-            names.sort_unstable();
-            // Two of them would go to the same place.
-            if names.windows(2).any(|w| w[0] == w[1]) {
-                return Err(DAMAGED.into());
-            }
+            distinct(&fields)?;
             Saved::Struct(name, fields)
         }
-        ENUM => Saved::Enum(from.text()?, from.many(|b| Ok((b.text()?, b.many(|b| Ok((ty(b)?, b.take(1)?[0] == 1)))?)))?),
+        ENUM => {
+            let name = from.text()?;
+            let cases = from.many(|b| Ok((b.text()?, b.many(|b| Ok((ty(b)?, b.flag()?)))?)))?;
+            distinct(&cases)?;
+            Saved::Enum(name, cases)
+        }
         LIST => Saved::List(ty(from)?),
         MAP => Saved::Map([ty(from)?, ty(from)?]),
         _ => return Err(DAMAGED.into()),
@@ -339,7 +392,7 @@ struct Reader<'a> {
     from: Bytes<'a>,
     /// Whether the Floats have 32 bits.
     single: bool,
-    plans: Vec<Plan>,
+    plans: &'a [Plan],
 }
 impl Reader<'_> {
     /// Reads a value, and puts it where `to` holds another one, whose texts and lists it gives back. `to` can be dropped at any
@@ -348,8 +401,7 @@ impl Reader<'_> {
         if deep > DEEPEST {
             return Err(DAMAGED.into());
         }
-        // The plans don't change any more.
-        let plan = &*(&self.plans[plan] as *const Plan);
+        let plan = &self.plans[plan];
         let x = match plan {
             Plan::Int => {
                 let x = self.from.number()?;
@@ -363,26 +415,24 @@ impl Reader<'_> {
                 };
                 (if self.v.single { x as f32 as f64 } else { x }).to_bits() as i64
             }
-            Plan::Bool => match self.from.take(1)?[0] {
-                x @ (0 | 1) => x as i64,
-                _ => return Err(DAMAGED.into()),
-            },
+            Plan::Bool => self.from.flag()? as i64,
             Plan::Text => {
                 let s = self.from.text()?;
                 let Some(to) = to else { return Ok(()) };
+                self.from.1.spend(1, 2 * (HEADER + s.len()))?;
                 rt_release(to[0]);
                 to[0] = jit_text(s.as_ptr(), s.len() as i64);
                 return Ok(());
             }
             Plan::Struct(fields) => {
-                if fields.is_empty() {
-                    self.from.take(1)?;
+                if fields.is_empty() && self.from.take(1)?[0] != 0 {
+                    return Err(DAMAGED.into());
                 }
                 return fields.iter().try_for_each(|&(p, at)| self.value(p, to.as_deref_mut().zip(at).map(|(t, at)| &mut t[at..]), deep + 1));
             }
             Plan::Enum(cases, now) => {
-                let case = self.from.number()?;
-                let (i, fields) = cases.get(case as usize).ok_or(DAMAGED)?;
+                let case = usize::try_from(self.from.number()?).map_err(|_| DAMAGED)?;
+                let (i, fields) = cases.get(case).ok_or(DAMAGED)?;
                 // A case that is gone leaves what was there.
                 let mut to = to.filter(|_| i.is_some());
                 if let (Some(to), Some((kinds, empty)), Some(i)) = (to.as_deref_mut(), now, i) {
@@ -397,6 +447,7 @@ impl Reader<'_> {
                 let (Some(to), Some((list, ty, empty))) = (to, now) else {
                     return (0..len).try_for_each(|_| self.value(*item, None, deep + 1));
                 };
+                self.from.1.list(len, empty.len())?;
                 let new = rt_list(self.v.code().desc(*list), len as i64);
                 rt_release(to[0]);
                 to[0] = new;
@@ -435,6 +486,11 @@ impl Reader<'_> {
         };
         let v = self.v;
         let (types, lists) = v.maps[m as usize];
+        // The pairs, their slots, the sort and the final lists coexist.
+        self.from.1.spend(len, 256 + 8 * (v.count(types[0]) + v.count(types[1])))?;
+        for t in types {
+            self.from.1.list(len, v.count(t))?;
+        }
         let empty = types.map(|t| v.empty(t));
         let mut all = vec![];
         let mut result = Ok(());
@@ -494,12 +550,15 @@ impl Value {
     pub fn save(&self) -> Result<Vec<u8>, String> {
         let Value::Object(o) = self else { return Err("only a list, a map, a struct or an enum that the code made can be saved".into()) };
         let v = &*o.version;
-        let mut w = Writer { v, out: START.to_vec(), types: vec![] };
+        let mut w = Writer { v, out: START.to_vec(), types: vec![], room: Budget(MAX_BYTES) };
         w.out.push(v.single as u8);
         w.find(o.ty);
         w.table();
         let _heap = v.heap.lock();
         unsafe { w.value(o.ty, &o.slots, 0)? };
+        if w.out.len() > MAX_BYTES - 8 {
+            return Err(TOO_BIG.into());
+        }
         let end = sum(&w.out);
         w.out.extend(end);
         Ok(w.out)
@@ -525,11 +584,15 @@ impl Script {
         if bytes[start] != START[start] {
             return Err("this value was saved in another format, by another version of the compiler".into());
         }
+        if bytes.len() > MAX_BYTES {
+            return Err(TOO_BIG.into());
+        }
         let (rest, end) = bytes.split_at(bytes.len() - 8);
         if sum(rest) != end || rest[start + 1] > 1 {
             return Err(DAMAGED.into());
         }
-        let mut from = Bytes(&rest[start + 2..]);
+        let space = MAX_BYTES.min((1 << 20) + bytes.len().saturating_mul(256).min(MAX_BYTES));
+        let mut from = Bytes(&rest[start + 2..], Budget(space));
         let types = table(&mut from)?;
         let mut plans = Plans { v, types: &types, all: vec![], made: HashMap::new() };
         let name = match types.first().ok_or(DAMAGED)? {
@@ -546,7 +609,7 @@ impl Script {
             None => v.empty(ty),
             Some(x) => unsafe { lower(v, ty, x, &mut later)? },
         };
-        let mut r = Reader { v, from, single: rest[start + 1] == 1, plans: plans.all };
+        let mut r = Reader { v, from, single: rest[start + 1] == 1, plans: &plans.all };
         let result = unsafe { r.value(first, Some(&mut slots), 0).and_then(|_| r.whole(ty, &slots)) };
         let result = if r.from.0.is_empty() { result } else { result.and(Err(DAMAGED.into())) };
         unsafe {

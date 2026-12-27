@@ -97,6 +97,8 @@ fn save() {
     changed();
     limits();
     damaged();
+    malformed();
+    expansion();
     assert_eq!(Script::live(), 0, "something is left in memory");
 }
 
@@ -306,4 +308,34 @@ fn damaged() {
     *double.last_mut().unwrap() = 0;
     double.extend(vec![0; 500]);
     assert!(a.restore(&signed(&head(&double))).is_err());
+}
+
+fn malformed() {
+    let s = rules("malformed", "enum E { A, B }\nfunction f(e: E, xs: string[]) {}");
+    let mut accepted = vec![];
+    for (why, data) in [
+        ("invalid UTF-8", &[1, 2, 3, 1, 1, 255][..]),
+        ("overlong length", &[1, 2, 3, 128, 0]),
+        ("duplicate case", &[1, 1, 1, b'E', 2, 1, b'A', 0, 1, b'A', 0, 0]),
+        ("invalid box flag", &[1, 1, 1, b'E', 1, 1, b'A', 1, 0, 2, 0, 0]),
+    ] {
+        if s.restore(&signed(&[&b"state\x01\0"[..], data].concat())).is_ok() {
+            accepted.push(why);
+        }
+    }
+    assert!(accepted.is_empty(), "accepted {accepted:?}");
+}
+
+// A short save of empty rows can name a very wide type in today's code.
+fn expansion() {
+    let fields = (0..64).map(|i| format!("x{i}: int")).collect::<Vec<_>>().join(", ");
+    let s = rules("wide", &format!("type Row = {{ {fields} }}\nfunction f(rows: Row[]) {{}}"));
+    let mut bytes = b"state\x01\0\x02\x02\x05\0\x03Row\0".to_vec();
+    bytes.push(1);
+    bytes.push(0);
+    assert_eq!(s.restore(&signed(&bytes)).unwrap().get("0.x63").unwrap().int(), 0);
+    bytes.truncate(bytes.len() - 2);
+    bytes.extend([0x90, 0x4e]); // 10,000
+    bytes.resize(bytes.len() + 10_000, 0);
+    assert!(s.restore(&signed(&bytes)).is_err());
 }

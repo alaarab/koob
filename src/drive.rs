@@ -396,13 +396,18 @@ fn play(
     let mut main = if game.keys { game.helpers() } else { String::new() };
     main += &game.checks();
     writeln!(main, "function {MADE}.time(step: int): string {{ return `${{(step / {STEPS}).{}(2)}} s ` }}", Names::written("toFixed")).unwrap();
+    let first = p.file_names().len() - page::FILES.len();
+    let driver = first + scripts.len();
+    let shared_lines = main.lines().count() as u32;
+    let mut preceding = 0;
     let mut files = Vec::new();
     let mut entries = Vec::new();
     for (i, &(name, text)) in scripts.iter().enumerate() {
         let prefix = if i == 0 { String::new() } else { format!("r{i}_") };
         let [functions, body] = translate(text, game, track, &prefix).map_err(|Error(line, e)| format!("{name}:{line}: {e}"))?;
         files.push((name, functions));
-        entries.push(format!("{MADE}.{prefix}main"));
+        entries.push((format!("{MADE}.{prefix}main"), preceding));
+        preceding += body.lines().count() as u32;
         main += &body;
     }
     let lines: Vec<_> = files.iter().map(|(name, text)| (*name, text.as_str())).collect();
@@ -412,14 +417,26 @@ fn play(
         let (width, height) = web::size(prog);
         *CANVAS.lock().unwrap() = Some(Canvas::new(width, height, &dir));
         unsafe { jit_picture = Some(save_picture) };
-        let roots: Vec<_> = entries.iter().map(|name| entry(prog, name).unwrap()).collect();
+        let roots: Vec<_> = entries.iter().map(|(name, _)| entry(prog, name).unwrap()).collect();
         let h = hash::hash(prog);
         let code = jit::compile(prog, &reachable(&h.func_calls, roots.iter()), &[], true, None);
         for (i, root) in roots.into_iter().enumerate() {
             if track {
                 unsafe { jit_sample_count = 0 };
             }
-            let result = code.run(code.func(root), &[(0, 0), (1, 0)], timeout_ms, crate::cli::MEMORY);
+            let mut result = code.run(code.func(root), &[(0, 0), (1, 0)], timeout_ms, crate::cli::MEMORY);
+            // A single replay has one script file followed by one driver.
+            // Report traps in generated code at the same place in either mode.
+            if let Outcome::Failed(_, Some((file, line))) = &mut result {
+                if *file == driver && *line > shared_lines + entries[i].1 {
+                    *line -= entries[i].1;
+                }
+                if *file == first + i {
+                    *file = first;
+                } else if *file >= driver {
+                    *file -= scripts.len() - 1;
+                }
+            }
             if !each(i, result) {
                 complete = false;
                 break;
@@ -443,7 +460,7 @@ pub fn played() -> Played {
 /// What went wrong while a script played, and where.
 type Wrong = (Option<(usize, u32)>, String);
 
-fn outcome(game: &Game, names: &[String], name: &str, index: usize, r: Outcome) -> Result<(), Wrong> {
+fn outcome(game: &Game, names: &[String], name: &str, r: Outcome) -> Result<(), Wrong> {
     let after = format!(", after {:.2} s of the game", played().step as f64 / STEPS);
     match r {
         Outcome::Done(0, _) => Ok(()),
@@ -452,7 +469,7 @@ fn outcome(game: &Game, names: &[String], name: &str, index: usize, r: Outcome) 
             Err((Some((r.file, r.line)), format!("never \"{}\", but this was true{after}", r.title)))
         }
         // The script comes after the program's own files.
-        Outcome::Failed(why, Some((f, line))) if f == names.len() - page::FILES.len() + index => Err((None, format!("{name}:{line}: {why}{after}"))),
+        Outcome::Failed(why, Some((f, line))) if f == names.len() - page::FILES.len() => Err((None, format!("{name}:{line}: {why}{after}"))),
         Outcome::Failed(why, at) => Err((at.filter(|a| a.0 < names.len()), why + &after)),
     }
 }
@@ -460,8 +477,8 @@ fn outcome(game: &Game, names: &[String], name: &str, index: usize, r: Outcome) 
 fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) -> Result<(), Wrong> {
     let names = p.file_names();
     let mut result = Ok(());
-    play(p, game, &[(name, text)], timeout_ms, false, |i, r| {
-        result = outcome(game, &names, name, i, r);
+    play(p, game, &[(name, text)], timeout_ms, false, |_, r| {
+        result = outcome(game, &names, name, r);
         true
     }).map_err(|e| (None, e))?;
     result
@@ -489,7 +506,7 @@ pub(crate) fn samples(
         if n < 0 {
             return each(vec![], Err(format!("{name}: too many samples in one replay")));
         }
-        let result = outcome(game, &names, name, i, r).map_err(|(at, e)| match at {
+        let result = outcome(game, &names, name, r).map_err(|(at, e)| match at {
             Some((file, line)) => format!("{}:{line}: {e}", names[file]),
             None => e,
         });

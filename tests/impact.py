@@ -125,3 +125,12 @@ with tempfile.TemporaryDirectory() as folder:
     out = compare(2, "no baseline, 1 failed")
     assert "b.play:2: there is no variable `ghostValue`" in out, out
     assert out.count("1.00 s  60") == out.count("1.00 s  420") == 1, out
+
+    # Overflow inside the shared random input helper has the same location
+    # whether a recording is played alone or with others.
+    (old / code.name).write_text("function start(): int { return 0 }\n"
+                                 "function step(x: int, i: Input): int { return x + 1 }\n")
+    for path in (old / "replays").glob("*.play"):
+        path.write_text("random 9223372036854775807\n0.1\n")
+    out = compare(2, "no baseline, 3 failed")
+    assert out.count("page:1: integer overflow") == 3, out

@@ -93,3 +93,13 @@ the midpoint without a bounds branch. The checks protect programs that
 use other inputs. A useful optimization would have to prove the bounds
 or preserve the failure. I did not isolate the extra live instructions.
 This measures one kind of query and excludes time to edit or compile.
+
+## Large texts and numeric boundaries
+
+Seeds 271304 through 271343 added UTF-8 slices and searches in long
+repetitions, signed division near both integer limits, clamping large
+floats and reading subnormals. The next 80 seeds, 271344 through 271423,
+also ran an update that checks the complete expected text inside
+WebAssembly. All passed. The generator now checks the full text before
+comparing hashes, so two different strings with the same hash would fail
+the check too.

@@ -46,7 +46,7 @@ fn is_plain(code: &[Inst], plain: &Plain, stores: bool) -> bool {
 }
 fn cost(code: &[Inst], plain: &Plain) -> u64 {
     let one = |i: &Inst| match i {
-        Inst::Loop(x) => 16 * cost(x, plain),
+        Inst::Loop(x, _) => 16 * cost(x, plain),
         Inst::If(_, x, y) => 1 + (cost(x, plain) + cost(y, plain)) / 2,
         Inst::Call(_, f, ..) => 5 + plain.get(f).copied().unwrap_or(10),
         Inst::Runtime(..) => 20,
@@ -100,7 +100,7 @@ impl Func {
 pub fn shallow(i: &Inst) -> Inst {
     match i {
         Inst::If(c, ..) => Inst::If(*c, vec![], vec![]),
-        Inst::Loop(_) => Inst::Loop(vec![]),
+        Inst::Loop(_, at) => Inst::Loop(vec![], *at),
         i => i.clone(),
     }
 }
@@ -114,7 +114,7 @@ fn count(code: &[Inst], writes: &mut [u32], reads: &mut [u32]) {
 /// that all the work stays on one core.
 pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<Body>) {
     let mut any = false;
-    each(&b.code, &mut |i| any |= matches!(i, Inst::Loop(_)));
+    each(&b.code, &mut |i| any |= matches!(i, Inst::Loop(..)));
     if !any {
         return;
     }
@@ -196,7 +196,7 @@ fn counted(f: &Func, code: &[Inst], straight: bool) -> Option<Counted> {
                     inside || !straight && k > 0 && matches!(code[k - 1], Inst::Copy(r, _) if r == i)
                 }
                 Inst::If(_, x, y) => steps(f, changed, x, i, false, inside, straight) && steps(f, changed, y, i, false, inside, straight),
-                Inst::Loop(x) => steps(f, changed, x, i, false, true, straight),
+                Inst::Loop(x, _) => steps(f, changed, x, i, false, true, straight),
                 x => {
                     let mut fine = true;
                     registers(&mut x.clone(), &mut |r, w| fine &= !w || *r != i);
@@ -242,13 +242,13 @@ fn rounds(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
                 let x = rounds(f, x);
                 out.push(Inst::If(c, x, rounds(f, y)));
             }
-            Inst::Loop(x) => {
+            Inst::Loop(x, at) => {
                 let x = rounds(f, x);
                 if let Some(l) = Some(&x).filter(|x| never_fails(x)).and_then(|x| counted(f, x, false).or_else(|| moves_early(f, x))) {
                     let end = limit(f, &x, &l, &mut out);
                     out.push(Inst::Rounds(l.i, end));
                 }
-                out.push(Inst::Loop(x));
+                out.push(Inst::Loop(x, at));
             }
             i => out.push(i),
         }
@@ -276,7 +276,7 @@ fn never_fails(code: &[Inst]) -> bool {
     each(code, &mut |i| match i {
         Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..) | Inst::Item(..) => fine = false,
         Inst::Runtime(_, name, _, _) => fine &= ["sin", "cos", "atan2", "exp", "ln", "pow", "noise", "fmod"].contains(name),
-        Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. } | Inst::Loop(_) | Inst::Rounds(..) | Inst::Return(_) => fine = false,
+        Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. } | Inst::Loop(..) | Inst::Rounds(..) | Inst::Return(_) => fine = false,
         _ => {}
     });
     fine
@@ -292,7 +292,7 @@ fn room(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
                 let x = room(f, x);
                 out.push(Inst::If(c, x, room(f, y)));
             }
-            Inst::Loop(x) => {
+            Inst::Loop(x, at) => {
                 let mut x = room(f, x);
                 if let Some(l) = counted(f, &x, true) {
                     let mut end = None;
@@ -314,7 +314,7 @@ fn room(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
                         x.splice(k..k + 4, [Inst::Bin(Bin::AddWrap, at, base, l.i, 0), Inst::KnownItem(to, list, at, size)]);
                     }
                 }
-                out.push(Inst::Loop(x));
+                out.push(Inst::Loop(x, at));
             }
             i => out.push(i),
         }
@@ -392,7 +392,7 @@ fn groups(f: &Func, code: &[Inst]) -> Groups {
 /// The registers with lists that this code, which comes right before the loop, has just made or
 /// made unique. Every variable holds its own count, so no other register has the same list.
 fn just_made(before: &[Inst], code: &[Inst], groups: &Groups) -> HashMap<R, R> {
-    let after = before.iter().rposition(|i| matches!(i, Inst::Store(..) | Inst::Call(..) | Inst::Given(..) | Inst::If(..) | Inst::Loop(_)));
+    let after = before.iter().rposition(|i| matches!(i, Inst::Store(..) | Inst::Call(..) | Inst::Given(..) | Inst::If(..) | Inst::Loop(..)));
     let mut made: HashMap<R, R> = HashMap::new();
     for i in &before[after.map_or(0, |k| k + 1)..] {
         match i {
@@ -449,16 +449,16 @@ fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: u
                 let x = share(f, x, plain, groups, first, chunks);
                 out.push(Inst::If(c, x, share(f, y, plain, groups, first, chunks)));
             }
-            Inst::Loop(x) => {
+            Inst::Loop(x, at) => {
                 let l = counted(f, &x, false);
                 match l.and_then(|l| Some((independent(f, &x, &l, plain, groups, &just_made(&out, &x, groups))?, l))) {
                     Some((sums, l)) => {
                         let id = first + chunks.len();
                         chunks.push(chunk(f, &x, &l, &sums, id, plain, &mut out));
                         let Some(Inst::If(_, _, last)) = out.last_mut() else { unreachable!() };
-                        last.push(Inst::Loop(x));
+                        last.push(Inst::Loop(x, at));
                     }
-                    None => out.push(Inst::Loop(share(f, x, plain, groups, first, chunks))),
+                    None => out.push(Inst::Loop(share(f, x, plain, groups, first, chunks), at)),
                 }
             }
             i => out.push(i),
@@ -589,7 +589,7 @@ fn new_each_round(code: &[Inst], changed: &HashSet<R>, known: &mut HashSet<R>) -
                     };
                     fine
                 }
-                Inst::Loop(x) => new_each_round(x, changed, &mut known.clone()),
+                Inst::Loop(x, _) => new_each_round(x, changed, &mut known.clone()),
                 _ => true,
             };
         if !fine {
@@ -658,7 +658,7 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, sums: &[R], id: usize, plain:
     if !sums.is_empty() {
         body = measure(body, &totals, &mut regs);
     }
-    inner.push(Inst::Loop(body));
+    inner.push(Inst::Loop(body, None));
     for (k, &(sum, total)) in totals.iter().enumerate() {
         inner.push(Inst::Store(args_at, slot(args.len() + 2 * k, false), sum));
         inner.push(Inst::Store(args_at, slot(args.len() + 2 * k + 1, true), total));
@@ -711,7 +711,7 @@ pub(super) fn rename(code: &mut [Inst], f: &mut impl FnMut(&mut R, bool)) {
                 rename(x, f);
                 rename(y, f);
             }
-            Inst::Loop(x) => rename(x, f),
+            Inst::Loop(x, _) => rename(x, f),
             _ => {}
         }
     }
@@ -741,7 +741,7 @@ fn measure(code: Vec<Inst>, totals: &[(R, R)], regs: &mut Vec<bool>) -> Vec<Inst
                 let x = measure(x, totals, regs);
                 out.push(Inst::If(c, x, measure(y, totals, regs)));
             }
-            Inst::Loop(x) => out.push(Inst::Loop(measure(x, totals, regs))),
+            Inst::Loop(x, at) => out.push(Inst::Loop(measure(x, totals, regs), at)),
             i => out.push(i),
         }
     }

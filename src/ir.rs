@@ -76,7 +76,7 @@ pub enum Inst {
     /// Counts all rounds of the loop right after it at once, from the first number up to the
     /// second. Only code that counts its steps needs it.
     Rounds(R, R),
-    Loop(Vec<Inst>),
+    Loop(Vec<Inst>, Option<u32>),
     Break,
     Continue,
     Return(Vec<R>),
@@ -444,6 +444,12 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn emit(&mut self, i: Inst) {
         self.code.push(i);
+    }
+    fn repeat(&mut self, code: Vec<Inst>, line: u32) {
+        // While evaluating constants a loop can be inlined into the initializer.
+        // Keep its own line for the step limit even in that case.
+        let at = (!self.p.tables.ready && !self.p.tables.values.is_empty()).then(|| self.loc(line));
+        self.emit(Inst::Loop(code, at));
     }
     fn loc(&mut self, line: u32) -> u32 {
         let at = (self.file, line);
@@ -900,10 +906,10 @@ impl<'p, 'a> Lower<'p, 'a> {
                     }
                 });
                 if !self.left.contains(&left) {
-                    return self.emit(Inst::Loop(code));
+                    return self.repeat(code, s.line);
                 }
                 self.emit(Inst::Int(left, 0));
-                self.emit(Inst::Loop(code));
+                self.repeat(code, s.line);
                 for ends in [false, true] {
                     let n = self.int(1 + ends as i64);
                     let hit = self.bin(Bin::Eq, left, n, 0);
@@ -981,7 +987,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             l.body(b, None, i);
             l.live.pop();
         });
-        self.emit(Inst::Loop(code));
+        self.repeat(code, line);
         self.release_from(self.live.len() - 1);
         self.live.pop();
         self.lent.truncate(lent);
@@ -2125,7 +2131,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             let next = m.bin(Bin::Add, i, one, loc);
             m.emit(Inst::Copy(i, next));
         });
-        self.emit(Inst::Loop(code));
+        self.repeat(code, line);
         self.movable = old;
         let all = self.live.pop().unwrap();
         if s == Special::SortBy {
@@ -2191,7 +2197,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             let next = m.bin(Bin::Add, i, one, loc);
             m.emit(Inst::Copy(i, next));
         });
-        self.emit(Inst::Loop(code));
+        self.repeat(code, line);
         self.live.truncate(at - 1);
         self.movable = old;
         self.done(&xs);
@@ -2259,7 +2265,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let next = m.bin(Bin::Add, i, one, loc);
                     m.emit(Inst::Copy(i, next));
                 });
-                self.emit(Inst::Loop(code));
+                self.repeat(code, line);
                 self.val(Ty::Int, at)
             }
             // `[]` has nothing in it.

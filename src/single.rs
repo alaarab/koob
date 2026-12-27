@@ -42,7 +42,7 @@ fn count(code: &mut [Inst], writes: &mut [u32], reads: &mut [u32]) {
                 count(x, writes, reads);
                 count(y, writes, reads);
             }
-            Inst::Loop(x) => count(x, writes, reads),
+            Inst::Loop(x, _) => count(x, writes, reads),
             _ => {}
         }
     }
@@ -55,7 +55,7 @@ fn join(code: Vec<Inst>, single: &[bool], once: &impl Fn(R) -> bool) -> Vec<Inst
     for i in code {
         let next = match i {
             Inst::If(c, x, y) => Inst::If(c, join(x, single, once), join(y, single, once)),
-            Inst::Loop(x) => Inst::Loop(join(x, single, once)),
+            Inst::Loop(x, at) => Inst::Loop(join(x, single, once), at),
             Inst::Un(Un::Round, r, t) if is(r) && is(t) => Inst::Copy(r, t),
             // The step is almost always right in front of its rounding.
             Inst::Un(Un::Round, r, t) if is(r) && once(t) => match out.last() {

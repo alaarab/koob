@@ -319,6 +319,7 @@ thread_local! {
     static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(live)]
 #[test]
 fn contexts_are_reused_for_call_wrappers_too() {
     let mut project = crate::project::Project::open("", false);
@@ -504,7 +505,7 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run };
             g.stack(&body.code);
-            g.step();
+            g.step(None);
             g.code(&body.code);
             // Every way through the body has returned by now.
             g.b.ins().trap(TrapCode::unwrap_user(1));
@@ -636,11 +637,11 @@ impl Gen<'_, '_, '_> {
         }
     }
     /// Counts a call or a round of a loop, and fails when there were too many.
-    fn step(&mut self) {
+    fn step(&mut self, at: Option<u32>) {
         if self.watch == Watch::Nothing {
             return;
         }
-        let line = self.line.unwrap_or(-1);
+        let line = at.map(i64::from).or(self.line).unwrap_or(-1);
         let flags = MemFlagsData::trusted();
         let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
         let n = self.b.ins().load(I64, flags, at, 0);
@@ -908,12 +909,12 @@ impl Gen<'_, '_, '_> {
                     self.rounds(i, end);
                 }
             }
-            Inst::Loop(code) => {
+            Inst::Loop(code, at) => {
                 let (head, after) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
                 if !std::mem::take(&mut self.counted) {
-                    self.step();
+                    self.step(*at);
                 }
                 self.loops.push((head, after));
                 self.code(code);

@@ -170,15 +170,23 @@ function next(): int { return B }
 ---
 const COLORS = [1, 2]
 const MISSING = COLORS[2]
-=> 2: while computing `MISSING`
+=> 2: while computing `MISSING`: there is no item 2 in a list or string of 2
 ---
 const MAX = 9223372036854775807
 const NEXT = MAX + 1
-=> 2: while computing `NEXT`
+=> 2: while computing `NEXT`: integer overflow, or division by zero
 ---
 const COST: Record<string, int> = { tea: 5 }
 const TOTAL = COST["milk"]
-=> 2: while computing `TOTAL`
+=> 2: while computing `TOTAL`: there is no such key in the map
+---
+const COUNT = count()
+function count(): int {
+  let n = 1
+  while (true) { n++ }
+  return n
+}
+=> 4: while computing `COUNT`: took too long
 ---
 function f(m: Record<string, int>): int { return m.get("a") }
 => 1: a map's value is `map[key]`, or `map[key] ?? other` if the key can be missing

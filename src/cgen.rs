@@ -365,7 +365,7 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
     fn in_loops(code: &[Inst], inside: bool, f: &mut impl FnMut(usize)) {
         for i in code {
             match i {
-                Inst::Loop(x) => in_loops(x, true, f),
+                Inst::Loop(x, _) => in_loops(x, true, f),
                 Inst::If(_, x, y) => [x, y].into_iter().for_each(|x| in_loops(x, inside, f)),
                 Inst::Call(_, g, ..) if inside => f(*g),
                 _ => {}
@@ -471,7 +471,7 @@ fn places(b: &Body) -> Vec<bool> {
             Inst::Store(_, _, r) => others(r),
             Inst::Item(_, l, i, ..) | Inst::KnownItem(_, l, i, _) => [l, i].into_iter().for_each(others),
             Inst::If(c, ..) => others(c),
-            Inst::Loop(_) => {}
+            Inst::Loop(..) => {}
             i => opt::registers(&mut i.clone(), &mut |r, _| others(r)),
         }
     });
@@ -485,7 +485,7 @@ fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
     let inside = opt::written(code);
     let mut writes = vec![0; b.regs.len()];
     opt::each(&b.code, &mut |i| {
-        if !matches!(i, Inst::If(..) | Inst::Loop(_)) {
+        if !matches!(i, Inst::If(..) | Inst::Loop(..)) {
             opt::written(std::slice::from_ref(i)).iter().for_each(|&r| writes[r as usize] += 1);
         }
     });
@@ -764,7 +764,7 @@ impl<'a> Out<'a> {
                 self.counted = true;
                 format!("COUNT_ROUNDS(r{i}, r{end}, {})", self.line)
             }
-            Inst::Loop(code) => {
+            Inst::Loop(code, _) => {
                 let counted = std::mem::take(&mut self.counted);
                 let fields = if counted { apart(code, b, &self.places) } else { vec![] };
                 self.code.push_str("{\n");

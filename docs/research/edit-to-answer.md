@@ -166,3 +166,62 @@ At that size the one-shot command still reads and parses the entire source
 tree. Watch keeps the syntax trees, but type checking and dependency
 collection still cover the whole program on every edit. Splitting a Rust
 project into crates could change how much of it Cargo needs to revisit.
+
+## Does the faster edit buy faster turns?
+
+No general conclusion follows from the edit times. As a separate control,
+[turns.py](../../bench/turns.py) uses exactly the rule from edit 15. It varies
+eight inputs over 20 million turns, feeding the running total back into the
+next turn. Python independently calculates the answer using the fact that
+the initial hit always reaches the cap. Live Koob, built Koob and both
+release Rust programs returned **1,095,095,430** every time.
+
+```sh
+python3 -B bench/turns.py target/release/koob --count
+python3 -B bench/turns.py target/release/koob
+```
+
+One warm-up, then five runs in alternating order with a separate zero-turn
+process each time. The numbers subtract the median zero-turn measurement
+from the median full one, to reduce the contribution of process startup,
+input and JIT compilation. The three time columns are independent batches.
+All four programs used the same four-CPU affinity mask and a single sequential
+accumulation. Both native builds targeted x86-64-v2. The second Rust build
+also checks integer overflow, as Koob does.
+
+| Program | Millions of instructions | Per turn | ms, batch 1 | ms, batch 2 | ms, batch 3 |
+|---|---:|---:|---:|---:|---:|
+| Rust release | 1,060 | 53.0 | 92.09 | 88.65 | 84.96 |
+| Rust release with overflow checks | 1,040 | 52.0 | 94.44 | 88.08 | 86.83 |
+| Koob built | 1,040 | 52.0 | 105.91 | 89.93 | 93.07 |
+| Koob live | 1,428 | 71.4 | 99.94 | 70.23 | 62.27 |
+
+**Live used 35% more instructions than Rust release.** Its time ranged from
+9% slower to 27% faster. Built used 2% fewer instructions but took 1–15%
+longer in these batches. Instruction counts alone cannot explain that
+elapsed-time gap. Instructions can have different costs, and low-priority
+processes on a busy machine can spend time off the CPU. No claim of a
+consistent wall-time win.
+
+One source of extra work is generating the inputs. The live compiler has a
+[special case for power-of-two remainders](../../src/jit.rs) and otherwise
+asks Cranelift for signed remainder. Add `--powers` to both commands to
+change just the periods 3, 5, 70 and 61 to 4, 8, 128 and 64. All four then
+gave **1,040,000,267**. Work fell to 950 million instructions live, 740
+million built and 720 million in Rust release. The live gap narrowed from
+368 to 230 million instructions, so the arithmetic matters. The branch
+frequencies also change. This does not isolate a single instruction or
+explain the remaining difference. Enabling overflow checks alone in Rust
+did not reproduce the live gap.
+
+## Verification
+
+The three new diagnostic examples cover multiple fields, concrete generic
+types and the display limit. The cache test changes field order and a generic
+body, checking direct and indirect users against a fresh run while an unrelated
+test stays cached. The check counter covers fresh and cached tests. The 17
+library tests passed, along with the diagnostic corpus, randomized cache and
+watch edits, imports, failure messages, call traces, editor, language,
+generics, function arguments, bots, watched replays, replay impact and
+late-order checks. This was a targeted headless run on Linux. The full
+cross-platform suite was not run.

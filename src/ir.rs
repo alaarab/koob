@@ -320,12 +320,18 @@ struct Live {
     owned: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Step<'p> {
+    Statement(&'p Stmt),
+    Advance(R, R),
+}
+
 /// What `break` and `continue` in a loop's body need to know about the loop.
 struct Round<'p> {
     /// How much of `live` was there when the body began.
     live: usize,
     /// What the loop does after each round.
-    step: Option<&'p Stmt>,
+    step: Option<Step<'p>>,
     /// Where the step says that it left the loop around this one, see `Head`.
     left: R,
 }
@@ -825,7 +831,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         })).collect();
         Val { ty: Ty::Enum(i), regs, owned: true }
     }
-    fn body(&mut self, b: &'p Block, step: Option<&'p Stmt>, left: R) {
+    fn body(&mut self, b: &'p Block, step: Option<Step<'p>>, left: R) {
         let head = self.head.take();
         self.loops.push(Round { live: self.live.len(), step, left });
         self.block(b, Ty::Unit);
@@ -851,7 +857,10 @@ impl<'p, 'a> Lower<'p, 'a> {
         if !ends {
             // Every variable of the loop's body is gone by now, and so is what an assignment in it has moved.
             let round = self.loops.pop().unwrap();
-            if let Some(step) = round.step {
+            if let Some(Step::Advance(i, next)) = round.step {
+                self.emit(Inst::Copy(i, next));
+            }
+            if let Some(Step::Statement(step)) = round.step {
                 let live = self.live.split_off(round.live);
                 let moved = std::mem::take(&mut self.moved);
                 self.in_head(round.left, round.live, |l| l.stmt(step));
@@ -918,7 +927,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let (code, _) = self.inside(|l| {
                     let c = l.in_head(left, live, |l| l.expr(c, Ty::Bool).regs[0]);
                     l.emit(Inst::If(c, vec![], vec![Inst::Break]));
-                    l.body(b, step.as_deref(), left);
+                    l.body(b, step.as_deref().map(Step::Statement), left);
                     if let (Some(s), false) = (step, ends(b)) {
                         l.in_head(left, live, |l| l.stmt(s));
                     }
@@ -984,8 +993,8 @@ impl<'p, 'a> Lower<'p, 'a> {
                 }
             };
             let next = l.bin(Bin::Add, i, one, loc);
-            l.emit(Inst::Copy(i, next));
             if kind.is_none() {
+                l.emit(Inst::Copy(i, next));
                 // Nothing starts at the other bytes of a character. The one that does is new.
                 let len = l.reg(false);
                 l.emit(Inst::Len(len, regs[0]));
@@ -1002,7 +1011,12 @@ impl<'p, 'a> Lower<'p, 'a> {
                 return;
             }
             l.live.push(Live { name: Some(name), ty: item, regs, owned: false });
-            l.body(b, None, i);
+            // Leave the index at this item until the step, as in a counted
+            // loop. This lets the same proof split the work and place pushes.
+            l.body(b, Some(Step::Advance(i, next)), i);
+            if !ends(b) {
+                l.emit(Inst::Copy(i, next));
+            }
             l.live.pop();
         });
         self.emit(Inst::Loop(code));

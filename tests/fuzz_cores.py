@@ -150,6 +150,48 @@ function main() uses Console {
     want = sum((5 + i) % 1000 if i % 2 == 0 else [4, 8, 15][i % 3] + 1 for i in range(100))
     assert got.returncode == 0 and got.stdout.strip() == str(want) and "Cores {" in got.stderr, got
 
+    # Each seed starts a whole simulation. Keep the prefix and the order
+    # of scores, and advance exactly once on continue.
+    path.write_text("""function play(seed: int): int {
+  let score = seed
+  for (let tick = 0; tick < 128; tick++) score = (score * 17 + tick) % 997
+  return score
+}
+function tournament(seeds: int[]): int[] {
+  let results = [99]
+  for (const seed of seeds) results.push(play(seed))
+  return results
+}
+function total(seeds: int[]): int {
+  let score = 1
+  for (const seed of seeds) {
+    if (seed == 3) continue
+    score += play(seed)
+  }
+  return score
+}
+function main() uses Console {
+  const seeds = [1, 3, 2, 8, 5]
+  const a = tournament(seeds)
+  console.log(a.length, a[0], a[1], a[2], a[3], a[4], a[5], total(seeds))
+}
+""")
+    def play(seed):
+        for tick in range(128):
+            seed = (seed * 17 + tick) % 997
+        return seed
+
+    scores = [play(i) for i in [1, 3, 2, 8, 5]]
+    want = [6, 99, *scores, 1 + sum(scores) - scores[1]]
+    env = {"SHARE_ALL": "1", "MAX_CORES": "4"}
+    got = run(compiler, "run", path, SHOW_CODE="1", **env)
+    assert got.returncode == 0 and list(map(int, got.stdout.split())) == want, got
+    assert got.stderr.count("Cores {") >= 2, got.stderr
+    log = run(compiler, "build", path, "-o", f"{d}/built", **env)
+    assert log.returncode == 0, log
+    got = run(f"{d}/built", **env)
+    assert got.returncode == 0 and list(map(int, got.stdout.split())) == want, got
+
     while enough.more(programs=count, built=built):
         out = []
         for _ in range(rnd.randrange(1, 7)):

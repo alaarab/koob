@@ -50,6 +50,7 @@ static int64_t fail_blocked(void) {
     pthread_sigmask(SIG_BLOCK, &s, NULL);
     return deep(0);
 }
+static int64_t untouched(void) { return 0; }
 // As code that is in a call to the runtime when that fails.
 static int64_t fail_in_call(void) {
     *rt_call_place() = 1;
@@ -76,6 +77,9 @@ static void *all(void *unused) {
 #endif
     assert(jit_run(fail_blocked, fakes, 0, 1 << 30, &out, NULL, in_code, &calls) == STACK);
     assert(!blocked());
+    // A successful run without instrumentation must not even write to the sampler's slot.
+    *rt_call_place() = 1;
+    assert(!jit_run(untouched, fakes, 0, 1 << 30, &out, NULL, in_code, &calls) && *rt_call_place() == 1);
     // A number that stays would give the time after it a wrong name.
     assert(jit_run(fail_in_call, fakes, 0, 1 << 30, &out, NULL, in_code, &calls) == NUMBER && !*rt_call_place());
     Slot none_given[1] = {{0}};

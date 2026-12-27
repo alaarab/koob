@@ -308,6 +308,7 @@ test("later", () => { expect(longest(1000000) >= 0) })
         share = float(row[1])
         assert abs(share - expected) < 20, report
         shares.append(share)
+    assert re.search(rf"Try .*longest .*{path.name}:4 ", report), report
     plain, err = run("run", ".", "10", "--profile", code=7)
     assert plain.startswith("--profile ") and not err, (plain, err)
     # `--profile` isn't one of the arguments that this counts.
@@ -320,5 +321,7 @@ test("later", () => { expect(longest(1000000) >= 0) })
     samples(report)
     path.write_text("function main() {}\n")
     assert samples(run("test", "--profile", ".")[1]) == 0
+    _, short = run("run", "--profile", ".")
+    assert samples(short) < 100 and "longer" in short, short
     found = [failures(), *places(), calls(), shared()]
     print(f"{count} samples, shares {shares}, exit code and failed test preserved, and the right lines:", *found, sep="\n      ")

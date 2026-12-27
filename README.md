@@ -61,7 +61,10 @@ On Linux and macOS, `koob run --profile PATH [ARGUMENTS]` and `koob test --profi
 print a profile to standard error. The test profile covers the `test` blocks, including
 those that passed last time. It leaves out games played by bots. The first
 line gives elapsed time and the number of CPU samples. Each percentage is a share of
-all samples, across cores. The busiest lines appear beside their function, even if it
+all samples, across cores. After 100 samples, the first suggestion points to the busiest
+known line in your code, counting its direct runtime calls too. Try the change and profile
+the same input again. The rows below count those calls separately.
+The busiest lines appear beside their function, even if it
 was copied into its caller. Work whose line isn't known shows only its function, and
 library work shows the calling line only if there is just one. `unknown` is time in
 neither, for example while cores wait for each other.

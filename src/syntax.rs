@@ -163,6 +163,8 @@ pub enum TypeExpr {
 /// `T` in `function first<T>(list: T[]): T`.
 #[derive(Clone)]
 pub struct TypeParam {
+    /// The editor associates fields in a constraint with this parameter.
+    pub site: u32,
     pub name: Sym,
     pub limit: Limit,
 }
@@ -747,7 +749,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations, s
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("{")?;
-            let fields = p.fields(Some(name))?;
+            let fields = p.fields(sites::Role::FieldDefinition(name))?;
             file.structs.push(Struct { name, line, types, fields, print: p.print(start) });
         } else if p.word("type") {
             let name = p.new_name()?;
@@ -756,7 +758,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations, s
             let types = p.type_params()?;
             p.need("=")?;
             if p.eat("{") {
-                let fields = p.fields(Some(name))?;
+                let fields = p.fields(sites::Role::FieldDefinition(name))?;
                 p.end()?;
                 file.structs.push(Struct { name, line, types, fields, print: p.print(start) });
                 continue;
@@ -1682,7 +1684,7 @@ impl<'a> Parser<'a, '_> {
         Ok(v)
     }
     /// The fields of a type, with commas, semicolons or line breaks between them.
-    fn fields(&mut self, owner: Option<Sym>) -> Res<Vec<(Sym, TypeExpr)>> {
+    fn fields(&mut self, role: sites::Role) -> Res<Vec<(Sym, TypeExpr)>> {
         let mut v = vec![];
         while !self.eat("}") {
             let pos = self.pos;
@@ -1690,7 +1692,7 @@ impl<'a> Parser<'a, '_> {
             let n = self.names.intern(s);
             self.need(":")?;
             let ty = self.ty()?;
-            if let Some(owner) = owner { self.field_definition(owner, n, &ty, pos); }
+            self.field_definition(role, n, &ty, pos);
             v.push((n, ty));
             if !self.eat(",") {
                 self.end()?;
@@ -1835,11 +1837,11 @@ impl<'a> Parser<'a, '_> {
         let line = self.line();
         let all = self.list(">", |p| {
             let name = p.name()?;
-            p.local(name, true);
+            let site = p.local(name, true) as u32;
             let limit = if !p.word("extends") {
                 Limit::Any
             } else if p.eat("{") {
-                Limit::Fields(p.fields(None)?)
+                Limit::Fields(p.fields(sites::Role::Constraint(site as usize))?)
             } else {
                 p.eat("|");
                 let mut all = vec![p.limit_type()?];
@@ -1851,7 +1853,7 @@ impl<'a> Parser<'a, '_> {
             if p.at("=") {
                 return p.fail("a type parameter has no default. Expected `,` or `>`");
             }
-            Ok(TypeParam { name, limit })
+            Ok(TypeParam { name, limit, site })
         })?;
         if all.is_empty() {
             return Err(Error { line, msg: "expected the name of a type parameter, as in `first<T>`".into() });

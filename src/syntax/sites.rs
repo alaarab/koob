@@ -6,6 +6,7 @@ use super::*;
 pub enum Role {
     Definition,
     FieldDefinition(Sym),
+    Constraint(usize),
     /// All case names in an arm are matched against the same enum.
     Pattern(usize),
     Component,
@@ -105,9 +106,9 @@ impl Parser<'_, '_> {
         self.record(pos, name, Role::Field, shorthand);
         self.count() as u32
     }
-    pub(super) fn field_definition(&mut self, owner: Sym, name: Sym, ty: &TypeExpr, pos: usize) {
+    pub(super) fn field_definition(&mut self, role: Role, name: Sym, ty: &TypeExpr, pos: usize) {
         let id = self.count();
-        self.record(pos, name, Role::FieldDefinition(owner), false);
+        self.record(pos, name, role, false);
         if let Some(s) = &mut self.sites { s.annotations.insert(id, ty.clone()); }
     }
     pub(super) fn method(&mut self, pos: usize, name: Sym, receiver: Option<Sym>) {

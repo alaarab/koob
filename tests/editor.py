@@ -376,3 +376,38 @@ with tempfile.TemporaryDirectory() as folder:
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+
+# An occurrence in a generic body may refer to two distinct records. A
+# one-record rename must never silently break the other instantiation.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    main = root / f"main.{ext}"
+    single = """type Unit = { hp: int }
+type Wall = { hp: int }
+function health<T extends { hp: int }>(x: T): int { return x.hp }
+function readUnit(u: Unit): int { return health(u) }
+"""
+    both = single + "function readWall(w: Wall): int { return health(w) }\n"
+    main.write_text(both)
+    e = Editor(compiler, root)
+    use = at(main, 2, single.splitlines()[2].rindex("hp"))
+    targets = e.ask("textDocument/definition", use)
+    assert not any(e.marks.values()), e.marks
+    assert targets and sorted(t["range"]["start"]["line"] for t in targets) == [0, 1], targets
+    for line in (0, 1):
+        field = at(main, line, 15)
+        refs = e.ask("textDocument/references", {**field, "context": {"includeDeclaration": False}})
+        assert len(refs) == 2, refs
+        assert "error" in e.request("textDocument/rename", {**field, "newName": "life"})
+    e.tell("textDocument/didOpen", {"textDocument": {"uri": main.as_uri(), "text": single, "version": 1}})
+    change = e.ask("textDocument/rename", {**use, "newName": "life"})
+    assert [line for line, *_ in edits(change, main)] == [0, 2, 2], change
+    lines = single.splitlines(True)
+    for i, start, end, text in reversed(edits(change, main)):
+        lines[i] = lines[i][:start] + text + lines[i][end:]
+    e.tell("textDocument/didChange", {"textDocument": {"uri": main.as_uri()}, "contentChanges": [{"text": "".join(lines)}]})
+    assert "life: int" in e.ask("textDocument/hover", at(main, 0, 15))["contents"]["value"]
+    assert not any(e.marks.values()), e.marks
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0

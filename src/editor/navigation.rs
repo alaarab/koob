@@ -94,32 +94,40 @@ impl<'a> View<'a> {
         };
         Some(Symbol { definition, alias })
     }
+    /// Specializations of a generic share source tokens. Keep every concrete
+    /// field they name, including in the type parameter's constraint.
+    fn field_targets(&self, place: Place) -> impl Iterator<Item = Place> + '_ {
+        let site = self.site(place);
+        let id = match site.role {
+            Role::Pattern(first) | Role::Constraint(first) => first,
+            _ => place.index,
+        };
+        let key = (self.docs[place.doc].number, id);
+        self.program.fields.get(&key).into_iter().flatten().filter_map(move |&(number, owner)| {
+            if !self.program.checked { return None; }
+            let doc = self.docs.iter().position(|d| d.number == number)?;
+            let sites = self.docs[doc].sites;
+            let &index = sites.named.get(&site.name)?.iter().find(|&&i| sites.all[i].role == Role::FieldDefinition(owner))?;
+            Some(Place { doc, index })
+        })
+    }
+
     fn resolve(&self, place: Place) -> Option<Symbol> {
         let doc = place.doc;
         let site = self.site(place);
         let definition = match site.role {
             Role::Definition | Role::FieldDefinition(_) => place,
-            Role::Field | Role::Pattern(_) | Role::Method(_) if self.program.checked => {
-                let index = if let Role::Pattern(first) = site.role { first } else { place.index };
-                let Some(&(number, owner)) = self.program.fields.get(&(self.docs[doc].number, index)) else {
-                    if let Role::Method(receiver) = site.role {
-                        return self.method(doc, receiver, site.name);
-                    }
-                    return None;
-                };
-                let doc = self.docs.iter().position(|d| d.number == number)?;
-                let sites = self.docs[doc].sites;
-                let &index = sites.named.get(&site.name)?.iter().find(|&&i| sites.all[i].role == Role::FieldDefinition(owner))?;
-                Place { doc, index }
-            }
+            Role::Field | Role::Pattern(_) | Role::Constraint(_) => self.field_targets(place).next()?,
+            Role::Method(receiver) => match self.field_targets(place).next() {
+                Some(target) => target,
+                None => return self.method(doc, receiver, site.name),
+            },
             Role::Local(index) => Place { doc, index },
             Role::Import(i) => {
                 let import = self.docs[doc].file.imports.get(i)?;
                 self.defined(self.target(doc, &import.from)?, site.name)?
             }
             Role::Global | Role::Component => return self.global(doc, site.name),
-            Role::Method(receiver) => return self.method(doc, receiver, site.name),
-            Role::Field | Role::Pattern(_) => return None,
             Role::Attribute(component) => {
                 let function = self.global(doc, component)?.definition;
                 let sites = self.docs[function.doc].sites;
@@ -189,7 +197,8 @@ impl<'a> View<'a> {
             for name in names {
                 for &index in d.sites.named.get(&name).into_iter().flatten() {
                     let place = Place { doc, index };
-                    if self.resolve(place).is_some_and(|s| s.definition == def && (!rename || s.alias == symbol.alias)) {
+                    if self.resolve(place).is_some_and(|s| s.definition == def && (!rename || s.alias == symbol.alias))
+                        || matches!(site.role, Role::FieldDefinition(_)) && self.field_targets(place).skip(1).any(|p| p == def) {
                         places.push(place);
                     }
                 }
@@ -209,6 +218,9 @@ impl<'a> View<'a> {
         let mut visited = HashSet::new();
         for place in self.occurrences(symbol, true) {
             let doc = &self.docs[place.doc];
+            if matches!(def.role, Role::FieldDefinition(_)) && self.field_targets(place).nth(1).is_some() {
+                return Err("This field is shared by several types in generic code. Renaming only one would break the others".into());
+            }
             let old = self.spelling(place);
             if old != new && visited.insert(place.doc) {
                 if let Some(n) = self.names.find(new) {
@@ -293,6 +305,8 @@ impl Program {
         };
         let def = symbol.definition;
         Ok(match method {
+            "textDocument/definition" if view.field_targets(place).nth(1).is_some() =>
+                view.field_targets(place).map(|p| view.location(p)).collect(),
             "textDocument/definition" => json!([view.location(def)]),
             "textDocument/hover" => {
                 let text = view.description(def);

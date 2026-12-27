@@ -30,7 +30,7 @@ struct Program {
     checked: bool,
     baseline: Option<changes::Checked>,
     types: HashMap<(usize, u32, syntax::Sym), String>,
-    fields: HashMap<(usize, usize), (usize, syntax::Sym)>,
+    fields: HashMap<(usize, usize), Vec<(usize, syntax::Sym)>>,
 }
 
 #[derive(Default)]
@@ -335,7 +335,10 @@ impl Program {
             if let Some(fields) = &p.fields {
                 for &(file, id, owner, name) in fields.borrow().iter() {
                     if let Some(n) = self.project.names.find(&p.names.plain(name)) {
-                        self.fields.insert((file, id), (owner, n));
+                        let targets = self.fields.entry((file, id)).or_default();
+                        if !targets.contains(&(owner, n)) {
+                            targets.push((owner, n));
+                        }
                     }
                 }
             }

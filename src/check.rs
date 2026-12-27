@@ -597,6 +597,17 @@ impl<'a> Program<'a> {
         let ok = self.allowed(g, &types[..types.len().min(g.types().len())], line);
         self.asking.borrow_mut().pop();
         ok?;
+        // The constraint can require a field even when the body never reads it.
+        if let Some(fields) = &self.fields {
+            for (param, &ty) in g.types().iter().zip(types) {
+                if let (Limit::Fields(_), Ty::Struct(i)) = (&param.limit, ty) {
+                    if !self.is_open(ty) {
+                        let (file, record) = &self.structs[i as usize];
+                        fields.borrow_mut().push((self.generics[k].0, param.site as usize, *file, record.name));
+                    }
+                }
+            }
+        }
         Ok(None)
     }
     fn remember(&self, k: usize, types: Vec<Ty>, g: Global) {
@@ -1579,8 +1590,10 @@ impl<'p, 'a> Checker<'p, 'a> {
         if let Ty::Struct(s) = t {
             if let Some((t, _)) = self.p.types.field(s, f) {
                 if let (Some(fields), Some(id)) = (&self.p.fields, site.checked_sub(1)) {
-                    let (file, record) = &self.p.structs[s as usize];
-                    fields.borrow_mut().push((self.file, id as usize, *file, record.name));
+                    if !self.p.is_open(Ty::Struct(s)) {
+                        let (file, record) = &self.p.structs[s as usize];
+                        fields.borrow_mut().push((self.file, id as usize, *file, record.name));
+                    }
                 }
                 return Ok(t);
             }

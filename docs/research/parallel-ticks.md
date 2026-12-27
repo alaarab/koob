@@ -262,6 +262,12 @@ feature.
   lists of different lengths. They also cover an actual dependence between
   neighboring items, a count close to overflow, a fault after a store, and
   the order of scores including a preexisting prefix.
+* A separate regression test checks every element in two lists of 131,077
+  numbers at each precision. Reciprocals distinguish positive and negative
+  zero. The expression `(1 + d) * (1 - d) - 1` must yield positive zero
+  after rounding the product, with `d` equal to 2⁻²⁷ for doubles or 2⁻¹³
+  for singles. Fusing the arithmetic would leave a negative value. Live
+  and built runs agreed at one and four threads.
 * At `34b8fba`, 51 Rust tests and 11 language test files passed. Random
   checks with seed 271241 covered 20 multicore programs, 45 copy programs
   (12 with memory checks), 121 arithmetic programs, 381 loop boundaries,

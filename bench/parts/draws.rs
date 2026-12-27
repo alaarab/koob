@@ -11,21 +11,42 @@ impl<T> Bag<T> {
         x ^ (x >> 16)
     }
 
-    fn draw(&mut self) -> Option<T> {
-        let size = self.items.len() as u64;
-        if size == 0 {
-            return None;
-        }
+    fn index(&mut self, size: usize) -> usize {
+        let size = size as u64;
         let range = 1_u64 << 32;
         assert!(size <= range);
-        let limit = range - range % size;
         loop {
             let word = self.next_word() as u64;
-            if word < limit {
-                return Some(self.items.swap_remove((word % size) as usize));
+            let index = word % size;
+            if word - index <= range - size {
+                return index as usize;
             }
         }
     }
+
+    fn draw(&mut self) -> Option<T> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let i = self.index(self.items.len());
+        Some(self.items.swap_remove(i))
+    }
+}
+
+pub fn deal<T: Copy>(seed: u32, deck: &[T]) -> Vec<T> {
+    let mut bag = Bag {
+        state: seed,
+        items: deck.to_vec(),
+    };
+    (1..=deck.len())
+        .rev()
+        .map(|left| {
+            let i = bag.index(left);
+            let pick = bag.items[i];
+            bag.items[i] = bag.items[left - 1];
+            pick
+        })
+        .collect()
 }
 
 pub fn draws(seed: i64) -> i64 {

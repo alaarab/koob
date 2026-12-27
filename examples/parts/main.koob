@@ -1,6 +1,6 @@
 // Two runners take the same route. The first to get next to the flag wins.
 import { cooldown, tryUse } from "./ticks"
-import { bag, draw } from "./draws"
+import { deal } from "./draws"
 import { shortestPath } from "./path"
 import { spatialGrid, forNeighbors } from "./nearby"
 import { tickEvents, enqueueAt, nextEvents } from "./events"
@@ -12,12 +12,8 @@ function race(seed: int): int[] {
   for (let i = 0; i < 2; i++) expect(receiveSeat(room, 10 + i, seatCommand(room, i, SeatAction.Ready)))
 
   const route = shortestPath({ width: 3, walls: [false, true, false, false, false, false] }, 0, 2)
-  let order = bag(seed, [0, 1])
   let moves = tickEvents<int>(0)
-  while (order.items.length > 0) {
-    const seat = match (draw(order)) { Pick(i) => i, Empty => -1 }
-    enqueueAt(moves, 0, seat)
-  }
+  for (const seat of deal(seed, [0, 1])) enqueueAt(moves, 0, seat)
 
   let legs = [cooldown(), cooldown()]
   let at = [0, 0]

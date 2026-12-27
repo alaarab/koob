@@ -57,7 +57,7 @@ def build(folder, name, compiler, seeds):
     src.write_text(f'import {{ {name} as run }} from "{module}"\n' + koob.replace("SEEDS", str(seeds)))
     rs = folder / "main.rs"
     path = json.dumps(str(parts / f"{name}.rs"))
-    rs.write_text(f'#[path = {path}] mod part;\nuse part::{name} as run;\n' + rust.replace("SEEDS", str(seeds)))
+    rs.write_text(f'#[path = {path}] pub mod part;\nuse part::{name} as run;\n' + rust.replace("SEEDS", str(seeds)))
     native, built = folder / "rust", folder / "built"
     subprocess.run(["rustc", "--edition=2021", "-O", "-Cpanic=abort", *cpu, rs, "-o", native], check=True)
     subprocess.run([compiler, "build", src, "-o", built], check=True)

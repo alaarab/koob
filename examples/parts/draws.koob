@@ -11,20 +11,21 @@ export function bag<T>(seed: int, items: T[]): Bag<T> {
 // those words without losing any of them.
 function nextWord(ref state: int): int {
   state = (state + 0x9e3779b9) & 0xffffffff
-  let x = Math.imul(state ^ (state >> 16), 0x85ebca6b) & 0xffffffff
-  x = Math.imul(x ^ (x >> 13), 0xc2b2ae35) & 0xffffffff
+  // Use signed multipliers so a 32-bit word times either fits in an int.
+  let x = ((state ^ (state >> 16)) * (0x85ebca6b - 0x100000000)) & 0xffffffff
+  x = ((x ^ (x >> 13)) * (0xc2b2ae35 - 0x100000000)) & 0xffffffff
   return x ^ (x >> 16)
 }
 
 // Reject the incomplete block so each index has as many words as any other.
 function drawIndex(ref state: int, size: int): int {
   expect(size > 0 && size <= 4294967296)
-  let word = nextWord(state)
-  let index = word % size
-  // The block starts at word - index. A second division is unnecessary.
-  while (word - index > 4294967296 - size) {
-    word = nextWord(state)
+  let index = 0
+  while (true) {
+    const word = nextWord(state)
     index = word % size
+    // The block starts at word - index. A second division is unnecessary.
+    if (word - index <= 4294967296 - size) break
   }
   return index
 }

@@ -3317,6 +3317,8 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
     if (timeout_ms) set_timer(0);
     if (code == STACK) after_overflow();
     run_frame = 0;
+    // Where time or stack runs out is chance, and only a loop that cores share knows its calls then.
+    if (code == TIMEOUT || code == STACK) trace.count = 0;
     if (code) *calls = trace;
     report(code, out);
     if (code == 0) {

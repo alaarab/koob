@@ -7,7 +7,7 @@
   still use 1 GB. Scripts in a program in Rust and pages in a browser are as before.
 - **`koob build` is faster for large programs.** It compiles them in pieces side by side, and keeps the pieces in the user's folder for caches, up to 500 MB and for two
   weeks. A generated program of 36,000 lines takes 2.0 to 2.4 s instead of 4.7 on an Apple M4, and 0.4 s after a change to one line. Small programs are built as before.
-- When a program or a test fails, the message also shows the calls that led there, each with its file and line. This works with `run` and `test`, but not in executables. A program that runs out of time or stack shows no calls. On Windows only integer overflow and division by zero can show them, and not always.
+- When a program or a test fails, the message also shows the calls that led there, each with its file and line. This works with `run` and `test`, but not in executables. A program that runs out of time or stack never shows calls, also in a loop that cores share. On Windows only integer overflow and division by zero can show them, and not always.
 - Small functions that call themselves more than once, as for trees, are faster in `run`, `test` and executables.
 - `match` on a parameter that the function doesn't change is faster, because it no longer counts who holds the value.
 - Loops that call a function with a `match` on its parameter can now run on several cores.

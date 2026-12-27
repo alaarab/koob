@@ -1140,7 +1140,7 @@ fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Ver
                     return;
                 }
             }
-            let all = (0..program.funcs.len()).filter(|&i| !restricted || program.funcs[i].1.uses == 0).collect();
+            let all = program.runtime_functions().filter(|&i| !restricted || program.funcs[i].1.uses == 0).collect();
             version = Some(Version::new(program, program.names, engine, all, [&files[0], &files[1]]));
         })?;
         Ok((Arc::new(version.unwrap()?), p.outside_read()))
@@ -1173,7 +1173,7 @@ impl Script {
         let engine = Engine::default();
         let mut version = None;
         p.checked(|program| {
-            let roots: Vec<usize> = (0..program.funcs.len()).filter(|&i| program.names.get(program.funcs[i].1.name).starts_with(space)).collect();
+            let roots: Vec<usize> = program.runtime_functions().filter(|&i| program.names.get(program.funcs[i].1.name).starts_with(space)).collect();
             let funcs = reachable(&hash::hash(program).func_calls, roots.iter());
             version = Some(Version::new(program, program.names, &engine, funcs, [&[]; 2]));
         })?;

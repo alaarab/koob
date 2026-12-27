@@ -502,6 +502,12 @@ impl<'a> Program<'a> {
     pub fn is_made(&self, i: usize) -> bool {
         matches!(self.funcs[i].1, Of::Made(_))
     }
+    /// Initializers have already run. A script needs their values, never their code.
+    pub fn runtime_functions(&self) -> impl Iterator<Item = usize> + use<'_, 'a> {
+        (0..self.funcs.len()).filter(|&i| {
+            !self.is_made(i) || !matches!(self.by_name.get(&self.funcs[i].1.name), Some(Global::Const(_)))
+        })
+    }
     /// The linker leaves an untagged name only where a caller can pick one definition.
     pub fn entry_name(&self, i: usize) -> Option<&str> {
         let name = self.names.get(self.funcs[i].1.name);

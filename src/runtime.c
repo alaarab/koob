@@ -211,9 +211,16 @@ STATE size_t region_limit START(0);
 STATE int over_limit START(0), limit_of_test START(0);
 #define MOST_MEMORY ((size_t)1 << 36)
 static char *put_gigabytes(char *to, size_t bytes) {
-    size_t tenths = ((bytes >> 20) * 10 + 512) / 1024;
-    to = put_int(to, tenths / 10);
-    return tenths % 10 ? put_int(put_text(to, "."), tenths % 10) : to;
+    uint64_t units = ((uint64_t)bytes * 1000 + (1 << 29)) >> 30;
+    to = put_int(to, units / 1000);
+    int part = units % 1000;
+    if (part) *to++ = '.';
+    for (int by = 100; part; by /= 10) {
+        *to++ = '0' + part / by;
+        part %= by;
+    }
+    *to = 0;
+    return to;
 }
 static const char *rt_reason(int64_t code) {
     static LOCAL char b[128];
@@ -499,6 +506,46 @@ static COLD void region_grow(size_t need) {
     first.region_end = (char *)(uintptr_t)(have > (size_t)-1 ? (size_t)-1 : have);
 }
 #else
+#ifdef __linux__
+// The smallest limit on the way from the program's group to the root applies, even if
+// the group itself says "max". A container often sees its group as the root.
+static COLD uint64_t group_memory(const char *groups, const char *root, uint64_t total) {
+    FILE *f = fopen(groups, "r");
+    if (!f) return total;
+    char line[4096], file[4096];
+    while (fgets(line, sizeof line, f)) {
+        char *controllers = strchr(line, ':');
+        if (!controllers) continue;
+        char *path = strchr(++controllers, ':');
+        if (!path || path[1] != '/') continue;
+        *path++ = 0;
+        int v2 = !*controllers;
+        if (!v2) {
+            char *save, *name = strtok_r(controllers, ",", &save);
+            while (name && strcmp(name, "memory")) name = strtok_r(NULL, ",", &save);
+            if (!name) continue;
+        }
+        path[strcspn(path, "\n")] = 0;
+        if (strstr(path, "/../") || !strcmp(strrchr(path, '/'), "/..") || !strcmp(path, "/")) path[0] = 0;
+        const char *mount = v2 ? "" : "/memory";
+        const char *leaf = v2 ? "memory.max" : "memory.limit_in_bytes";
+        for (;;) {
+            int n = snprintf(file, sizeof file, "%s%s%s/%s", root, mount, path, leaf);
+            FILE *limit = n > 0 && (size_t)n < sizeof file ? fopen(file, "r") : NULL;
+            if (limit) {
+                unsigned long long bytes;
+                if (fscanf(limit, "%llu", &bytes) == 1 && bytes && bytes < total) total = bytes;
+                fclose(limit);
+            }
+            char *last = strrchr(path, '/');
+            if (!last) break;
+            *last = 0;
+        }
+    }
+    fclose(f);
+    return total;
+}
+#endif
 // Half of what the computer has, or as many GB as MAX_MEMORY says. A program that never stops asking for more has to fail before the
 // computer has none left for the others.
 static COLD size_t most_memory(void) {
@@ -507,14 +554,18 @@ static COLD size_t most_memory(void) {
     char *end = NULL;
     double bytes = own ? strtod(own, &end) * (1 << 30) : 0;
     if (bytes > 0 && !*end) {
-        // The message has one digit after the point.
         if (bytes < 0.1 * (1 << 30)) bytes = 0.1 * (1 << 30);
     } else {
 #ifdef _WIN32
         MEMORYSTATUSEX all = {.dwLength = sizeof all};
         bytes = GlobalMemoryStatusEx(&all) ? (double)all.ullTotalPhys / 2 : 0;
 #else
-        bytes = (double)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE) / 2;
+        long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+        uint64_t total = pages > 0 && size > 0 ? (uint64_t)pages * size : 2 * MOST_MEMORY;
+#ifdef __linux__
+        total = group_memory("/proc/self/cgroup", "/sys/fs/cgroup", total);
+#endif
+        bytes = (double)total / 2;
 #endif
     }
     // It has to end where a page does.

@@ -723,7 +723,33 @@ def physical_memory():
         found = (ctypes.c_uint64 * 8)(64)
         assert ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(found))
         return found[1]
-    return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGESIZE")
+    total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGESIZE")
+    return group_memory(total, pathlib.Path("/proc/self/cgroup"), pathlib.Path("/sys/fs/cgroup")) if sys.platform == "linux" else total
+
+
+def group_memory(total, groups, root):
+    try:
+        lines = groups.read_text(errors="replace").splitlines()
+    except OSError:
+        return total
+    for line in lines:
+        _, controllers, path = line.split(":", 2)
+        if controllers and "memory" not in controllers.split(","):
+            continue
+        folder, limit = (root / "memory", "memory.limit_in_bytes") if controllers else (root, "memory.max")
+        for part in pathlib.PurePosixPath(path).parts[1:] if ".." not in path.split("/") else ():
+            folder /= part
+        while True:
+            try:
+                amount = int((folder / limit).read_text())
+                if amount > 0:
+                    total = min(total, amount)
+            except (ValueError, OSError):
+                pass
+            if folder == root or controllers and folder == root / "memory":
+                break
+            folder = folder.parent
+    return total
 
 
 def workers(total):
@@ -736,7 +762,7 @@ def memory():
     assert [workers(n << 30) for n in (1, 2, 4, 6, 8, 16)] == [1, 1, 2, 3, 4, 4]
 
     def says(limit):
-        gb = lambda b: f"{((b >> 20) * 10 + 512) // 1024 / 10:g} GB"
+        gb = lambda b: f"{((b * 1000 + (1 << 29)) >> 30) / 1000:g} GB"
         more = min(2 * limit, 64 << 30)
         return f"ran out of memory. A program may use {gb(limit)}" + (f" here. MAX_MEMORY={gb(more)[:-3]} allows {gb(more)}" if limit < 64 << 30 else "")
 
@@ -760,7 +786,7 @@ test("t", () => { let s = "x"; while (s != "") { s = s + s } })
             out, error = finish(p, 20)
             assert (p.returncode, out, error.splitlines()[0]) == (1, "", says(limit)), (out, error)
         for cmd in ([compiler, "run", d], [f"{d}/native"]):
-            for set_, more, want in (("0.125", [], says(1 << 27)), ("0.5", [], says(1 << 29)), (None, ["much"], says(usual)), ("none", ["much"], says(usual)), ("512MB", ["much"], says(usual)), ("0.001", [], says(107374182)), ("0.3", [], says(322122547)), ("64", ["much"], says(64 << 30)), ("1000", ["much"], says(64 << 30))):
+            for set_, more, want in (("0.125", [], says(1 << 27)), ("0.25", [], "ran out of memory. A program may use 0.25 GB here. MAX_MEMORY=0.5 allows 0.5 GB"), ("0.5", [], says(1 << 29)), (None, ["much"], says(usual)), ("none", ["much"], says(usual)), ("512MB", ["much"], says(usual)), ("0.001", [], says(107374182)), ("0.3", [], says(322122547)), ("64", ["much"], says(64 << 30)), ("1000", ["much"], says(64 << 30))):
                 env = {k: v for k, v in os.environ.items() if k != "MAX_MEMORY"} | ({"MAX_MEMORY": set_} if set_ else {})
                 r = subprocess.run(cmd + more, capture_output=True, text=True, timeout=20, env=env)
                 assert (r.returncode, r.stdout, r.stderr.splitlines()[0]) == (1, "" if more else "before\n", want), (cmd, set_, want, r)
@@ -824,6 +850,20 @@ def runtime_work(test="runtime"):
     with tempfile.TemporaryDirectory() as d:
         program = pathlib.Path(d) / f"{test}.exe"
         subprocess.run(["clang", "-O2", f"tests/{test}.c", *([] if sys.platform == "win32" else ["-pthread", "-lm"]), "-o", program], cwd=root, check=True, timeout=60)
+        if test == "runtime" and sys.platform == "linux":
+            fixture = pathlib.Path(d)
+            groups = fixture / "groups"
+            for version, controllers, folder, limit in ((2, "", fixture, "memory.max"), (1, "cpu,memory", fixture / "memory", "memory.limit_in_bytes")):
+                child = folder / "parent" / "child"
+                child.mkdir(parents=True)
+                groups.write_text(f"1:cpu:/unrelated\n{version}:{controllers}:/parent/child\n")
+                (child / limit).write_text("max" if version == 2 else str(2**63 - 4096))
+                (child.parent / limit).write_text(str(1 << 30))
+                for cap in (2 << 30, 1 << 29):
+                    (folder / limit).write_text(str(cap))
+                    want = min(cap, 1 << 30)
+                    assert group_memory(8 << 30, groups, fixture) == want
+                    subprocess.run([program, groups, fixture, str(want)], check=True, timeout=15)
         return subprocess.check_output([program], text=True, timeout=15).strip()
 
 

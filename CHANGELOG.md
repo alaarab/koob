@@ -5,7 +5,7 @@
 - **New: `koob run --profile PATH` and `koob test --profile PATH`** show which functions and lines take the CPU time, library work included. Some systems take
   only about 100 samples a second, so let it run for a few seconds. On Linux and macOS, not on Windows.
 - **A program may use half of the computer's memory, and at most 64 GB.** Until 0.1.4 it was always 64 GB, so one that never stops asking for more could take
-  everything from the others. The message says how much it may use. `MAX_MEMORY=16` in the environment allows 16 GB, for `koob run` and for executables. Only a plain number counts, and 0.1 is the least. A test may
+  everything from the others. On Linux, a smaller memory limit on a container counts too. The message says how much the program may use. `MAX_MEMORY=16` in the environment allows 16 GB, for `koob run` and for executables. Only a plain number counts, and 0.1 is the least. A test may
   still use 1 GB. Scripts in a program in Rust and pages in a browser are as before.
 - **`koob build` is faster for large programs.** It compiles them in pieces side by side, and keeps the pieces in the user's folder for caches, up to 500 MB and for two
   weeks. A generated program of 36,000 lines takes 2.0 to 2.4 s instead of 4.7 on an Apple M4, and 0.4 s after a change to one line. Small programs are built as before.

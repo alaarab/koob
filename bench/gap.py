@@ -52,14 +52,15 @@ fn main() {
 """
 
 
-def build(name):
+def build(name, checked=False):
     folder = out / name
     folder.mkdir(exist_ok=True)
     src, rust, built = folder / f"main.{language}", folder / "rust", folder / "built"
     src.write_text((sources / f"{name}.{language}").read_text() + main)
     rs = folder / "main.rs"
     rs.write_text((sources / f"{name}.rs").read_text() + rust_main)
-    subprocess.run(["rustc", "--edition=2021", "-O", "-Cpanic=abort", *cpu, rs, "-o", rust], check=True)
+    checks = ["-Coverflow-checks=yes"] if checked else []
+    subprocess.run(["rustc", "--edition=2021", "-O", "-Cpanic=abort", *cpu, *checks, rs, "-o", rust], check=True)
     subprocess.run([compiler, "build", src, "-o", built], check=True)
     subprocess.run(["strip", rust, built], check=True)
     return {"Rust": [rust], "built": [built], "live": [compiler, "run", src]}
@@ -116,7 +117,7 @@ def sample(cmd, n, counter, timed):
 
 
 def compare(name, args, counter):
-    commands = build(name)
+    commands = build(name, args.checked_rust)
     answers = None
     samples = {k: [] for k in commands}
     for trial in range(args.trials):
@@ -150,6 +151,7 @@ def run():
     parser.add_argument("--seeds", type=int, default=32)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--time", action="store_true", help="also report process CPU time")
+    parser.add_argument("--checked-rust", action="store_true", help="control run with Rust integer overflow checks enabled")
     args = parser.parse_args()
     if not 1 <= args.seeds < 10000 or args.trials < 1:
         parser.error("need 1..9999 seeds and at least one trial")
@@ -162,6 +164,8 @@ def run():
     subprocess.run(["cargo", "build", "--release", "--locked"], cwd=root, check=True)
     subprocess.run(["cc", "-shared", "-fPIC", sources / "counter.c", "-o", out / "counter.so"], check=True)
     counter = ctypes.CDLL(str(out / "counter.so"), use_errno=True)
+    if args.checked_rust:
+        print("Control run with Rust overflow checks enabled.")
     print(f"{args.trials} trials, {args.seeds} seeds. B = built, L = live. Live also needs {compiler.stat().st_size} bytes for the compiler.")
     print("workload        Rust MI     B/R     L/R    R KiB  B KiB  L KiB   R bytes B bytes L bytes"
           + ("   R CPU us     B/R     L/R" if args.time else ""))

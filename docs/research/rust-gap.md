@@ -11,7 +11,9 @@ integer summarizing the outcome. The runner builds the release compiler, calls
 `koob build` and `koob run`, and compiles the Rust side with `rustc -O` and
 panic abort. Both ahead-of-time builds target x86-64-v2 on x86-64. Live uses
 the normal native JIT. Rust uses ordinary release arithmetic. Koob must still
-report integer overflow. The inputs stay in range.
+report integer overflow. The inputs stay in range. For a separate control
+run, `--checked-rust` enables Rust overflow checks as well, leaving both
+Koob programs unchanged.
 
 Each fresh process warms up on seed 10000, then waits on a pipe. The parent
 attaches a pinned hardware instruction counter to the single benchmark thread,

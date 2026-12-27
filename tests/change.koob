@@ -631,3 +631,19 @@ test("integer key positions across the lookup cache threshold", () => {
   expect(counts.length == 36 && counts[-9223372036854775807 - 1] == 68)
   expect(counts[9223372036854775807] == 69 && !(0 in counts))
 })
+
+function checkedTerm(ref seen: int, n: int, answer: boolean): boolean {
+  seen = seen * 10 + n
+  return answer
+}
+test("a condition skips later changes after the answer is known", () => {
+  for (let stop = 0; stop < 4; stop++) {
+    let some = 0
+    if (checkedTerm(some, 1, stop == 1) || checkedTerm(some, 2, stop == 2) || checkedTerm(some, 3, stop == 3)) some = -some
+    let all = 0
+    if (checkedTerm(all, 1, stop != 1) && checkedTerm(all, 2, stop != 2) && checkedTerm(all, 3, stop != 3)) all = -all
+    const visited = stop == 1 ? 1 : stop == 2 ? 12 : 123
+    expect(some == (stop == 0 ? visited : -visited))
+    expect(all == -some)
+  }
+})

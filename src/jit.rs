@@ -21,6 +21,8 @@ use std::sync::{mpsc::Sender, Mutex};
 
 #[path = "wide.rs"]
 mod wide;
+#[path = "conditions.rs"]
+mod conditions;
 
 pub type Entry = extern "C" fn() -> i64;
 
@@ -691,10 +693,14 @@ impl Gen<'_, '_, '_> {
         let at = self.b.ins().iadd(list, offset);
         self.b.ins().iadd_imm_s(at, HEADER as i64)
     }
-    fn code(&mut self, code: &[Inst]) {
-        code.iter().for_each(|i| self.inst(i));
+    fn code(&mut self, mut code: &[Inst]) {
+        while !code.is_empty() {
+            let n = conditions::prefix(code);
+            self.inst(&code[n], &code[..n]);
+            code = &code[n + 1..];
+        }
     }
-    fn inst(&mut self, i: &Inst) {
+    fn inst(&mut self, i: &Inst, prefix: &[Inst]) {
         let flags = MemFlagsData::trusted();
         match i {
             Inst::Int(r, n) => {
@@ -872,8 +878,9 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(SourceLoc::default());
             }
             Inst::If(c, a, z) => {
-                let c = self.get(*c);
                 let (x, y, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                self.conditions(prefix, x, y);
+                let c = self.get(*c);
                 self.b.ins().brif(c, x, &[], y, &[]);
                 self.b.switch_to_block(x);
                 self.code(a);

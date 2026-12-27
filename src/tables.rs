@@ -29,6 +29,36 @@ pub struct Object {
 
 type Problem = (usize, Error);
 
+/// Check long chains of forward references without using the compiler's stack.
+/// A name can also mean a field or a local variable. Leave possible cycles to
+/// the checker, which knows what each name refers to.
+pub fn type_order(p: &Program) -> Vec<usize> {
+    let mut readers = vec![vec![]; p.consts.len()];
+    let mut left = vec![0; p.consts.len()];
+    let mut order = vec![];
+    for (i, (_, c)) in p.consts.iter().enumerate() {
+        for name in &c.print.names {
+            if let Some(&crate::check::Global::Const(j)) = p.by_name.get(name) {
+                if j != i {
+                    readers[j].push(i);
+                    left[i] += 1;
+                }
+            }
+        }
+        if left[i] == 0 { order.push(i); }
+    }
+    let mut k = 0;
+    while let Some(&i) = order.get(k) {
+        for &j in &readers[i] {
+            left[j] -= 1;
+            if left[j] == 0 { order.push(j); }
+        }
+        k += 1;
+    }
+    order.extend((0..left.len()).filter(|&i| left[i] > 0));
+    order
+}
+
 /// Follow actual calls and reads, including those made by generic functions.
 /// A recursive function is fine. Only a path back to a constant is a cycle.
 fn order(p: &Program) -> Result<(Vec<usize>, Vec<usize>), Problem> {

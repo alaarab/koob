@@ -1142,8 +1142,11 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         return Err(errors);
     }
     p.tables.types.resize_with(p.consts.len(), Default::default);
+    for i in crate::tables::type_order(&p) {
+        p.constant_type(i, 0).map_err(|e| vec![(p.tables.file.get().unwrap_or(p.consts[i].0), e)])?;
+    }
     for (i, &(file, c)) in p.consts.iter().enumerate() {
-        let ty = p.constant_type(i, 0).map_err(|e| vec![(p.tables.file.get().unwrap_or(file), e)])?;
+        let ty = p.tables.types[i].get().unwrap();
         // Literals already have an instruction of their own. Other initializers are
         // ordinary, private, effect-free functions with no arguments.
         let init = if literal(&c.value) && c.ty.is_none() {

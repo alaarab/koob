@@ -161,10 +161,14 @@ def large_source():
     n = rnd.choice([10, 100, 255, 256, 257, 1000, rnd.randrange(1, 3000)])
     xs = [rnd.randrange(-1000, 1000) for _ in range(n)]
     i = rnd.randrange(n)
-    kind = rnd.choice(["functions", "fields", "nested fields", "cases", "items", "statements", "texts", "parameters", "names", "arms"])
+    kind = rnd.choice(["functions", "fields", "nested fields", "tables", "cases", "items", "statements", "texts", "parameters", "names", "arms"])
     if kind == "functions":
         code = "".join(f"function f{k}(x: int): int {{ return {f'f{k - 1}(x)' if k else 'x'} + {x} }}\n" for k, x in enumerate(xs)) + say(f"console.log(f{n - 1}(5))")
         want = 5 + sum(xs)
+    elif kind == "tables":
+        code = "".join(f"const V{k} = V{k + 1} + ({x})\n" for k, x in enumerate(xs))
+        code += f"const V{n} = 0\nconst TABLE = [V0, V{i}]\n" + say("console.log(TABLE[0], TABLE[1])")
+        want = f"{sum(xs)} {sum(xs[i:])}"
     elif kind == "fields":
         code = f"type T = {{ {', '.join(f'a{k}: int' for k in range(n))} }}\n" + say(f"let t: T = {{ {', '.join(f'a{k}: {x}' for k, x in enumerate(xs))} }}", "const old = t", f"t.a{i} += 3", "let all = [t, old, t]", f"all[1].a{i}--",
             f"console.log(t.a{i}, old.a{i}, all[1].a{i}, t == old, all[0] == all[2], {'+'.join(f'(t.a{k})' for k in range(min(n, 50)))})")
@@ -336,6 +340,9 @@ function main() uses Console {
 """
 # What replaces what, how many lines further down that shows, and what the compiler or the program says there.
 MISTAKES = [
+    ("function total(", "const A = B + 1\nconst B = A\nfunction total(", 0, "the value of `A` depends on itself"),
+    ("function total(", "const RATE = [3][1]\nfunction total(", 0, "while computing `RATE`"),
+    ("function total(", "const TABLE = [1]\nfunction edit() { TABLE[0]++ }\nfunction total(", 1, "`TABLE` is a constant"),
     ("price: int,", "price: itn,", 0, "there is no type `itn`"),
     ("sum += i.price", "sum += i.prise", 0, "Item has no field `prise`"),
     ("sum += i.price", "sum += i.name", 0, "this value should be int, but it is string"),

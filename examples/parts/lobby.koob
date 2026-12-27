@@ -30,28 +30,31 @@ function enterPhase(ref room: Lobby, phase: LobbyPhase) {
   room.votes = 0
 }
 
+// Seat changes are rare compared with votes.
+function changeSeat(ref room: Lobby, sender: int, i: int, sit: boolean): boolean {
+  if (sit) {
+    if (room.seats[i].player != 0 || room.seats.some(s => s.player == sender)) return false
+    room.seats[i].player = sender
+  } else {
+    if (room.seats[i].player != sender) return false
+    room.seats[i].player = 0
+  }
+  enterPhase(room, LobbyPhase.Waiting)
+  return true
+}
+
 // The caller supplies the actual sender separately from the command.
 export function receiveSeat(ref room: Lobby, sender: int, cmd: SeatCommand): boolean {
   if (sender <= 0 || cmd.id != room.id || cmd.version != room.version) return false
   const i = cmd.seat
   if (room.phase == LobbyPhase.Playing || i < 0 || i >= room.seats.length) return false
-  if (cmd.voted != hasVoted(room, i)) return false
-  const player = room.seats[i].player
-  if (cmd.action == SeatAction.Sit) {
-    if (player != 0 || room.seats.some(s => s.player == sender)) return false
-    room.seats[i].player = sender
-    enterPhase(room, LobbyPhase.Waiting)
-    return true
+  if (cmd.voted != (room.seats[i].vote == room.version)) return false
+  if (cmd.action == SeatAction.Sit || cmd.action == SeatAction.Leave) {
+    return changeSeat(room, sender, i, cmd.action == SeatAction.Sit)
   }
-  if (player != sender) return false
-  if (cmd.action == SeatAction.Leave) {
-    room.seats[i].player = 0
-    enterPhase(room, LobbyPhase.Waiting)
-    return true
-  }
-  if (cmd.voted) return false
-  if (room.phase == LobbyPhase.Waiting && cmd.action != SeatAction.Ready) return false
-  if (room.phase == LobbyPhase.Finished && cmd.action != SeatAction.Rematch) return false
+  if (cmd.voted || room.seats[i].player != sender) return false
+  const ballot = room.phase == LobbyPhase.Waiting ? SeatAction.Ready : SeatAction.Rematch
+  if (cmd.action != ballot) return false
   room.seats[i].vote = room.version
   room.votes++
   if (room.votes == room.seats.length) {

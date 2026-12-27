@@ -19,6 +19,9 @@ use std::ffi::{c_char, c_void, CStr};
 use std::rc::Rc;
 use std::sync::{mpsc::Sender, Mutex};
 
+#[path = "wide.rs"]
+mod wide;
+
 pub type Entry = extern "C" fn() -> i64;
 
 extern "C" {
@@ -881,6 +884,7 @@ impl Gen<'_, '_, '_> {
                 }
             }
             Inst::Loop(code) => {
+                self.wide(code);
                 let (head, after) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);

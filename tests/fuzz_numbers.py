@@ -13,6 +13,26 @@ def literal(n):
     return "(-9223372036854775807 - 1)" if n == low else str(n)
 
 
+def trail(bits):
+    """Independent updates can run in lanes. The last update needs the preceding element."""
+    def number(x):
+        return struct.unpack("f", struct.pack("f", x))[0] if bits == 32 else x
+
+    start, n = rnd.randrange(3), rnd.randrange(24)
+    xs = [number(rnd.uniform(-10, 10)) for _ in range(n)]
+    a, b = number(rnd.uniform(-2, 2)), number(rnd.uniform(-2, 2))
+    want = xs.copy()
+    for i in range(start, n):
+        want[i] = number(number(want[i] * a) + b)
+    for i in range(1, n):
+        want[i] = number(want[i] - want[i - 1])
+    return f"""  let trail: number[] = {xs}
+  const before = trail
+  for (let i = {start}; i < trail.length; i++) trail[i] = trail[i] * {a} + {b}
+  for (let i = 1; i < trail.length; i++) trail[i] -= trail[i - 1]
+  console.log(before == {xs}, trail == {want})"""
+
+
 def program(bits):
     # x goes all the way from subnormal to near the largest finite number.
     first, last = (-149, 127) if bits == 32 else (-1074, 1023)
@@ -44,6 +64,8 @@ function main() uses Console {{
         a, b, x = lines[n].split()
         source.append(f"  show({literal(int(a))}, {literal(int(b))}, {x})")
         want.extend(want[2 * n:2 * n + 2])
+    source.append(trail(bits))
+    want.append("true true")
     return "\n".join(source) + "\n}\n", "\n".join(lines), want
 
 

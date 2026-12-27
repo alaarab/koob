@@ -112,7 +112,7 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
         cores::body(t, &plain, share.then_some(first), &mut chunks);
     }
     if p.single {
-        done.iter_mut().flatten().chain(tests).chain(&mut chunks).for_each(single::body);
+        single::program(done.iter_mut().flatten().chain(tests), first, &mut chunks);
     }
     if std::env::var_os("SHOW_CODE").is_some() {
         for (b, i) in done.iter().zip(funcs) {

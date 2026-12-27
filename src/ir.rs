@@ -1054,7 +1054,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         let zero = self.int(0);
         self.bin(Bin::Lt, r, zero, 0)
     }
-    /// Only a negative index passed to `.at` is relative to the length.
+    /// Negative indices in `.at` and list searches count back from the end.
     fn relative_index(&mut self, i: R, list: impl FnOnce(&mut Self) -> R) -> R {
         let (negative, out, len) = (self.negative(i), self.reg(false), self.reg(false));
         self.emit(Inst::Copy(out, i));
@@ -2226,8 +2226,14 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             (_, Ty::List(l)) => {
                 let (at, i, end, one, loc) = (self.int(-1), self.reg(false), self.reg(false), self.int(1), self.loc(line));
-                let from = vals.get(2).map_or_else(|| self.int(0), |v| v.regs[0]);
-                self.emit(Inst::Copy(i, from));
+                let zero = self.int(0);
+                if let Some(start) = vals.get(2) {
+                    let from = self.relative_index(start.regs[0], |_| list);
+                    let before = self.negative(from);
+                    self.emit(Inst::If(before, vec![Inst::Copy(i, zero)], vec![Inst::Copy(i, from)]));
+                } else {
+                    self.emit(Inst::Copy(i, zero));
+                }
                 self.emit(Inst::Len(end, list));
                 let (code, _) = self.inside(|m| {
                     let more = m.bin(Bin::Lt, i, end, loc);

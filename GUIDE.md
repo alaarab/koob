@@ -169,11 +169,11 @@ test("find", () => {
 Everything there is. A name from JavaScript that isn't here doesn't exist. Your own function can have the name of most of these, and then takes its place in your code. Taken are `String`, `Number`, `sort`, `hash`, `has`, `get`, `int`, `isInt`, `parseInt`, `isNumber`, `parseFloat`, `noise`, `toString`, and all that need an effect, such as `line`, `rect`, `label`, `clear`, `args` and `sleep`, also in a program that doesn't draw. In a program with imports, a file can have any name.
 
 - **Lists**: `length`, `push(x)`, `pop()`, `shift()`, `splice(i, count, ...items)` (a statement; `splice(i, 0, x)` inserts, and past the end nothing is left to remove), `slice(from, to)`, `at(-1)` (the last item), `map`, `filter`, `some`, `every`,
-  `findIndex(x => ...)` (or -1), `indexOf(x)`, `includes(x)` (only this one finds `NaN`), `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
+  `findIndex(x => ...)` (or -1), `indexOf(x)` or `indexOf(x, from)`, `includes(x)` (only this one finds `NaN`), `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
   `join(",")`. The functions in them take one value, never the index.
 - **Sorting** gives a new list and keeps the order of equal items. `sortBy(x => key)`, where the key is a number or a string; `-key` for high to low.
   `sort()` for numbers and strings. For several keys: `ps.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))`. Any other comparison works too.
-  In `splice`, `slice` and `at`, a negative place counts from the end, as in TypeScript, also if it is in a variable.
+  In `splice`, `slice`, `at` and a list’s `indexOf`, a negative place counts from the end, as in TypeScript, also if it is in a variable.
 - **Maps**, `Record<string, T>` or `Record<int, T>`: `m[k]`, `m[k] = v`, `m[k] ?? other`, `k in m`, `delete m[k]`, `m.length`, `Object.keys(m)` and
   `Object.values(m)`, both ordered by key from low to high. Adding a key between others moves those after it, so filling a very large map in mixed
   order is slow: about 0.03 s for 25,000 keys and 0.6 s for 100,000. In order from low to high it is fast.

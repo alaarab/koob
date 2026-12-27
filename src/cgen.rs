@@ -62,7 +62,8 @@ impl Target {
     }
 }
 
-struct Out {
+struct Out<'a> {
+    tables: &'a crate::tables::Tables,
     code: String,
     /// The functions with more arguments than a browser can take individually.
     packed: HashSet<usize>,
@@ -137,6 +138,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
     }
 
     let mut s = String::from(if matches!(target, Target::Page(_)) { "#define PAGE\n" } else { "" });
+    if !p.tables.objects.is_empty() { s.push_str("#define TABLES\n"); }
     if o.part {
         s.push_str("#define PART\n");
         s.push_str(RUNTIME.split("// ---- Failing ----").next().unwrap());
@@ -423,7 +425,8 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         s.push_str(&o.code);
     };
     const PROGRAM: &str = "\n// ---- The program ----\n\n";
-    let mut s = format!("{}{RUNTIME}{PROGRAM}", if several { "#define PIECES\n" } else { "" });
+    let tables = if p.tables.objects.is_empty() { "" } else { "#define TABLES\n" };
+    let mut s = format!("{tables}{}{RUNTIME}{PROGRAM}", if several { "#define PIECES\n" } else { "" });
     let first = place[&main];
     if several {
         writeln!(s, "{};", &{ let mut o = Out::new(p); o.names = written.clone(); o.head(main, &bodies[first]) }["static ".len()..]).unwrap();
@@ -444,7 +447,7 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
     let mut all = vec![s];
     if several {
         all.extend((0..pieces.len()).map(|n| {
-            let mut s = format!("#define PIECE\n{RUNTIME}{PROGRAM}");
+            let mut s = format!("{tables}#define PIECE\n{RUNTIME}{PROGRAM}");
             code(&mut s, n);
             s
         }));
@@ -506,9 +509,10 @@ fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
     items.into_iter().flat_map(|(r, (l, _, fields, _))| fields.into_iter().map(move |from| (r, l, from))).collect()
 }
 
-impl Out {
-    fn new(p: &Program) -> Out {
+impl<'a> Out<'a> {
+    fn new(p: &'a Program) -> Out<'a> {
         Out {
+            tables: &p.tables,
             code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
             part: false, line: 0, single: p.single,
         }
@@ -543,6 +547,9 @@ impl Out {
     }
     /// The texts, and the descriptions of lists, that the code so far uses.
     fn data(&mut self, p: &Program, s: &mut String) {
+        for obj in &p.tables.objects {
+            if let Some(l) = obj.list { self.list(l); }
+        }
         // Every kind of list that these lists hold needs a description too.
         let mut rows = String::new();
         let mut i = 0;
@@ -565,6 +572,23 @@ impl Out {
             writeln!(s, "static const Desc d{i};").unwrap();
         }
         s.push_str(&rows);
+        // A pointer can be 32 bits on the web, but its slot always takes eight.
+        if !p.tables.objects.is_empty() {
+            s.push_str("typedef union { uint64_t bits; const void *ptr; } Word;\n");
+        }
+        for (i, obj) in p.tables.objects.iter().enumerate() {
+            writeln!(s, "static const struct Table{i} {{ Obj header; Word data[{}]; }} table{i};", obj.words.len().max(1)).unwrap();
+        }
+        for (i, obj) in p.tables.objects.iter().enumerate() {
+            let n = obj.len;
+            let d = obj.list.map_or("NULL".into(), |l| format!("&d{}", self.list(l)));
+            let mut words: Vec<_> = obj.words.iter().map(|w| format!("{{0x{w:x}ULL}}")).collect();
+            for &(k, to) in &obj.refs {
+                words[k] = format!("{{.ptr=&table{to}}}");
+            }
+            if words.is_empty() { words.push("{0}".into()); }
+            writeln!(s, "static const struct Table{i} table{i} = {{{{FOREVER, {n}, {n}, {{{d}}}}}, {{{}}}}};", words.join(",")).unwrap();
+        }
         for (i, t) in self.texts.iter().enumerate() {
             let n = t.len();
             let bytes: Vec<String> = t.bytes().map(|b| b.to_string()).collect();
@@ -610,8 +634,10 @@ impl Out {
         let line = match i {
             Inst::Int(r, n) if *n == i64::MIN => format!("r{r} = -INT64_C({}) - 1;", i64::MAX),
             Inst::Int(r, n) => format!("r{r} = INT64_C({n});"),
+            Inst::Float(r, n) if n.is_nan() => format!("r{r} = as_float(0x{:x}ULL);", n.to_bits()),
             Inst::Float(r, n) if n.is_finite() => format!("r{r} = {n:e};"),
             Inst::Float(r, n) => format!("r{r} = {}__builtin_inf();", if *n < 0.0 { "-" } else { "" }),
+            Inst::Table(r, i, k) => format!("r{r} = VAL(&table{});", self.tables.values[*i][*k]),
             Inst::Text(r, s) => {
                 let k = self.texts.iter().position(|t| t == s).unwrap_or_else(|| {
                     self.texts.push(s.clone());

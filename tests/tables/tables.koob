@@ -1,0 +1,32 @@
+const COLORS = [1, 2]
+const FIRST = prices()[KEY]
+const KEY = "tea"
+const CART: Item[] = [{ name: KEY, cost: FIRST, tags: COLORS }]
+const ORDER = Order.Items(CART)
+const PRICES: Record<string, int> = { tea: 5, coffee: 8 }
+const TOTAL = CART.sum(x => x.cost)
+type Item = { name: string, cost: int, tags: int[] }
+enum Order { Empty, Items(Item[]) }
+type World = { cost: int, items: Item[] }
+
+function prices(): Record<string, int> { return PRICES }
+function start(): World {
+  return { cost: TOTAL, items: match (ORDER) { Items(xs) => xs, Empty => [] } }
+}
+function update(ref w: World, input: Input, seconds: number) {
+  w.items[0].tags[0]++
+  w.cost += COLORS[0] + PRICES[KEY]
+  expect(COLORS == [1, 2])
+  expect(CART[0].tags == [1, 2])
+}
+function draw(w: World) uses Canvas {}
+test("copies of constant tables", () => {
+  let w = start()
+  update(w, noInput(), 0.5)
+  expect(w.cost).toBe(11)
+  expect(w.items[0].tags).toBe([2, 2])
+  let prices = PRICES
+  prices[KEY] = 0
+  expect(PRICES[KEY]).toBe(5)
+  expect(ORDER).toBe(Order.Items(CART))
+})

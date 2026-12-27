@@ -83,7 +83,9 @@ impl Report {
 }
 
 extern "C" {
-    fn jit_call(f: Call, steps: i64, given: *const i64, args: *const i64, result: *mut i64, out: *mut Report) -> i32;
+    pub(crate) fn jit_call(f: Call, steps: i64, given: *const i64, args: *const i64, result: *mut i64, out: *mut Report) -> i32;
+    #[cfg(host_jit)]
+    pub(crate) fn jit_heap_limit(heap: *mut Run, bytes: usize);
     fn jit_heap() -> *mut Run;
     fn jit_heap_free(heap: *mut Run);
     fn jit_chars();
@@ -107,9 +109,9 @@ extern "C" {
 
 /// Where all values of a script are. It isn't safe to use from two threads at once, so everything
 /// here that touches it holds its lock. Different scripts have nothing in common.
-struct Heap {
+pub(crate) struct Heap {
     lock: Mutex<()>,
-    run: *mut Run,
+    pub(crate) run: *mut Run,
 }
 unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
@@ -117,7 +119,7 @@ unsafe impl Sync for Heap {}
 static HEAPS: Mutex<Vec<Weak<Heap>>> = Mutex::new(vec![]);
 
 /// The runtime uses this heap on this thread until the end.
-struct Locked<'a> {
+pub(crate) struct Locked<'a> {
     before: *mut Run,
     _lock: Option<MutexGuard<'a, ()>>,
 }
@@ -135,7 +137,7 @@ pub(crate) fn shared() {
     CHARS.call_once(|| unsafe { jit_chars() });
 }
 impl Heap {
-    fn new() -> Result<Arc<Heap>, String> {
+    pub(crate) fn new() -> Result<Arc<Heap>, String> {
         let mut all = locked(&HEAPS);
         shared();
         let run = unsafe { jit_heap() };
@@ -147,7 +149,7 @@ impl Heap {
         all.push(Arc::downgrade(&heap));
         Ok(heap)
     }
-    fn lock(&self) -> Locked<'_> {
+    pub(crate) fn lock(&self) -> Locked<'_> {
         // After a panic in the middle of a call, the values that are dropped on the way out belong to a heap that this thread has locked.
         if std::thread::panicking() {
             let before = unsafe { jit_enter(self.run) };
@@ -1104,8 +1106,8 @@ fn outside(path: &PathBuf, more: &[(PathBuf, [u8; 32])]) -> Result<Vec<Stamp>, S
     let all = stamps(path, &paths)?.into_iter();
     Ok(all.filter_map(|s| more.iter().find(|m| m.0 == s.path).map(|m| Stamp { content: Some(m.1), ..s })).collect())
 }
-#[cfg(live)]
-static START: Once = Once::new();
+#[cfg(host_jit)]
+pub(crate) static START: Once = Once::new();
 #[cfg(live)]
 /// The code, and the files that it is from which aren't at `path`.
 fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Version>, Vec<(PathBuf, [u8; 32])>), String> {
@@ -1146,7 +1148,7 @@ fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Ver
 }
 
 /// What `Script::limit` starts as.
-const LIMIT: i64 = 100_000_000;
+pub(crate) const LIMIT: i64 = 100_000_000;
 
 impl Script {
     /// Whether `load` works here. Phones and browsers don't let a program make code while it

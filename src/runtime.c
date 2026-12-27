@@ -116,7 +116,7 @@ enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, G
 
 // Threads share literals, and code inside a program in Rust can run on several. So it leaves
 // their counts alone.
-#if defined(HOSTED) || defined(PART)
+#if defined(HOSTED) || defined(PART) || defined(TABLES)
 #define COUNTS(o) ((o)->count >= 0)
 #else
 #define COUNTS(o) 1
@@ -178,7 +178,7 @@ typedef struct Heap {
     char *region, *region_next, *region_end;
     int64_t live;
     // How large the next region will be, and those that are full.
-    size_t next_region;
+    size_t next_region, remaining;
     struct Full *full;
 } Heap;
 #if !defined(HOSTED) || defined(JIT)
@@ -439,9 +439,11 @@ static COLD void add_region(Heap *h, size_t need) {
     if (need > (size_t)-1 - NOTE) rt_fail(MEMORY, -1);
     need += NOTE;
     size_t size = h->next_region > need ? h->next_region : need;
+    if (h->remaining && size >= h->remaining) rt_fail(MEMORY, -1);
     char *at = host_memory(size);
     if (!at && size > need) size = need, at = host_memory(size);
     if (!at) rt_fail(MEMORY, -1);
+    if (h->remaining) h->remaining -= size;
     if (h->next_region < (size_t)1 << 24) h->next_region *= 2;
     // What is left of the old one becomes free blocks.
     for (int k = 40; k >= 6; k--)
@@ -3220,6 +3222,7 @@ Heap *jit_heap(void) {
     h->next_region = (size_t)1 << 18;
     return h;
 }
+void jit_heap_limit(Heap *h, size_t bytes) { h->remaining = bytes; }
 void jit_heap_free(Heap *h) {
     for (Full *r = h->full; r;) {
         Full *next = r->next;

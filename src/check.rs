@@ -349,6 +349,7 @@ pub struct Program<'a> {
     pub tests: Vec<(usize, &'a Test)>,
     pub rules: Vec<(usize, &'a Rule)>,
     pub consts: Vec<(usize, &'a Const)>,
+    pub tables: crate::tables::Tables,
     pub structs: Grow<(usize, Of<'a, Struct>)>,
     pub enums: Grow<(usize, Of<'a, Enum>)>,
     /// What has type parameters.
@@ -1002,6 +1003,7 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         tests: vec![],
         rules: vec![],
         consts: vec![],
+        tables: Default::default(),
         structs: Grow::default(),
         enums: Grow::default(),
         generics: vec![],
@@ -1136,14 +1138,25 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
     if let Err(e) = p.settle() {
         errors.push(e);
     }
-    for &(fi, c) in &p.consts {
-        if !literal(&c.value) {
-            let msg = "a constant outside of a function has to be a number, a string, `true` or `false`. For a list, write a function, as in `function colors(): string[] { return [\"red\"] }`".into();
-            errors.push((fi, Error { line: c.line, msg }));
-        }
-    }
     if !errors.is_empty() {
         return Err(errors);
+    }
+    p.tables.types.resize_with(p.consts.len(), Default::default);
+    for (i, &(file, c)) in p.consts.iter().enumerate() {
+        let ty = p.constant_type(i, 0).map_err(|e| vec![(p.tables.file.get().unwrap_or(file), e)])?;
+        // Literals already have an instruction of their own. Other initializers are
+        // ordinary, private, effect-free functions with no arguments.
+        let init = if literal(&c.value) && c.ty.is_none() {
+            None
+        } else {
+            let f = Func {
+                name: c.name, line: c.line, types: vec![], params: vec![], ret: Some(TypeExpr::Known(ty)), uses: 0,
+                body: value_block(c.value.clone()), export: false, declared: false, print: c.print.clone(),
+            };
+            p.signatures.push(Signature { params: vec![], refs: vec![], ret: ty });
+            Some(p.funcs.push((file, Of::Made(Box::new(f)))))
+        };
+        p.tables.init.push(init);
     }
     // With types that stand for all others first, which finds most mistakes where they are.
     for ((fi, g), all) in p.generics.iter().zip(&stand_ins) {
@@ -1212,7 +1225,13 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
             _ => errors.push((file, Error { line: c.line, msg: "FLOAT_BITS can be 32 or 64".into() })),
         }
     }
-    if errors.is_empty() { Ok(p) } else { Err(errors) }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    if p.tables.init.iter().any(Option::is_some) {
+        crate::tables::evaluate(&mut p).map_err(|e| vec![e])?;
+    }
+    Ok(p)
 }
 
 struct Checker<'p, 'a> {
@@ -1226,6 +1245,7 @@ struct Checker<'p, 'a> {
     ret: Ty,
     allowed: Effects,
     owner: String,
+    constant: usize,
     loops: u32,
     /// Whether this is a test, and its number or that of the function. `None` if this only looks
     /// for mistakes, because no code comes from it.
@@ -1255,6 +1275,46 @@ enum Function {
 }
 
 impl<'a> Program<'a> {
+    /// Find the type in the scope of the declaration, even if the first use
+    /// comes earlier or has a local variable with the same name.
+    fn constant_type(&self, i: usize, depth: usize) -> Res<Ty> {
+        let (file, c) = self.consts[i];
+        let name = self.names.get(c.name);
+        let slot = &self.tables.types[i];
+        if let Some(t) = slot.get() {
+            if t == Ty::Never {
+                self.tables.file.set(Some(file));
+                return err(c.line, format!("the value of `{name}` depends on itself"));
+            }
+            return Ok(t);
+        }
+        if depth > 128 {
+            return err(c.line, "constants are nested too deeply".into());
+        }
+        slot.set(Some(Ty::Never));
+        let result = (|| {
+            let mut check = Checker::new(self, file, Ty::Unit, 0, format!("the constant `{name}`"));
+            check.constant = depth + 1;
+            let ty = if let Some(t) = &c.ty {
+                let t = self.resolve(t, c.line)?;
+                check.settle(c.line)?;
+                check.value(&c.value, t, "this constant")?;
+                t
+            } else {
+                check.expr(&c.value, Ty::Unit)?
+            };
+            match ty {
+                Ty::Unit | Ty::Never => err(c.line, "this has no value to name".into()),
+                Ty::Empty => err(c.line, format!("say what it holds, as in `{name}: int[] = []` or `{name}: Record<string, int> = {{}}`")),
+                _ => Ok(ty),
+            }
+        })();
+        if result.is_err() && self.tables.file.get().is_none() {
+            self.tables.file.set(Some(file));
+        }
+        slot.set(result.as_ref().ok().copied());
+        result
+    }
     /// Checks what a function does. `i` is its number, if there will be code for it.
     fn function(&self, file: usize, f: &Func, sig: &Signature, i: Option<usize>) -> Res<()> {
         // Check the actual signature here, including each use of a generic function.
@@ -1287,7 +1347,7 @@ impl<'a> Program<'a> {
 
 impl<'p, 'a> Checker<'p, 'a> {
     fn new(p: &'p Program<'a>, file: usize, ret: Ty, allowed: Effects, owner: String) -> Self {
-        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, loops: 0, of: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
+        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, constant: 0, loops: 0, of: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
     }
     fn matches(&self, got: Ty, want: Ty) -> bool {
         got == want || got == Ty::Never || got == Ty::Empty && matches!(want, Ty::List(_) | Ty::Map(_))
@@ -1553,6 +1613,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                     Some(_) if self.copies.contains(n) => err(e.line, format!("`{name}` is a copy here, so it can't change. To let this function change it, the one that gets it needs `ref` in its type, as in `f: (ref {name}: ...) => void`")),
                     Some(_) if self.items.contains(n) => err(e.line, format!("`{name}` is a copy of the list's item, so it can't change. Change the item in the list, as in `for (const x of list) x.count++`, which needs a list that has a name")),
                     Some(_) => err(e.line, format!("`{name}` can't change, and neither can anything in it. Declare it with `let`")),
+                    None if matches!(self.p.by_name.get(n), Some(Global::Const(_))) => err(e.line, format!("`{name}` is a constant. Make a copy with `let` to change it")),
                     None => err(e.line, format!("there is no variable `{name}`")),
                 }
             }
@@ -1861,6 +1922,9 @@ impl<'p, 'a> Checker<'p, 'a> {
             return Ok(());
         }
         let m = effect_names(missing);
+        if self.constant > 0 {
+            return err(line, format!("`{name}` uses {m}. A constant can only use functions without effects"));
+        }
         let fix = if let Some((true, _)) = self.of {
             format!("Fake it with `test(\"...\", {{ {m}: fake }}, () => ...)`, or allow it with `{m}: real`")
         } else {
@@ -2665,7 +2729,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                     return err(e.line, format!("`{0}` is a function, so this can only call it, as in `{0}(...)`, or give it to another function", p.names.get(*n)));
                 }
                 (Some(v), _) => v.1,
-                (None, Some(&Global::Const(i))) => self.expr(&p.consts[i].1.value, Ty::Unit)?,
+                (None, Some(&Global::Const(i))) => p.constant_type(i, self.constant)?,
                 _ => {
                     let name = p.names.get(*n);
                     let hint = match (self.enum_with(*n), name) {

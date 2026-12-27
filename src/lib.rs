@@ -11,9 +11,10 @@ macro_rules! modules {
     ($when:meta: $($name:ident)*) => { $(#[cfg($when)] mod $name;)* };
 }
 // What turns source files into C.
-modules!(feature = "build": cgen check cores grow hash ir modules opt page project single syntax web);
+modules!(feature = "build": cgen check cores grow hash ir modules opt page project single syntax tables web);
 // What compiles them into memory, and the command around it. Phones and browsers don't have it.
-modules!(live: bots drive editor jit live objects picture);
+modules!(host_jit: jit);
+modules!(live: bots drive editor live objects picture);
 #[cfg(live)]
 pub mod cli;
 

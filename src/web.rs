@@ -134,7 +134,20 @@ pub struct Parts {
 
 /// What the game says with a constant, if it has it.
 fn constant(p: &Program, name: &str) -> Option<String> {
-    let c = p.consts.iter().find(|c| p.names.get(c.1.name) == name)?;
+    let i = p.consts.iter().position(|c| p.names.get(c.1.name) == name)?;
+    let c = &p.consts[i];
+    if p.tables.init[i].is_some() {
+        let value = *p.tables.values[i].first()?;
+        return match p.tables.types[i].get()? {
+            Ty::Int => Some(value.to_string()),
+            Ty::Float => Some(f64::from_bits(value as u64).to_string()),
+            Ty::Text => {
+                let obj = &p.tables.objects[value as usize];
+                String::from_utf8(obj.words.iter().flat_map(|w| w.to_ne_bytes()).take(obj.len).collect()).ok()
+            }
+            _ => None,
+        };
+    }
     match &c.1.value.kind {
         Kind::Int(n) => Some(n.to_string()),
         Kind::Float((n, f)) => Some(if p.single { *f as f64 } else { *n }.to_string()),

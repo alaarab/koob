@@ -41,6 +41,10 @@ pub fn hash(p: &Program) -> Hashes {
     let types = |test: bool, i: usize| inferred.iter().filter(move |x| (x.0, x.1) == (test, i)).map(|x| structs + x.2 as usize);
     let mut all: Vec<Vec<usize>> = prints.iter().map(|x| deps(x)).collect();
     all[..structs].iter_mut().enumerate().for_each(|(i, d)| d.extend(types(false, i)));
+    // Inferred types and specialized functions of a table belong to its initializer.
+    for (i, init) in p.tables.init.iter().enumerate() {
+        all[consts + i].extend(init);
+    }
     let calls = p.calls.borrow();
     let made = |test: bool, i: usize| calls.iter().filter(move |x| (x.0, x.1) == (test, i)).map(|x| x.2);
     all[..structs].iter_mut().enumerate().for_each(|(i, d)| d.extend(made(false, i)));

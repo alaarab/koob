@@ -876,6 +876,8 @@ jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language."
 jobs["failure messages"] = fails
 jobs["calls on failure"] = lambda: run(sys.executable, "tests/traces.py", compiler).strip()
 jobs["zero bytes in file paths"] = file_paths
+jobs["tests in tests/tables"] = lambda: tests("tests/tables")
+jobs["constant tables in the browser"] = lambda: browser("tests/tables", 12)
 jobs["tests in tests/wide"] = lambda: tests("tests/wide")
 jobs["wide state in the browser"] = lambda: browser("tests/wide", 12)
 jobs["wide recursive calls in the browser"] = lambda: browser("tests/wide-call", 12)

@@ -48,6 +48,8 @@ pub enum Inst {
     Float(R, f64),
     /// The address of a literal.
     Text(R, Rc<str>),
+    /// One slot of an outside constant, by declaration and position.
+    Table(R, usize, usize),
     /// The address of the description of a list type.
     Desc(R, u32),
     Copy(R, R),
@@ -1525,8 +1527,22 @@ impl<'p, 'a> Lower<'p, 'a> {
                 None if self.p.written(e).is_some() => self.named_argument(e, want),
                 None => {
                     let Global::Const(i) = self.p.by_name[n] else { unreachable!() };
-                    let c: &'p Expr = &self.p.consts[i].1.value;
-                    self.expr(c, want)
+                    let tables = &self.p.tables;
+                    if tables.init[i].is_none() {
+                        return self.expr(&self.p.consts[i].1.value, want);
+                    }
+                    let ty = tables.types[i].get().unwrap();
+                    let regs = self.fresh(ty);
+                    for (k, (&r, slot)) in regs.iter().zip(self.p.types.slots(ty)).enumerate() {
+                        self.emit(if !tables.ready || slot.is_ref() {
+                            Inst::Table(r, i, k)
+                        } else if slot == Slot::Float {
+                            Inst::Float(r, f64::from_bits(tables.values[i][k] as u64))
+                        } else {
+                            Inst::Int(r, tables.values[i][k])
+                        });
+                    }
+                    Val { ty, regs, owned: false }
                 }
             },
             // The name of a function, such as `Math.sqrt`.

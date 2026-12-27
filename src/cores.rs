@@ -51,7 +51,7 @@ fn cost(code: &[Inst], plain: &Plain) -> u64 {
         Inst::Call(_, f, ..) => 5 + plain.get(f).copied().unwrap_or(10),
         Inst::Runtime(..) => 20,
         Inst::Bin(Bin::FDiv | Bin::Div | Bin::Rem | Bin::DivFast | Bin::RemFast, ..) | Inst::Un(Un::Sqrt, ..) => 8,
-        Inst::Int(..) | Inst::Float(..) | Inst::Text(..) | Inst::Desc(..) | Inst::Copy(..) => 0,
+        Inst::Int(..) | Inst::Float(..) | Inst::Table(..) | Inst::Text(..) | Inst::Desc(..) | Inst::Copy(..) => 0,
         _ => 1,
     };
     code.iter().map(one).fold(1, u64::saturating_add).min(1 << 32)
@@ -154,7 +154,7 @@ fn head(f: &Func, code: &[Inst]) -> Option<Counted> {
     let mut known = HashSet::new();
     for i in &code[..at] {
         let fine = match i {
-            Inst::Int(..) | Inst::Float(..) | Inst::Desc(..) | Inst::Text(..) => true,
+            Inst::Int(..) | Inst::Float(..) | Inst::Desc(..) | Inst::Table(..) | Inst::Text(..) => true,
             Inst::Copy(_, a) | Inst::Len(_, a) | Inst::Un(_, _, a) => !changed.contains(a) || known.contains(a),
             Inst::Bin(Bin::AddFast | Bin::SubFast | Bin::MulFast, _, a, b, _) => [a, b].iter().all(|a| !changed.contains(a) || known.contains(*a)),
             _ => false,
@@ -637,6 +637,7 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, sums: &[R], id: usize, plain:
             inner.push(match f.defs.get(r) {
                 Some(Inst::Int(_, x)) => Inst::Int(n, *x),
                 Some(Inst::Float(_, x)) => Inst::Float(n, *x),
+                Some(Inst::Table(_, i, k)) => Inst::Table(n, *i, *k),
                 Some(Inst::Text(_, x)) => Inst::Text(n, x.clone()),
                 Some(Inst::Desc(_, x)) => Inst::Desc(n, *x),
                 _ => {

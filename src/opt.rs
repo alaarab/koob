@@ -159,7 +159,7 @@ pub fn size(code: &[Inst]) -> usize {
 /// instructions inside it don't count.
 pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
     match i {
-        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) => f(r, true),
+        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) => f(r, true),
         Inst::Copy(r, a) | Inst::Un(_, r, a) | Inst::Load(r, a, _) | Inst::Len(r, a) => {
             f(a, false);
             f(r, true);
@@ -436,7 +436,7 @@ fn sweep(code: &mut Vec<Inst>, uses: &mut [u32]) -> bool {
             Inst::Copy(a, b) if a == b => true,
             Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..) | Inst::Item(..) => false,
             Inst::Runtime(Some(r), name, _, _) => uses[*r as usize] == 0 && (SAME_AGAIN.contains(name) || NO_EFFECT.contains(name)),
-            Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _)
+            Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _)
             | Inst::Load(r, ..) | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::KnownItem(r, ..) => uses[*r as usize] == 0,
             _ => false,
         };
@@ -484,6 +484,7 @@ enum Key {
     Int(i64),
     Float(u64),
     Text(Rc<str>),
+    Table(usize, usize),
     Desc(u32),
     Bin(Bin, V, V),
     Un(Un, V),
@@ -753,6 +754,10 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             Inst::Float(r, n) => {
                 let v = self.number(Key::Float(n.to_bits()));
+                self.give(out, r, v, i);
+            }
+            Inst::Table(r, index, slot) => {
+                let v = self.number(Key::Table(index, slot));
                 self.give(out, r, v, i);
             }
             Inst::Text(r, ref s) => {
@@ -1398,7 +1403,7 @@ impl Early {
 pub fn written(code: &[Inst]) -> Vec<R> {
     let mut v = vec![];
     each(code, &mut |i| match i {
-        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
+        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
         | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
         Inst::Call(outs, ..) | Inst::Given(outs, ..) => v.extend(outs),
         _ => {}

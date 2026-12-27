@@ -10,12 +10,8 @@ export function valid(s: string): boolean {
 }
 
 function fire(ref enemies: Enemy[], power: int) {
-  if (enemies.length == 0) return
-  let nearest = 0
-  for (let i = 1; i < enemies.length; i++) {
-    if (enemies[i].steps < enemies[nearest].steps) nearest = i
-  }
-  enemies[nearest].hp -= power
+  const nearest = enemies.minIndexBy(e => e.steps)
+  if (nearest >= 0) enemies[nearest].hp -= power
 }
 
 function breaches(wave: int, power: int, scouts: boolean): int {

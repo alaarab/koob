@@ -39,9 +39,8 @@ function putt(c: Course, ref r: Round, shot: string): boolean {
 }
 
 function play(words: string[]): string {
-  if (!isInt(words[0]) || !isDigit(words[0][0])) return "invalid"
-  const day = parseInt(words[0])
-  if (day > 99999999) return "invalid"
+  const day = Number.parseIntOr(words[0], -1)
+  if (day < 0 || day > 99999999 || !isDigit(words[0][0])) return "invalid"
   const c = daily(day)
   let r: Round = { ball: { x: 0, y: 4 }, score: 0 }
   for (const shot of words.slice(1)) if (!putt(c, r, shot)) return "invalid"

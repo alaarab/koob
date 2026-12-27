@@ -40,3 +40,12 @@ rules once.
    the plan requires a cast to `char`. Koob uses strings throughout.
 2. Saving a record needs an explicit clone because the path is reused.
    Rust had all the library calls needed.
+
+## Check every schedule
+
+Run `python3 bench/write/bot/verify.py target/release/koob` with the compiler
+built. The script calculates each enemy's position from its arrival time
+and speed. It plays each complete plan from scratch and ranks all results.
+It checks Koob live, Koob built and release Rust on all 510 schedules, all
+174,250 schedule and plan combinations including partial plans, and a few
+whitespace and Unicode cases.

@@ -250,7 +250,12 @@ fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, origins: &mut Vec<u32
             Inst::Call(outs, f, args, site) => {
                 let copy = find(f).filter(|g| {
                     let n = size(&g.code);
-                    n <= SMALL && *total + n <= LARGE && regs.len() + g.regs.len() <= LARGE
+                    // Passing a state and returning the updated fields can
+                    // cost more than a short handler's actual checks.
+                    // For results wider than a pair, allow one instruction
+                    // per slot crossing the call, up to half the usual limit.
+                    let slots = if outs.len() > 2 { args.len() + outs.len() } else { 0 };
+                    n <= SMALL + slots.min(SMALL / 2) && *total + n <= LARGE && regs.len() + g.regs.len() <= LARGE
                 });
                 let first = regs.len() as R;
                 let Some(mut code) = copy.and_then(|g| without_return(&g.code, &outs, first)) else {

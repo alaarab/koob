@@ -6,19 +6,20 @@ LONGER = 240
 
 
 class Enough:
-    def __init__(self, seconds, **least):
+    def __init__(self, seconds, *, env=os.environ, **least):
         self.end, self.least = time.time() + seconds, least
-        # Two of three programs that gets built is cut into pieces, as large ones are. The same seed does the same.
+        self.env = env
+        # Cut two out of three programs into pieces, as for large ones. The same seed does the same.
         self.pieces = itertools.cycle([None, "1", "30"])
         # What is kept of them must not fill the folder of who runs this.
-        os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp()
-        atexit.register(shutil.rmtree, os.environ["XDG_CACHE_HOME"], ignore_errors=True)
+        env["XDG_CACHE_HOME"] = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, env["XDG_CACHE_HOME"], ignore_errors=True)
 
     def more(self, **done):
         """The keys are those of the least."""
-        os.environ.pop("PIECE", None)
+        self.env.pop("PIECE", None)
         if size := next(self.pieces):
-            os.environ["PIECE"] = size
+            self.env["PIECE"] = size
         now, missing = time.time(), [f"{done[k]} {k.replace('_', ' ')} of at least {n}" for k, n in self.least.items() if done[k] < n]
         if now > self.end + LONGER and missing:
             sys.exit("this tested too little: " + ", ".join(missing))

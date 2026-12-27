@@ -53,7 +53,9 @@ fn tool(program: &str, flags: &[&str], own: &Path) -> Option<blake3::Hasher> {
     // The program that does the work comes first, in quotes. It can change without a new version.
     let file = |path: &str| std::fs::metadata(path).ok().map(|m| format!("{} {:?}", m.len(), m.modified().ok())).unwrap_or_default();
     let real = does.lines().find_map(|l| l.trim_start().strip_prefix('"')?.split('"').next()).map(file)?;
-    let parts = [env!("BUILD_ID"), program, &file(program), &real, &does];
+    // A compiler wrapper can use the deployment target even when the local clang ignores it.
+    let target = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_default();
+    let parts = [env!("BUILD_ID"), program, &file(program), &real, &does, &target];
     Some(start(parts.into_iter().map(|p| p.as_bytes()).chain([&headers?.stdout[..]]).chain(flags.iter().map(|f| f.as_bytes()))))
 }
 

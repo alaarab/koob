@@ -394,10 +394,11 @@ never("outside", (s: number) => s > 1)
 
 def copy_coverage():
     from fuzz_copies import coverage
-    windows = coverage(0, None)
+    # These checks run alongside other builds. Never change PIECE or the cache folder for those.
+    windows = coverage(0, None, env={})
     assert windows.more(programs=19, with_checked_memory=0)
     assert not windows.more(programs=20, with_checked_memory=0)
-    checked = coverage(0, "clang")
+    checked = coverage(0, "clang", env={})
     assert checked.more(programs=20, with_checked_memory=4)
     assert not checked.more(programs=20, with_checked_memory=5)
     return "require memory checks where supported"
@@ -715,23 +716,31 @@ function main() uses Console {
     return "says so in 4 ways"
 
 
-def memory():
-    """A program stops before it takes all memory from the others, and says how it can get more."""
+def physical_memory():
     if sys.platform == "win32":
         import ctypes
         # The size of what comes back, how full it is, and then how much there is in all.
         found = (ctypes.c_uint64 * 8)(64)
         assert ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(found))
-        all_ = found[1]
-    else:
-        all_ = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGESIZE")
+        return found[1]
+    return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGESIZE")
+
+
+def workers(total):
+    # Leave half for the system when possible. Even a small computer runs every check, one at a time.
+    return max(1, min(4, total // (2 << 30)))
+
+
+def memory():
+    """A program stops before it takes all memory from the others, and says how it can get more."""
+    assert [workers(n << 30) for n in (1, 2, 4, 6, 8, 16)] == [1, 1, 2, 3, 4, 4]
 
     def says(limit):
         gb = lambda b: f"{((b >> 20) * 10 + 512) // 1024 / 10:g} GB"
         more = min(2 * limit, 64 << 30)
         return f"ran out of memory. A program may use {gb(limit)}" + (f" here. MAX_MEMORY={gb(more)[:-3]} allows {gb(more)}" if limit < 64 << 30 else "")
 
-    usual = min(all_ // 2 & ~0xffff, 64 << 30)
+    usual = min(physical_memory() // 2 & ~0xffff, 64 << 30)
     with tempfile.TemporaryDirectory() as d:
         (pathlib.Path(d) / f"main.{name}").write_text("""
 function main() uses Console {
@@ -744,6 +753,12 @@ function main() uses Console {
 test("t", () => { let s = "x"; while (s != "") { s = s + s } })
 """)
         run(compiler, "build", d, "-o", f"{d}/native")
+        # Each process has its own limit. Both requests fail before touching the memory.
+        together = [start([*cmd, "much"], env={**os.environ, "MAX_MEMORY": limit})
+                    for cmd, limit in (([compiler, "run", d], "0.125"), ([f"{d}/native"], "1"))]
+        for p, limit in zip(together, (1 << 27, 1 << 30)):
+            out, error = finish(p, 20)
+            assert (p.returncode, out, error.splitlines()[0]) == (1, "", says(limit)), (out, error)
         for cmd in ([compiler, "run", d], [f"{d}/native"]):
             for set_, more, want in (("0.125", [], says(1 << 27)), ("0.5", [], says(1 << 29)), (None, ["much"], says(usual)), ("none", ["much"], says(usual)), ("512MB", ["much"], says(usual)), ("0.001", [], says(107374182)), ("0.3", [], says(322122547)), ("64", ["much"], says(64 << 30)), ("1000", ["much"], says(64 << 30))):
                 env = {k: v for k, v in os.environ.items() if k != "MAX_MEMORY"} | ({"MAX_MEMORY": set_} if set_ else {})
@@ -961,7 +976,10 @@ def timed(name, job):
 
 
 failed = skips = 0
-with concurrent.futures.ThreadPoolExecutor(4) as pool:
+# Like each test, each program we start gets 1 GB. Four simultaneous programs can't each take half the
+# computer, and tests on small computers get the same allowance. memory() also checks the actual default.
+os.environ["MAX_MEMORY"] = "1"
+with concurrent.futures.ThreadPoolExecutor(workers(physical_memory())) as pool:
     todo = {pool.submit(timed, n, j): n for n, j in jobs.items() if word in n}
     for f in concurrent.futures.as_completed(todo):
         failed += f.exception() is not None

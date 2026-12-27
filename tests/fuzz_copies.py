@@ -605,10 +605,10 @@ def checking(d):
     sys.exit("no clang here can check memory, which needs its address sanitizer")
 
 
-def coverage(seconds, clang):
+def coverage(seconds, clang, env=os.environ):
     if clang is None:
-        return Enough(seconds, programs=20)
-    return Enough(seconds, programs=20, with_checked_memory=5)
+        return Enough(seconds, env=env, programs=20)
+    return Enough(seconds, env=env, programs=20, with_checked_memory=5)
 
 
 def main():

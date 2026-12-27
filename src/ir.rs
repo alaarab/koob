@@ -79,8 +79,8 @@ pub enum Inst {
     /// Calls a function of the program around this one, given by its address.
     Given(Vec<R>, i64, Vec<R>),
     /// Calls `f`, which does some of the rounds of a loop, for all of them. The cores share that
-    /// work. `outs` are pairs of a sum and its size.
-    Cores { f: usize, args: Vec<R>, from: R, to: R, outs: Vec<R> },
+    /// work. `outs` are either bounded counts or pairs of a sum and its size.
+    Cores { f: usize, args: Vec<R>, from: R, to: R, outs: Vec<R>, counts: bool },
     /// Advance the index by full vectors. The original loop does the tail.
     Wide { i: R, end: R, cell: Cell, ops: Vec<Packed> },
     If(R, Vec<Inst>, Vec<Inst>),

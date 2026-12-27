@@ -2052,7 +2052,7 @@ STATE struct {
     Rounds rounds;
     const Slot *args;
     Slot *sums;
-    int64_t arg_count, sum_count, from, to, piece;
+    int64_t arg_count, sum_count, from, to, piece, counts;
     _Atomic(int64_t) failed_at;
     int code;
     int64_t loc, a, b;
@@ -2087,8 +2087,13 @@ static inline void pause_core(void) {
     __asm__("yield");
 #endif
 }
-// Each sum is followed by one of how large its parts are.
-static void add_sums(Slot *to, const Slot *from, int64_t n) {
+// Bounded counts fit by construction. Other sums have another slot
+// recording how large their parts are, to decide whether to replay.
+static void add_sums(Slot *to, const Slot *from, int64_t n, int64_t counts) {
+    if (counts) {
+        for (int64_t k = 0; k < n; k++) to[k].i += from[k].i;
+        return;
+    }
     for (int64_t k = 0; k < n; k += 2) {
         to[k].i = (int64_t)((uint64_t)to[k].i + (uint64_t)from[k].i);
         to[k + 1].f += from[k + 1].f;
@@ -2169,11 +2174,11 @@ static void share_job(void) {
             unlock(&job_lock);
             break;
         }
-        add_sums(sums, args + n, m);
+        add_sums(sums, args + n, m, job.counts);
     }
     if (m) {
         lock(&job_lock);
-        add_sums(job.sums, sums, m);
+        add_sums(job.sums, sums, m, job.counts);
         unlock(&job_lock);
     }
 }
@@ -2248,7 +2253,9 @@ static COLD void start_helpers(void) {
 #endif
     helper_limit = helper_count;
 }
-RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to) {
+RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to, int64_t counts) {
+    // A count can accompany stores. Never run such a loop twice.
+    int64_t retry = counts ? 0 : m;
     Rounds rounds = (Rounds)(uintptr_t)f;
     Slot *args = (Slot *)(uintptr_t)at, sums[m + 1];
     if (helper_limit < 0) {
@@ -2257,7 +2264,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         come_back();
     }
     if (helper_limit == 0 || in_rounds) {
-        direct(rounds, args, n, m, from, to);
+        direct(rounds, args, n, retry, from, to);
         return;
     }
     memset(sums, 0, sizeof sums);
@@ -2265,8 +2272,8 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
     int64_t piece = (to - from) / 256 + 1, start = nanoseconds(), first = from, took = 0;
     while (from < to && took < 4000 && !share_all) {
         int64_t end = to - from < piece ? to : from + piece;
-        if (!direct(rounds, args, n, m, from, end)) return;
-        add_sums(sums, args + n, m);
+        if (!direct(rounds, args, n, retry, from, end)) return;
+        add_sums(sums, args + n, m, counts);
         from = end;
         piece = piece > (to - from) / 2 ? to - from : piece * 2;
         took = nanoseconds() - start;
@@ -2279,8 +2286,8 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
     }
     if (rest < 40000 || !helper_count) {
         if (from < to) {
-            if (!direct(rounds, args, n, m, from, to)) return;
-            add_sums(sums, args + n, m);
+            if (!direct(rounds, args, n, retry, from, to)) return;
+            add_sums(sums, args + n, m, counts);
         }
     } else {
         // Pieces of at least 10 microseconds, and enough of them for the cores to end together.
@@ -2290,7 +2297,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         sharing = 1;
         lock(&job_lock);
         job.rounds = rounds, job.args = args, job.sums = sums, job.arg_count = n, job.sum_count = m, job.to = to, job.piece = piece;
-        job.code = 0;
+        job.code = 0, job.counts = counts;
         job.from = from, job.next = 0;
         job.failed_at = INT64_MAX;
         job.turn++;
@@ -2306,7 +2313,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         }
         sharing = 0;
         // With sums, the loop starts over on one core, which finds the failure again.
-        if (job.code && (m == 0 || job.code == TIMEOUT)) {
+        if (job.code && (!retry || job.code == TIMEOUT)) {
             fail_a = job.a, fail_b = job.b;
 #ifdef JIT
             thread.trap_address = job.trap;

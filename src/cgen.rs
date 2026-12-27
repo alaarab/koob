@@ -717,12 +717,13 @@ impl Out {
                 }).collect();
                 format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, self.line)
             }
-            Inst::Cores { f, args, from, to, outs } => {
+            Inst::Cores { f, args, from, to, outs, counts } => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
                 let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
                 let n = args.len();
                 let gets: String = outs.iter().enumerate().map(|(k, r)| format!(" r{r} = a[{}].{};", n + k, part(r))).collect();
-                format!("{{ Slot a[{}];{sets} rt_cores(VAL({}), VAL(a), {n}, {}, r{from}, r{to});{gets} }}", n + outs.len() + 1, self.name(*f), outs.len())
+                let counts = *counts as u8;
+                format!("{{ Slot a[{}];{sets} rt_cores(VAL({}), VAL(a), {n}, {}, r{from}, r{to}, {counts});{gets} }}", n + outs.len() + 1, self.name(*f), outs.len())
             }
             Inst::If(c, x, y) => {
                 writeln!(self.code, "if (r{c}) {{").unwrap();

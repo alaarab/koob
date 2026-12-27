@@ -85,7 +85,7 @@ static void short_loop(void) {
     unsetenv("SHARE_ALL");
 #endif
     Slot sums[2] = {0};
-    rt_cores(VAL(count_rounds), VAL(sums), 0, 2, 5, 6);
+    rt_cores(VAL(count_rounds), VAL(sums), 0, 2, 5, 6, 0);
     assert(sums[0].i == 1 && sums[1].f == 1);
     assert(helper_count == 0);
 }
@@ -105,12 +105,12 @@ static void many_loops(void) {
     for (int k = 0; k < 1000; k++) {
         int n = k % 2 ? 257 : 1;
         Slot args[2] = {{.i = VAL(hits)}, {.i = n}};
-        rt_cores(VAL(mark_rounds), VAL(args), 2, 0, 0, n);
+        rt_cores(VAL(mark_rounds), VAL(args), 2, 0, 0, n, 0);
         for (int j = 0; j < n; j++) {
             assert(hits[j] == 1);
             hits[j] = 0;
         }
-        rt_cores(VAL(count_rounds), VAL(args), 0, 2, 0, n);
+        rt_cores(VAL(count_rounds), VAL(args), 0, 2, 0, n, 0);
         assert(args[0].i == n && args[1].f == n);
     }
 }

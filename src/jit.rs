@@ -384,7 +384,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     runtime.push(("out_of_steps", vec![false], None));
     runtime.push(("out_of_stack", vec![false], None));
     runtime.push(("given", vec![false; 4], None));
-    runtime.push(("cores", vec![false; 6], None));
+    runtime.push(("cores", vec![false; 7], None));
     if profile.is_some() { runtime.push(("call_place", vec![], Some(false))); }
     for (name, params, ret) in runtime {
         let s = sig(&module, &params, ret.as_slice());
@@ -821,7 +821,7 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().iconst(I64, at);
                 self.set(*r, v);
             }
-            Inst::Cores { f, args, from, to, outs } => {
+            Inst::Cores { f, args, from, to, outs, counts } => {
                 let size = 8 * (args.len() + outs.len()).max(1) as u32;
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
                 let at = self.b.ins().stack_addr(I64, slot, 0);
@@ -835,9 +835,10 @@ impl Gen<'_, '_, '_> {
                 let f = self.b.ins().func_addr(I64, f);
                 let (n, m) = (self.b.ins().iconst(I64, args.len() as i64), self.b.ins().iconst(I64, outs.len() as i64));
                 let (from, to) = (self.get(*from), self.get(*to));
-                self.call(self.ids.runtime["cores"], &[f, at, n, m, from, to], &[]);
+                let counts = self.b.ins().iconst(I64, *counts as i64);
+                self.call(self.ids.runtime["cores"], &[f, at, n, m, from, to, counts], &[]);
                 for (k, &r) in outs.iter().enumerate() {
-                    let kind = if k % 2 == 1 { F64 } else { I64 };
+                    let kind = if self.body.regs[r as usize] { F64 } else { I64 };
                     let v = self.b.ins().load(kind, flags, at, 8 * (args.len() + k) as i32);
                     self.set(r, v);
                 }

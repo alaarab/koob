@@ -1,7 +1,7 @@
 """Runs random loops with their rounds shared between cores, and compares them with one core.
 
 usage: fuzz_cores.py COMPILER SEED SECONDS"""
-import os, pathlib, random, subprocess, sys, tempfile, time
+import os, pathlib, random, re, subprocess, sys, tempfile, time
 from enough import Enough
 from fuzz_output import same
 
@@ -239,6 +239,35 @@ function main() uses Console {
     built_units = run(f"{d}/built", **env)
     assert built_units.returncode == 0 and built_units.stdout == got.stdout, built_units
 
+    # A pair of matching field updates can share an instruction, unless
+    # the second one reads what the first just wrote.
+    path.write_text("""type Body = { x: number, y: number, z: number, w: number }
+function tick(ref a: Body[], dt: number) {
+  for (const p of a) {
+    p.x += p.z * dt
+    p.y += p.w * dt
+  }
+  for (const p of a) {
+    p.y = p.x * dt
+    p.z = p.y * dt
+  }
+}
+function main() uses Console {
+  let a: Body[] = []
+  for (let i = 0; i < 8193; i++) a.push({ x: i * 0.1, y: i * 0.2, z: i * 0.3, w: i * 0.4 })
+  tick(a, 0.375)
+  console.log(hash(a), a[16].z)
+}
+""")
+    want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
+    assert want.returncode == 0, want
+    log = run(compiler, "build", path, "-o", f"{d}/built")
+    assert log.returncode == 0, log
+    for cores in ["1", "4"]:
+        live = run(compiler, "run", path, MAX_CORES=cores)
+        native = run(f"{d}/built", MAX_CORES=cores)
+        assert same(want, live) and same(want, native, True), (want, live, native)
+
     # Unaligned starts, complete vectors, every tail size and a saved copy.
     # MAX_CORES=1 takes the full chunk. SHARE_ALL with helpers forces
     # one-element pieces, which by themselves don't exercise packed loads.
@@ -267,8 +296,88 @@ function main() uses Console {
         for cores in ["1", "4"]:
             got = run(compiler, "run", path, MAX_CORES=cores, SHOW_CODE="1")
             assert got.returncode == 0 and got.stdout == want.stdout and "Wide {" in got.stderr, got
+            # Each call site (including inlined ones) keeps its one vector
+            # loop in the worker. Short ranges call that worker directly.
+            workers = set(re.findall(r"Cores \{\s+f: (\d+),", got.stderr))
+            code = re.split(r"(?m)^f(\d+) \[", got.stderr)
+            assert "parallel: Some" in got.stderr, got.stderr
+            for func, body in zip(code[1::2], code[2::2]):
+                if "Wide {" in body:
+                    assert func in workers and body.count("Wide {") == 1, got.stderr
             got = run(f"{d}/built", MAX_CORES=cores)
             assert got.returncode == 0 and got.stdout == want.stdout, got
+
+    # A list hash treats both zeros alike. Reciprocals see their signs.
+    # (1+d)*(1-d) rounds to 1 in the chosen width, but folding the
+    # subtraction into a fused multiply-add would leave a nonzero value.
+    program = """function affine(ref a: number[], k: number, b: number) {
+  for (let i = 0; i < a.length; i++) a[i] = a[i] * k + b
+}
+function main() uses Console {
+  const d = 1.0 / DENOMINATOR
+  let signs: number[] = []
+  let near: number[] = []
+  for (let i = 0; i < 131077; i++) {
+    signs.push((i & 1) == 0 ? -0.0 : 0.0)
+    near.push(1.0 + d)
+  }
+  affine(signs, 1.0, -0.0)
+  affine(near, 1.0 - d, -1.0)
+  for (let i = 0; i < signs.length; i++) {
+    const want = (i & 1) == 0 ? -1.0 / 0.0 : 1.0 / 0.0
+    if (1.0 / signs[i] != want || 1.0 / near[i] != 1.0 / 0.0) {
+      console.log(i, signs[i], near[i])
+      break
+    }
+  }
+  console.log(1.0 / signs[0], 1.0 / signs[1], 1.0 / near[0])
+}
+"""
+    for prelude, denom in [("", 2**27), ("const FLOAT_BITS = 32\n", 2**13)]:
+        path.write_text(prelude + program.replace("DENOMINATOR", str(denom)))
+        want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
+        assert want.returncode == 0 and want.stdout.strip() == "-Infinity Infinity Infinity", want
+        log = run(compiler, "build", path, "-o", f"{d}/built")
+        assert log.returncode == 0, log
+        for cores in ["1", "4"]:
+            live = run(compiler, "run", path, MAX_CORES=cores, SHOW_CODE="1")
+            native = run(f"{d}/built", MAX_CORES=cores)
+            assert live.returncode == 0 and live.stdout == want.stdout and "Wide {" in live.stderr, live
+            assert same(want, native, True), (want, native)
+
+    # Guard the length of another input once, even for short loops. A
+    # failed guard must leave the original line, index and order of errors.
+    program = """function move(ref pos: number[], vel: number[], start: int, dt: number) {
+  for (let i = start; i < pos.length; i++) pos[i] += vel[i] * dt
+}
+function main() uses Console {
+  const g = args()
+  const n = parseInt(g[0])
+  const m = parseInt(g[1])
+  let a: number[] = []
+  let b: number[] = []
+  for (let i = 0; i < n; i++) {
+    a.push(i * 0.25)
+    if (i < m) b.push(1.0 - i * 0.1)
+  }
+  move(a, b, parseInt(g[2]), 0.03125)
+  console.log(hash(a))
+}
+"""
+    for prelude in ["", "const FLOAT_BITS = 32\n"]:
+        path.write_text(prelude + program)
+        got = run(compiler, "run", path, "32", "32", "0", SHOW_CODE="1")
+        assert got.returncode == 0 and "Wide {" in got.stderr, got
+        log = run(compiler, "build", path, "-o", f"{d}/built")
+        assert log.returncode == 0, log
+        for n, m, start in [(30005, 30005, 1), (30005, 30004, 1), (50, 50, -1), (50, 20, 0), (50, 0, 50)]:
+            args = list(map(str, (n, m, start)))
+            want = run(compiler, "run", path, *args, SKIP_OPTIMIZER="1")
+            assert want.returncode == int(start < n and (start < 0 or m < n)), want
+            for cores in ["1", "4"]:
+                live = run(compiler, "run", path, *args, MAX_CORES=cores)
+                native = run(f"{d}/built", *args, MAX_CORES=cores)
+                assert same(want, live) and same(want, native, True), (want, live, native)
 
     # A neighbour can be the item just changed. Never pack across that edge.
     path.write_text("""function main() uses Console {

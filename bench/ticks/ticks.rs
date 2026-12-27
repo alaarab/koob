@@ -54,7 +54,7 @@ fn timed(steps: usize, mut step: impl FnMut()) -> u128 {
     t.elapsed().as_millis()
 }
 
-fn run(parallel: bool, case: &str, n: i64, steps: usize) -> (u64, u128) {
+fn run(parallel: bool, case: &str, n: i64, steps: usize, fields: bool) -> (u64, u128) {
     let h = mix(0, n as u64);
     match case {
         "units" => {
@@ -71,6 +71,12 @@ fn run(parallel: bool, case: &str, n: i64, steps: usize) -> (u64, u128) {
             } else {
                 timed(steps, || units.iter_mut().for_each(one))
             };
+            if fields {
+                for u in &units {
+                    let [x, y, vx, vy] = [u.x, u.y, u.vx, u.vy].map(|x| mix(0, x.to_bits()) as i64);
+                    println!("{x} {y} {vx} {vy} {}", u.life);
+                }
+            }
             let hash = units.iter().fold(h, |h, u| {
                 [u.x.to_bits(), u.y.to_bits(), u.vx.to_bits(), u.vy.to_bits(), u.life as u64]
                     .into_iter().fold(h, mix)
@@ -85,6 +91,11 @@ fn run(parallel: bool, case: &str, n: i64, steps: usize) -> (u64, u128) {
             } else {
                 timed(steps, || seeds = seeds.iter().map(one).collect())
             };
+            if fields {
+                for x in &seeds {
+                    println!("{x}");
+                }
+            }
             (seeds.iter().fold(h, |h, &x| mix(h, x as u64)), ms)
         }
         "scale" => {
@@ -95,6 +106,11 @@ fn run(parallel: bool, case: &str, n: i64, steps: usize) -> (u64, u128) {
             } else {
                 timed(steps, || a.iter_mut().for_each(one))
             };
+            if fields {
+                for x in &a {
+                    println!("{}", mix(0, x.to_bits()) as i64);
+                }
+            }
             (a.iter().fold(h, |h, x| mix(h, x.to_bits())), ms)
         }
         _ => panic!("unknown program"),
@@ -104,10 +120,13 @@ fn run(parallel: bool, case: &str, n: i64, steps: usize) -> (u64, u128) {
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     let (n, steps) = (args[3].parse().unwrap(), args[4].parse().unwrap());
+    let fields = args.len() > 5;
     let (h, ms) = match args[1].as_str() {
-        "serial" => run(false, &args[2], n, steps),
-        "rayon" => rayon::scope(|_| run(true, &args[2], n, steps)),
+        "serial" => run(false, &args[2], n, steps, fields),
+        "rayon" => rayon::scope(|_| run(true, &args[2], n, steps, fields)),
         _ => panic!("unknown implementation"),
     };
-    println!("{} {ms}", h as i64);
+    if !fields {
+        println!("{} {ms}", h as i64);
+    }
 }

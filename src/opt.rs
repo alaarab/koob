@@ -113,6 +113,9 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
         for (b, i) in done.iter().zip(funcs) {
             eprintln!("f{i} {:#?}", b.as_ref().unwrap().code);
         }
+        for (k, b) in chunks.iter().enumerate() {
+            eprintln!("f{} {:#?}", first + k, b.code);
+        }
     }
     let kept = done.into_iter().map(Option::unwrap).zip(funcs.iter().copied()).filter(|(_, i)| keep.contains(i));
     kept.chain(chunks.into_iter().zip(first..)).unzip()
@@ -187,7 +190,8 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             args.iter_mut().for_each(|r| f(r, false));
             out.iter_mut().for_each(|r| f(r, true));
         }
-        Inst::Cores { args, from, to, outs, .. } => {
+        Inst::Cores { args, from, to, outs, parallel, .. } => {
+            if let Some(r) = parallel { f(r, false); }
             args.iter_mut().chain([from, to]).for_each(|r| f(r, false));
             outs.iter_mut().for_each(|r| f(r, true));
         }

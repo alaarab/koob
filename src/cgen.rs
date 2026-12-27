@@ -77,6 +77,8 @@ struct Out<'a> {
     lists: Vec<u32>,
     /// What functions are called here, if not by their number.
     names: Rc<HashMap<usize, String>>,
+    /// A native function that does a range of iterations.
+    worker: bool,
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
     /// Which registers of the function are pointers to an item.
@@ -427,6 +429,7 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         let seen = |k: usize| several && outside.contains(&k) && !copied[n].contains(&k);
         let mut heads = BTreeSet::new();
         for &k in pieces[n].iter().chain(&copied[n]) {
+            o.worker = funcs[k] >= p.funcs.len();
             heads.insert(k);
             heads.extend(called(k));
             let start = o.code.len();
@@ -537,6 +540,7 @@ impl<'a> Out<'a> {
     fn new(p: &'a Program) -> Out<'a> {
         Out {
             tables: &p.tables,
+            worker: false,
             code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
             part: false, line: 0, single: p.single, choices: None,
         }
@@ -771,13 +775,15 @@ impl<'a> Out<'a> {
                 let loc = if *site == crate::ir::NO_CALL { self.line } else { *site as usize };
                 format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, loc)
             }
-            Inst::Cores { f, args, from, to, outs, counts } => {
+            Inst::Cores { f, args, from, to, outs, counts, parallel } => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
                 let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
                 let n = args.len();
                 let gets: String = outs.iter().enumerate().map(|(k, r)| format!(" r{r} = a[{}].{};", n + k, part(r))).collect();
                 let counts = *counts as u8;
-                format!("{{ Slot a[{}];{sets} rt_cores(VAL({}), VAL(a), {n}, {}, r{from}, r{to}, {counts});{gets} }}", n + outs.len() + 1, self.name(*f), outs.len())
+                let name = self.name(*f);
+                let direct = parallel.map_or_else(String::new, |r| format!(" if (!r{r}) {name}(VAL(a), r{from}, r{to}); else"));
+                format!("{{ Slot a[{}];{sets}{direct} rt_cores(VAL({name}), VAL(a), {n}, {}, r{from}, r{to}, {counts});{gets} }}", n + outs.len() + 1, outs.len())
             }
             Inst::If(c, x, y) => {
                 writeln!(self.code, "if (r{c}) {{").unwrap();
@@ -831,6 +837,19 @@ impl<'a> Out<'a> {
                 items.dedup();
                 items.iter().for_each(|r| writeln!(self.code, "int64_t r{r}_at = 0;").unwrap());
                 let outer = std::mem::replace(&mut self.apart, items);
+                // Two records share the pointer advance and loop test. Keep
+                // the hint off number vectors, large bodies and nested loops.
+                if self.worker && code.iter().any(|i| matches!(i, Inst::KnownItem(_, _, _, size) if *size > 8)) {
+                    let (mut stores, mut small) = (false, opt::size(code) <= 48);
+                    opt::each(code, &mut |i| match i {
+                        Inst::Store(..) => stores = true,
+                        Inst::Loop(..) | Inst::Call(..) | Inst::Runtime(..) => small = false,
+                        _ => {}
+                    });
+                    if stores && small {
+                        self.code.push_str("#pragma clang loop unroll_count(2)\n");
+                    }
+                }
                 self.code.push_str("for (;;) {\n");
                 if self.part && !counted {
                     writeln!(self.code, "COUNT_STEP({})", self.line).unwrap();

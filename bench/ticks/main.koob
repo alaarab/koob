@@ -52,7 +52,9 @@ function main() uses Console, Clock {
     const t = Date.now()
     for (let s = 0; s < steps; s++) move(u, 0.015625)
     const ms = Date.now() - t
-    console.log(hash(u), ms)
+    if (g.length > 3) {
+      for (const x of u) console.log(hash(x.x), hash(x.y), hash(x.vx), hash(x.vy), x.life)
+    } else console.log(hash(u), ms)
   } else if (g[0] == "matches") {
     let seeds: int[] = []
     for (let i = 0; i < n; i++) seeds.push(i * 7919)
@@ -60,7 +62,9 @@ function main() uses Console, Clock {
     const t = Date.now()
     for (let s = 0; s < steps; s++) seeds = tournament(seeds)
     const ms = Date.now() - t
-    console.log(hash(seeds), ms)
+    if (g.length > 3) {
+      for (const x of seeds) console.log(x)
+    } else console.log(hash(seeds), ms)
   } else {
     let a: number[] = []
     for (let i = 0; i < n; i++) a.push(1 + (i % 1000) * 0.25)
@@ -68,6 +72,8 @@ function main() uses Console, Clock {
     const t = Date.now()
     for (let s = 0; s < steps; s++) scale(a, 0.999, 0.25)
     const ms = Date.now() - t
-    console.log(hash(a), ms)
+    if (g.length > 3) {
+      for (const x of a) console.log(hash(x))
+    } else console.log(hash(a), ms)
   }
 }

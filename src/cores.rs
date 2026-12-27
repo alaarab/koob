@@ -109,7 +109,7 @@ pub fn shallow(i: &Inst) -> Inst {
         i => i.clone(),
     }
 }
-fn count(code: &[Inst], writes: &mut [u32], reads: &mut [u32]) {
+pub(super) fn count(code: &[Inst], writes: &mut [u32], reads: &mut [u32]) {
     each(code, &mut |i| {
         registers(&mut shallow(i), &mut |r, w| if w { writes[*r as usize] += 1 } else { reads[*r as usize] += 1 });
     });
@@ -535,9 +535,7 @@ fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: u
                 match l.and_then(|l| Some((independent(f, &x, &l, plain, groups, &just_made(&out, &x, groups))?, l))) {
                     Some((work, l)) => {
                         let id = first + chunks.len();
-                        chunks.push(chunk(f, &x, &l, &work, id, plain, &mut out));
-                        let Some(Inst::If(_, _, last)) = out.last_mut() else { unreachable!() };
-                        last.push(Inst::Loop(x, at));
+                        chunks.push(chunk(f, x, at, &l, &work, id, plain, &mut out));
                     }
                     None => out.push(Inst::Loop(share(f, x, plain, groups, first, chunks), at)),
                 }
@@ -722,11 +720,18 @@ fn new_each_round(code: &[Inst], changed: &HashSet<R>, known: &mut HashSet<R>) -
     true
 }
 
+struct Vectors {
+    cell: Cell,
+    ops: Vec<Packed>,
+    /// Lists that still need a bounds check before the first vector.
+    check: Vec<R>,
+}
+
 /// The independence check already ruled out loop-carried values and aliases
 /// between rounds. Require every address here to be a consecutive, checked
 /// number slot. Even when two lists coincide, lanes touch distinct items.
 /// Reject calls, branches and anything that could fail before the last lane.
-fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<(Cell, Vec<Packed>)> {
+fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<Vectors> {
     let cell = code.iter().find_map(|i| if let Inst::Store(_, s, _) = i { Some(s.cell) } else { None })?;
     if !matches!(cell, Cell::Float | Cell::Single) {
         return None;
@@ -744,6 +749,7 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
     let mut lists = HashMap::new();
     let mut values = HashMap::new();
     let mut arithmetic = false;
+    let mut check = vec![];
     let input = |r, values: &mut HashMap<R, usize>, ops: &mut Vec<Packed>| {
         if let Some(&k) = values.get(&r) {
             return Some(k);
@@ -759,7 +765,11 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
     let mut body = code[l.at + 2..].iter();
     while let Some(inst) = body.next() {
         let (r, op) = match *inst {
-            Inst::KnownItem(at, list, i, size) if i == l.i && size == cell.size() && !changed.contains(&list) => {
+            Inst::KnownItem(at, list, i, size) | Inst::Item(at, list, i, size, _)
+                if i == l.i && size == cell.size() && !changed.contains(&list) => {
+                if matches!(inst, Inst::Item(..)) && !check.contains(&list) {
+                    check.push(list);
+                }
                 lists.insert(at, list);
                 continue;
             }
@@ -791,16 +801,16 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
         values.insert(r, ops.len());
         ops.push(op);
     }
-    arithmetic.then_some((cell, ops))
+    arithmetic.then_some(Vectors { cell, ops, check })
 }
 
 /// The tests share every loop that can be shared, however short it is.
 fn enough_rounds(cost: u64) -> i64 {
     if std::env::var_os("SHARE_ALL").is_some() { 0 } else { (ENOUGH / cost).max(1) as i64 }
 }
-/// Writes a loop as a function that does some of its rounds, and calls that. What this adds to
-/// `out` ends with an `If` whose last part is for the loop itself.
-fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain: &Plain, out: &mut Vec<Inst>) -> Body {
+/// Writes a loop as a function that does some of its rounds, and calls that.
+fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, work: &Work, id: usize, plain: &Plain, out: &mut Vec<Inst>) -> Body {
+    let code = &original[..];
     let sums = &work.sums;
     let end = limit(f, code, l, out);
     // The function gets the address of its arguments, and which rounds to do.
@@ -854,10 +864,10 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
     if !totals.is_empty() {
         body = measure(body, &totals, &mut regs);
     }
-    let mut short = vec![];
+    let mut bounds = vec![];
     if sums.is_empty() && work.apart.is_empty() {
-        if let Some((cell, ops)) = packed(f, code, l, &changed) {
-            short.push(Inst::Wide { i: l.i, end, cell, ops: ops.clone() });
+        if let Some(Vectors { cell, ops, check }) = packed(f, code, l, &changed) {
+            bounds = check;
             let mut wide = Inst::Wide { i: l.i, end: R::MAX, cell, ops };
             registers(&mut wide, &mut |r, _| *r = names[r]);
             inner.push(wide);
@@ -875,17 +885,49 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
     }
     inner.push(Inst::Return(vec![]));
 
+    let mut origins = vec![];
+    if !f.origins.is_empty() {
+        origins.resize(regs.len(), 0);
+        for (old, new) in names {
+            origins[new as usize] = f.origins.get(old as usize).copied().unwrap_or(0);
+        }
+    }
+    let worker = Body { regs, origins, single: vec![], params: 3, returns: vec![], code: inner };
     let rounds = f.reg(false);
     let enough = f.reg(false);
     let mut many = f.reg(false);
-    let done = f.reg(false);
     out.extend([
-        Inst::Int(done, 0),
         // Counts above i64::MAX also take the serial path. The workers use signed counts.
         Inst::Bin(Bin::Distance, rounds, end, l.i, 0),
         Inst::Int(enough, enough_rounds(cost(code, plain))),
         Inst::Bin(Bin::Gt, many, rounds, enough, 0),
     ]);
+    if sums.is_empty() && work.apart.is_empty() {
+        // No replay or alias fallback. A short loop can call the very same
+        // function on the current thread, including its packed arithmetic.
+        let runs = f.reg(false);
+        out.push(Inst::Bin(Bin::Lt, runs, l.i, end, 0));
+        let call = Inst::Cores { f: id, args, from: l.i, to: end, outs: vec![], counts: false, parallel: Some(many) };
+        let run = vec![call, Inst::Copy(l.i, end)];
+        if bounds.is_empty() {
+            out.push(Inst::If(runs, run, vec![]));
+            return worker;
+        }
+        // For example, positions and velocities may have different lengths.
+        // Guard both paths once. On failure leave the index untouched so the
+        // original loop reports the first bad access on its original line.
+        let (zero, mut fits) = (f.reg(false), f.reg(false));
+        out.extend([Inst::Int(zero, 0), Inst::Bin(Bin::Ge, fits, l.i, zero, 0)]);
+        for list in bounds {
+            let [len, long, both] = [0; 3].map(|_| f.reg(false));
+            out.extend([Inst::Len(len, list), Inst::Bin(Bin::Le, long, end, len, 0), Inst::Bin(Bin::And, both, fits, long, 0)]);
+            fits = both;
+        }
+        out.push(Inst::If(runs, vec![Inst::If(fits, run, vec![Inst::Loop(original, location)])], vec![]));
+        return worker;
+    }
+    let done = f.reg(false);
+    out.push(Inst::Int(done, 0));
     for &(a, b) in &work.apart {
         let (apart, both) = (f.reg(false), f.reg(false));
         out.extend([Inst::Bin(Bin::Ne, apart, a, b, 0), Inst::Bin(Bin::And, both, many, apart, 0)]);
@@ -909,7 +951,7 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
             outs.push(f.reg(true));
         }
     }
-    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: outs.clone(), counts: work.counts }];
+    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: outs.clone(), counts: work.counts, parallel: None }];
     // The sums only count if none of them could have overflowed on the way.
     let mut fine = f.reg(false);
     shared.push(Inst::Int(fine, 1));
@@ -936,15 +978,8 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
     }
     shared.push(Inst::If(fine, commit, vec![]));
     out.push(Inst::If(many, shared, vec![]));
-    out.push(Inst::If(done, vec![], short));
-    let mut origins = vec![];
-    if !f.origins.is_empty() {
-        origins.resize(regs.len(), 0);
-        for (old, new) in names {
-            origins[new as usize] = f.origins.get(old as usize).copied().unwrap_or(0);
-        }
-    }
-    Body { regs, origins, single: vec![], params: 3, returns: vec![], code: inner }
+    out.push(Inst::If(done, vec![], vec![Inst::Loop(original, location)]));
+    worker
 }
 pub(super) fn rename(code: &mut [Inst], f: &mut impl FnMut(&mut R, bool)) {
     for i in code {

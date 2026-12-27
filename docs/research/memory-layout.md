@@ -46,3 +46,18 @@ cost. Short differences are noisy. These counts do not measure stalls or elapsed
   column takes 54% more instructions built and 115% more live than Rust. Cache effects
   require a separate measurement. The comparison excludes creating the column and keeping
   it current, work an automatic layout change would have to address.
+
+## Share a complete slice
+
+The lowering pass recognizes `xs.slice()`, `xs.slice(0)`, and `xs.slice(0, xs.length)`
+when the explicit length comes from the same local or fixed field. Only the literal zero
+and that side-effect-free length can be omitted. Other bounds still run in order. The
+compiler uses the existing assignment path, including its retain or move, so uniqueness
+analysis sees the sharing before deciding whether an update needs a copy. The first
+change to either side still makes every shared list along that path independent.
+
+With `SKIP_WHOLE_SLICE=1 python3 bench/memory.py --case slice`, prediction took 226.95M
+instructions built and 411.78M live. With the switch unset it took 4.17M built and
+6.16M live. Rust took 5.63M. Built used 26% fewer instructions and live used 9% more.
+The remaining work includes the 32 actual forks and their nested reference counts.
+No new syntax or annotation is needed.

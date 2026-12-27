@@ -394,6 +394,21 @@ fn prefix_and_suffix_need_no_temporary_text() {
 }
 
 #[test]
+fn only_a_whole_list_can_share_its_slice() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("slices", "function all(xs: int[]): int[][] { return [xs.slice(), xs.slice(0), xs.slice(0, xs.length)] }
+        function part(xs: int[], ys: int[], i: int): int[][] { return [xs.slice(1), xs.slice(i), xs.slice(0, ys.length)] }");
+    project.checked(|p| {
+        for (name, copies) in [("all", 0), ("part", 3)] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            let b = Lower::func(p, &mut Locs::default(), i);
+            let slices = b.code.iter().filter(|i| matches!(i, Inst::Runtime(_, "slice_list", ..))).count();
+            assert_eq!(slices, copies, "{name}");
+        }
+    }).unwrap();
+}
+
+#[test]
 fn literal_operands_are_checked_once() {
     let mut project = crate::project::Project::open("", false);
     let list = vec!["1"; 512].join(",");
@@ -2223,6 +2238,18 @@ impl<'p, 'a> Lower<'p, 'a> {
             let d = self.desc(l);
             let r = self.runtime("reverse", vec![v.regs[0], d], false);
             return Val { ty, regs: vec![r], owned: true };
+        }
+        // A whole slice is an ordinary assignment. Let the usual ownership rules
+        // move the list or retain it, so even a loop sees that it can be shared.
+        // Only omit bounds that cannot have effects or fail.
+        if s == Special::Slice && matches!(ty, Ty::List(_)) && es.get(1).is_none_or(|e| matches!(e.kind, Kind::Int(0))) {
+            let whole = es.get(2).is_none_or(|e| {
+                matches!(&e.kind, Kind::Field(x, f) if *f == self.p.len && x.ty.get() == ty
+                    && self.fixed_place(x).is_some_and(|place| Some(place) == self.fixed_place(es[0])))
+            });
+            if whole && std::env::var_os("SKIP_WHOLE_SLICE").is_none() {
+                return self.owned(es[0], ty);
+            }
         }
         let second = if matches!(s, Special::Slice | Special::CharCode) { Ty::Int } else { item };
         let vals = self.all(es, &[ty, second, Ty::Int][..es.len()]);

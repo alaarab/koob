@@ -50,6 +50,17 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
     let mut r = Random(seed);
     let mut p = Pool { all: vec![], ways: BTreeMap::new() };
     (0..3).for_each(|n| p.add(s.call("start", [n.into()]).unwrap()));
+    // A retained slice can outlive both the call and the value passed to it.
+    let mut world = s.call("start", [7.into()]).unwrap();
+    let mut views = s.call("snapshots", [world.clone()]).unwrap();
+    world.set("mids.0.leaves.0.xs.0", 10).unwrap();
+    drop(world);
+    for k in 0..3 {
+        let path = format!("{k}.0.leaves.0.xs.0");
+        assert_eq!(views.get(&path).unwrap().int(), 7);
+        views.set(&path, k as i64 + 11).unwrap();
+    }
+    drop(views);
     for round in 0..rounds {
         if round % 250 == 249 {
             // Without any value, the scripts have nothing in memory. A reload can take the old memory along, so this looks often.

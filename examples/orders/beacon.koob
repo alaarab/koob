@@ -1,0 +1,50 @@
+import { Address, Command, send, orders } from "./orders"
+
+enum Event { Queue, Restart, Deliver }
+type Beacon = { address: Address, lit: boolean }
+type Client = { seen: Address }
+type World = {
+  beacon: Beacon, client: Client, pending: Command<boolean>[],
+  queuedThisRound: boolean, expected: boolean
+}
+
+function observe(b: Beacon): Client { return { seen: b.address } }
+function light(c: Client): Command<boolean> { return send(c.seen, true) }
+
+function receive(ref b: Beacon, cmd: Command<boolean>) {
+  if (cmd.seen == b.address) b.lit = cmd.action
+}
+
+function start(): World {
+  const beacon: Beacon = { address: { round: 7, target: 2 }, lit: false }
+  return { beacon, client: observe(beacon), pending: [], queuedThisRound: false, expected: false }
+}
+
+function step(w: World, event: Event): World {
+  match (event) {
+    Queue => {
+      w.pending.push(light(w.client))
+      w.queuedThisRound = true
+    }
+    Restart => {
+      w.beacon.address.round++
+      w.beacon.lit = false
+      w.client = observe(w.beacon)
+      w.queuedThisRound = false
+      w.expected = false
+    }
+    Deliver => {
+      if (w.pending.length > 0) {
+        receive(w.beacon, w.pending.shift())
+        w.expected = w.queuedThisRound
+      }
+    }
+  }
+  return w
+}
+
+function valid(w: World): boolean { return w.beacon.lit == w.expected }
+
+test("light only in the round that asked", { Files: real, Console: real }, () => {
+  orders("beacon", [Event.Queue, Event.Restart, Event.Deliver], 3, start(), step, valid)
+})

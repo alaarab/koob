@@ -234,6 +234,38 @@ The file in `replays` is a script like the one above, so it can also show values
 `koob test` plays it again from then on, and it passes once the rule holds. Results are cached
 like those of tests.
 
+### What if a command arrives late?
+
+Run `koob test examples/orders`. The [test library](examples/orders/orders.koob) tries
+each named event once at most, in every nonempty order through the given length.
+
+```js
+orders("beacon", [Event.Queue, Event.Restart, Event.Deliver], 3, start(), step, valid)
+```
+
+The [beacon](examples/orders/beacon.koob) tries 15 orders (3 + 6 + 6).
+The client makes a command from the round and target it saw. The receiver compares both
+with the current address. Change its check to `cmd.seen.target == b.address.target`
+and a delayed command lights the beacon in a fresh round. The test prints the shortest
+failure and writes a replay in the working directory.
+
+```text
+beacon: tried 15 orders up to 3 events
+shortest failure: [Event.Queue, Event.Restart, Event.Deliver]
+saved beacon.play
+```
+
+Run `koob drive examples/orders/beacon.koob beacon.play` before and after the fix.
+The [parcel](examples/orders/parcel.koob) tries 4 orders. Comparing only the round
+lets a replacement parcel get the first one's label. Both tests also require timely
+delivery to work. These searches cover just the listed events and lengths.
+
+To use the library, import `orders`, give the test real Console and Files access,
+and supply a deterministic `start()`, `step(world, event)` and `valid(world)` under
+those names for the replay. Use two or three distinct, plain enum cases and a limit
+from one through the event count. Return false from `valid` for a bad state.
+A different recording with the same name gets a numbered suffix.
+
 ### Which replays changed?
 
 Run `koob impact .` in a game with scripts in `replays/*.play`. It remembers the first run in which

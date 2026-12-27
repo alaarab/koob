@@ -1,0 +1,132 @@
+// Independent matches also let Rust use every core. Each result includes
+// the effect of the decisions made during play.
+type Fighter = { hp: int, target: int, stun: int, burn: int }
+
+function fight(seed: int): int {
+  let team: Fighter[] = []
+  for (let i = 0; i < 200; i++) team.push({ hp: 100, target: (i + 101) % 200, stun: 0, burn: 0 })
+  let score = 0
+  for (let tick = 0; tick < 500; tick++) {
+    for (let i = 0; i < team.length; i++) {
+      let u = team[i]
+      if (u.burn > 0) { u.hp -= 2; u.burn-- }
+      if (u.hp <= 0) {
+        u.hp = 100
+        u.stun = 5
+        u.burn = 0
+        score += i + tick
+      }
+      if (u.stun > 0) u.stun--
+      else {
+        if (team[u.target].hp <= 0 || tick % 17 == 0) u.target = (i + 1 + 2 * ((seed + tick + i) % 100)) % 200
+        const hit = (seed + i * 7 + tick) % 23
+        team[u.target].hp -= 1 + hit % 5
+        if (hit == 0) team[u.target].stun = 3
+        if (hit == 1) team[u.target].burn = 6
+      }
+      team[i] = u
+    }
+  }
+  for (const u of team) score += u.hp + u.target + u.stun + u.burn
+  return score
+}
+
+type Disc = { x: int, y: int, r: int, vx: int, vy: int }
+function contacts(seed: int): int {
+  let discs: Disc[] = []
+  for (let i = 0; i < 384; i++) discs.push({ x: (i * 31 + seed) % 512, y: i * 191 % 512, r: 3 + i % 6, vx: 1 + i % 5, vy: 1 + i % 7 })
+  let hits = 0
+  for (let tick = 0; tick < 16; tick++) {
+    for (const d of discs) {
+      d.x = (d.x + d.vx) % 512
+      d.y = (d.y + d.vy) % 512
+    }
+    for (let i = 0; i < discs.length; i++) {
+      const a = discs[i]
+      for (let j = i + 1; j < discs.length; j++) {
+        const b = discs[j]
+        const dx = a.x - b.x
+        const dy = a.y - b.y
+        const r = a.r + b.r
+        if (dx * dx + dy * dy <= r * r) hits++
+      }
+    }
+  }
+  return hits
+}
+
+// Shortest route between opposite corners. Keep a border of walls around the map.
+function path(seed: int): int {
+  let parent: int[] = []
+  for (let i = 0; i < 66 * 66; i++) {
+    const edge = i < 66 || i >= 65 * 66 || i % 66 == 0 || i % 66 == 65
+    parent.push(edge || (i * 7919 + seed * 97) % 101 < 17 ? -2 : -1)
+  }
+  const goal = 64 * 66 + 64
+  parent[67] = 67
+  parent[goal] = -1
+  const dirs = [1, 66, -1, -66]
+  let queue = [67]
+  let head = 0
+  while (head < queue.length && parent[goal] == -1) {
+    const here = queue[head]
+    head++
+    for (const offset of dirs) {
+      const to = here + offset
+      if (parent[to] == -1) {
+        parent[to] = here
+        queue.push(to)
+      }
+    }
+  }
+  if (parent[goal] < 0) return 0
+  let sum = 0
+  let at = goal
+  while (at != 67) {
+    sum += at
+    at = parent[at]
+  }
+  return sum
+}
+
+type Rule = { damage: int, shield: int, delay: int }
+function applyRules(seed: int): int {
+  let table: Rule[] = []
+  for (let i = 0; i < 256; i++) table.push({ damage: 5 + i % 19, shield: i % 11, delay: 1 + i % 8 })
+  let total = 0
+  let next = seed
+  for (let i = 0; i < 100_000; i++) {
+    const r = table[(next + i * 31) % 256]
+    total += Math.max(0, r.damage - r.shield)
+    next += r.delay
+  }
+  return total + next
+}
+
+// Predict one tick, then replay from the saved state with corrected input.
+function advance(ref hp: int[], input: int): int {
+  let sum = 0
+  for (let i = 0; i < hp.length; i++) {
+    hp[i] = (hp[i] + input + i) % 101
+    sum += hp[i]
+  }
+  return sum
+}
+function replay(seed: int): int {
+  let hp: int[] = []
+  for (let i = 0; i < 200; i++) hp.push(100)
+  let total = 0
+  for (let tick = 0; tick < 1000; tick++) {
+    const saved = hp
+    total += advance(hp, tick + seed)
+    hp = saved
+    total += advance(hp, tick + seed + 1)
+  }
+  return total
+}
+
+function matches(n: int, play: (seed: int) => int): int {
+  let total = 0
+  for (let seed = 0; seed < n; seed++) total += play(seed)
+  return total
+}

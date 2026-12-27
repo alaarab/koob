@@ -53,3 +53,44 @@ Addition, subtraction and multiplication report overflow. Shifts mask the count 
 six bits. Remainder uses unsigned magnitudes and restores the dividend sign because
 [negative signed modulo can produce poison](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html).
 A bad index reports failure and never accesses memory outside the list.
+
+## Run without a window
+
+Build once with `cargo build --release --manifest-path bench/gpu/Cargo.toml`.
+In the following commands, set `bin=bench/gpu/target/release/gpu-matches` or use
+`bin="$CARGO_TARGET_DIR/release/gpu-matches"` if you set a target directory.
+Install a Vulkan 1.1 driver and loader, `glslc` and `spirv-val`.
+
+```sh
+# Mesa software Vulkan, including arithmetic and refusal cases
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json python3 bench/gpu/check.py "$bin"
+
+# On Linux with an idle AMD card, after checking its use
+"$bin" --gpu card0
+"$bin" --gpu card0 --rules bench/gpu/rules.koob
+```
+
+The first hardware command compares the public example to release Rust and live and built Koob.
+The second accepts a different file or folder. Edit a rule and rerun that command without
+rebuilding Rust. It checks every result against live Koob. A positive margin counts as
+a win for the streak player. Make sure the source stays unchanged while measuring.
+
+Hardware selection matches the DRM device by
+[PCI address](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDevicePCIBusInfoPropertiesEXT.html).
+Identical cards can appear in a different Vulkan order. There is no automatic fallback.
+The Linux guard checks AMD's busy and VRAM counters before each dispatch. It requires
+zero reported activity, under 512 MiB in use and at least 128 MiB free. This is an
+admission check, not a reservation. The shader is vendor-independent. The hardware
+guard currently requires those Linux counters.
+
+The test submits 157 groups of 64 and ignores 48 excess invocations. The output fits
+in 160,000 bytes. A [compute-to-host barrier and fence](https://docs.vulkan.org/guide/latest/synchronization_examples.html#_cpu_read_back_of_data_written_by_a_compute_shader)
+make the writes available before the host reads coherent mapped memory. A device without
+compatible memory, a compute queue or 64-bit shader integers cannot run this test.
+
+All 10,000 margins matched on Mesa software Vulkan and on one AMD Radeon AI PRO
+R9700 (RADV GFX1201). The hardware driver printed a warning that this implementation
+was for testing and did not claim conformance. The software run also checked signed
+remainder, shifts, short-circuiting, overflow, division by zero in remainder and
+bad indices. A busy sample after setup stopped the first hardware attempt. The runner
+now waits up to four 100 ms intervals for a fresh zero before refusing.

@@ -1,0 +1,40 @@
+"""Check the compute path with a Vulkan CPU driver. Pass the release binary as argv[1]."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def run(*args, failure=None):
+    command = [sys.argv[1], "--gpu", "cpu", *args]
+    proc = subprocess.run(command, text=True, capture_output=True, timeout=30)
+    if failure is None:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "checked all 10000 margins" in proc.stdout, proc.stdout
+    else:
+        assert proc.returncode != 0 and failure in proc.stderr, proc.stdout + proc.stderr
+
+
+run()
+with tempfile.TemporaryDirectory() as root:
+    path = Path(root) / "rules.koob"
+
+    def check(body, failure=None):
+        path.write_text("function runMatch(x: int): int {\n" + body + "\n}\n")
+        run("--rules", str(path), failure=failure)
+
+    # Negative operands, large intermediates, masked shifts and sign extension.
+    check("return ((-x * 1000000007) % -97) + ((-x << 65) >> 1)")
+    check("return ((1 << 63) % x) + (x >> -1)")
+    check("return (1 << 62) * -2")
+    # The branch must not speculatively fail, even when glslc can see a bad index.
+    check("""const table = [7, 13, 21]
+if (x < 3 && table[x] > 0) return table[x]
+return -x""")
+    check("const table = [7, 13]\nreturn table[x]", "seed 2 line 3: index outside fixed list")
+    check("return 9223372036854775807 + x", "seed 1 line 2: integer overflow")
+    check("return (1 << 63) - x", "seed 1 line 2: integer overflow")
+    check("return (1 << 62) * x", "seed 2 line 2: integer overflow")
+    check("return x % (x - 7)", "seed 7 line 2: remainder by zero")
+    check("return (1 << 63) % -x", "seed 1 line 2: integer overflow")
+print("Vulkan CPU checks passed")

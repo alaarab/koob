@@ -1,6 +1,7 @@
 // Each measurement produces all margins, in seed order.
 #[cfg(target_os = "linux")]
 mod count;
+mod vulkan;
 use koob::{built, Engine, Script};
 use rayon::prelude::*;
 use std::time::Instant;
@@ -92,27 +93,60 @@ fn cpu<T: Sync>(
     });
 }
 
-fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--emit") {
-        let path = std::env::args().nth(2).unwrap_or_else(|| RULES.to_string());
-        match koob::compute::shader(&path) {
-            Ok(source) => print!("{source}"),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    let time = std::env::args().any(|a| a == "--time");
-    let mut expected = vec![0; MATCHES];
-    fill(&mut expected, 0, rust);
+fn report(expected: &[i64]) {
     let wins = expected.iter().filter(|&&x| x > 0).count();
     let draws = expected.iter().filter(|&&x| x == 0).count();
     println!(
         "{MATCHES} matches, streak wins {wins}, draws {draws}, steady wins {}",
         MATCHES - wins - draws
     );
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args().skip(1);
+    let mut gpu = None;
+    let mut rules = None;
+    let mut time = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--emit" => {
+                let path = args.next().unwrap_or_else(|| RULES.to_string());
+                print!(
+                    "{}",
+                    koob::compute::shader(&path).map_err(anyhow::Error::msg)?
+                );
+                return Ok(());
+            }
+            "--gpu" => {
+                gpu = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("expected cardN or cpu"))?,
+                )
+            }
+            "--rules" => {
+                rules = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("expected a Koob path"))?,
+                )
+            }
+            "--time" => time = true,
+            #[cfg(target_os = "linux")]
+            "--count" => (),
+            _ => anyhow::bail!(
+                "use --emit [PATH] or [--gpu CARD] [--count] [--time] or --gpu CARD --rules PATH"
+            ),
+        }
+    }
+    if let Some(path) = rules {
+        let name = gpu
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--rules needs --gpu CARD"))?;
+        anyhow::ensure!(!time, "timing is only available for the Rust comparison");
+        return vulkan::run(&path, name, false, None);
+    }
+    let mut expected = vec![0; MATCHES];
+    fill(&mut expected, 0, rust);
+    report(&expected);
     cpu("Rust", &expected, time, || (), |_, s| rust(s));
     for live in [false, true] {
         let name = if live { "Koob live" } else { "Koob built" };
@@ -131,4 +165,8 @@ fn main() {
             |f, s| f.call(s).unwrap(),
         );
     }
+    if let Some(name) = gpu {
+        vulkan::run(RULES, &name, time, Some(&expected))?;
+    }
+    Ok(())
 }

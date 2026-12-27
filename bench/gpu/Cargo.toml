@@ -8,6 +8,9 @@ publish = false
 koob = { path = "../..", features = ["compute"] }
 rayon = "1"
 libc = "0.2"
+ash = "0.38"
+anyhow = "1"
+scopeguard = "1"
 
 [build-dependencies]
 koob = { path = "../..", default-features = false, features = ["build"] }

@@ -99,6 +99,8 @@ fn save() {
     damaged();
     malformed();
     expansion();
+    defaults();
+    nesting();
     assert_eq!(Script::live(), 0, "something is left in memory");
 }
 
@@ -338,4 +340,39 @@ fn expansion() {
     bytes.extend([0x90, 0x4e]); // 10,000
     bytes.resize(bytes.len() + 10_000, 0);
     assert!(s.restore(&signed(&bytes)).is_err());
+}
+
+// A new field in an existing case starts with the game's initial value too.
+fn defaults() {
+    let old = rules("before", "type P = { n: int }\nenum E { A(P), B }\nfunction f(): E { return E.A({ n: 7 }) }");
+    let new = rules("after", "type P = { n: int, label: string }\nenum E { B, A(P) }\nfunction f(): E { return E.A({ n: 0, label: \"new\" }) }");
+    let bytes = old.call("f", []).unwrap().save().unwrap();
+    let base = new.call("f", []).unwrap();
+    let got = new.restore_into(&bytes, Some(base.clone())).unwrap();
+    assert_eq!(got.get("0.n").unwrap().int(), 7);
+    assert_eq!(base.get("0.n").unwrap().int(), 0);
+    assert_eq!(got.get("0.label").unwrap().text(), "new");
+}
+
+
+// A field that went away still needs to be read. Type numbers and values can
+// be nested independently, even if none of them is a type of today's code.
+fn nesting() {
+    let s = rules("depth", "type W = {}\nfunction f(w: W) {}");
+    let number = |b: &mut Vec<u8>, n: usize| {
+        if n < 128 { b.push(n as u8); } else { b.extend([128 | n as u8, (n >> 7) as u8]); }
+    };
+    let mut b = b"state\x01\0".to_vec();
+    number(&mut b, 600);
+    for i in 0..600 {
+        b.extend([0, 1, if i == 0 { b'W' } else { b'S' }, 1, 1, b'x']);
+        number(&mut b, if i == 599 { 0 } else { 5 + i });
+    }
+    b.push(0);
+    assert!(s.restore(&signed(&b)).is_err());
+    // A value with hundreds of nested maps.
+    let mut b = b"state\x01\0\x02\0\x01W\x01\x01x\x05\x03\0\x05".to_vec();
+    for _ in 0..600 { b.extend([1, 0]); }
+    b.push(0);
+    assert!(s.restore(&signed(&b)).is_err());
 }

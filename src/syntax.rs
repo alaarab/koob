@@ -489,7 +489,7 @@ fn unescape(s: &str, mut line: u32) -> Res<Rc<str>> {
                     c
                 }
                 c => {
-                    let msg = format!("unknown escape `\\{}`", c.unwrap_or(' '));
+                    let msg = format!("unknown escape `\\{}`. Write `\\\\` for a backslash", c.unwrap_or(' '));
                     return Err(Error { line, msg });
                 }
             },
@@ -1730,6 +1730,9 @@ impl<'a> Parser<'a, '_> {
             self.need("]")?;
             t = list(t);
         }
+        if self.at("?") && self.alone {
+            return self.fail("there are no optional types. Use an enum, as in `enum Amount { None, Some(int) }`");
+        }
         if self.at("|") && self.alone {
             return self.fail("a value has one type. For one of several, use an enum, such as `enum Found { None, At(int) }`. Expected the end of the type");
         }
@@ -1966,6 +1969,9 @@ impl<'a> Parser<'a, '_> {
     fn condition(&mut self) -> Res<Expr> {
         self.need("(")?;
         let e = self.expr()?;
+        if self.at("=") {
+            return self.fail("use `==` to compare values. Expected `)` or a comparison");
+        }
         self.need(")")?;
         Ok(e)
     }
@@ -2011,6 +2017,9 @@ impl<'a> Parser<'a, '_> {
             }
             let name = self.new_name()?;
             let ty = if self.eat(":") { Some(self.ty()?) } else { None };
+            if self.at(";") || self.at("}") || self.peek() == Tok::End {
+                return self.fail("give the variable a starting value, as in `let n: int = 0`. Expected `=`");
+            }
             self.need("=")?;
             let value = self.expr()?;
             self.end()?;

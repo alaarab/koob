@@ -537,7 +537,7 @@ impl<'a> Program<'a> {
                 ("boolean" | "bool", _) => Ok(Ty::Bool),
                 ("string", _) => Ok(Ty::Text),
                 (name, _) => {
-                    let same = [("str", "string"), ("String", "string"), ("float", "number"), ("double", "number"), ("f32", "number"), ("f64", "number"),
+                    let same = [("str", "string"), ("String", "string"), ("Boolean", "boolean"), ("Number", "number"), ("float", "number"), ("double", "number"), ("f32", "number"), ("f64", "number"),
                         ("integer", "int"), ("Int", "int"), ("i32", "int"), ("i64", "int"), ("u32", "int"), ("bigint", "int")];
                     let hint = same.iter().find(|s| s.0 == name).map_or(String::new(), |s| format!(". Write `{}`", s.1));
                     err(line, format!("there is no type `{name}`{hint}"))
@@ -1280,6 +1280,11 @@ impl<'p, 'a> Checker<'p, 'a> {
             let number = |t| matches!(t, Ty::Int | Ty::Float);
             let hint = match (got, want) {
                 (t, Ty::Text) if number(t) => ". Write `String(x)`",
+                (Ty::Text, Ty::Int) => ". Use `parseInt(s)` for a whole number",
+                (Ty::Text, Ty::Float) => ". Use `parseFloat(s)` for a number",
+                (Ty::Text, Ty::Bool) => ". To check for text, write `s != \"\"`",
+                (t, Ty::Bool) if number(t) => ". Compare it with a number, as in `x != 0`",
+                (Ty::Unit, _) if what == "the returned value" => ". Put a value after `return` on the same line",
                 (Ty::List(a), Ty::List(b)) if number(self.p.types.item(a)) && self.p.types.item(b) == Ty::Text => ". Write `list.map(x => String(x))`",
                 _ => "",
             };
@@ -1482,7 +1487,8 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loops == 0 {
-                    return err(s.line, "this only works in a loop".into());
+                    let action = if matches!(s.kind, StmtKind::Break) { "break" } else { "continue" };
+                    return err(s.line, format!("`{action}` only works inside a loop. To leave a function, use `return`"));
                 }
                 *ends = true;
             }
@@ -1569,6 +1575,14 @@ impl<'p, 'a> Checker<'p, 'a> {
         if self.p.is_open(t) {
             let t = self.p.show(t);
             return err(line, format!("{t} can be any type here, so it has no field `{name}`. To allow only types that have it, write `<{t} extends {{ {name}: ... }}>`"));
+        }
+        if let Ty::Struct(s) = t {
+            let fields = &self.p.types.structs[s as usize].fields;
+            let choices = fields.iter().take(6).map(|f| format!("`{}`", self.p.names.get(f.0))).collect::<Vec<_>>();
+            if !choices.is_empty() {
+                let more = if fields.len() > choices.len() { ", ..." } else { "" };
+                return err(line, format!("{} has no field `{name}`. Its fields are {}{more}", self.p.show(t), choices.join(", ")));
+            }
         }
         err(line, format!("{} has no field `{name}`{hint}", self.p.show(t)))
     }
@@ -1772,7 +1786,12 @@ impl<'p, 'a> Checker<'p, 'a> {
                 Special::SortBy => "a number or a string",
                 _ => "a boolean",
             };
-            return err(body.line, format!("`{name}` needs {needs} for each item, not {}", self.p.show(v)));
+            let hint = match (needs, v) {
+                ("a boolean", Ty::Int | Ty::Float) => ". Return a comparison, as in `x => x != 0`",
+                ("a boolean", Ty::Text) => ". Return a comparison, as in `s => s != \"\"`",
+                _ => "",
+            };
+            return err(body.line, format!("`{name}` needs {needs} for each item, not {}{hint}", self.p.show(v)));
         }
         Ok(out)
     }
@@ -1823,6 +1842,7 @@ impl<'p, 'a> Checker<'p, 'a> {
         match (op, t) {
             (_, Ty::Int) | (Op::Add, Ty::Text) => Ok(t),
             (_, Ty::Float) if !op.bits() => Ok(t),
+            (_, Ty::Float) => err(line, format!("{} doesn't work on number. Use `int(x)` to drop the fractional part first", symbol(op))),
             (_, Ty::Bool) if op.bits() => err(line, format!("{} works on ints. For booleans there are `&&`, `||` and `!=`", symbol(op))),
             _ => err(line, format!("{} doesn't work on {}{}", symbol(op), self.p.show(t), self.open(t))),
         }
@@ -2651,6 +2671,8 @@ impl<'p, 'a> Checker<'p, 'a> {
                     let name = p.names.get(*n);
                     let hint = match (self.enum_with(*n), name) {
                         (Some(x), _) => format!(". Write `{x}.{name}`"),
+                        (_, "NaN") => ". Write `0 / 0` for NaN and `Number.isNaN(x)` to test for it".into(),
+                        (_, "Infinity") => ". Write `1 / 0` for infinity".into(),
                         (_, "stdin" | "Input") => ". The input is `readInput()`".into(),
                         (_, "stdout" | "Console" | "process") => ". `console.log(x)` prints".into(),
                         (_, "null" | "None" | "nil") => ". Use an `enum` with a case for nothing".into(),
@@ -2838,7 +2860,13 @@ impl<'p, 'a> Checker<'p, 'a> {
                     if let (true, Kind::Bin(o, ..)) = (op.bits() && tb == Ty::Bool, &b.kind) {
                         return err(e.line, format!("{0} comes first here, before {1}, as in JavaScript. Write `(a {2} b)` with parentheses", symbol(*o), symbol(*op), symbol(*op).trim_matches('`')));
                     }
-                    return err(e.line, format!("{} needs two values of one type, not {x} and {y}{}", symbol(*op), if self.p.is_open(ta) { self.open(ta) } else { self.open(tb) }));
+                    let hint = match (ta, tb) {
+                        (Ty::Text, Ty::Int) | (Ty::Int, Ty::Text) => ". Use `parseInt(s)` for a whole number".into(),
+                        (Ty::Text, Ty::Float) | (Ty::Float, Ty::Text) => ". Use `parseFloat(s)` for a number".into(),
+                        _ if p.is_open(ta) => self.open(ta),
+                        _ => self.open(tb),
+                    };
+                    return err(e.line, format!("{} needs two values of one type, not {x} and {y}{hint}", symbol(*op)));
                 }
                 match op {
                     Op::Eq | Op::Ne if !matches!(ta, Ty::Unit | Ty::Never | Ty::Empty) => Ty::Bool,
@@ -3002,6 +3030,9 @@ impl<'p, 'a> Checker<'p, 'a> {
                         self.over_list(s, name, args, want)?
                     }
                     Some(&Global::Special(Special::Reduce)) => {
+                        if args.len() == 2 {
+                            return err(e.line, "`reduce` needs a starting value after the function, as in `list.reduce((sum, x) => sum + x, 0)`".into());
+                        }
                         count(3)?;
                         self.reduce(args, want)?
                     }

@@ -2786,7 +2786,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 }
                 Ty::Struct(s)
             }
-            Kind::Neg(x) => match self.expr(x, Ty::Unit)? {
+            Kind::Neg(x) | Kind::Descending(x) => match self.expr(x, Ty::Unit)? {
                 t @ (Ty::Int | Ty::Float) => t,
                 t => return err(e.line, format!("`-` doesn't work on {}", p.show(t))),
             },

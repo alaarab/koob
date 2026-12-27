@@ -617,3 +617,21 @@ test("a variable keeps its value if a loop goes on in the middle of an assignmen
   expect(goesOn(3)).toBe([[3], [2]])
   expect(returnsLater(4)).toBe([4, 4, 3])
 })
+
+function countedKey(x: int, ref calls: int): int { calls++; return x }
+
+test("a comparison runs only for pairs and reads both keys", () => {
+  let calls = 0
+  expect([1].sort((a, b) => countedKey(a, calls) - countedKey(b, calls)) == [1])
+  expect(calls == 0)
+  expect([1, 2, 3].sort((a, b) => countedKey(a, calls) - countedKey(b, calls)) == [1, 2, 3])
+  expect(calls > 0 && calls % 2 == 0)
+  const empty: int[] = []
+  expect([empty].sort((a, b) => a[0] - b[0]) == [empty])
+})
+
+test("a descending comparison never negates the smallest int", () => {
+  const low = -9223372036854775808
+  expect([low, low + 1].sort((a, b) => b - a) == [low + 1, low])
+  expect([low, 0, low].sort((a, b) => b - a || a - b) == [0, low, low])
+})

@@ -1563,10 +1563,14 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Val { ty: want, regs, owned: false }
                 }
             },
-            Kind::Neg(x) => {
+            Kind::Neg(x) | Kind::Descending(x) => {
                 let v = self.expr(x, Ty::Unit);
                 let r = if v.ty == Ty::Float {
                     self.un(Un::FNeg, v.regs[0])
+                } else if matches!(e.kind, Kind::Descending(_)) {
+                    // Complement reverses signed order without overflowing.
+                    let mask = self.int(-1);
+                    self.bin(Bin::Xor, v.regs[0], mask, 0)
                 } else {
                     let (zero, loc) = (self.int(0), self.loc(e.line));
                     self.bin(Bin::Sub, zero, v.regs[0], loc)
@@ -2682,7 +2686,7 @@ pub fn walk(e: &Expr, f: &mut impl FnMut(&Kind)) {
                 walk(&x.value, f);
             }
         }
-        Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => walk(e, f),
+        Kind::Field(e, _) | Kind::Neg(e) | Kind::Descending(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => walk(e, f),
         Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
             walk(a, f);
             walk(b, f);

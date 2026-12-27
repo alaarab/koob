@@ -217,6 +217,37 @@ The file in `replays` is a script like the one above, so it can also show values
 `koob test` plays it again from then on, and it passes once the rule holds. Results are cached
 like those of tests.
 
+### Which replays changed?
+
+Run `koob impact .` in a game with scripts in `replays/*.play`. It remembers the first run in which
+all the scripts passed. Edit a rule and save. Even when every expectation still holds, you can see
+a difference that lasted only one step.
+
+```text
+rules.koob:8: edited const GRAVITY
+replays/tap.play: first difference at tick 26, different final state
+1 of 1 replays changed, 0 not compared
+```
+
+The line points to an edited definition. It doesn't prove that the edit caused the difference.
+Tick 0 is the result of `start()`. The command compares `hash(world)` there, after each step
+(60 per second) and after each `set`. A tie can miss a hash collision. The final state is the last
+sample in the script, even if the game would continue. A script can choose its next input from the
+world, so the same script can make different moves. Pictures are drawn without writing files.
+This compares game state only. Keep running `koob test` for tests and bot searches.
+
+The baseline stays in memory until you stop the command. An added, removed or edited script
+is reported separately. A failure can still show the first difference up to that point.
+Each script has the replay test's two-second run limit and room for 65,536 samples.
+The baseline holds up to four million samples in all.
+
+For a single comparison, `koob impact . --against ../before` runs the earlier version first.
+Each version has its own `replays` folder beside the source file or inside the project folder.
+Use the same filenames and contents. The exit status is 0 for matching runs, 1 for differences
+and 2 for an incomplete comparison, including failures and missing scripts.
+
+### Playing with bots
+
 Bots press keys and touch the screen at random. If the game has `function bot(world: World): Input`,
 every second game is played by that one, with moments of random input in between. A `seed: int` as a second
 parameter gives it chance, through `noise(seed)`, `noise(seed + 1)` and so on, up to 63.

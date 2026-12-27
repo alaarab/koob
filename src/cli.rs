@@ -11,8 +11,6 @@ const USAGE: &str = concat!(
     "  new FOLDER                        start a program, with notes for AI agents\n",
     "  test PATH [--no-cache] [--list]   run the tests that an edit could affect\n",
     "  watch PATH                        run them again on every save\n",
-    "  impact PATH                       compare saved replays to the first run on every save\n",
-    "  impact PATH --against BASE        compare two versions once\n",
     "  run PATH [ARGUMENTS]              run main() right away\n",
     "  build PATH -o FILE                make an optimized executable (needs clang)\n",
     "  play PATH                         play a game that changes on every save (needs clang and lld)\n",
@@ -21,6 +19,8 @@ const USAGE: &str = concat!(
     "  drive PATH --random GAMES [--seconds N] [--always EXPRESSION]\n",
     "                                    play many games with random input, to find one that\n",
     "                                    fails or breaks a rule\n",
+    "  impact PATH                       compare saved replays to the first run on every save\n",
+    "  impact PATH --against BASE        compare two versions once\n",
     "  web PATH -o DIR                   make a page that plays the game (needs clang and lld)\n",
     "  guide                             the language and its library on one page, for people and AI agents\n",
     "  editor                            show mistakes and failed tests while you type (a language server)\n",
@@ -409,24 +409,6 @@ pub fn main() {
         }
     };
     let code = match (cmd.as_str(), rest) {
-        ("impact", [flag, base]) if flag == "--against" => {
-            let mut old = Project::open(base, false);
-            old.refresh().unwrap_or_else(|e| fail(&format!("{base}: {e}")));
-            refresh(&mut p);
-            let mut baseline = None;
-            if crate::impact::report(&mut old, &mut baseline) == 0 {
-                crate::impact::report(&mut p, &mut baseline)
-            } else {
-                2
-            }
-        }
-        ("impact", []) => {
-            let mut baseline = None;
-            match on_save(&mut p, |_| (), |p, _| { crate::impact::report(p, &mut baseline); }) {
-                Ok(()) => 0,
-                Err(e) => fail(&format!("{path}: {e}")),
-            }
-        }
         ("watch", []) => match on_save(&mut p, |_| (), |p, start| { p.test(start, true, false); }) {
             Ok(()) => 0,
             Err(e) => fail(&format!("{path}: {e}")),
@@ -451,6 +433,24 @@ pub fn main() {
             Ok(()) => 0,
             Err(e) => fail(&e),
         },
+        ("impact", [flag, base]) if flag == "--against" => {
+            let mut old = Project::open(base, false);
+            old.refresh().unwrap_or_else(|e| fail(&format!("{base}: {e}")));
+            refresh(&mut p);
+            let mut baseline = None;
+            if crate::impact::report(&mut old, &mut baseline) == 0 {
+                crate::impact::report(&mut p, &mut baseline)
+            } else {
+                2
+            }
+        }
+        ("impact", []) => {
+            let mut baseline = None;
+            match on_save(&mut p, |_| (), |p, _| { crate::impact::report(p, &mut baseline); }) {
+                Ok(()) => 0,
+                Err(e) => fail(&format!("{path}: {e}")),
+            }
+        }
         ("drive", []) => {
             println!("{}", drive::HELP);
             0

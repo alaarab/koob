@@ -341,6 +341,42 @@ impl Plans<'_> {
             _ => false,
         }
     }
+    /// Compare definitions once, even if a list has thousands of values.
+    /// Limit both the number of messages and the text supplied by a file.
+    fn messages(&self) -> Vec<String> {
+        fn label(s: &[u8]) -> String {
+            String::from_utf8_lossy(s).chars().take(128).flat_map(char::escape_default).collect()
+        }
+        let mut out = vec![];
+        for (&(k, to), plan) in self.todo.iter().zip(&self.all) {
+            let (Some(t), Some(i)) = (to, k.checked_sub(PLAIN.len())) else { continue };
+            match (&self.types[i], plan, t) {
+                (Saved::Struct(_, fields), Plan::Struct(parts), Ty::Struct(s)) => {
+                    let now = &self.v.structs[s as usize];
+                    for ((name, _), (_, at)) in fields.iter().zip(parts) {
+                        if at.is_some() { continue; }
+                        let why = if now.fields.iter().any(|f| f.0.as_bytes() == *name) { "changed type" } else { "was removed or renamed" };
+                        out.push(format!("field `{}.{}` {why}. Its saved value was left out", now.name, label(name)));
+                        if out.len() == 64 { return out; }
+                    }
+                }
+                (Saved::Enum(_, cases), Plan::Enum(parts, _), Ty::Enum(e)) => {
+                    let now = &self.v.enums[e as usize];
+                    for ((name, _), (case, args)) in cases.iter().zip(parts) {
+                        if case.is_none() {
+                            out.push(format!("case `{}.{}` was removed or renamed. Its values use the default, and its map entries are omitted", now.name, label(name)));
+                        } else if args.iter().any(|f| f.1.is_none()) {
+                            out.push(format!("case `{}.{}` changed. Incompatible saved arguments were left out", now.name, label(name)));
+                        }
+                        if out.len() == 64 { return out; }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Assign the number before visiting children. A file can contain cycles
     /// or a chain of types much longer than any value actually stored in it.
     fn find(&mut self, k: usize, to: Option<Ty>) -> usize {
@@ -618,16 +654,20 @@ impl Value {
 }
 impl Script {
     /// The value that `save` made these bytes from. If the code has changed since, fields are matched by name as in `adopt`: a new one, or one
-    /// whose type changed, starts as 0, "" or an empty list, and so does an enum whose case is gone.
+    /// whose type changed, starts at its type's default. Use `restore_report` to see what was lost.
     ///
     /// The bytes can come from anywhere: those that make no sense are an error. They can still hold any value of their type, so what comes
-    /// from another player has to be checked like all input. A value takes up to some hundred times as much memory as its bytes, so limit
-    /// their number first.
+    /// from another player has to be checked like all input. Both the input and the allocation budget are capped at 64 MiB.
     pub fn restore(&self, bytes: &[u8]) -> Result<Value, String> {
         self.restore_into(bytes, None)
     }
     /// The same, but a new field starts as what `base` has there, such as a fresh state.
     pub fn restore_into(&self, bytes: &[u8], base: Option<Value>) -> Result<Value, String> {
+        self.restore_report(bytes, base).map(|(value, _)| value)
+    }
+    /// Restore and describe up to 64 changes that could lose data. A rename
+    /// looks like a removal and an addition. No old name is guessed.
+    pub fn restore_report(&self, bytes: &[u8], base: Option<Value>) -> Result<(Value, Vec<String>), String> {
         let v = &self.version;
         let start = START.len() - 1;
         if bytes.len() < START.len() + 1 + 8 || bytes[..start] != START[..start] {
@@ -648,7 +688,7 @@ impl Script {
         let types = table(&mut from)?;
         let mut plans = Plans { v, types: &types, all: vec![], made: HashMap::new(), todo: vec![] };
         let name = match types.first().ok_or(DAMAGED)? {
-            Saved::Struct(name, _) | Saved::Enum(name, _) => format!("`{}`", String::from_utf8_lossy(name)),
+            Saved::Struct(name, _) | Saved::Enum(name, _) => format!("`{}`", String::from_utf8_lossy(&name[..name.len().min(256)])),
             _ => "such list or map".into(),
         };
         let all = (0..v.structs.len() as u32).map(Ty::Struct).chain((0..v.enums.len() as u32).map(Ty::Enum));
@@ -673,7 +713,7 @@ impl Script {
                 release(&v.slots(ty), &slots);
                 return Err(e);
             }
-            Ok(Value::Object(Object::with(v, ty, slots)))
+            Ok((Value::Object(Object::with(v, ty, slots)), plans.messages()))
         }
     }
 }

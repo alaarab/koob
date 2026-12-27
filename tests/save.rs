@@ -100,6 +100,7 @@ fn save() {
     malformed();
     expansion();
     defaults();
+    messages();
     nesting();
     assert_eq!(Script::live(), 0, "something is left in memory");
 }
@@ -375,4 +376,18 @@ fn nesting() {
     for _ in 0..600 { b.extend([1, 0]); }
     b.push(0);
     assert!(s.restore(&signed(&b)).is_err());
+}
+
+// The names identify what was lost. A new name alone cannot tell us what it replaced.
+fn messages() {
+    let a = rules("earlier", "enum E { A, B }\ntype W = { hp: int, old: string, kind: E }\nfunction f(): W { return { hp: 3, old: \"x\", kind: E.B } }");
+    let b = rules("later", "enum E { A, C }\ntype W = { health: int, kind: E }\nfunction f(w: W) {}");
+    let bytes = a.call("f", []).unwrap().save().unwrap();
+    assert!(a.restore_report(&bytes, None).unwrap().1.is_empty());
+    let (back, messages) = b.restore_report(&bytes, None).unwrap();
+    assert_eq!(back.get("health").unwrap().int(), 0);
+    assert_eq!(messages.len(), 3);
+    for name in ["W.hp", "W.old", "E.B"] {
+        assert!(messages.iter().any(|m| m.contains(name) && m.contains("removed or renamed")), "{messages:?}");
+    }
 }

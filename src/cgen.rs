@@ -73,6 +73,8 @@ struct Out {
     lists: Vec<u32>,
     /// What functions are called here, if not by their number.
     names: Rc<HashMap<usize, String>>,
+    /// A native function that does a range of iterations.
+    worker: bool,
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
     /// Which registers of the function are pointers to an item.
@@ -404,6 +406,7 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         let seen = |k: usize| several && outside.contains(&k) && !copied[n].contains(&k);
         let mut heads = BTreeSet::new();
         for &k in pieces[n].iter().chain(&copied[n]) {
+            o.worker = funcs[k] >= p.funcs.len();
             heads.insert(k);
             heads.extend(called(k));
             let start = o.code.len();
@@ -509,6 +512,7 @@ fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
 impl Out {
     fn new(p: &Program) -> Out {
         Out {
+            worker: false,
             code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
             part: false, line: 0, single: p.single,
         }
@@ -779,6 +783,19 @@ impl Out {
                 items.dedup();
                 items.iter().for_each(|r| writeln!(self.code, "int64_t r{r}_at = 0;").unwrap());
                 let outer = std::mem::replace(&mut self.apart, items);
+                // Two records share the pointer advance and loop test. Keep
+                // the hint off number vectors, large bodies and nested loops.
+                if self.worker && code.iter().any(|i| matches!(i, Inst::KnownItem(_, _, _, size) if *size > 8)) {
+                    let (mut stores, mut small) = (false, opt::size(code) <= 48);
+                    opt::each(code, &mut |i| match i {
+                        Inst::Store(..) => stores = true,
+                        Inst::Loop(_) | Inst::Call(..) | Inst::Runtime(..) => small = false,
+                        _ => {}
+                    });
+                    if stores && small {
+                        self.code.push_str("#pragma clang loop unroll_count(2)\n");
+                    }
+                }
                 self.code.push_str("for (;;) {\n");
                 if self.part && !counted {
                     writeln!(self.code, "COUNT_STEP({})", self.line).unwrap();

@@ -1607,3 +1607,56 @@ function sum(n: int): int {
     assert_eq!(bound.call(20001).unwrap(), 9900);
     std::fs::remove_file(file).unwrap();
 }
+
+#[cfg(all(live, test, target_os = "linux"))]
+#[test]
+fn promoted_lists_and_literals_outlive_their_code_changes() {
+    use std::time::{Duration, Instant};
+    let file = std::env::temp_dir().join(format!("hot-values-{}.{}", std::process::id(), crate::NAME));
+    let source = r#"
+const FLOAT_BITS = 32
+type Row = { label: string, values: int[] }
+type State = { rows: Row[], x: number }
+function start(): State { return { rows: [{ label: "base", values: [1] }], x: 0.1 } }
+function update(ref s: State, amount: number): number {
+  for (let i = 0; i < 12; i++) {
+    s.rows.push({ label: "added", values: [i] })
+    s.rows[0].values[0] += 1
+    s.x += amount
+  }
+  return s.x
+}
+"#;
+    std::fs::write(&file, source).unwrap();
+    let mut script = Script::load(&file).unwrap();
+    let base = script.call("start", []).unwrap();
+    let update = script.quick::<(Value, f64), (f64, Value)>("update").unwrap();
+    let (cold, first) = update.call((base.clone(), 0.1)).unwrap();
+    let steps = script.taken();
+    let Code::Jit(code) = script.version.code() else { unreachable!() };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while code.promoted().is_none() && Instant::now() < deadline {
+        let (n, _) = update.call((base.clone(), 0.1)).unwrap();
+        assert_eq!(n.to_bits(), cold.to_bits());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(code.promoted().is_some());
+    let (hot, next) = update.call((base.clone(), 0.1)).unwrap();
+    assert_eq!(steps, script.taken());
+    assert_eq!(hot.to_bits(), cold.to_bits());
+    assert_eq!(format!("{first:?}"), format!("{next:?}"));
+    assert_eq!(base.get("rows.0.values.0").unwrap().int(), 1);
+    assert_eq!(next.get("rows.0.values.0").unwrap().int(), 13);
+    drop((first, base, update));
+    std::fs::write(&file, source.replace("added", "other")).unwrap();
+    assert!(script.reload_with(|_| Err::<(), _>("reject".into())).is_err());
+    assert!(script.reload().unwrap());
+    let adopted = script.adopt(&next).unwrap();
+    drop(script);
+    // Only the values now own their respective versions.
+    assert_eq!(next.get("rows.12.label").unwrap().text(), "added");
+    drop(next);
+    assert_eq!(adopted.get("rows.12.label").unwrap().text(), "added");
+    assert_eq!(adopted.get("rows.12.values.0").unwrap().int(), 11);
+    std::fs::remove_file(file).unwrap();
+}

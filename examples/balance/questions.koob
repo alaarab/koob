@@ -37,3 +37,39 @@ test("same fixture and no changes give no recordings", () => {
   expect(r.changed == 0 && r.recordings.length == 0)
   expect(!r.estimate.decided && r.estimate.change == 0)
 })
+
+test("every possible winner grid for four pairs", () => {
+  // Two bits per seed, old result first. After three seeds only a lead of
+  // two or more is decisive. An earlier lead could still end in a tie.
+  const grid = paired([0, 1, 2, 3], [7])
+  for (let mask = 0; mask < 256; mask++) {
+    const r = measure("wins", grid, 1, (seed, opponent, revised) =>
+      (mask >> (2 * seed + (revised ? 1 : 0))) & 1)
+    let net = 0
+    let changed = 0
+    let played = 4
+    for (let i = 0; i < 4; i++) {
+      const result = (mask >> (2 * i)) & 3
+      if (result == 1) net--
+      if (result == 2) net++
+      if (i < r.played && (result == 1 || result == 2)) changed++
+      if (i == 2 && Math.abs(net) >= 2) played = 3
+    }
+    expect(r.played == played && r.changed == changed)
+    expect(r.estimate.low <= net / 4 && net / 4 <= r.estimate.high)
+    expect(r.estimate.decided == (net != 0))
+    expect(r.recordings.length == Math.min(3, changed))
+  }
+})
+
+test("rank integer margins without overflow or rounding away a point", () => {
+  const high = 9223372036854775807
+  const low = -9223372036854775807 - 1
+  const r = measure("wins", paired([0, 1, 2, 3], [0]), 4, (seed, opponent, revised) => {
+    if (seed == 0) return revised ? 1 : 0
+    if (seed == 1) return revised ? high - 1 : low
+    if (seed == 2) return revised ? low : high
+    return revised ? high : low + 2
+  })
+  expect(r.recordings.map(x => x.seed)).toBe([2, 1, 3])
+})

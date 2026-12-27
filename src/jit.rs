@@ -588,6 +588,9 @@ enum Watch {
     Look,
 }
 
+#[path = "scan.rs"]
+mod scan;
+
 const HEADER: i32 = 32;
 
 impl Gen<'_, '_, '_> {
@@ -680,6 +683,10 @@ impl Gen<'_, '_, '_> {
         self.b.switch_to_block(b);
     }
     fn item(&mut self, list: Value, i: Value, size: u32) -> Value {
+        #[cfg(test)]
+        if self.loops.is_empty() {
+            scan::OUTSIDE.set(scan::OUTSIDE.get() + 1);
+        }
         let offset = self.b.ins().imul_imm_s(i, size as i64);
         let at = self.b.ins().iadd(list, offset);
         self.b.ins().iadd_imm_s(at, HEADER as i64)
@@ -884,7 +891,9 @@ impl Gen<'_, '_, '_> {
                 }
             }
             Inst::Loop(code) => {
-                self.wide(code);
+                if !self.scan(code) {
+                    self.wide(code);
+                }
                 let (head, after) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);

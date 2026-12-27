@@ -61,3 +61,7 @@ test("toFixed just below one half", () => {
   expect((-0.49999999999999994).toFixed(0) == "0")
   expect(0.49999999999999994.toFixed(1) == "0.5")
 })
+
+test("toFixed keeps all the digits of a long fraction", () => {
+  expect(0.12345678901234568.toFixed(18) == "0.123456789012345677")
+})

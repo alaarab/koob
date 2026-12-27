@@ -166,3 +166,34 @@ test("twice", () => { expect(check(1) == "twice 𝄞 4") })
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+
+# A checked file can become a dependency or a caller on an edit. A failing
+# check must not become a basis for the next edit.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    entry, before, after, alone = [root / f"{n}.{ext}" for n in ("entry", "before", "after", "alone")]
+    entry.write_text('test("points", () => { expect(points() == 7) })\n')
+    before.write_text("function points(): int { return 7 }\n")
+    after.write_text("function bonus(): int { return 8 }\n")
+    alone.write_text("function alone(): int { const value = 1; return value }\n")
+    e = Editor(compiler, root)
+
+    def set_source(file, text):
+        e.tell("textDocument/didOpen", {"textDocument": {"uri": file.as_uri(), "version": 1, "text": text}})
+        q = {"textDocument": {"uri": entry.as_uri()}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}}
+        return [r["label"] for r in e.ask("textDocument/inlayHint", q)]
+
+    assert set_source(entry, entry.read_text()) == ["passed"]
+    assert set_source(before, "function points(): int { return bonus() }") == ["failed"]
+    assert set_source(after, "function bonus(): int { return 7 }") == ["passed"]
+    assert set_source(after, "function bonus(): string { return \"oops\" }") == [] and e.marks[before.as_uri()]
+    assert set_source(alone, "function alone(): int { return 1 }") == [] and e.marks[before.as_uri()]
+    assert set_source(after, "function changed(): int { return 7 }") == [] and e.marks[before.as_uri()]
+    assert set_source(after, "function bonus(): int { return 7 }") == ["passed"]
+    assert set_source(alone, alone.read_text()) == ["passed"]
+    assert set_source(before, before.read_text()) == ["passed"]
+    assert "value: int" in e.ask("textDocument/hover", at(alone, 0, 49))["contents"]["value"]
+    assert not any(e.marks.values()), e.marks
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0

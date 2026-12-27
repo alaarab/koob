@@ -19,6 +19,9 @@ pub type Sym = u32;
 pub struct Names {
     /// Only the editor needs source positions and inferred local types.
     pub locate: bool,
+    /// Functions in checked files outside the current editor check. Their names
+    /// still take part in spelling suggestions.
+    pub suggestions: Vec<Sym>,
     map: HashMap<Rc<str>, Sym>,
     /// Strings that are cases of an enum and look like a name with a tag.
     texts: HashMap<Rc<str>, Sym>,

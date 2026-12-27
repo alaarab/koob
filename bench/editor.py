@@ -32,8 +32,11 @@ test("attack", () => {
 
 
 def bench(root, lines):
+    # Reach across the directory, to the last file for multi-file projects.
+    target = "damage" + str(lines // 10 - 1)
+    game = GAME.replace("damage1", target)
     for i in range(0, lines // 10, 100):
-        src = "".join(RULE.format(j) if j else GAME for j in range(i, i + 100))
+        src = "".join(RULE.format(j) if j else game for j in range(i, i + 100))
         assert len(src.splitlines()) == 1000
         (root / f"chunk{i}.{compiler.stem}").write_text(src)
     main = root / f"chunk0.{compiler.stem}"
@@ -57,13 +60,13 @@ def bench(root, lines):
     print(f"{lines:7} lines   open + first definition {(time.perf_counter() - start) * 1000:.1f} ms", flush=True)
     for i in range(rounds):
         assert ask("definition", where)
-        assert "damage1" in ask("hover", where)["contents"]["value"]
+        assert target in ask("hover", where)["contents"]["value"]
         if e.capabilities.get("referencesProvider"):
             assert len(ask("references", {**where, "context": {"includeDeclaration": True}})) == 2
             assert ask("rename", {**where, "newName": "hitPoints"})["changes"]
         if e.capabilities.get("inlayHintProvider"):
             assert ask("inlayHint", span)[0]["label"] == "passed"
-        for name, change, expected in [("typo", text.replace("damage1(", "damagf1(", 1), "damage1"),
+        for name, change, expected in [("typo", text.replace(target + "(", "damagf" + target[6:] + "(", 1), target),
                                        ("failed test", text.replace("7, 2", f"{8+i}, 2", 1), "failed"),
                                        ("restored", text, "")]:
             marks, elapsed = e.change(main, change)

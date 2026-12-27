@@ -267,6 +267,29 @@ impl Project {
         self.files.iter().enumerate().filter_map(|(i, (_, s))| Some((i + 1, s.parsed.as_ref().ok()?)))
     }
 
+    /// Whether files can be checked apart without changing how they parse
+    /// or which library functions they see.
+    #[cfg(live)]
+    pub(crate) fn independent_syntax(&self) -> bool {
+        let (ops, modules) = self.operations();
+        let files: Vec<_> = std::iter::once(&self.prelude).chain(self.parsed_files().map(|(_, f)| f)).collect();
+        ops.is_empty() && !modules && !rewrite::replaces(&files)
+    }
+
+    #[cfg(live)]
+    pub(crate) fn spelling_suggestions(&mut self, active: Option<&[bool]>) {
+        self.names.suggestions.clear();
+        if let Some(active) = active {
+            for (i, (_, source)) in self.files.iter().enumerate() {
+                if !active[i + 1] {
+                    if let Ok(file) = &source.parsed {
+                        self.names.suggestions.extend(file.funcs.iter().map(|f| f.name));
+                    }
+                }
+            }
+        }
+    }
+
     /// Keep editor queries on precisely the snapshots read by the parser.
     #[cfg(live)]
     pub(crate) fn documents(&self) -> impl Iterator<Item = (usize, &Path, &File, &syntax::sites::Sites, &str)> {
@@ -312,11 +335,17 @@ impl Project {
     }
     /// Like `checked`, with each mistake by itself.
     pub fn problems(&self, then: impl FnOnce(&check::Program)) -> Result<(), Vec<Problem>> {
+        self.problems_in(None, then)
+    }
+    /// Preserve file numbers and source locations when the editor can reuse
+    /// checked results for independent groups of files.
+    pub(crate) fn problems_in(&self, active: Option<&[bool]>, then: impl FnOnce(&check::Program)) -> Result<(), Vec<Problem>> {
+        let empty = File::default();
         let mut errors = vec![];
         let mut files = vec![&self.prelude];
         for (i, (_, s)) in self.files.iter().enumerate() {
             match &s.parsed {
-                Ok(f) => files.push(f),
+                Ok(f) => files.push(if active.is_some_and(|a| !a[i + 1]) { &empty } else { f }),
                 Err(e) => errors.push((i + 1, e.line, e.msg.clone())),
             }
         }

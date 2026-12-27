@@ -124,7 +124,7 @@ impl<'a> View<'a> {
             return format!("{name}: {}", map::ty(t, self.names));
         }
         if matches!(site.role, Role::Local(_)) {
-            if let Some(ty) = program.types.get(&(d.number, site.line, site.name)) {
+            if let Some(ty) = program.types.get(&(d.number, site.line, site.name)).filter(|_| program.checked) {
                 return format!("{name}: {ty}");
             }
         } else if let Some(f) = d.file.funcs.iter().find(|f| f.name == site.name) {

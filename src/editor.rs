@@ -1,6 +1,7 @@
 //! `editor`: a language server. While you type, it checks the program and runs the tests that
 //! the edit could affect, and marks mistakes and failed tests in the code. It speaks the
 //! protocol that most editors know: https://microsoft.github.io/language-server-protocol
+mod changes;
 mod navigation;
 
 use crate::project::{Problem, Project};
@@ -24,6 +25,7 @@ struct Program {
     hints: HashMap<PathBuf, Vec<Value>>,
     fixes: HashMap<PathBuf, Vec<Value>>,
     checked: bool,
+    baseline: Option<changes::Checked>,
     types: HashMap<(usize, u32, syntax::Sym), String>,
 }
 
@@ -182,6 +184,7 @@ impl Server {
             changed: true,
             marked: HashSet::new(),
             checked: false,
+            baseline: None,
             types: HashMap::new(),
             hints: HashMap::new(),
             fixes: HashMap::new(),
@@ -317,7 +320,6 @@ impl Program {
     fn update(&mut self) {
         self.changed = false;
         self.checked = false;
-        self.types.clear();
         self.hints.clear();
         self.fixes.clear();
         if self.project.refresh().is_err() {
@@ -328,7 +330,13 @@ impl Program {
         let mut problems: Vec<(Problem, Option<String>)> = vec![];
         let mut results = vec![];
         let mut passed = vec![];
-        let checked = self.project.problems(|p| {
+        let active = self.baseline.as_ref().and_then(|b| b.affected(&self.project));
+        self.project.spelling_suggestions(active.as_deref());
+        let checked = self.project.problems_in(active.as_deref(), |p| {
+            match &active {
+                Some(a) => self.types.retain(|(file, _, _), _| a.get(*file) == Some(&false)),
+                None => self.types.clear(),
+            }
             if let Some(locals) = &p.locals {
                 for &(file, line, name, ty) in locals.borrow().iter() {
                     let Some(n) = self.project.names.find(&p.names.plain(name)) else { continue };
@@ -356,6 +364,11 @@ impl Program {
         match checked {
             Ok(()) => {
                 self.checked = true;
+                if active.is_none() {
+                    self.baseline = changes::Checked::new(&self.project);
+                } else if let Some(b) = &mut self.baseline {
+                    b.advance(&self.project);
+                }
                 self.project.passed.extend(passed);
                 for (file, line, failure) in results {
                     let path = &files[file];

@@ -1952,7 +1952,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             _ => true,
         });
         let hidden = ["Page.", "Play.", MADE];
-        let near = all.map(|g| self.p.names.get(*g.0)).filter(|n| !hidden.iter().any(|h| n.starts_with(h)) && !Names::is_builtin(n));
+        let near = all.map(|g| g.0).chain(&self.p.names.suggestions).map(|&n| self.p.names.get(n)).filter(|n| !hidden.iter().any(|h| n.starts_with(h)) && !Names::is_builtin(n));
         let low = last.to_lowercase();
         let of = name.split_once('.').map_or(String::new(), |n| n.0.to_lowercase());
         if low == "log" && of != "math" {

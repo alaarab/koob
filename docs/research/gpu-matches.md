@@ -236,3 +236,25 @@ bonus. Only the original tick and unit parameter slots can bound the two
 loops. The compiler rejects changes to them or their counters. The shader
 rejects more than 20,000 ticks or 200 units before entering either loop.
 The original one-argument shader still has its single 4,096-iteration limit.
+
+With the release binary above, run a CPU comparison or a series on software
+Vulkan. Each group of four arguments gives matches, ticks, units and bonus.
+The last example also checks a second slice with a different seed offset.
+
+```sh
+RAYON_NUM_THREADS=32 "$bin" --contest 10000 2000 20 8
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json "$bin" --gpu cpu \
+  --contest 10000 2000 20 8 --contest 10003 20 200 0
+```
+
+A series keeps one pipeline and one 160,000-byte buffer while changing
+parameters and recording commands. Each submission processes at most
+10,000 seeds and 400 million unit visits, then waits for its fence. A fresh
+idle check precedes each submission. Every case starts at seed one and
+runs twice. The first Vulkan time includes setup, the rest reuse it.
+Use the elapsed times **including waits** when deciding where to run.
+The dispatch sum includes recording, output invalidation, submission,
+synchronization and readback. Reference comparisons are outside both.
+The Rust reference uses an array of booleans and unsigned 32-bit random state.
+Each CPU case starts with an existing Rayon pool, loads independent scripts
+in parallel, then reuses them on its second run.

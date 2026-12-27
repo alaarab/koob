@@ -1,6 +1,6 @@
 //! One compute queue, a reusable command buffer and one coherent output buffer.
 //! No window, rendering, device fallback or implicit choice between identical cards.
-use super::{verify, MATCHES};
+use super::{contest::Case, verify, MATCHES};
 use anyhow::{bail, ensure, Context, Result};
 use ash::vk;
 use scopeguard::defer;
@@ -34,8 +34,7 @@ fn pipe(tool: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn compile(path: &str) -> Result<Vec<u32>> {
-    let glsl = koob::compute::shader(path).map_err(anyhow::Error::msg)?;
+fn compile(glsl: &str) -> Result<Vec<u32>> {
     let bytes = pipe(
         "glslc",
         &["--target-env=vulkan1.1", "-fshader-stage=compute", "-o", "-", "-"],
@@ -122,9 +121,92 @@ impl Card {
 }
 
 pub fn run(path: &str, name: &str, time: bool, reference: Option<&[i64]>) -> Result<()> {
-    let card = Card::open(name)?;
     let start = time.then(Instant::now);
-    let code = compile(path)?;
+    with_pipeline(path, name, false, |card, device_name, launch| {
+        let mut got = vec![0; MATCHES];
+
+        let mut samples = Vec::new();
+        for batch in 0..=if time { 51 } else { 0 } {
+            card.idle()?;
+            let begin = time.then(Instant::now);
+            launch(&mut got, None)?;
+            if let (Some(begin), Some(start)) = (begin, start) {
+                if batch == 0 {
+                    println!(
+                        "Vulkan source to first readback {:.2} ms",
+                        start.elapsed().as_secs_f64() * 1e3
+                    );
+                } else {
+                    samples.push(begin.elapsed());
+                }
+            }
+            if let Some(expected) = reference {
+                verify("Vulkan", &got, expected);
+            } else {
+                let script = koob::Script::load(path).map_err(anyhow::Error::msg)?;
+                let call = script.quick::<i64, i64>("runMatch").map_err(anyhow::Error::msg)?;
+                for (i, &margin) in got.iter().enumerate() {
+                    let seed = (i + 1) as i64;
+                    let expected = call.call(seed).map_err(anyhow::Error::msg)?;
+                    ensure!(margin == expected, "seed {seed}: Vulkan {margin}, live {expected}");
+                }
+                super::report(&got);
+            }
+        }
+        println!("Vulkan {device_name} checked all {MATCHES} margins");
+        if time {
+            samples.sort();
+            println!(
+                "Vulkan submit through readback median {:.1} us",
+                samples[25].as_secs_f64() * 1e6
+            );
+        }
+        Ok(())
+    })
+}
+
+pub fn contests(name: &str, cases: &[Case], references: &[Vec<i64>]) -> Result<()> {
+    let start = Instant::now();
+    with_pipeline(super::CONTEST, name, true, |card, _, launch| {
+        for (index, (&case, expected)) in cases.iter().zip(references).enumerate() {
+            // Bound the work submitted at once and recheck the card between slices.
+            let size = MATCHES.min((400_000_000 / (case.ticks * case.units)) as usize);
+            let mut got = vec![0; case.count];
+            for batch in 0..2 {
+                let cold = index == 0 && batch == 0;
+                let begin = if cold { start } else { Instant::now() };
+                let mut submitted = std::time::Duration::ZERO;
+                for (i, out) in got.chunks_mut(size).enumerate() {
+                    card.idle()?;
+                    let params = [(i * size) as u32, out.len() as u32, case.ticks, case.units, case.bonus];
+                    let submit = Instant::now();
+                    launch(out, Some(params))?;
+                    submitted += submit.elapsed();
+                }
+                let elapsed = begin.elapsed();
+                verify("Vulkan", &got, expected);
+                let kind = if cold { "source" } else { "retained" };
+                println!("Vulkan {case:?} {kind} {elapsed:.3?} including waits, dispatches {submitted:.3?}, checked");
+            }
+        }
+        Ok(())
+    })
+}
+
+fn with_pipeline(
+    path: &str,
+    name: &str,
+    tournament: bool,
+    batches: impl FnOnce(&Card, &str, &mut Launch<'_>) -> Result<()>,
+) -> Result<()> {
+    let card = Card::open(name)?;
+    let glsl = if tournament {
+        koob::compute::tournament(path)
+    } else {
+        koob::compute::shader(path)
+    }
+    .map_err(anyhow::Error::msg)?;
+    let code = compile(&glsl)?;
     card.idle()?;
     // Only load the validated output of our compiler. The loader outlives
     // every handle. Guards release each resource before its parent.
@@ -141,11 +223,15 @@ pub fn run(path: &str, name: &str, time: bool, reference: Option<&[i64]>) -> Res
             vk::api_version_major(props.api_version),
             vk::api_version_minor(props.api_version),
             vk::api_version_patch(props.api_version),
-            props.driver_version, props.vendor_id, props.device_id,
+            props.driver_version,
+            props.vendor_id,
+            props.device_id,
         );
         // This application requests Vulkan 1.1. Query the optional extension
         // only if the driver advertises it, even with a newer device API.
-        if instance.enumerate_device_extension_properties(physical)?.iter()
+        if instance
+            .enumerate_device_extension_properties(physical)?
+            .iter()
             .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::driver_properties::NAME)
         {
             let mut driver = vk::PhysicalDeviceDriverProperties::default();
@@ -158,7 +244,10 @@ pub fn run(path: &str, name: &str, time: bool, reference: Option<&[i64]>) -> Res
                 "Vulkan driver {} ({}), reported CTS {}.{}.{}.{}",
                 CStr::from_ptr(driver.driver_name.as_ptr()).to_string_lossy(),
                 CStr::from_ptr(driver.driver_info.as_ptr()).to_string_lossy(),
-                v.major, v.minor, v.subminor, v.patch,
+                v.major,
+                v.minor,
+                v.subminor,
+                v.patch,
             );
         }
         ensure!(props.api_version >= vk::API_VERSION_1_1, "Vulkan 1.1 required");
@@ -181,50 +270,13 @@ pub fn run(path: &str, name: &str, time: bool, reference: Option<&[i64]>) -> Res
         let device = instance.create_device(physical, &info, None)?;
         defer! { device.destroy_device(None); }
         let memory = instance.get_physical_device_memory_properties(physical);
-        let mut got = vec![0; MATCHES];
-        dispatch(&device, family, &memory, &code, |launch| {
-            let mut samples = Vec::new();
-            for batch in 0..=if time { 51 } else { 0 } {
-                card.idle()?;
-                let begin = time.then(Instant::now);
-                launch(&mut got)?;
-                if let (Some(begin), Some(start)) = (begin, start) {
-                    if batch == 0 {
-                        println!(
-                            "Vulkan source to first readback {:.2} ms",
-                            start.elapsed().as_secs_f64() * 1e3
-                        );
-                    } else {
-                        samples.push(begin.elapsed());
-                    }
-                }
-                if let Some(expected) = reference {
-                    verify("Vulkan", &got, expected);
-                } else {
-                    let script = koob::Script::load(path).map_err(anyhow::Error::msg)?;
-                    let call = script.quick::<i64, i64>("runMatch").map_err(anyhow::Error::msg)?;
-                    for (i, &margin) in got.iter().enumerate() {
-                        let seed = (i + 1) as i64;
-                        let expected = call.call(seed).map_err(anyhow::Error::msg)?;
-                        ensure!(margin == expected, "seed {seed}: Vulkan {margin}, live {expected}");
-                    }
-                    super::report(&got);
-                }
-            }
-            println!("Vulkan {device_name} checked all {MATCHES} margins");
-            if time {
-                samples.sort();
-                println!(
-                    "Vulkan submit through readback median {:.1} us",
-                    samples[25].as_secs_f64() * 1e6
-                );
-            }
-            Ok(())
+        dispatch(&device, family, &memory, &code, tournament, |launch| {
+            batches(&card, &device_name, launch)
         })
     }
 }
 
-type Launch<'a> = dyn FnMut(&mut [i64]) -> Result<()> + 'a;
+type Launch<'a> = dyn FnMut(&mut [i64], Option<[u32; 5]>) -> Result<()> + 'a;
 
 // The command buffer is only resubmitted after its fence has signalled.
 // No references into the mapped range survive a launch.
@@ -233,6 +285,7 @@ unsafe fn dispatch(
     family: u32,
     memory: &vk::PhysicalDeviceMemoryProperties,
     code: &[u32],
+    tournament: bool,
     batches: impl FnOnce(&mut Launch<'_>) -> Result<()>,
 ) -> Result<()> {
     let queue = d.get_device_queue(family, 0);
@@ -296,8 +349,14 @@ unsafe fn dispatch(
         &[],
     );
 
-    let pipeline_layout =
-        d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None)?;
+    let range = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .size(20)];
+    let mut pipeline_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+    if tournament {
+        pipeline_info = pipeline_info.push_constant_ranges(&range);
+    }
+    let pipeline_layout = d.create_pipeline_layout(&pipeline_info, None)?;
     defer! { d.destroy_pipeline_layout(pipeline_layout, None); }
     let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None)?;
     defer! { d.destroy_shader_module(module, None); }
@@ -321,36 +380,66 @@ unsafe fn dispatch(
             .command_buffer_count(1)
             .level(vk::CommandBufferLevel::PRIMARY),
     )?[0];
-    d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
-    let compute = vk::PipelineBindPoint::COMPUTE;
-    d.cmd_bind_pipeline(cmd, compute, pipeline);
-    d.cmd_bind_descriptor_sets(cmd, compute, pipeline_layout, 0, &[set], &[]);
-    d.cmd_dispatch(cmd, MATCHES.div_ceil(64) as u32, 1, 1);
-    let barrier = vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-        .dst_access_mask(vk::AccessFlags::HOST_READ);
-    d.cmd_pipeline_barrier(
-        cmd,
-        vk::PipelineStageFlags::COMPUTE_SHADER,
-        vk::PipelineStageFlags::HOST,
-        vk::DependencyFlags::empty(),
-        &[barrier],
-        &[],
-        &[],
-    );
-    d.end_command_buffer(cmd)?;
+    let record = |params: Option<[u32; 5]>| -> Result<()> {
+        d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+        let compute = vk::PipelineBindPoint::COMPUTE;
+        d.cmd_bind_pipeline(cmd, compute, pipeline);
+        d.cmd_bind_descriptor_sets(cmd, compute, pipeline_layout, 0, &[set], &[]);
+        let count = if let Some(words) = params {
+            let bytes = words.map(u32::to_ne_bytes);
+            d.cmd_push_constants(
+                cmd,
+                pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytes.as_flattened(),
+            );
+            words[1]
+        } else {
+            MATCHES as u32
+        };
+        d.cmd_dispatch(cmd, count.div_ceil(64), 1, 1);
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        d.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[barrier],
+            &[],
+            &[],
+        );
+        d.end_command_buffer(cmd)?;
+        Ok(())
+    };
+    if !tournament {
+        record(None)?;
+    }
     let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
     defer! { d.destroy_fence(fence, None); }
     let list = [cmd];
     let submit = [vk::SubmitInfo::default().command_buffers(&list)];
-    batches(&mut |out| {
+    batches(&mut |out, params| {
+        ensure!(out.len() <= MATCHES && !out.is_empty(), "invalid output size");
+        ensure!(params.is_some() == tournament, "incompatible pipeline");
+        let base = if let Some(words) = params {
+            ensure!(words[1] as usize == out.len(), "wrong batch length");
+            d.reset_command_pool(commands, vk::CommandPoolResetFlags::empty())?;
+            record(params)?;
+            words[0] as usize
+        } else {
+            ensure!(out.len() == MATCHES, "expected the full batch");
+            0
+        };
         // After the previous fence, invalidate every error slot. An unwritten
         // record must fail even when two consecutive runs use identical seeds.
-        mapped.write_bytes(0xff, MATCHES);
+        mapped.write_bytes(0xff, out.len());
         d.reset_fences(&[fence])?;
         d.queue_submit(queue, &submit, fence)?;
         d.wait_for_fences(&[fence], true, u64::MAX)?;
-        let records = std::slice::from_raw_parts(mapped, MATCHES);
+        let records = std::slice::from_raw_parts(mapped, out.len());
         for (i, (record, value)) in records.iter().zip(out).enumerate() {
             if record.error != 0 {
                 let why = match record.error {
@@ -358,9 +447,10 @@ unsafe fn dispatch(
                     2 => "integer overflow",
                     3 => "remainder by zero",
                     4 => "division by zero",
+                    5 => "match bounds exceeded",
                     _ => "missing or invalid output",
                 };
-                bail!("compute seed {} line {}: {why}", i + 1, record.line);
+                bail!("compute seed {} line {}: {why}", base + i + 1, record.line);
             }
             *value = record.margin;
         }

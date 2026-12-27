@@ -1,7 +1,7 @@
 // Each measurement produces all margins, in seed order.
+mod contest;
 #[cfg(target_os = "linux")]
 mod count;
-mod contest;
 mod vulkan;
 use koob::{built, Engine, Script};
 use rayon::prelude::*;
@@ -69,13 +69,7 @@ fn measure(label: &str, expected: &[i64], time: bool, mut run: impl FnMut(&mut [
     }
 }
 
-fn cpu<T: Sync>(
-    name: &str,
-    expected: &[i64],
-    time: bool,
-    make: impl Fn() -> T,
-    play: impl Fn(&T, i64) -> i64 + Sync,
-) {
+fn cpu<T: Sync>(name: &str, expected: &[i64], time: bool, make: impl Fn() -> T, play: impl Fn(&T, i64) -> i64 + Sync) {
     let n = rayon::current_num_threads().min(MATCHES);
     let size = MATCHES.div_ceil(n);
     // An edit needs just one script to answer a question. Do not charge it
@@ -92,9 +86,7 @@ fn cpu<T: Sync>(
             elapsed.as_secs_f64() * 1e3
         );
     }
-    let workers: Vec<_> = std::iter::once(first)
-        .chain((1..n).map(|_| make()))
-        .collect();
+    let workers: Vec<_> = std::iter::once(first).chain((1..n).map(|_| make())).collect();
     let one = |out: &mut [i64]| fill(out, 0, |s| play(&workers[0], s));
     let chunk = |i: usize, out: &mut [i64]| fill(out, i * size, |s| play(&workers[i], s));
     measure(&format!("{name} 1"), expected, time, one);
@@ -113,9 +105,7 @@ fn cpu<T: Sync>(
         let total: u64 = out
             .par_chunks_mut(size)
             .enumerate()
-            .map(|(i, part)| {
-                count::instructions(|| chunk(i, part)).expect("Linux worker instructions counter")
-            })
+            .map(|(i, part)| count::instructions(|| chunk(i, part)).expect("Linux worker instructions counter"))
             .sum();
         verify(name, &out, expected);
         println!("{name} {total} instructions summed across {n} chunks");
@@ -173,9 +163,11 @@ fn main() -> anyhow::Result<()> {
         }
     }
     if !cases.is_empty() {
-        anyhow::ensure!(gpu.is_none() && rules.is_none() && !time && !std::env::args().any(|a| a == "--count"),
-            "use --contest MATCHES TICKS UNITS BONUS by itself");
-        return contest::run(&cases);
+        anyhow::ensure!(
+            rules.is_none() && !time && !std::env::args().any(|a| a == "--count"),
+            "use --contest MATCHES TICKS UNITS BONUS [--gpu CARD]"
+        );
+        return contest::run(&cases, gpu.as_deref());
     }
     if let Some(path) = rules {
         let name = gpu

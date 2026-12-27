@@ -56,9 +56,10 @@ impl Case {
     }
 }
 
-pub fn run(cases: &[Case]) -> Result<()> {
+pub fn run(cases: &[Case], gpu: Option<&str>) -> Result<()> {
     let workers = rayon::current_num_threads();
     println!("CPU workers {workers}, one first batch and one repeat per case");
+    let mut references = Vec::new();
     for case in cases {
         let size = case.count.div_ceil(workers);
         let mut expected = vec![0; case.count];
@@ -109,6 +110,12 @@ pub fn run(cases: &[Case]) -> Result<()> {
                 println!("{label} {batch} {elapsed:.3?} checked");
             }
         }
+        if gpu.is_some() {
+            references.push(expected);
+        }
+    }
+    if let Some(card) = gpu {
+        super::vulkan::contests(card, cases, &references)?;
     }
     Ok(())
 }
@@ -121,7 +128,7 @@ fn compare_cooldowns_across_word_boundaries() {
         units,
         bonus: 11,
     });
-    run(&cases).unwrap();
+    run(&cases, None).unwrap();
 }
 
 #[test]

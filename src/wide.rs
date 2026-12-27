@@ -1,9 +1,10 @@
-//! Execute consecutive iterations of a number-list update with packed instructions.
-//! Only the loop counter carries information between iterations. Every list access
-//! is to that iteration's own item, so even aliases cannot link different lanes.
+//! Execute consecutive list updates with packed instructions. Only the loop
+//! counter carries information between iterations. Floating-point operations
+//! access the current item only. For integer windows, read and write buffers
+//! must be separate, which we check again at run time.
 use super::*;
 use ir::{Bin, Un};
-use cranelift_codegen::ir::{types::{F32X4, F64X2}, Type};
+use cranelift_codegen::ir::{types::{F32X4, F64X2, I64X2}, Type};
 
 struct Plan<'a> {
     head: &'a [Inst],
@@ -12,22 +13,35 @@ struct Plan<'a> {
     step: Option<R>,
     work: &'a [Inst],
     ty: Type,
+    buffers: Option<(R, R)>,
 }
 
 fn plan<'a>(b: &Body, code: &'a [Inst]) -> Option<Plan<'a>> {
     // Bound how much extra machine code and compilation time a loop can cost.
-    if code.len() > 40 || !code.iter().any(|i| matches!(i, Inst::Store(_, s, _) if matches!(s.cell, Cell::Float | Cell::Single))) {
+    if code.len() > 64 || !code.iter().any(|i| matches!(i, Inst::Store(..))) {
         return None;
     }
     let (head, rest) = code.split_at(usize::from(matches!(code.first(), Some(Inst::Len(..) | Inst::Int(..)))));
-    let [Inst::Bin(Bin::Lt, c, i, end, _), Inst::If(test, yes, no), work @ ..,
-        Inst::Bin(Bin::AddFast | Bin::Add, next, a, by, _), Inst::Copy(dst, src)] = rest else { return None };
-    if c != test || !yes.is_empty() || !matches!(no[..], [Inst::Break]) || i != a || dst != i || src != next {
+    let [Inst::Bin(Bin::Lt, c, i, end, _), Inst::If(test, yes, no), body @ ..,
+        Inst::Copy(dst, src)] = rest else { return None };
+    if c != test || !yes.is_empty() || !matches!(no[..], [Inst::Break]) || dst != i {
         return None;
     }
-    let (work, step) = match work {
-        [work @ .., Inst::Int(r, 1)] if r == by => (work, None),
-        _ => (work, Some(*by)),
+    // A read at i + 1 can supply the next index too. In that case the
+    // addition must stay in the window and define the register just once.
+    let (work, step) = match body {
+        [work @ .., Inst::Bin(Bin::AddFast | Bin::Add, next, a, by, _)] if i == a && src == next => match work {
+            [work @ .., Inst::Int(r, 1)] if r == by => (work, None),
+            _ => (work, Some(*by)),
+        },
+        [.., Inst::Store(_, s, _)] if s.cell == Cell::Int => {
+            let by = body.iter().find_map(|inst| match inst {
+                Inst::Bin(Bin::AddFast, next, a, by, _) if i == a && src == next => Some(*by),
+                _ => None,
+            })?;
+            (body, Some(by))
+        }
+        _ => return None,
     };
     let changed = opt::written(code);
     let fixed = |r: &R| changed.binary_search(r).is_err();
@@ -39,10 +53,14 @@ fn plan<'a>(b: &Body, code: &'a [Inst]) -> Option<Plan<'a>> {
         [Inst::Int(r, _)] => r != i && (r == end || fixed(end)),
         _ => false,
     };
-    if !stable || i == end || step.is_some() && !fixed(by) {
+    if !stable || i == end || step.is_some_and(|r| !fixed(&r)) {
         return None;
     }
 
+    if matches!(work.last(), Some(Inst::Store(_, s, _)) if s.cell == Cell::Int) {
+        let buffers = window(work, *i, &fixed)?;
+        return Some(Plan { head, index: *i, limit: *end, step, work, ty: I64X2, buffers: Some(buffers) });
+    }
     let single = !b.single.is_empty();
     let (cell, ty) = if single { (Cell::Single, F32X4) } else { (Cell::Float, F64X2) };
     let mut addresses = vec![];
@@ -67,7 +85,46 @@ fn plan<'a>(b: &Body, code: &'a [Inst]) -> Option<Plan<'a>> {
         }
         values.push(*r);
     }
-    Some(Plan { head, index: *i, limit: *end, step, work, ty })
+    Some(Plan { head, index: *i, limit: *end, step, work, ty, buffers: None })
+}
+
+/// A column is the loop index plus an invariant offset. Each packed load
+/// starts at such a column, so its second lane is the next scalar iteration.
+/// Only accept arithmetic already proved safe by the ordinary optimizer.
+fn window(work: &[Inst], i: R, fixed: &impl Fn(&R) -> bool) -> Option<(R, R)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shape { Fixed, Column, Address(R), Pair }
+    use Shape::*;
+    let mut kinds = HashMap::from([(i, Column)]);
+    let mut input = None;
+    let [reads @ .., Inst::Store(dst, spot, result)] = work else { return None };
+    for inst in reads {
+        let kind = |r: &R| if fixed(r) { Some(Fixed) } else { kinds.get(r).copied() };
+        let (r, k) = match inst {
+            Inst::Int(r, _) => (r, Fixed),
+            Inst::KnownItem(at, list, x, 8) if fixed(list) && kind(x)? == Column => (at, Address(*list)),
+            Inst::Load(r, at, s) if s.cell == Cell::Int && s.from == 0 => {
+                let Address(list) = kind(at)? else { return None };
+                if *input.get_or_insert(list) != list {
+                    return None;
+                }
+                (r, Pair)
+            }
+            Inst::Bin(op, r, a, b, _) => (r, match (op, kind(a)?, kind(b)?) {
+                (Bin::AddFast | Bin::SubFast | Bin::MulFast, Fixed, Fixed) => Fixed,
+                (Bin::AddFast | Bin::SubFast, Column, Fixed) | (Bin::AddFast, Fixed, Column) => Column,
+                (Bin::AddFast | Bin::SubFast, Pair, Pair) => Pair,
+                (Bin::Ge | Bin::Gt | Bin::Le | Bin::Lt | Bin::Eq | Bin::Ne, Pair, Fixed) => Pair,
+                _ => return None,
+            }),
+            _ => return None,
+        };
+        if kinds.insert(*r, k).is_some() {
+            return None;
+        }
+    }
+    let Address(output) = *kinds.get(dst)? else { return None };
+    (spot.from == 0 && kinds.get(result) == Some(&Pair) && output != input?).then_some((input?, output))
 }
 
 impl Gen<'_, '_, '_> {
@@ -84,6 +141,11 @@ impl Gen<'_, '_, '_> {
         let groups = if p.work.len() <= 10 { 4 } else { 1 };
         let width = i64::from(p.ty.lane_count()) * groups;
         let mut many = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, n, width);
+        if let Some((input, output)) = p.buffers {
+            let (a, b) = (self.get(input), self.get(output));
+            let apart = self.b.ins().icmp(IntCC::NotEqual, a, b);
+            many = self.b.ins().band(many, apart);
+        }
         if let Some(r) = p.step {
             let step = self.get(r);
             let unit = self.b.ins().icmp_imm_s(IntCC::Equal, step, 1);
@@ -108,21 +170,49 @@ impl Gen<'_, '_, '_> {
         let mut values: HashMap<R, Value> = HashMap::new();
         // A list or worker's first item may start partway through a vector.
         let flags = MemFlagsData::new().with_notrap();
+        values.insert(p.index, index);
         for inst in p.work {
+            let scalar = |g: &mut Self, r: R| values.get(&r).copied().unwrap_or_else(|| g.get(r));
             let value = |g: &mut Self, r: R| values.get(&r).copied().unwrap_or_else(|| {
                 let [x] = g.get_all([r]);
                 g.b.ins().splat(p.ty, x)
             });
             let (r, v) = match *inst {
-                Inst::KnownItem(r, list, _, size) => {
+                Inst::KnownItem(r, list, x, size) => {
                     let list = self.get(list);
-                    (r, self.item(list, index, size))
+                    let column = scalar(self, x);
+                    (r, self.item(list, column, size))
                 }
                 Inst::Load(r, at, _) => (r, self.b.ins().load(p.ty, flags, values[&at], offset)),
                 Inst::Store(at, _, r) => {
                     let v = value(self, r);
                     self.b.ins().store(flags, v, values[&at], offset);
                     continue;
+                }
+                Inst::Int(r, n) => (r, self.b.ins().iconst(I64, n)),
+                Inst::Bin(op, r, a, b, _) if p.ty == I64X2 => {
+                    let (a, b) = (scalar(self, a), scalar(self, b));
+                    let v = match op {
+                        Bin::AddFast => self.b.ins().iadd(a, b),
+                        Bin::SubFast => self.b.ins().isub(a, b),
+                        Bin::MulFast => self.b.ins().imul(a, b),
+                        _ => {
+                            let cc = match op {
+                                Bin::Ge => IntCC::SignedGreaterThanOrEqual,
+                                Bin::Gt => IntCC::SignedGreaterThan,
+                                Bin::Le => IntCC::SignedLessThanOrEqual,
+                                Bin::Lt => IntCC::SignedLessThan,
+                                Bin::Eq => IntCC::Equal,
+                                Bin::Ne => IntCC::NotEqual,
+                                _ => unreachable!(),
+                            };
+                            let b = self.b.ins().splat(I64X2, b);
+                            // True is an all-ones mask in each lane.
+                            let mask = self.b.ins().icmp(cc, a, b);
+                            self.b.ins().ineg(mask)
+                        }
+                    };
+                    (r, v)
                 }
                 Inst::Float(r, f) => {
                     let x = if p.ty == F32X4 { self.b.ins().f32const(f as f32) } else { self.b.ins().f64const(f) };
@@ -200,5 +290,38 @@ fn independent_updates_only() {
             assert_eq!(got, want);
             assert_eq!(script.taken(), n + 2); // call, rounds, last comparison
         }
+    }
+}
+
+#[test]
+fn adjacent_columns_need_distinct_buffers() {
+    for (out, packed) in [("next", true), ("cells", false)] {
+        let mut project = crate::project::Project::open("", false);
+        let code = format!("function smooth(seed: int): int {{
+            let cells: int[] = []
+            let next: int[] = []
+            for (let i = 0; i < 64; i++) {{
+                cells.push(i < seed ? 1 : 0)
+                next.push(0)
+            }}
+            for (let i = 1; i < 63; i++) {{
+                {out}[i] = cells[i-1] + cells[i] + cells[i+1] >= 2 ? 1 : 0
+            }}
+            return {out}[1]
+        }}");
+        project.add("smooth", &code);
+        project.checked(|p| {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == "smooth").unwrap();
+            let mut locs = Locs::default();
+            let b = Lower::func(p, &mut locs, i);
+            let (bodies, _) = opt::program(p, &mut locs, &[i], vec![b], &mut [], |_| true, true);
+            let mut found = false;
+            for b in &bodies {
+                opt::each(&b.code, &mut |i| if let Inst::Loop(code) = i {
+                    found |= plan(b, code).is_some();
+                });
+            }
+            assert_eq!(found, packed, "{out} {:?}", bodies[0].code);
+        }).unwrap();
     }
 }

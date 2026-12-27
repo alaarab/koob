@@ -934,7 +934,7 @@ def short_guide():
     page = run(compiler, "guide", "--short")
     assert page == (root / "docs/cheatsheet.md").read_text()
     blocks = re.findall(r"^```js\n(.*?)^```$", page, re.M | re.S)
-    assert len(blocks) >= 5 and page.count("```") == 2 * len(blocks)
+    assert len(blocks) >= 6 and page.count("```") == 2 * len(blocks)
     for i, block in enumerate(blocks):
         with tempfile.TemporaryDirectory() as d:
             # The imports example names each file in a comment.

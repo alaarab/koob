@@ -19,9 +19,10 @@ test("damage stops at zero", () => {
 })
 ```
 
-Save as `main.koob`. Each block here stands alone. A folder includes all its .koob files recursively.
+Save as `main.koob`. Try each block separately. A folder includes every .koob file below it.
+Put tests beside functions. Call `test("name", () => { expect(condition) })` even for a single check. Tests need no main.
 
-- `koob new app` creates a project. Inside it, replace main.koob. `koob run .` calls main (above prints `Red 3`).
+- `koob new app` starts a project. Run commands inside its folder. `koob run .` calls main (above prints `Red 3`).
 - `koob check .` checks types. `koob test .` runs affected tests, `koob test . --no-cache` runs all, `koob watch .` retests on save.
 - `koob map .` shows entry points. `koob map . hit --tests` finds affected tests. `koob guide` prints the longer reference.
 
@@ -97,7 +98,26 @@ test("add", () => {
 })
 ```
 
-Handlers update state. Page tests need no browser. For a canvas use `start`, `update` at 60 Hz and `draw` instead of `view`.
+Handlers update state. Page tests need no browser. For a canvas, update at 60 Hz and draw with Canvas.
+
+```js
+type World = { x: number }
+function start(): World { return { x: 0 } }
+function update(ref w: World, input: Input, seconds: number) {
+  if (input.right) w.x += 60 * seconds
+}
+function draw(w: World) uses Canvas {
+  clear(0)
+  rect(w.x, 10, 8, 8, 0xffffff)
+}
+test("right", () => {
+  let w = start()
+  let input = noInput()
+  input.right = true
+  update(w, input, 1 / 60)
+  expect(w.x == 1)
+})
+```
 
 ## Imports
 
@@ -122,6 +142,6 @@ Wrong | Right | Compiler message
 `function f(x: int) { x++ }` | `function f(ref x: int) { x++ }` | `f` changes its own copy of `x`, and then drops it. Write `ref x` in front of its type to change the caller's variable
 `function f(): int { return 5 / 2 }` | `function f(): int { return Math.floor(5 / 2) }` | the returned value should be int, and a division gives a number. Round it, as in `Math.floor(a / b)`
 `function f() { if (1) return }` | `function f() { if (1 != 0) return }` | the condition should be boolean, but it is int. Compare it with a number, as in `x != 0`
-`function f() { let x = [1].map((n, i) => i) }` | `function f() { let x = [1].map(n => n) }` | `map` gives its function one value, so it is `x => value`
+`function f() { let x = [1].map((n, i) => n * 2) }` | `function f() { let x = [1].map(n => n * 2) }` | `map` gives its function one value, so it is `x => value`
 `function f() { console.log(1) }` | `function f() uses Console { console.log(1) }` | `console.log` uses Console, but `f` doesn't say so. Add `uses Console` after its parameters and return type
 `function f() { let x = new Map() }` | `function f() { let x: Record<int, int> = {} }` | there is no `new` here: write the value itself, such as `[]` or `{ x: 1 }`

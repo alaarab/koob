@@ -1,0 +1,39 @@
+import { measure, paired } from "./balance"
+
+function alternate(seed: int, opponent: int, revised: boolean): int {
+  if (seed == 1) return 1
+  const before = seed % 2 == 0 ? seed : -seed
+  return revised ? -before : before
+}
+
+test("opposite flips count even when they cancel", () => {
+  const r = measure("wins", paired([1, 2, 3, 4, 5, 6], [9, 7]), 4, alternate)
+  expect(r.played == 12 && r.total == 12)
+  expect(r.old == 8 && r.new == 6)
+  expect(r.gained == 4 && r.lost == 6 && r.changed == 10)
+  expect(r.estimate.change == -2 / 12)
+  // Biggest swings first. Equal swings keep the order in the question.
+  expect(r.recordings.length == 3)
+  expect(r.recordings[0].seed == 6 && r.recordings[0].opponent == 9)
+  expect(r.recordings[1].seed == 6 && r.recordings[1].opponent == 7)
+  expect(r.recordings[2].seed == 5 && r.recordings[2].old == -5 && r.recordings[2].new == 5)
+})
+
+test("stop at the first decisive batch, without playing the next one", () => {
+  const grid = paired([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [1, 2])
+  const r = measure("wins", grid, 3, (seed, opponent, revised) => {
+    expect(seed <= 6)
+    return revised ? 1 : 0
+  })
+  expect(r.total == 20 && r.played == 12 && r.changed == 12)
+  expect(r.estimate.low == 0.2 && r.estimate.high == 1)
+})
+
+test("same fixture and no changes give no recordings", () => {
+  const table = [5, 11, 20]
+  const r = measure("wins", paired([7, 11], [0, 1, 2]), 2,
+    (seed, opponent, revised) => seed - table[opponent])
+  expect(r.played == 6 && r.old == 2 && r.new == 2)
+  expect(r.changed == 0 && r.recordings.length == 0)
+  expect(!r.estimate.decided && r.estimate.change == 0)
+})

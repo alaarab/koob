@@ -1,0 +1,82 @@
+import { Estimate, estimate } from "./stats"
+
+export type Grid = { seeds: int[], opponents: int[] }
+export type Recording = { seed: int, opponent: int, old: int, new: int }
+export type Report = {
+  name: string, played: int, total: int, old: int, new: int,
+  gained: int, lost: int, changed: int, estimate: Estimate, recordings: Recording[]
+}
+
+export function paired(seeds: int[], opponents: int[]): Grid {
+  expect(seeds.length > 0 && opponents.length > 0)
+  return { seeds, opponents }
+}
+
+// For a win that changed sides, one margin is positive and one isn't.
+// Subtract 2^63 from every swing so even the largest fits in an int.
+function swing(r: Recording): int {
+  return (Math.max(r.old, r.new) - 9223372036854775807) - (Math.min(r.old, r.new) + 1)
+}
+
+function remember(ref best: Recording[], r: Recording) {
+  let i = 0
+  while (i < best.length && swing(best[i]) >= swing(r)) i++
+  if (i < 3) {
+    best.splice(i, 0, r)
+    if (best.length > 3) best.pop()
+  }
+}
+
+// Positive margins win. Run both rules on the same inputs, then count
+// in grid order, regardless of which worker finishes a match first.
+export function measure(name: string, grid: Grid, batch: int,
+    play: (seed: int, opponent: int, revised: boolean) => int): Report {
+  const rows = grid.seeds.length
+  const width = grid.opponents.length
+  expect(batch > 0 && rows > 0 && width > 0)
+  const looks = 1 + Math.floor((rows - 1) / batch)
+  let done = 0
+  let old = 0
+  let gained = 0
+  let lost = 0
+  let recordings: Recording[] = []
+  while (done < rows) {
+    if (done > 0 && estimate(gained - lost, done, rows, width, looks).decided) break
+    const take = Math.min(batch, rows - done)
+    const count = take * width
+    let results: Recording[] = []
+    for (let i = 0; i < count; i++) {
+      const seed = grid.seeds[done + Math.floor(i / width)]
+      const opponent = grid.opponents[i % width]
+      const before = play(seed, opponent, false)
+      const after = play(seed, opponent, true)
+      results.push({ seed, opponent, old: before, new: after })
+    }
+    for (const r of results) {
+      if (r.old > 0) old++
+      if ((r.old > 0) == (r.new > 0)) continue
+      if (r.new > 0) gained++
+      else lost++
+      remember(recordings, r)
+    }
+    done += take
+  }
+  const net = gained - lost
+  return {
+    name, played: done * width, total: rows * width, old, new: old + net,
+    gained, lost, changed: gained + lost, estimate: estimate(net, done, rows, width, looks), recordings
+  }
+}
+
+function pp(rate: number): string { return (rate * 100).toFixed(2) }
+
+export function summary(r: Report): string {
+  const e = r.estimate
+  let lines = [
+    `${r.name} over ${r.played} of ${r.total} pairs, old ${r.old}, new ${r.new}, gained ${r.gained}, lost ${r.lost}, changed ${r.changed}`,
+    `change ${pp(e.change)} pp, grid [${pp(e.low)}, ${pp(e.high)}] pp`,
+    `95% for independent seeds [${pp(e.seedLow)}, ${pp(e.seedHigh)}] pp`
+  ]
+  for (const p of r.recordings) lines.push(`seed ${p.seed} opponent ${p.opponent}    ${p.old} -> ${p.new}`)
+  return lines.join("\n")
+}

@@ -253,6 +253,40 @@ function main() uses Console {
             got = run(f"{d}/built", MAX_CORES=cores)
             assert got.returncode == 0 and got.stdout == want.stdout, got
 
+    # Guard the length of another input once, even for short loops. A
+    # failed guard must leave the original line, index and order of errors.
+    program = """function move(ref pos: number[], vel: number[], start: int, dt: number) {
+  for (let i = start; i < pos.length; i++) pos[i] += vel[i] * dt
+}
+function main() uses Console {
+  const g = args()
+  const n = parseInt(g[0])
+  const m = parseInt(g[1])
+  let a: number[] = []
+  let b: number[] = []
+  for (let i = 0; i < n; i++) {
+    a.push(i * 0.25)
+    if (i < m) b.push(1.0 - i * 0.1)
+  }
+  move(a, b, parseInt(g[2]), 0.03125)
+  console.log(hash(a))
+}
+"""
+    for prelude in ["", "const FLOAT_BITS = 32\n"]:
+        path.write_text(prelude + program)
+        got = run(compiler, "run", path, "32", "32", "0", SHOW_CODE="1")
+        assert got.returncode == 0 and "Wide {" in got.stderr, got
+        log = run(compiler, "build", path, "-o", f"{d}/built")
+        assert log.returncode == 0, log
+        for n, m, start in [(30005, 30005, 1), (30005, 30004, 1), (50, 50, -1), (50, 20, 0), (50, 0, 50)]:
+            args = list(map(str, (n, m, start)))
+            want = run(compiler, "run", path, *args, SKIP_OPTIMIZER="1")
+            assert want.returncode == int(start < n and (start < 0 or m < n)), want
+            for cores in ["1", "4"]:
+                live = run(compiler, "run", path, *args, MAX_CORES=cores)
+                native = run(f"{d}/built", *args, MAX_CORES=cores)
+                assert same(want, live) and same(want, native, True), (want, live, native)
+
     # A neighbour can be the item just changed. Never pack across that edge.
     path.write_text("""function main() uses Console {
   let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]

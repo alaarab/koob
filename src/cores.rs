@@ -646,11 +646,18 @@ fn new_each_round(code: &[Inst], changed: &HashSet<R>, known: &mut HashSet<R>) -
     true
 }
 
+struct Vectors {
+    cell: Cell,
+    ops: Vec<Packed>,
+    /// Lists that still need a bounds check before the first vector.
+    check: Vec<R>,
+}
+
 /// The independence check already ruled out loop-carried values and aliases
 /// between rounds. Require every address here to be a consecutive, checked
 /// number slot. Even when two lists coincide, lanes touch distinct items.
 /// Reject calls, branches and anything that could fail before the last lane.
-fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<(Cell, Vec<Packed>)> {
+fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<Vectors> {
     let cell = code.iter().find_map(|i| if let Inst::Store(_, s, _) = i { Some(s.cell) } else { None })?;
     if !matches!(cell, Cell::Float | Cell::Single) {
         return None;
@@ -668,6 +675,7 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
     let mut lists = HashMap::new();
     let mut values = HashMap::new();
     let mut arithmetic = false;
+    let mut check = vec![];
     let input = |r, values: &mut HashMap<R, usize>, ops: &mut Vec<Packed>| {
         if let Some(&k) = values.get(&r) {
             return Some(k);
@@ -683,7 +691,11 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
     let mut body = code[l.at + 2..].iter();
     while let Some(inst) = body.next() {
         let (r, op) = match *inst {
-            Inst::KnownItem(at, list, i, size) if i == l.i && size == cell.size() && !changed.contains(&list) => {
+            Inst::KnownItem(at, list, i, size) | Inst::Item(at, list, i, size, _)
+                if i == l.i && size == cell.size() && !changed.contains(&list) => {
+                if matches!(inst, Inst::Item(..)) && !check.contains(&list) {
+                    check.push(list);
+                }
                 lists.insert(at, list);
                 continue;
             }
@@ -715,7 +727,7 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
         values.insert(r, ops.len());
         ops.push(op);
     }
-    arithmetic.then_some((cell, ops))
+    arithmetic.then_some(Vectors { cell, ops, check })
 }
 
 /// The tests share every loop that can be shared, however short it is.
@@ -778,8 +790,10 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
         body = measure(body, &totals, &mut regs);
     }
     let mut short = vec![];
+    let mut bounds = vec![];
     if sums.is_empty() && work.apart.is_empty() {
-        if let Some((cell, ops)) = packed(f, code, l, &changed) {
+        if let Some(Vectors { cell, ops, check }) = packed(f, code, l, &changed) {
+            bounds = check;
             short.push(Inst::Wide { i: l.i, end, cell, ops: ops.clone() });
             let mut wide = Inst::Wide { i: l.i, end: R::MAX, cell, ops };
             registers(&mut wide, &mut |r, _| *r = names[r]);
@@ -809,6 +823,22 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
         Inst::Int(enough, enough_rounds(cost(code, plain))),
         Inst::Bin(Bin::Gt, many, rounds, enough, 0),
     ]);
+    if !bounds.is_empty() {
+        // For example, positions and velocities may have different lengths.
+        // Guard both paths once. On failure leave the index untouched so the
+        // original loop reports the first bad access on its original line.
+        let (zero, mut fits) = (f.reg(false), f.reg(false));
+        out.extend([Inst::Int(zero, 0), Inst::Bin(Bin::Ge, fits, l.i, zero, 0)]);
+        for list in bounds {
+            let [len, long, both] = [0; 3].map(|_| f.reg(false));
+            out.extend([Inst::Len(len, list), Inst::Bin(Bin::Le, long, end, len, 0), Inst::Bin(Bin::And, both, fits, long, 0)]);
+            fits = both;
+        }
+        short = vec![Inst::If(fits, short, vec![])];
+        let both = f.reg(false);
+        out.push(Inst::Bin(Bin::And, both, many, fits, 0));
+        many = both;
+    }
     for &(a, b) in &work.apart {
         let (apart, both) = (f.reg(false), f.reg(false));
         out.extend([Inst::Bin(Bin::Ne, apart, a, b, 0), Inst::Bin(Bin::And, both, many, apart, 0)]);

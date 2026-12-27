@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
+#[path = "field_ranges.rs"]
+mod fields;
+
 /// The number of a value.
 type V = u32;
 type Range = (i64, i64);
@@ -121,6 +124,7 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
 fn body(p: &Program, b: &mut Body) {
     let code = std::mem::take(&mut b.code);
     let mut o = Opt::new(p, std::mem::take(&mut b.regs), b.params);
+    o.fields = fields::infer(&code, o.regs.len(), b.params);
     b.code = o.block(code);
     b.regs = o.regs;
     remove_unused(b);
@@ -619,6 +623,7 @@ struct Opt<'p, 'a> {
     /// not what a read finds afterwards.
     memory: Map<Spot, u32>,
     states: u32,
+    fields: fields::Fields,
 }
 
 /// What a register gets inside a loop.
@@ -647,7 +652,7 @@ impl<'p, 'a> Opt<'p, 'a> {
         let mut o = Opt {
             p, now: vec![0; regs.len()], regs, changed: vec![], made: Map::default(), holder: vec![], range: vec![], says: vec![],
             descs: Map::default(), less: HashSet::default(), mine: HashSet::default(), unique: Map::default(), shares: 0,
-            facts: vec![], memory: Map::default(), states: 0,
+            facts: vec![], memory: Map::default(), states: 0, fields: fields::Fields::default(),
         };
         // The first value stands for a register that holds nothing yet.
         o.value();
@@ -888,6 +893,8 @@ impl<'p, 'a> Opt<'p, 'a> {
                 let v = self.number(Key::Load(self.get(a), s, state));
                 if s.cell == Cell::Byte {
                     self.narrow(v, 0, 255);
+                } else if let Some((low, high)) = self.fields.get(a, s) {
+                    self.narrow(v, low, high);
                 }
                 self.give(out, r, v, Inst::Load(r, self.best(a), s));
             }
@@ -1237,10 +1244,10 @@ impl<'p, 'a> Opt<'p, 'a> {
     }
 
     /// Repeat a side-effect-free loop condition in fresh registers before the loop.
-    /// A call, a checked operation or a more complicated condition stays in the loop.
+    /// A call or an operation that can fail stays in the loop.
     fn entry(&mut self, out: &mut Vec<Inst>, code: &[Inst]) -> Option<R> {
         let at = code.iter().position(|i| !matches!(i, Inst::Int(..) | Inst::Len(..) | Inst::Copy(..)
-            | Inst::Bin(Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge | Bin::Eq | Bin::Ne, ..)))?;
+            | Inst::Bin(Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge | Bin::Eq | Bin::Ne | Bin::Sub, ..)))?;
         let Inst::If(c, yes, no) = &code[at] else { return None };
         if !yes.is_empty() || !matches!(no[..], [Inst::Break]) {
             return None;
@@ -1253,6 +1260,11 @@ impl<'p, 'a> Opt<'p, 'a> {
                 }
                 *r = names.get(r).copied().unwrap_or(*r);
             });
+            // A fixed border such as side - 1. Never bring a possible
+            // overflow forward past the script's check of its step budget.
+            if let Inst::Bin(Bin::Sub, _, a, b, _) = i {
+                self.known(self.get(a))?.checked_sub(self.known(self.get(b))?)?;
+            }
             self.inst(i, out);
         }
         Some(names.get(c).copied().unwrap_or(*c))
@@ -1677,5 +1689,21 @@ fn field_updates_read_the_length_once() {
         let mut lengths = 0;
         each(&b.code, &mut |i| lengths += matches!(i, Inst::Len(..)) as u32);
         assert_eq!(lengths, 1);
+    }).unwrap();
+}
+
+#[test]
+fn updating_the_interior_checks_ownership_before_the_loop() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("border", "function border(ref to: int[], cells: int[]) {
+        const side = 16
+        for (let i = 1; i < side - 1; i++) to[i] = cells[i-1] + cells[i+1]
+    }");
+    project.checked(|p| {
+        let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == "border").unwrap();
+        let mut b = crate::ir::Lower::func(p, &mut Default::default(), i);
+        body(p, &mut b);
+        let code = b.code.iter().find_map(|i| if let Inst::Loop(code) = i { Some(code) } else { None }).unwrap();
+        each(code, &mut |i| assert!(!matches!(i, Inst::Runtime(_, "unique", ..)), "{i:?}"));
     }).unwrap();
 }

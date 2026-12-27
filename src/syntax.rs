@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 pub mod html;
+pub mod sites;
 pub mod rewrite;
 mod lexer;
 #[cfg(live)]
@@ -16,6 +17,8 @@ pub type Sym = u32;
 
 #[derive(Default, Clone)]
 pub struct Names {
+    /// Only the editor needs source positions and inferred local types.
+    pub locate: bool,
     map: HashMap<Rc<str>, Sym>,
     /// Strings that are cases of an enum and look like a name with a tag.
     texts: HashMap<Rc<str>, Sym>,
@@ -501,6 +504,7 @@ fn unescape(s: &str, mut line: u32) -> Res<Rc<str>> {
 
 struct Parser<'a, 'n> {
     toks: Vec<(Tok<'a>, u32)>,
+    sites: Option<&'n mut sites::Sites>,
     pos: usize,
     names: &'n mut Names,
     depth: u32,
@@ -566,6 +570,7 @@ pub type Operations = BTreeSet<String>;
 /// from the tokens, because a file may only be right once this is known.
 #[derive(Default)]
 pub struct Shared {
+    pub sites: Option<Box<sites::Sites>>,
     /// The functions in it, as `pop` or `Stack.pop`.
     pub functions: Operations,
     pub imports: Vec<Brought>,
@@ -648,33 +653,37 @@ pub fn parse(src: &str, names: &mut Names, others: &Operations) -> (Shared, Res<
         Ok(toks) => toks,
         Err(e) => return (Shared::default(), Err(e)),
     };
-    let shared = Shared::new(&toks);
+    let mut shared = Shared::new(&toks);
     if let Some(t) = toks.iter().find(|t| matches!(t.0, Tok::Ident(n) if n.contains(Names::TAG))) {
         return (shared, Err(Error { line: t.1, msg: format!("unexpected character `{}`", Names::TAG.escape_default()) }));
     }
-    let file = parse_tokens(toks, names, operations(shared.functions.union(others)));
+    shared.sites = names.locate.then(|| Box::new(sites::Sites::new(src, &toks)));
+    let file = parse_tokens(toks, names, operations(shared.functions.union(others)), shared.sites.as_deref_mut());
+    if let Some(s) = &mut shared.sites { s.finish(); }
     (shared, file)
 }
 /// The same for what the compiler wrote, which can have names that no program can.
 pub fn parse_own(src: &str, names: &mut Names, own: &Operations) -> Res<File> {
-    parse_tokens(lex(src)?, names, own.clone())
+    parse_tokens(lex(src)?, names, own.clone(), None)
 }
-fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -> Res<File> {
+fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations, sites: Option<&mut sites::Sites>) -> Res<File> {
     for n in MADE_UP.into_iter().chain(["function"]) {
         names.intern(n);
     }
-    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own, given: vec![] };
+    let mut p = Parser { toks, sites, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own, given: vec![] };
     let mut file = File::default();
     loop {
         let line = p.line();
         let start = p.pos;
         p.given.clear();
+        p.leave(0);
+        if let Some(s) = &mut p.sites { s.owner = start; }
         if p.peek() == Tok::End {
             file.page = p.page;
             return Ok(file);
         }
         if p.word("import") {
-            let i = p.import(line)?;
+            let i = p.import(line, file.imports.len())?;
             file.imports.push(i);
             continue;
         }
@@ -686,10 +695,12 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
         let declared = p.after() == Tok::Ident("function") && p.word("declare");
         if p.word("function") {
             let mut name = p.new_name()?;
+            p.top(name, p.at("."));
             if p.eat(".") {
                 let part = p.member()?;
                 let full = format!("{}.{part}", p.names.get(name));
                 name = p.names.intern(&full);
+                p.top(name, false);
             }
             let mut f = p.func(name, line, false)?;
             f.export = export;
@@ -725,6 +736,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
             file.funcs.push(f);
         } else if p.word("interface") {
             let name = p.new_name()?;
+            p.top(name, false);
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("{")?;
@@ -732,6 +744,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
             file.structs.push(Struct { name, line, types, fields, print: p.print(start) });
         } else if p.word("type") {
             let name = p.new_name()?;
+            p.top(name, false);
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("=")?;
@@ -758,6 +771,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
             file.enums.push(Enum { name, line, types, strings: true, cases, print: p.print(start) });
         } else if p.word("enum") {
             let name = p.new_name()?;
+            p.top(name, false);
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("{")?;
@@ -776,10 +790,12 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
             file.enums.push(Enum { name, line, types, strings: false, cases, print: p.print(start) });
         } else if p.word("const") {
             let mut name = p.new_name()?;
+            p.top(name, p.at("."));
             if p.eat(".") {
                 let part = p.member()?;
                 let full = format!("{}.{part}", p.names.get(name));
                 name = p.names.intern(&full);
+                p.top(name, false);
             }
             file.exports.extend(export.then_some(name));
             p.need("=")?;
@@ -1722,6 +1738,7 @@ impl<'a> Parser<'a, '_> {
             list(t)
         } else {
             let n = self.name()?;
+            self.used(n, true, false);
             if self.eat("<") { TypeExpr::With(n, self.list(">", Self::ty)?) } else { TypeExpr::Name(n) }
         };
         while self.at("[") && !self.new_line() {
@@ -1737,7 +1754,7 @@ impl<'a> Parser<'a, '_> {
         Ok(t)
     }
     /// What comes after `import`.
-    fn import(&mut self, line: u32) -> Res<Import> {
+    fn import(&mut self, line: u32, index: usize) -> Res<Import> {
         let wrong = |msg: &str| Err(Error { line, msg: msg.into() });
         self.word("type");
         if self.at("*") {
@@ -1751,7 +1768,13 @@ impl<'a> Parser<'a, '_> {
                 p.word("type");
             }
             let n = p.name()?;
-            Ok((n, if p.word("as") { p.name()? } else { n }))
+            p.imported(n, index);
+            let local = if p.word("as") {
+                let alias = p.name()?;
+                p.used(alias, false, false);
+                alias
+            } else { n };
+            Ok((n, local))
         })?;
         if !self.word("from") {
             return self.fail("expected `from` and a file, as in `from \"./enemies\"`");
@@ -1801,6 +1824,7 @@ impl<'a> Parser<'a, '_> {
         let line = self.line();
         let all = self.list(">", |p| {
             let name = p.name()?;
+            p.local(name, true);
             let limit = if !p.word("extends") {
                 Limit::Any
             } else if p.eat("{") {
@@ -1838,6 +1862,7 @@ impl<'a> Parser<'a, '_> {
         if !self.at("<") || !matches!(self.after(), Tok::Ident(_) | Tok::P("(")) || self.new_line() {
             return None;
         }
+        let count = self.count();
         let (pos, depth, height) = (self.pos, self.depth, self.height);
         self.pos += 1;
         if let Ok(all) = self.list(">", Self::ty) {
@@ -1845,6 +1870,7 @@ impl<'a> Parser<'a, '_> {
                 return Some(all);
             }
         }
+        self.rewind(count);
         (self.pos, self.depth, self.height) = (pos, depth, height);
         None
     }
@@ -1883,11 +1909,13 @@ impl<'a> Parser<'a, '_> {
         let mut params = self.list(")", |p| {
             let by_ref = p.peek() == Tok::Ident("ref") && matches!(p.after(), Tok::Ident(_)) && p.word("ref");
             let name = p.new_name()?;
+            let id = p.local(name, false);
             if !p.eat(":") {
                 let n = p.names.get(name);
                 return p.fail(&format!("say which type `{n}` is, as in `{n}: int`"));
             }
             let ty = p.ty()?;
+            if let Some(s) = &mut p.sites { s.annotations.insert(id, ty.clone()); }
             let default = if p.eat("=") { Some(p.expr()?) } else { None };
             if by_ref && default.is_some() {
                 return Err(Error { line: p.line(), msg: "a `ref` parameter is the caller's variable, so it can't have a default".into() });
@@ -1976,11 +2004,14 @@ impl<'a> Parser<'a, '_> {
         }
         self.deeper()?;
         let mut b = Block { stmts: vec![], tail: None };
+        let outside = self.enter();
         self.stmt(&mut b)?;
+        self.leave(outside);
         self.depth -= 1;
         Ok(b)
     }
     fn block(&mut self) -> Res<Block> {
+        let outside = self.enter();
         self.need("{")?;
         self.deeper()?;
         let mut b = Block { stmts: vec![], tail: None };
@@ -1995,6 +2026,7 @@ impl<'a> Parser<'a, '_> {
             }
             self.stmt(&mut b)?;
         }
+        self.leave(outside);
         self.depth -= 1;
         Ok(b)
     }
@@ -2010,10 +2042,12 @@ impl<'a> Parser<'a, '_> {
                 return self.fail("what `let` names can already change, so leave out `mut`. Expected a name");
             }
             let name = self.new_name()?;
+            let id = self.binding(name, false);
             let ty = if self.eat(":") { Some(self.ty()?) } else { None };
             self.need("=")?;
             let value = self.expr()?;
             self.end()?;
+            self.bind(id, false);
             if !self.own.is_empty() {
                 self.given.push((name, false));
             }
@@ -2045,7 +2079,10 @@ impl<'a> Parser<'a, '_> {
         } else if self.word("while") {
             StmtKind::While(self.condition()?, self.action()?, None)
         } else if self.word("for") {
-            return self.for_loop(line, b);
+            let outside = self.enter();
+            self.for_loop(line, b)?;
+            self.leave(outside);
+            return Ok(());
         } else if self.word("return") {
             let v = if self.eat(";") || self.at("}") || self.new_line() { None } else { Some(self.expr()?) };
             if v.is_some() {
@@ -2092,14 +2129,19 @@ impl<'a> Parser<'a, '_> {
     fn take_apart(&mut self, line: u32, mutable: bool, b: &mut Block) -> Res<()> {
         let list = self.eat("[");
         self.pos += !list as usize;
+        let first = self.count();
         let parts = self.list(if list { "]" } else { "}" }, |p| {
             let field = p.member()?;
             let field = p.names.intern(field);
-            Ok((field, if !list && p.eat(":") { p.new_name()? } else { field }))
+            let alias = !list && p.eat(":");
+            let name = if alias { p.new_name()? } else { field };
+            p.binding(name, !list && !alias);
+            Ok((field, name))
         })?;
         self.need("=")?;
         let value = self.expr()?;
         self.end()?;
+        for id in first..first + parts.len() { self.bind(id, false); }
         // `const [a, b] = [b, a]` needs no list. All values are there before the first name is.
         let value = match value.kind {
             Kind::List(items) if list && items.len() == parts.len() && !items.iter().any(|i| matches!(i.kind, Kind::Spread(_))) => {
@@ -2337,12 +2379,14 @@ impl<'a> Parser<'a, '_> {
             return self.fail(if matches!(self.after(), Tok::Ident("in" | "of")) { LIST } else { "expected `const` or `let`" });
         }
         let name = self.new_name()?;
+        let id = self.binding(name, false);
         if self.at_word("in") {
             return self.fail("expected `of`. For the keys of a map, use `for (const key of Object.keys(map))`");
         }
         if self.word("of") {
             let list = self.expr()?;
             self.need(")")?;
+            self.bind(id, false);
             let body = self.action()?;
             let kind = self.for_each(name, list, body);
             out.stmts.push(Stmt { line, kind });
@@ -2352,6 +2396,7 @@ impl<'a> Parser<'a, '_> {
         self.need("=")?;
         let value = self.expr()?;
         self.need(";")?;
+        self.bind(id, false);
         let stmts = vec![Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } }, self.rounds(line)?];
         out.stmts.push(Stmt { line, kind: StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None }))) });
         Ok(())
@@ -2498,6 +2543,7 @@ impl<'a> Parser<'a, '_> {
                 self.higher()?;
                 let line = self.line();
                 if self.eat(".") {
+                    let pos = self.pos;
                     let f = self.member()?;
                     let types = self.type_args();
                     let call = self.at("(") && !self.new_line();
@@ -2506,6 +2552,9 @@ impl<'a> Parser<'a, '_> {
                         _ => None,
                     };
                     let name = self.names.intern(&space.map_or(f.into(), |s| format!("{s}.{f}")));
+                    if call && space.is_none() {
+                        self.method(pos, name, if let Kind::Var(n) = e.kind { Some(n) } else { None });
+                    }
                     let kind = if !call {
                         if space.is_some() { Kind::Var(name) } else { Kind::Field(Box::new(e), name) }
                     } else {
@@ -2708,6 +2757,7 @@ impl<'a> Parser<'a, '_> {
     }
     /// `pattern => value`, with a comma or a line break after it.
     fn arm(&mut self) -> Res<Arm> {
+        let outside = self.enter();
         let line = self.line();
         let mut patterns = vec![self.pattern()?];
         while self.eat("|") {
@@ -2730,6 +2780,7 @@ impl<'a> Parser<'a, '_> {
         if !self.eat(",") {
             self.end()?;
         }
+        self.leave(outside);
         Ok(Arm { line, patterns, body })
     }
     /// Whether the `{` after an arrow starts an object, which then doesn't need parentheses.
@@ -2748,12 +2799,20 @@ impl<'a> Parser<'a, '_> {
             Tok::Ident("_") => Pattern::Any(None),
             _ => {
                 let (mut n, mut of) = (self.name()?, None);
-                if self.eat(".") {
+                if self.at(".") {
+                    self.used(n, true, false);
+                    self.pos += 1;
                     of = Some(std::mem::replace(&mut n, self.name()?));
                 } else if self.names.get(n).starts_with(|c: char| c.is_ascii_lowercase()) && !self.at("(") {
+                    self.local(n, false);
                     return Ok(Pattern::Any(Some(n)));
                 }
-                let one = |p: &mut Self| Ok(if p.word("_") { None } else { Some(p.new_name()?) });
+                let one = |p: &mut Self| {
+                    if p.word("_") { return Ok(None); }
+                    let n = p.new_name()?;
+                    p.local(n, false);
+                    Ok(Some(n))
+                };
                 return Ok(Pattern::Case(n, if self.eat("(") { Some(self.list(")", one)?) } else { None }, of));
             }
         };
@@ -2780,16 +2839,20 @@ impl<'a> Parser<'a, '_> {
         false
     }
     fn arrow(&mut self) -> Res<Kind> {
+        let outside = self.enter();
         let names = if self.eat("(") {
             self.list(")", |p| {
                 let n = p.new_name()?;
+                p.local(n, false);
                 if p.at(":") {
                     return p.fail("leave out the types here, as in `(a, b) => a + b`. They come from the function that gets this one. Expected `,` or `)`");
                 }
                 Ok(n)
             })?
         } else {
-            vec![self.new_name()?]
+            let n = self.new_name()?;
+            self.local(n, false);
+            vec![n]
         };
         self.need("=>")?;
         let line = self.line();
@@ -2803,6 +2866,7 @@ impl<'a> Parser<'a, '_> {
                 kind => Expr::new(line, Kind::Block(Block { stmts: vec![Stmt { line, kind }], tail: None })),
             }
         };
+        self.leave(outside);
         Ok(Kind::Each(names, Box::new(body)))
     }
     fn object(&mut self) -> Res<Kind> {
@@ -2831,7 +2895,10 @@ impl<'a> Parser<'a, '_> {
                     (Some(self.names.intern(s)), Expr::new(line, Kind::Text(s.into())))
                 };
                 let value = match name {
-                    Some(n) if !self.at(":") => Expr::new(line, Kind::Var(n)),
+                    Some(n) if !self.at(":") => {
+                        self.used(n, false, true);
+                        Expr::new(line, Kind::Var(n))
+                    }
                     _ => {
                         self.need(":")?;
                         self.expr()?
@@ -2941,6 +3008,7 @@ impl<'a> Parser<'a, '_> {
                 return Err(Error { line, msg: "a type goes next to functions, and not inside of one".into() });
             }
             let n = self.name()?;
+            self.used(n, false, false);
             let types = self.type_args();
             if self.at("(") && !self.new_line() {
                 self.pos += 1;

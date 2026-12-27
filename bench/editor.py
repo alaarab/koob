@@ -1,0 +1,83 @@
+"""Time complete editor requests, including JSON and pipes. Run with COMPILER [ROUNDS]."""
+import pathlib, statistics, sys, tempfile, time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tests"))
+from lsp import Editor
+
+compiler = pathlib.Path(sys.argv[1]).resolve()
+rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 20
+# A thousand lines per file. A change to the first file reaches one test.
+RULE = """function damage{}(power: int, armor: int): int {{
+  let hit = power - armor
+  if (hit < 0) hit = 0
+  if (power > 10) {{
+    hit += 2
+  }} else {{
+    hit += 1
+  }}
+  return hit
+}}
+"""
+GAME = """type Unit = { hp: int }
+function attack(ref unit: Unit) {
+  const damage = damage1(7, 2)
+  unit.hp -= damage
+}
+test("attack", () => {
+  let unit: Unit = { hp: 20 }
+  attack(unit)
+  expect(unit.hp == 14)
+})
+"""
+
+
+def bench(root, lines):
+    for i in range(0, lines // 10, 100):
+        src = "".join(RULE.format(j) if j else GAME for j in range(i, i + 100))
+        assert len(src.splitlines()) == 1000
+        (root / f"chunk{i}.{compiler.stem}").write_text(src)
+    main = root / f"chunk0.{compiler.stem}"
+    text = main.read_text()
+    doc = {"textDocument": {"uri": main.as_uri()}}
+    where = {**doc, "position": {"line": 2, "character": 18}}
+    span = {**doc, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 10, "character": 0}}}
+    e = Editor(compiler, root)
+    times = {}
+    def record(key, start):
+        times.setdefault(key, []).append((time.perf_counter() - start) * 1000)
+    def ask(key, params):
+        start = time.perf_counter()
+        reply = e.ask(f"textDocument/{key}", params)
+        record(key, start)
+        return reply
+
+    start = time.perf_counter()
+    e.tell("textDocument/didOpen", {"textDocument": {**doc["textDocument"], "text": text, "version": 1}})
+    assert e.ask("textDocument/definition", where) and not any(e.marks.values()), e.marks
+    print(f"{lines:7} lines   open + first definition {(time.perf_counter() - start) * 1000:.1f} ms", flush=True)
+    for i in range(rounds):
+        assert ask("definition", where)
+        assert "damage1" in ask("hover", where)["contents"]["value"]
+        if e.capabilities.get("referencesProvider"):
+            assert len(ask("references", {**where, "context": {"includeDeclaration": True}})) == 2
+            assert ask("rename", {**where, "newName": "hitPoints"})["changes"]
+        if e.capabilities.get("inlayHintProvider"):
+            assert ask("inlayHint", span)[0]["label"] == "passed"
+        for name, change, expected in [("typo", text.replace("damage1(", "damagf1(", 1), "damage1"),
+                                       ("failed test", text.replace("7, 2", f"{8+i}, 2", 1), "failed"),
+                                       ("restored", text, "")]:
+            marks, elapsed = e.change(main, change)
+            times.setdefault(name, []).append(elapsed)
+            assert (len(marks) == 1 and expected in marks[0][1]) if expected else not marks, marks
+            if name == "typo" and e.capabilities.get("codeActionProvider"):
+                assert ask("codeAction", {**span, "context": {"diagnostics": []}})
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0
+    for key, samples in times.items():
+        print(f"{key:15} median {statistics.median(samples):7.2f}   p95 {statistics.quantiles(samples, n=20, method='inclusive')[18]:7.2f} ms", flush=True)
+
+
+for size in (1000, 20000, 200000):
+    with tempfile.TemporaryDirectory() as folder:
+        bench(pathlib.Path(folder).resolve(), size)

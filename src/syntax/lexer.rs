@@ -284,3 +284,21 @@ pub(crate) fn identifier(src: &str, line: u32, word: &str) -> Option<usize> {
     let before = &src[..token.as_ptr() as usize - src.as_ptr() as usize];
     Some(before.rsplit('\n').next()?.encode_utf16().count())
 }
+
+/// The start column of each identifier, counting UTF-16 code units. All these
+/// names are slices of the input, in order, including code in templates.
+pub(super) fn columns(src: &str, toks: &[(Tok, u32)]) -> Vec<u32> {
+    let (mut previous, mut column) = (0, 0);
+    toks.iter().map(|(tok, _)| {
+        let name = match tok {
+            Tok::Ident(n) | Tok::Open(n) | Tok::Attr(n) => n,
+            _ => return 0,
+        };
+        let at = name.as_ptr() as usize - src.as_ptr() as usize;
+        for c in src[previous..at].chars() {
+            column = if c == '\n' { 0 } else { column + c.len_utf16() as u32 };
+        }
+        previous = at;
+        column
+    }).collect()
+}

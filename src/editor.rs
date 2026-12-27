@@ -1,6 +1,8 @@
 //! `editor`: a language server. While you type, it checks the program and runs the tests that
 //! the edit could affect, and marks mistakes and failed tests in the code. It speaks the
 //! protocol that most editors know: https://microsoft.github.io/language-server-protocol
+mod navigation;
+
 use crate::project::{Problem, Project};
 use crate::{jit, syntax, NAME};
 use serde_json::{json, Value};
@@ -21,8 +23,8 @@ struct Program {
     /// Results belong only to the most recent check, including cached passes.
     hints: HashMap<PathBuf, Vec<Value>>,
     fixes: HashMap<PathBuf, Vec<Value>>,
-    /// Where each name is defined, as of the last time that the program had no mistakes.
-    places: HashMap<String, Vec<(PathBuf, u32)>>,
+    checked: bool,
+    types: HashMap<(usize, u32, syntax::Sym), String>,
 }
 
 #[derive(Default)]
@@ -172,10 +174,15 @@ impl Server {
             }
         }
         Some(self.programs.entry(root.into()).or_insert_with(|| Program {
-            project: Project::open(&root.to_string_lossy(), false),
+            project: {
+                let mut project = Project::open(&root.to_string_lossy(), false);
+                project.names.locate = true;
+                project
+            },
             changed: true,
             marked: HashSet::new(),
-            places: HashMap::new(),
+            checked: false,
+            types: HashMap::new(),
             hints: HashMap::new(),
             fixes: HashMap::new(),
         }))
@@ -190,6 +197,8 @@ impl Server {
                     "capabilities": {
                         "textDocumentSync": { "openClose": true, "change": 1, "save": true },
                         "definitionProvider": true,
+                        "referencesProvider": true,
+                        "renameProvider": { "prepareProvider": true },
                         "hoverProvider": true,
                         "inlayHintProvider": true,
                         "codeActionProvider": {"codeActionKinds": ["quickfix"]},
@@ -214,8 +223,17 @@ impl Server {
                 self.programs.values_mut().for_each(|p| p.changed = true);
                 Value::Null
             }
-            ("textDocument/definition", Some(f)) => self.definition(f, &q["position"]),
-            ("textDocument/hover", Some(f)) => self.hover(f, &q["position"]),
+            (method @ ("textDocument/definition" | "textDocument/hover" | "textDocument/references" |
+                "textDocument/prepareRename" | "textDocument/rename"), Some(f)) => {
+                let Some(p) = self.program(f) else { return send(json!({"id": m["id"], "result": null})) };
+                if p.changed {
+                    p.update();
+                }
+                match p.navigate(method, f, q) {
+                    Ok(result) => result,
+                    Err(message) => return send(json!({"id": m["id"], "error": {"code": -32602, "message": message}})),
+                }
+            }
             ("textDocument/inlayHint" | "textDocument/codeAction", Some(f)) => {
                 let Some(p) = self.program(f) else { return send(json!({"id": m["id"], "result": []})) };
                 if p.changed {
@@ -254,55 +272,7 @@ impl Server {
         }
         p.changed = true;
     }
-    /// Where the name at a position is defined, which can be more than one place.
-    fn found(&mut self, file: &Path, at: &Value) -> Option<(&Program, &Vec<(PathBuf, u32)>)> {
-        let p = self.program(file)?;
-        if p.changed {
-            p.update();
-        }
-        let text = p.text(file);
-        let line = text.lines().nth(at["line"].as_u64()? as usize)?;
-        let is_name = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-        let want = at["character"].as_u64()? as usize;
-        let mut units = 0;
-        let at = line.char_indices().find(|(_, c)| {
-            units += c.len_utf16();
-            units > want
-        });
-        let at = at.map_or(line.len(), |c| c.0);
-        let from = line.as_bytes()[..at].iter().rposition(|&c| !is_name(c)).map_or(0, |i| i + 1);
-        let to = line.as_bytes()[at..].iter().position(|&c| !is_name(c)).map_or(line.len(), |i| at + i);
-        let places = p.places.get(line.get(from..to)?)?;
-        Some((p, places))
-    }
-    fn definition(&mut self, file: &Path, at: &Value) -> Value {
-        let Some((p, places)) = self.found(file, at) else { return Value::Null };
-        places.iter().map(|(f, line)| json!({ "uri": uri_of(f), "range": p.range(f, *line) })).collect()
-    }
-    /// Shows the first line of the definition, or all of a short struct or enum.
-    fn hover(&mut self, file: &Path, at: &Value) -> Value {
-        let Some((p, places)) = self.found(file, at) else { return Value::Null };
-        let mut out = String::new();
-        for (f, line) in places {
-            let text = p.text(f);
-            let mut lines = text.lines().skip((*line as usize).saturating_sub(1));
-            let first = lines.next().unwrap_or("");
-            out += &format!("```{NAME}\n");
-            if (first.starts_with("struct") || first.starts_with("enum")) && !first.contains('}') {
-                out += first;
-                for l in lines.take(20) {
-                    out += &format!("\n{l}");
-                    if l.starts_with('}') {
-                        break;
-                    }
-                }
-            } else {
-                out += first.trim_end().trim_end_matches('{').trim_end();
-            }
-            out += "\n```\n";
-        }
-        json!({ "contents": { "kind": "markdown", "value": out } })
-    }
+
 }
 
 impl Program {
@@ -346,33 +316,24 @@ impl Program {
     /// Checks the program, runs the tests, and sends the marks for each file.
     fn update(&mut self) {
         self.changed = false;
+        self.checked = false;
+        self.types.clear();
         self.hints.clear();
         self.fixes.clear();
         if self.project.refresh().is_err() {
             return;
         }
         let files: Vec<PathBuf> = self.project.file_names().into_iter().map(PathBuf::from).collect();
-        let mut places = HashMap::new();
+
         let mut problems: Vec<(Problem, Option<String>)> = vec![];
         let mut results = vec![];
         let mut passed = vec![];
         let checked = self.project.problems(|p| {
-            let mut add = |name, file: usize, line| {
-                // The first file is the library, which has no place on disk.
-                if file > 0 {
-                    let all: &mut Vec<_> = places.entry(p.names.plain(name)).or_default();
-                    if !all.contains(&(files[file].clone(), line)) {
-                        all.push((files[file].clone(), line));
-                    }
+            if let Some(locals) = &p.locals {
+                for &(file, line, name, ty) in locals.borrow().iter() {
+                    let Some(n) = self.project.names.find(&p.names.plain(name)) else { continue };
+                    self.types.entry((file, line, n)).or_insert_with(|| syntax::Names::without_tags(&p.show(ty)));
                 }
-            };
-            p.generics.iter().for_each(|(i, g)| add(g.name(), *i, g.line()));
-            p.funcs.iter().for_each(|(i, f)| add(f.name, *i, f.line));
-            p.structs.iter().for_each(|(i, s)| add(s.name, *i, s.line));
-            p.consts.iter().for_each(|&(i, c)| add(c.name, i, c.line));
-            for &(i, ref e) in p.enums.iter() {
-                add(e.name, i, e.line);
-                e.cases.iter().for_each(|c| add(c.0, i, e.line));
             }
             // Never run tests with real effects. A pure test either passed earlier
             // with the same inputs or gets a fresh result here.
@@ -394,7 +355,7 @@ impl Program {
         let mut marks: HashMap<PathBuf, Vec<Value>> = self.marked.drain().map(|f| (f, vec![])).collect();
         match checked {
             Ok(()) => {
-                self.places = places;
+                self.checked = true;
                 self.project.passed.extend(passed);
                 for (file, line, failure) in results {
                     let path = &files[file];

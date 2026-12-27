@@ -267,6 +267,14 @@ impl Project {
         self.files.iter().enumerate().filter_map(|(i, (_, s))| Some((i + 1, s.parsed.as_ref().ok()?)))
     }
 
+    /// Keep editor queries on precisely the snapshots read by the parser.
+    #[cfg(live)]
+    pub(crate) fn documents(&self) -> impl Iterator<Item = (usize, &Path, &File, &syntax::sites::Sites, &str)> {
+        self.files.iter().enumerate().filter_map(|(i, (path, s))| {
+            Some((i + 1, path.as_path(), s.parsed.as_ref().ok()?, s.shared.sites.as_deref()?, s.text.as_str()))
+        })
+    }
+
     /// The name of a file as errors show it. The first one is the prelude.
     pub fn file_names(&self) -> Vec<String> {
         let own = self.files.iter().map(|f| f.0.display().to_string());

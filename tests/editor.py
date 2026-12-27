@@ -1,5 +1,6 @@
 """Talks to the language server as an editor does: usage: python3 tests/editor.py COMPILER"""
-import json, pathlib, re, subprocess, sys, tempfile, time
+import json, pathlib, re, sys, tempfile
+from lsp import Editor
 
 compiler = pathlib.Path(sys.argv[1]).resolve()
 ext = compiler.stem
@@ -8,46 +9,6 @@ function fall(b: Ball): Ball { return { y: b.y + 1 } }
 test("falls", () => { expect(fall({ y: 1 }).y == 2) })
 test("real", { Files: real }, () => { writeFile("made", "") })
 '''
-
-
-class Editor:
-    def __init__(self, folder):
-        self.p = subprocess.Popen([compiler, "editor"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=folder)
-        self.n, self.marks = 0, {}
-        self.capabilities = self.ask("initialize", {"rootUri": folder.as_uri(), "capabilities": {}})["capabilities"]
-        self.tell("initialized", {})
-
-    def send(self, m):
-        b = json.dumps({"jsonrpc": "2.0", **m}).encode()
-        self.p.stdin.write(b"Content-Length: %d\r\n\r\n" % len(b) + b)
-        self.p.stdin.flush()
-
-    def tell(self, method, params):
-        self.send({"method": method, "params": params})
-
-    def read(self):
-        n = int(self.p.stdout.readline().split(b":")[1])
-        self.p.stdout.readline()
-        m = json.loads(self.p.stdout.read(n))
-        if m.get("method") == "textDocument/publishDiagnostics":
-            self.marks[m["params"]["uri"]] = [(d["range"]["start"]["line"], d["message"]) for d in m["params"]["diagnostics"]]
-        return m
-
-    def ask(self, method, params):
-        self.n += 1
-        self.send({"id": self.n, "method": method, "params": params})
-        while (m := self.read()).get("id") != self.n:
-            pass
-        assert "error" not in m, m
-        return m["result"]
-
-    def change(self, file, text):
-        """Returns the marks for a new text, and how long they took."""
-        t = time.perf_counter()
-        self.tell("textDocument/didChange", {"textDocument": {"uri": file.as_uri(), "version": 1}, "contentChanges": [{"text": text}]})
-        while self.read().get("method") != "textDocument/publishDiagnostics":
-            pass
-        return self.marks[file.as_uri()], (time.perf_counter() - t) * 1e3
 
 
 def colors(line):
@@ -78,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix="é ") as d:
     # Another program next to it, whose names don't clash with this one's.
     (d / "second").mkdir()
     (d / "second" / f"main.{ext}").write_text(CODE)
-    e = Editor(d)
+    e = Editor(compiler, d)
     e.tell("textDocument/didOpen", {"textDocument": {"uri": main.as_uri(), "languageId": ext, "version": 1, "text": CODE}})
     marks, _ = e.change(main, CODE.replace("+ 1", "+ true"))
     assert marks == [(1, "`+` needs two values of one type, not number and boolean")], marks
@@ -139,3 +100,69 @@ with tempfile.TemporaryDirectory(prefix="é ") as d:
     e.tell("exit", None)
     assert e.p.wait(5) == 0
     print(f"marks a failed test {ms:.0f} ms after a change")
+
+
+def at(file, line, column):
+    return {"textDocument": {"uri": file.as_uri()}, "position": {"line": line, "character": column}}
+
+
+def edits(reply, file):
+    return [(a["range"]["start"]["line"], a["range"]["start"]["character"], a["range"]["end"]["character"], a["newText"])
+            for a in reply["changes"][file.as_uri()]]
+
+
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    main, rules, private = [root / f"{name}.{ext}" for name in ("main", "rules", "private")]
+    rules.write_text("export function twice(n: int): int { return n * 2 }\n")
+    private.write_text("function twice(n: int): int { return n + n }\n")
+    main.write_text('import { twice } from "./rules"\n')
+    source = main.read_text() + '''type Box = { twice: int }
+function check(x: int): string {
+  const box: Box = { twice: x }
+  const count = twice(box.twice)
+  if (count > 0) {
+    const count = 2
+    expect(count == 2)
+  }
+  return `twice 𝄞 ${twice(count)}` // twice
+}
+test("twice", () => { expect(check(1) == "twice 𝄞 4") })
+'''
+    e = Editor(compiler, root)
+    e.tell("textDocument/didOpen", {"textDocument": {"uri": main.as_uri(), "version": 1, "text": source}})
+    call = at(main, 4, 18)
+    where = e.ask("textDocument/definition", call)
+    assert not any(e.marks.values()), e.marks
+    assert where == [{"uri": rules.as_uri(), "range": {"start": {"line": 0, "character": 16}, "end": {"line": 0, "character": 21}}}], where
+    assert e.capabilities["referencesProvider"] and e.capabilities["renameProvider"]["prepareProvider"]
+    assert e.ask("textDocument/definition", at(main, 9, 13)) is None
+    assert e.ask("textDocument/prepareRename", at(main, 9, 39)) is None
+    refs = e.ask("textDocument/references", {**call, "context": {"includeDeclaration": False}})
+    assert [(r["uri"], r["range"]["start"]["line"]) for r in refs] == [(main.as_uri(), n) for n in (0, 4, 9)], refs
+    refs = e.ask("textDocument/references", {**call, "context": {"includeDeclaration": True}})
+    assert len(refs) == 4 and where[0] in refs
+    prepared = e.ask("textDocument/prepareRename", call)
+    assert prepared["range"]["start"] == {"line": 4, "character": 16} and prepared["placeholder"] == "twice"
+    renamed = e.ask("textDocument/rename", {**call, "newName": "doubleIt"})
+    assert set(renamed["changes"]) == {main.as_uri(), rules.as_uri()}, renamed
+    assert edits(renamed, rules) == [(0, 16, 21, "doubleIt")]
+    assert edits(renamed, main) == [(0, 9, 14, "doubleIt"), (4, 16, 21, "doubleIt"), (9, 21, 26, "doubleIt")], renamed
+    for invalid in ("if", "2twice", "two words", "count"):
+        assert "error" in e.request("textDocument/rename", {**call, "newName": invalid})
+    for q, want in [(at(main, 9, 28), "count: int"), (at(main, 3, 28), "x: int"), (at(main, 4, 23), "box: Box")]:
+        assert want in e.ask("textDocument/hover", q)["contents"]["value"], q
+    local = e.ask("textDocument/rename", {**at(main, 9, 28), "newName": "total"})
+    assert edits(local, main) == [(4, 8, 13, "total"), (5, 6, 11, "total"), (9, 27, 32, "total")], local
+    assert e.ask("textDocument/definition", at(main, 7, 12))[0]["range"]["start"]["line"] == 6
+    alias = source.replace("import { twice }", "import { twice as times }").replace("twice(", "times(")
+    e.tell("textDocument/didChange", {"textDocument": {"uri": main.as_uri(), "version": 2}, "contentChanges": [{"text": alias}]})
+    assert e.ask("textDocument/definition", call) == where
+    rename = e.ask("textDocument/rename", {**at(rules, 0, 18), "newName": "doubleIt"})
+    assert edits(rename, main) == [(0, 9, 14, "doubleIt")], rename
+    rename = e.ask("textDocument/rename", {**call, "newName": "doubled"})
+    assert set(rename["changes"]) == {main.as_uri()} and len(edits(rename, main)) == 3, rename
+    assert main.read_text().endswith('"./rules"\n')
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0

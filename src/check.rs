@@ -351,6 +351,8 @@ pub struct Program<'a> {
     /// The names that each file sees. One that isn't in here sees all.
     sees: HashMap<usize, &'a HashMap<Sym, Sym>>,
     pub changing: Changing,
+    /// Inferred local types for editor hovers, before the checked program goes away.
+    pub locals: Option<RefCell<Vec<(usize, u32, Sym, Ty)>>>,
     pub names: &'a Names,
     pub types: Types,
     pub len: Sym,
@@ -999,6 +1001,7 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
         by_name: HashMap::new(),
         sees: files.iter().enumerate().filter_map(|(i, f)| Some((f.file.unwrap_or(i), f.sees.as_ref()?))).collect(),
         changing: Changing::new(files),
+        locals: names.locate.then(RefCell::default),
         names,
         types: Types::default(),
         len: names.find("length").unwrap(),
@@ -1374,6 +1377,11 @@ impl<'p, 'a> Checker<'p, 'a> {
         self.vars.truncate(depth);
         Ok(if ends { Ty::Never } else { t })
     }
+    fn local_type(&self, line: u32, name: Sym, ty: Ty) {
+        if let Some(locals) = &self.p.locals {
+            locals.borrow_mut().push((self.file, line, name, ty));
+        }
+    }
     fn stmt(&mut self, s: &Stmt, ends: &mut bool) -> Res<()> {
         match &s.kind {
             StmtKind::Let { name, mutable, ty, value } => {
@@ -1392,7 +1400,10 @@ impl<'p, 'a> Checker<'p, 'a> {
                         let n = self.p.names.get(*name);
                         return err(s.line, format!("say what it holds, as in `{n}: int[] = []` or `{n}: Record<string, int> = {{}}`"));
                     }
-                    _ => self.vars.push((*name, t, *mutable)),
+                    _ => {
+                        self.local_type(s.line, *name, t);
+                        self.vars.push((*name, t, *mutable));
+                    }
                 }
             }
             StmtKind::Assign(place, op, e) => {
@@ -1456,6 +1467,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         return err(s.line, format!("`for` needs a list or a string, not {t}"));
                     }
                 };
+                self.local_type(s.line, *name, t);
                 self.vars.push((*name, t, false));
                 self.items.push(*name);
                 self.body(body)?;
@@ -1757,6 +1769,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             (Special::Map, Ty::List(w)) => self.p.types.item(w),
             _ => Ty::Unit,
         };
+        self.local_type(args[1].line, *x, self.p.types.item(l));
         self.vars.push((*x, self.p.types.item(l), false));
         self.items.push(*x);
         let (loops, each) = (std::mem::replace(&mut self.loops, 0), std::mem::replace(&mut self.each, true));

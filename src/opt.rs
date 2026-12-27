@@ -167,7 +167,8 @@ pub fn size(code: &[Inst]) -> usize {
     n
 }
 /// Calls `f` with each register of an instruction, and whether it is written. Those of the
-/// instructions inside it don't count.
+/// instructions inside it don't count. Visit all reads before any writes,
+/// so Early can record each write as it visits it.
 pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
     match i {
         Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) => f(r, true),
@@ -1294,7 +1295,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                     spots.insert(s);
                     return;
                 }
-                ref i => return registers(&mut i.clone(), &mut |r, w| if w { defs.entry(*r).or_default().push(Def::Other) }),
+                ref i => return registers(&mut cores::shallow(i), &mut |r, w| if w { defs.entry(*r).or_default().push(Def::Other) }),
             };
             defs.entry(r).or_default().push(def);
         });
@@ -1510,15 +1511,13 @@ impl Early {
     /// Returns whether the code always leaves the round.
     fn block(&mut self, code: &[Inst]) -> bool {
         for i in code {
-            let mut writes = vec![];
             registers(&mut cores::shallow(i), &mut |r, w| {
                 if w {
-                    writes.push(*r);
+                    self.write(*r);
                 } else if !self.done[*r as usize] {
                     self.early.insert(*r);
                 }
             });
-            writes.into_iter().for_each(|r| self.write(r));
             match i {
                 Inst::If(_, x, y) => match (self.aside(x), self.aside(y)) {
                     (None, None) => return true,

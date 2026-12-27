@@ -123,17 +123,20 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
     }
     let code = std::mem::take(&mut b.code);
     let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code);
+    // Both changes in room (reserving space and counting matches)
+    // allocate registers. If neither applied, all of the original read
+    // counts and definitions are still valid.
+    let before = f.regs.len();
     let code = room(&mut f, code, first.is_some());
+    if f.regs.len() != before {
+        f = Func::new(f.regs, b.params, &code);
+    }
     b.code = match first {
         Some(first) => {
-            f = Func::new(f.regs, b.params, &code);
             let groups = groups(&f, &code);
             share(&mut f, code, plain, &groups, first, chunks)
         }
-        None => {
-            f = Func::new(f.regs, b.params, &code);
-            rounds(&mut f, code)
-        }
+        None => rounds(&mut f, code),
     };
     b.regs = f.regs;
 }

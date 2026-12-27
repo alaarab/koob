@@ -647,3 +647,15 @@ test("a condition skips later changes after the answer is known", () => {
     expect(all == -some)
   }
 })
+
+test("a saved short-circuit result is still available after the branch", () => {
+  for (let stop = 0; stop < 5; stop++) {
+    let seen = 0
+    const early = checkedTerm(seen, 1, stop == 1) || checkedTerm(seen, 2, stop == 2)
+    const full = early || checkedTerm(seen, 3, stop == 3) || checkedTerm(seen, 4, stop == 4)
+    if (full) seen = -seen
+    expect(early == (stop == 1 || stop == 2))
+    expect(full == (stop != 0))
+    expect(seen == (stop == 0 ? 1234 : stop == 1 ? -1 : stop == 2 ? -12 : stop == 3 ? -123 : -1234))
+  }
+})

@@ -491,7 +491,7 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
             // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
-            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, loops: vec![], line, watch, counted: false, run };
+            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, loops: vec![], line, watch, counted: false, run };
             g.stack(&body.code);
             g.step();
             g.code(&body.code);
@@ -573,6 +573,7 @@ struct Gen<'x, 'p, 'a> {
     vars: Vec<Variable>,
     body: &'x Body,
     literals: Option<Vec<Option<i64>>>,
+    reads: Option<Vec<usize>>,
     /// Where `continue` and `break` go.
     loops: Vec<(Block, Block)>,
     /// The location of the function, if its steps count.
@@ -696,7 +697,10 @@ impl Gen<'_, '_, '_> {
     }
     fn code(&mut self, mut code: &[Inst]) {
         while !code.is_empty() {
-            let n = conditions::prefix(code);
+            let mut n = conditions::prefix(code);
+            if n > 2 && !self.temporary_conditions(&code[..n]) {
+                n = 0;
+            }
             self.inst(&code[n], &code[..n]);
             code = &code[n + 1..];
         }

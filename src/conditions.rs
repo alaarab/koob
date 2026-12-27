@@ -21,28 +21,38 @@ pub(super) fn prefix(code: &[Inst]) -> usize {
 }
 
 impl Gen<'_, '_, '_> {
+    /// A jump over several operands also skips their copies. Only do this
+    /// when every destination is used solely by the next test and copy
+    /// (or, for the last one, the final test).
+    pub(super) fn temporary_conditions(&mut self, code: &[Inst]) -> bool {
+        let b = self.body;
+        let reads = self.reads.get_or_insert_with(|| {
+            let mut reads = vec![0; b.regs.len()];
+            opt::each(&b.code, &mut |i| {
+                opt::registers(&mut crate::cores::shallow(i), &mut |r, write| {
+                    if !write {
+                        reads[*r as usize] += 1;
+                    }
+                });
+            });
+            reads
+        });
+        code.chunks_exact(2).enumerate().all(|(k, pair)| {
+            let Inst::Copy(to, _) = pair[0] else { unreachable!() };
+            reads[to as usize] == if 2 * (k + 1) == code.len() { 1 } else { 2 }
+        })
+    }
+
     pub(super) fn conditions(&mut self, code: &[Inst], yes: Block, no: Block) {
-        let mut skipped = None;
-        for (k, pair) in code.chunks_exact(2).enumerate() {
+        for pair in code.chunks_exact(2) {
             let [Inst::Copy(to, from), Inst::If(_, x, y)] = pair else { unreachable!() };
-            let any = x.is_empty();
-            let done = if 2 * (k + 1) < code.len() { self.b.create_block() } else if any { yes } else { no };
-            let next = self.b.create_block();
             let c = self.get(*from);
             self.set(*to, c);
-            let (a, b) = if any { (done, next) } else { (next, done) };
+            let next = self.b.create_block();
+            let (a, b) = if x.is_empty() { (yes, next) } else { (next, no) };
             self.b.ins().brif(c, a, &[], b, &[]);
-            // The skipped side still performs the copies. Usually nothing
-            // reads their results and these blocks disappear.
-            if let Some(block) = skipped {
-                self.b.switch_to_block(block);
-                let c = self.get(*from);
-                self.set(*to, c);
-                self.b.ins().jump(done, &[]);
-            }
-            skipped = Some(done);
             self.b.switch_to_block(next);
-            self.code(if any { y } else { x });
+            self.code(if x.is_empty() { y } else { x });
         }
     }
 }

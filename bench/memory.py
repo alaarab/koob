@@ -11,6 +11,7 @@ cases = {"slice": 2048, "assign": 2048, "visible": 256, "dense": 2_000_000, "spa
          "wide": 2_000_000, "compact": 2_000_000}
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--time", action="store_true")
+parser.add_argument("--rust-arrays", action="store_true", help="use binary_search on sorted Rust keys in the map cases")
 parser.add_argument("--runs", type=int, default=3)
 parser.add_argument("--size", type=int, default=8192)
 parser.add_argument("--scale", type=int, default=1)
@@ -62,7 +63,8 @@ with tempfile.TemporaryDirectory() as folder:
     subprocess.run([compiler, "build", source, "-o", built], check=True)
     cpu = ["-Ctarget-cpu=x86-64-v2"] if platform.machine() == "x86_64" else []
     subprocess.run(["rustc", "--edition=2021", "-O", *cpu, source / "main.rs", "-o", rust], check=True)
-    ways = {"Rust": [rust], "built": [built], "live": [compiler, "run", source]}
+    rust_name = "Rust arrays" if args.rust_arrays else "Rust"
+    ways = {rust_name: [rust], "built": [built], "live": [compiler, "run", source]}
     measure = milliseconds if args.time else instructions
     print("case,items,ticks,result,unit," + ",".join(ways))
     for case in args.case or cases:
@@ -73,7 +75,8 @@ with tempfile.TemporaryDirectory() as folder:
             for way, cmd in ways.items():
                 pair = []
                 for n in (0, ticks):
-                    value, output = measure([*cmd, case, str(args.size), str(n)])
+                    flags = ["sorted"] if args.rust_arrays and way == rust_name and case in ("dense", "sparse") else []
+                    value, output = measure([*cmd, case, str(args.size), str(n), *flags])
                     assert output == results.setdefault(n, output), (case, n, way, output, results[n])
                     pair.append(value)
                 samples[way].append(pair[1] - pair[0])

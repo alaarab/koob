@@ -1889,6 +1889,14 @@ RT int64_t rt_find_int(int64_t keys, int64_t key) {
         return a < b && bytes[a] == key ? a : -1 - a;
     }
     if (b == 0 || k[b - 1] < key) return -1 - b;
+#ifndef SKIP_DENSE_KEYS
+    // The compiler keeps map keys in strictly increasing order. If the span
+    // has exactly b positions there are no gaps. The upper end was checked
+    // above. Unsigned subtraction also works across the full signed range.
+    // Small maps usually hit in the guess table already.
+    if (b > GUESSES && (uint64_t)k[b - 1] - (uint64_t)k[0] == (uint64_t)(b - 1))
+        return key < k[0] ? -1 : key - k[0];
+#endif
     uint32_t *g = b >= GUESS_FROM ? guess(keys, key) : NULL;
     if (g && *g < b && k[*g] == key) return *g;
     // The key isn't after the last one. This has no branches that could be predicted wrong.

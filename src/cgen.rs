@@ -141,7 +141,7 @@ pub(crate) fn hot(p: &Program, group: &[(usize, &Body)], count: bool) -> String 
     o.hot = true;
     o.part = count;
     o.names = Rc::new(group.iter().enumerate().map(|(k, &(i, _))| (i, format!("f{k}"))).collect());
-    // Each helper is a leaf. Define them before the entry that calls them.
+    // Define callees before the functions that call them.
     for (k, &(i, body)) in group.iter().enumerate().rev() {
         o.line = format!("lines[{k}]");
         o.func(i, body);

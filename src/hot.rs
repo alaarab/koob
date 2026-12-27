@@ -160,21 +160,57 @@ pub(super) fn prepare(p: &Program, funcs: &[usize], bodies: &[Body], calls: Opti
             _ => {}
         });
         if !loops || !eligible { return None; }
-        // Compile small command handlers with their driver. Only one level,
-        // with no recursion, external callbacks or out-of-unit callees.
-        for &j in &group[1..] {
-            let b = &bodies[j];
-            if b.params + b.returns.len() > 128 || opt::size(&b.code) > 256 { return None; }
-            opt::each(&b.code, &mut |inst| {
-                if matches!(inst, Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. }) { eligible = false; }
-            });
-            if !eligible { return None; }
+        // A command handler may call a second helper for rare actions.
+        // Collect leaves first, then reverse to put the driver at index 0.
+        if group.len() > 1 {
+            let mut helpers = vec![];
+            for &j in &group[1..] {
+                if !handler(j, &indices, bodies, &mut helpers, 2) { return None; }
+            }
+            group.truncate(1);
+            group.extend(helpers.into_iter().rev());
         }
         let functions: Vec<_> = group.iter().map(|&j| (funcs[j], &bodies[j])).collect();
         let source = cgen::hot(p, &functions, calls.is_none());
         let lines = group.iter().map(|&j| lines[j].unwrap_or(-1)).collect();
         Some(Binding { unit: intern(source)?, lines })
     }).collect()
+}
+
+// Only add a function after all its callees. A cycle always reaches
+// the depth limit. Keep the group small even with many shared callees.
+fn handler(j: usize, indices: &HashMap<usize, usize>, bodies: &[Body], group: &mut Vec<usize>, depth: usize) -> bool {
+    if depth == 0 { return false; }
+    let b = &bodies[j];
+    if b.params + b.returns.len() > 128 || opt::size(&b.code) > 256 { return false; }
+    let mut ok = true;
+    opt::each(&b.code, &mut |inst| match inst {
+        Inst::Call(_, f, ..) if ok => ok = handler(indices[f], indices, bodies, group, depth - 1),
+        Inst::Given(..) | Inst::Cores { .. } => ok = false,
+        _ => {}
+    });
+    if !ok { return false; }
+    if !group.contains(&j) {
+        if group.len() == 8 { return false; }
+        group.push(j);
+    }
+    true
+}
+
+#[test]
+fn handlers_are_defined_once_before_their_callers() {
+    let body = |calls: &[usize]| Body {
+        params: 0, regs: vec![], origins: vec![], single: vec![], returns: vec![],
+        code: calls.iter().map(|&i| Inst::Call(vec![], i, vec![], NO_CALL)).collect(),
+    };
+    let indices = HashMap::from([(10, 0), (20, 1), (30, 2)]);
+    let mut bodies = [body(&[20, 20]), body(&[]), body(&[10])];
+    let mut group = Vec::new();
+    assert!(handler(0, &indices, &bodies, &mut group, 2));
+    assert_eq!(group, [1, 0]);
+    assert!(!handler(2, &indices, &bodies, &mut vec![], 2));
+    bodies[1] = body(&[10]);
+    assert!(!handler(0, &indices, &bodies, &mut vec![], 2));
 }
 
 fn intern(source: String) -> Option<Arc<Unit>> {

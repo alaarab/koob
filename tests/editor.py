@@ -194,6 +194,17 @@ with tempfile.TemporaryDirectory() as folder:
     assert set_source(before, before.read_text()) == ["passed"]
     assert "value: int" in e.ask("textDocument/hover", at(alone, 0, 49))["contents"]["value"]
     assert not any(e.marks.values()), e.marks
+    # A shared function has callers outside the test path. Changing its
+    # signature or making it depend on another function must recheck them.
+    assert set_source(alone, "function alone(): int { return bonus() }") == ["passed"]
+    assert set_source(after, 'function bonus(): string { return "oops" }') == []
+    assert e.marks[alone.as_uri()]
+    assert set_source(after, "function bonus(): int { return points() }") == ["passed"]
+    assert not any(e.marks.values()), e.marks
+    assert set_source(before, 'function points(): string { return "oops" }') == []
+    assert e.marks[after.as_uri()]
+    assert set_source(before, before.read_text()) == ["passed"]
+    assert not any(e.marks.values()), e.marks
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0

@@ -1,11 +1,13 @@
-"""Time complete editor requests, including JSON and pipes. Run with COMPILER [ROUNDS]."""
+"""Time complete editor requests, including JSON and pipes. Run with COMPILER [ROUNDS] [--shared]."""
 import pathlib, statistics, subprocess, sys, tempfile, time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tests"))
 from lsp import Editor
 
 compiler = pathlib.Path(sys.argv[1]).resolve()
-rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 20
+shared = "--shared" in sys.argv[2:]
+args = [a for a in sys.argv[2:] if a != "--shared"]
+rounds = int(args[0]) if args else 20
 if rounds < 2:
     sys.exit("Pass at least two rounds to measure a percentile")
 
@@ -40,6 +42,10 @@ def bench(root, lines):
     game = GAME.replace("damage1", target)
     for i in range(0, lines // 10, 100):
         src = "".join(RULE.format(j) if j else game for j in range(i, i + 100))
+        if i and shared:
+            # Every file calls a function in the edited file. The change
+            # itself is still in attack, so the expected result is identical.
+            src = src.replace("power - armor", "damage1(power, armor)", 1)
         assert len(src.splitlines()) == 1000
         (root / f"chunk{i}.{compiler.stem}").write_text(src)
     main = root / f"chunk0.{compiler.stem}"
@@ -126,7 +132,10 @@ def starter():
     report(times)
 
 
-starter()
+if shared:
+    print("Every file calls a shared rule")
+else:
+    starter()
 for size in (1000, 20000, 200000):
     with tempfile.TemporaryDirectory() as folder:
         bench(pathlib.Path(folder).resolve(), size)

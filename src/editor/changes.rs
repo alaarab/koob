@@ -1,5 +1,5 @@
-//! Reuse checked files only across a cut with no names crossing it. Keep both
-//! sides of every call together, including calls removed by the current edit.
+//! Include every dependency of a checked file. Also follow edges back to
+//! callers unless their only link is an unchanged, self-contained function.
 use crate::project::Project;
 use crate::syntax::{File, Sym};
 use std::collections::{HashMap, HashSet};
@@ -8,17 +8,19 @@ use std::path::PathBuf;
 pub(super) struct Checked {
     inputs: Vec<(PathBuf, blake3::Hash)>,
     owners: HashMap<Sym, usize>,
-    links: Vec<Vec<usize>>,
+    links: Vec<Vec<(Sym, usize)>>,
+    leaves: HashMap<Sym, [u8; 32]>,
     counts: Vec<usize>,
 }
 
-fn neighbours(file: &File, owners: &HashMap<Sym, usize>, i: usize) -> Vec<usize> {
+fn neighbours(file: &File, owners: &HashMap<Sym, usize>, i: usize) -> Vec<(Sym, usize)> {
     let prints = file.funcs.iter().map(|f| &f.print)
         .chain(file.tests.iter().map(|t| &t.print))
         .chain(file.consts.iter().map(|c| &c.print))
         .chain(file.structs.iter().map(|s| &s.print))
         .chain(file.enums.iter().map(|e| &e.print));
-    let found: HashSet<_> = prints.flat_map(|p| &p.names).filter_map(|n| owners.get(n).copied()).filter(|&j| j != i).collect();
+    let found: HashSet<_> = prints.flat_map(|p| &p.names)
+        .filter_map(|&n| Some((n, *owners.get(&n)?))).filter(|&(_, j)| j != i).collect();
     found.into_iter().collect()
 }
 
@@ -45,11 +47,23 @@ impl Checked {
                 }
             }
         }
-        let mut links = vec![vec![]; inputs.len() + 1];
+        let links = vec![vec![]; inputs.len() + 1];
+        let mut checked = Self { inputs, owners, links, counts, leaves: HashMap::new() };
         for (i, file) in project.parsed_files() {
-            links[i] = neighbours(file, &owners, i);
+            checked.record(i, file);
         }
-        Some(Self { inputs, owners, links, counts })
+        Some(checked)
+    }
+
+    fn record(&mut self, i: usize, file: &File) {
+        self.links[i] = neighbours(file, &self.owners, i);
+        for f in &file.funcs {
+            // No other project declaration can change the meaning of this
+            // function, including through its parameter and return types.
+            if f.print.names.iter().all(|&n| n == f.name || !self.owners.contains_key(&n)) {
+                self.leaves.insert(f.name, f.print.tokens);
+            }
+        }
     }
 
     /// Only a successful check can become the basis of a later edit.
@@ -57,7 +71,8 @@ impl Checked {
         for ((i, file), (_, hash)) in project.parsed_files().zip(project.source_hashes()) {
             if hash != self.inputs[i - 1].1 {
                 self.inputs[i - 1].1 = hash;
-                self.links[i] = neighbours(file, &self.owners, i);
+                self.leaves.retain(|n, _| self.owners[n] != i);
+                self.record(i, file);
             }
         }
     }
@@ -77,27 +92,37 @@ impl Checked {
         }
         if inputs.next().is_some() { return None; }
         let mut count = 0;
+        let mut same = HashSet::new();
         for (i, _, file, sites, _) in project.documents() {
             count += 1;
-            // Tests, constants and types always stay in the program. Only
-            // previously checked, unrelated functions can be left out.
+            // Tests, constants and types always stay in the program.
             active[i] = changed[i] || !file.tests.is_empty() || !file.consts.is_empty()
                 || !file.structs.is_empty() || !file.enums.is_empty();
-            let mut join = |j: usize| {
-                graph[i].push(j);
-                graph[j].push(i);
-            };
-            self.links[i].iter().copied().for_each(&mut join);
             if changed[i] {
                 if !ordinary(file) || sites.definitions.keys().any(|s| self.owners.get(s) != Some(&i)) ||
                     self.counts[i] != sites.definitions.len() {
                     return None;
                 }
-                neighbours(file, &self.owners, i).into_iter().for_each(join);
+                for f in &file.funcs {
+                    if self.leaves.get(&f.name) == Some(&f.print.tokens) {
+                        same.insert(f.name);
+                    }
+                }
+                // New dependencies are needed too, even if they weren't reachable before.
+                graph[i].extend(neighbours(file, &self.owners, i).into_iter().map(|(_, j)| j));
             }
         }
         // An unfinished file must go through normal diagnostics.
         if count != n { return None; }
+        for (i, links) in self.links.iter().enumerate() {
+            for &(name, j) in links {
+                graph[i].push(j);
+                let unchanged = if changed[j] { same.contains(&name) } else { self.leaves.contains_key(&name) };
+                if !unchanged {
+                    graph[j].push(i);
+                }
+            }
+        }
         let mut work: Vec<_> = (1..=n).filter(|&i| active[i]).collect();
         while let Some(i) = work.pop() {
             for &j in &graph[i] {

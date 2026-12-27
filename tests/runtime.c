@@ -90,6 +90,31 @@ static void short_loop(void) {
     assert(helper_count == 0);
 }
 
+// Switch between short and long jobs with the arguments on the caller's
+// stack. A late arrival must never pick up the previous job's arguments.
+static void mark_rounds(int64_t at, int64_t from, int64_t to) {
+    Slot *args = (Slot *)(uintptr_t)at;
+    _Atomic(int) *hits = (_Atomic(int) *)(uintptr_t)args[0].i;
+    assert(0 <= from && from < to && to <= args[1].i);
+    for (int64_t k = from; k < to; k++) hits[k]++;
+}
+static void many_loops(void) {
+    _Atomic(int) hits[257] = {0};
+    helper_limit = 7;
+    share_all = 1;
+    for (int k = 0; k < 1000; k++) {
+        int n = k % 2 ? 257 : 1;
+        Slot args[2] = {{.i = VAL(hits)}, {.i = n}};
+        rt_cores(VAL(mark_rounds), VAL(args), 2, 0, 0, n);
+        for (int j = 0; j < n; j++) {
+            assert(hits[j] == 1);
+            hits[j] = 0;
+        }
+        rt_cores(VAL(count_rounds), VAL(args), 0, 2, 0, n);
+        assert(args[0].i == n && args[1].f == n);
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef __linux__
     if (argc == 4) {
@@ -100,6 +125,7 @@ int main(int argc, char **argv) {
     }
 #endif
     short_loop();
+    many_loops();
     retained_sort();
     searches();
     assert(first.live == 0);

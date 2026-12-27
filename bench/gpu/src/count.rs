@@ -1,4 +1,4 @@
-// One user-space instructions counter on the thread running the serial batch.
+// One user-space instructions counter on the thread running a batch or chunk.
 // Pin it so an unavailable hardware counter fails instead of multiplexing.
 #[cfg(target_os = "linux")]
 pub fn instructions(run: impl FnOnce()) -> std::io::Result<u64> {

@@ -76,21 +76,48 @@ fn cpu<T: Sync>(
 ) {
     let n = rayon::current_num_threads().min(MATCHES);
     let size = MATCHES.div_ceil(n);
-    let workers: Vec<_> = (0..n).map(|_| make()).collect();
+    // An edit needs just one script to answer a question. Do not charge it
+    // for compiling a separate live script for every parallel chunk.
+    let initial = time.then(Instant::now);
+    let first = make();
+    if let Some(start) = initial {
+        let mut out = vec![i64::MIN; MATCHES];
+        fill(&mut out, 0, |s| play(&first, s));
+        let elapsed = start.elapsed();
+        verify(name, &out, expected);
+        println!(
+            "{name} load and first serial batch {:.2} ms",
+            elapsed.as_secs_f64() * 1e3
+        );
+    }
+    let workers: Vec<_> = std::iter::once(first)
+        .chain((1..n).map(|_| make()))
+        .collect();
     let one = |out: &mut [i64]| fill(out, 0, |s| play(&workers[0], s));
+    let chunk = |i: usize, out: &mut [i64]| fill(out, i * size, |s| play(&workers[i], s));
     measure(&format!("{name} 1"), expected, time, one);
+    measure(&format!("{name} {n}"), expected, time, |out| {
+        out.par_chunks_mut(size)
+            .enumerate()
+            .for_each(|(i, part)| chunk(i, part));
+    });
     #[cfg(target_os = "linux")]
     if std::env::args().any(|a| a == "--count") {
         let mut out = vec![i64::MIN; MATCHES];
         let count = count::instructions(|| one(&mut out)).expect("Linux user instructions counter");
         verify(name, &out, expected);
         println!("{name} {count} instructions for one serial batch");
+        out.fill(i64::MIN);
+        let total: u64 = out
+            .par_chunks_mut(size)
+            .enumerate()
+            .map(|(i, part)| {
+                count::instructions(|| chunk(i, part)).expect("Linux worker instructions counter")
+            })
+            .sum();
+        verify(name, &out, expected);
+        println!("{name} {total} instructions summed across {n} chunks");
     }
-    measure(&format!("{name} {n}"), expected, time, |out| {
-        out.par_chunks_mut(size).enumerate().for_each(|(i, chunk)| {
-            fill(chunk, i * size, |s| play(&workers[i], s));
-        });
-    });
 }
 
 fn report(expected: &[i64]) {

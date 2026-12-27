@@ -70,6 +70,33 @@ def failures(d, *flags):
     return set(re.findall(r"^FAIL (\S+)", r.stdout, re.M)), int(m[3])
 
 
+# Both a function and a test infer P and call a specialization. Neither spells P.
+# Reordering its fields changes the printed value. The independent test stays cached.
+with tempfile.TemporaryDirectory() as d:
+    path = pathlib.Path(d, f"points.{pathlib.Path(compiler).name}")
+    body = """
+function first<T>(x: T, y: T): T { return x }
+function point(): string {
+    const p = { a: first(1, 3), b: 2 }
+    return String(p)
+}
+test("indirect", () => { expect(point()).toBe("{ a: 1, b: 2 }") })
+test("direct", () => {
+    const p = { a: first(1, 3), b: 2 }
+    expect(String(p)).toBe("{ a: 1, b: 2 }")
+})
+test("plain", () => { expect(1 == 1) })
+"""
+    path.write_text("type P = { a: int, b: int }" + body)
+    assert failures(d) == (set(), 0)
+    assert failures(d) == (set(), 3)
+    for changed in ("type P = { b: int, a: int }" + body,
+                    "type P = { a: int, b: int }" + body.replace("return x", "return y")):
+        path.write_text(changed)
+        assert failures(d) == ({"indirect", "direct"}, 1)
+        assert failures(d, "--no-cache")[0] == {"indirect", "direct"}
+
+
 edits = reused = flips = 0
 enough = Enough(seconds, edits=80)
 while enough.more(edits=edits):

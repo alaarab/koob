@@ -161,14 +161,29 @@ fn shared(seed: u64) {
     let both = [parts(plain()), parts(plain())];
     let states = both.each_ref().map(|s| s.call("start", []).unwrap());
     let hashes = states.each_ref().map(|w| w.hash());
+    let lists = both.each_ref().map(|s| s.list(&[2i64, 3, 5, 7]).unwrap());
+    let pick = both.each_ref().map(|s| s.quick::<(&Value, i64), i64>("pick").unwrap());
+    let share = both.each_ref().map(|s| s.batch::<[i64; 2], i64>("share").unwrap());
     let want = both[0].call("update", [states[0].clone(), 0.1.into()]).unwrap().hash();
     std::thread::scope(|scope| {
         for t in 0..8 {
             let (both, states) = (&both, &states);
+            let (lists, pick, share) = (&lists, &pick, &share);
             scope.spawn(move || {
                 let mut r = Random(seed + t);
                 for _ in 0..400 {
                     let a = r.below(2) as usize;
+                    // Rust holds an unlocked slice while another thread can fail,
+                    // sweep the heap or change a snapshot of the very same list.
+                    let view = lists[a].as_slice();
+                    let mut own = lists[a].value().clone().into_list::<i64>().unwrap();
+                    own.as_mut_slice().unwrap()[2] = 100 + t as i64;
+                    assert_eq!(pick[a].call((own.value(), 2)).unwrap(), 100 + t as i64);
+                    assert_eq!(pick[a].call((lists[a].value(), 2)).unwrap(), 5);
+                    let mut out = [0; 2];
+                    assert!(share[a].call(&[[7, 2], [1, 0]], &mut out).is_err());
+                    assert_eq!(out[0], 3);
+                    assert_eq!(view, [2, 3, 5, 7]);
                     match r.below(5) {
                         // In both directions at once.
                         0 | 1 => assert_eq!(both[a].adopt(&states[1 - a]).unwrap().hash(), hashes[a]),

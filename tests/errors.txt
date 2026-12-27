@@ -599,3 +599,24 @@ function f(): int[] { return [2, 1].sort((a, b) => { while (a > b) { return 7 } 
 ---
 function f(c: boolean): int { return (c ? [] : { 1: 2 }).length }
 => 1: an empty map is `{}`
+---
+type Eight<T> = { a: T, b: T, c: T, d: T, e: T, f: T, g: T, h: T }
+type Large = { data: Eight<Eight<Eight<Eight<Eight<int>>>>> }
+type Twice = { left: Large, right: Large }
+=> 3: this struct needs more than 65535 values including nested fields. Put some of them in a list
+---
+type Eight<T> = { a: T, b: T, c: T, d: T, e: T, f: T, g: T, h: T }
+type Large = { data: Eight<Eight<Eight<Eight<Eight<int>>>>> }
+enum Choice { None, Both(Large, Large) }
+=> 3: this enum needs more than 65535 values including nested fields. Put some of them in a list
+---
+type Eight<T> = { a: T, b: T, c: T, d: T, e: T, f: T, g: T, h: T }
+type Large = { data: Eight<Eight<Eight<Eight<Eight<int>>>>> }
+function double(ref x: Large): Large { return x }
+=> 3: this result including `ref` parameters needs more than 65535 values including nested fields. Put some of them in a list
+---
+type Eight<T> = { a: T, b: T, c: T, d: T, e: T, f: T, g: T, h: T }
+type Large = { data: Eight<Eight<Eight<Eight<Eight<int>>>>> }
+function swap<T>(ref a: T, ref b: T) { const x = a; a = b; b = x }
+function run(xs: Large[]) { let x = xs[0]; let y = xs[1]; swap(x, y) }
+=> 3: this parameter list needs more than 65535 values including nested fields. Put some of them in a list

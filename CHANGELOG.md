@@ -2,6 +2,8 @@
 
 ## 0.1.5
 
+- **Objects and enums can hold more than 64 values.** The new limit is 65,535 slots, counting nested fields and the tag of an enum.
+  The same limit applies separately to a call's arguments and to its results, including updated `ref` parameters.
 - **New: `koob run --profile PATH` and `koob test --profile PATH`** show which functions and lines take the CPU time, library work included. Some systems take
   only about 100 samples a second, so let it run for a few seconds. On Linux and macOS, not on Windows.
 - **A program may use half of the computer's memory, and at most 64 GB.** Until 0.1.4 it was always 64 GB, so one that never stops asking for more could take

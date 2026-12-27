@@ -64,6 +64,8 @@ impl Target {
 
 struct Out {
     code: String,
+    /// The functions with more arguments than a browser can take individually.
+    packed: HashSet<usize>,
     /// The functions whose calls first look at what is known.
     memo: HashSet<usize>,
     texts: Vec<Rc<str>>,
@@ -119,6 +121,9 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
     if let Target::Page(p) = &target {
         o.memo = p.memo.clone();
     }
+    // A browser accepts up to 1000 parameters. Leave room for the return address
+    // of a struct and the runtime pointer. A Part can be built into a wasm program too.
+    o.packed.extend(funcs.iter().zip(&bodies).filter_map(|(&i, b)| (b.params > 998).then_some(i)));
     o.part = matches!(target, Target::Part(_));
     if o.part {
         o.lists = (0..p.types.list_count()).collect();
@@ -151,6 +156,13 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
     o.shapes(bodies.iter(), &mut s);
     o.data(p, &mut s);
     for (&i, b) in funcs.iter().zip(&bodies) {
+        if o.packed.contains(&i) {
+            let fields: String = (0..b.params).map(|k| format!("{} r{k}; ", reg_type(b, k))).collect();
+            writeln!(s, "struct args{i} {{ {fields}}};").unwrap();
+            // This also packs calls from the entry points that pass the page's state.
+            let run = if o.part { "run, " } else { "" };
+            writeln!(s, "#define f{i}({run}...) packed{i}({run}(struct args{i}){{__VA_ARGS__}})").unwrap();
+        }
         writeln!(s, "{};", o.head(i, b)).unwrap();
     }
     if let Target::Page(page) = &target {
@@ -497,7 +509,7 @@ fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
 impl Out {
     fn new(p: &Program) -> Out {
         Out {
-            code: String::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
+            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
             part: false, line: 0, single: p.single,
         }
     }
@@ -506,6 +518,10 @@ impl Out {
     }
     /// The functions of a `Part` hand on a pointer to what they need of the heap.
     fn head(&self, i: usize, b: &Body) -> String {
+        if self.packed.contains(&i) {
+            let run = if self.part { "Run *restrict run, " } else { "" };
+            return format!("static {} packed{i}({run}struct args{i} args)", ret_type(&b.returns));
+        }
         let params: Vec<String> = self.part.then(|| "Run *restrict run".into()).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
         let params = if params.is_empty() { "void".into() } else { params.join(", ") };
         format!("static {} {}({params})", ret_type(&b.returns), self.name(i))
@@ -558,6 +574,11 @@ impl Out {
     }
     fn func(&mut self, i: usize, b: &Body) {
         writeln!(self.code, "{} {{", self.head(i, b)).unwrap();
+        if self.packed.contains(&i) {
+            for k in 0..b.params {
+                writeln!(self.code, "{} r{k} = args.r{k};", reg_type(b, k)).unwrap();
+            }
+        }
         self.places = places(b);
         for kind in ["int64_t", "double", "float", "char"] {
             let is = |&k: &usize| kind == if self.places[k] { "char" } else { reg_type(b, k) };

@@ -1,0 +1,26 @@
+type Row = { a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int }
+type Grid = { a: Row, b: Row, c: Row, d: Row, e: Row, f: Row, g: Row, h: Row }
+type State = { grid: Grid, updates: int[], label: string }
+
+function start(): State {
+  const r: Row = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 }
+  return { grid: { a: r, b: r, c: r, d: r, e: r, f: r, g: r, h: r }, updates: [], label: "" }
+}
+
+function update(ref s: State, input: Input, seconds: number) {
+  s.grid.h.h += int(input.x) + 1
+  s.updates.push(s.grid.h.h)
+  s.label = `step ${s.updates.length}`
+}
+function draw(s: State) uses Canvas { s.updates.reverse() }
+
+test("a change beyond the first 64 values leaves the old state alone", () => {
+  let states = [start()]
+  const before = states
+  update(states[0], noInput(), 0.5)
+  expect(states[0].grid.h.h).toBe(9)
+  expect(states[0].label).toBe("step 1")
+  expect(states[0].updates).toBe([9])
+  expect(states != before)
+  expect(before[0]).toBe(start())
+})

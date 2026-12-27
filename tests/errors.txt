@@ -96,7 +96,7 @@ Console.line("x")
 function main() uses Console {
 let s = readLine()
 }
-=> 2: there is no function `readLine`. Use `readInput()` for all of the input, and `readInput().lines()` for its lines
+=> 2: there is no function `readLine`. Use `console.readLine()` for one line or `readInput()` for all of the input
 ---
 function main() uses Console {
 let s = stdin.lines()

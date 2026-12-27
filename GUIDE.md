@@ -188,7 +188,8 @@ Everything there is. A name from JavaScript that isn't here doesn't exist. Your 
   For a floating-point number, `Number("bad")` gives `NaN` instead.
   `String(x)`, `x.toFixed(2)`, `int(x)`, `Math.floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `atan2`, `exp`, `log`, `hypot`, `sign`, `imul`, `PI`,
   `clamp(x, low, high)`, `remainder(a, b)` (never negative).
-- **Console**: `console.log(a, b)`, `console.error(s)`, `readInput()` (all of standard input as a string), `args()`.
+- **Console**: `console.log(a, b)`, `console.error(s)`, `readInput()` (all remaining standard input as a string), `args()`.
+  `console.readLine()` flushes output and reads one line, including its line break if present. Only end of input gives `""`.
   **Files**: `readFile(path)`, `writeFile(path, text)`, `fileExists(path)`, `listFiles(folder)`.
   Strings are always UTF-8. Input, arguments and files that aren't stop the program, with the place of the first wrong byte. `isTextFile(path)` says if `readFile` can read it.
   **Clock**: `Date.now()`, `sleep(ms)`. **Random**: `Math.random()`, `randomInt(n)`.

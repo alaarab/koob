@@ -198,6 +198,7 @@ test("fake files", { Files: fake, Console: fake }, () => {
   writeFile("a", "one\n")
   writeFile("a", readFile("a") + "two")
   console.log("hidden")
+  expect(console.readLine()).toBe("")
   expect(readFile("a").lines() == ["one", "two"] && readInput() == "" && args() == [])
   const data = "one" + String.fromCodePoint(0) + "two"
   writeFile("a", data)

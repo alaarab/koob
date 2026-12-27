@@ -45,3 +45,8 @@ another 35 s queued. With the pipe held open, the Rust executable returned
 `joined A` while the original Koob executable using `readInput().lines()`
 produced nothing within the two-second check. Closing the pipe produced
 the expected reply. That exposed the missing line-input operation.
+
+The current Koob driver uses `console.readLine()`. It keeps a line break,
+so a blank input line differs from end of input. Both Koob modes and Rust
+answered join, say, drop and rejoin one command at a time with stdin open.
+Try `koob run bench/write/chat` and send `join A`, then `say A hello`.

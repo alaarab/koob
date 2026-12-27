@@ -51,7 +51,9 @@ function handle(ref r: Room, command: string): string[] {
 
 function main() uses Console {
   let r = room()
-  for (const command of readInput().lines()) {
+  while (true) {
+    const command = console.readLine()
+    if (command == "") break
     for (const reply of handle(r, command)) console.log(reply)
   }
 }

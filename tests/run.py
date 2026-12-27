@@ -917,6 +917,18 @@ def errors():
     return f"{len(all_of_it)} programs"
 
 
+def check_command():
+    """Type-check the whole program without running its tests or main."""
+    with tempfile.TemporaryDirectory() as d:
+        source = pathlib.Path(d) / f"main.{name}"
+        source.write_text('function main() { expect(false) }\ntest("fails", () => { expect(false) })')
+        run(compiler, "check", d)
+        source.write_text('test("wrong type", () => { if (1) return })')
+        out = run(compiler, "check", source, code=1)
+        assert "the condition should be boolean" in out, out
+    return "valid and invalid programs"
+
+
 def guide():
     """Run the guide and the complete examples in the README, including their assertions."""
     text = run(compiler, "guide")
@@ -1096,6 +1108,7 @@ jobs["the example page"] = lambda: page("examples/todo")
 for f in ("trees", "change", "generics", "functions", "numbers"):
     jobs[f"optimized {f}"] = lambda f=f: optimized(f)
 jobs["the guide"] = guide
+jobs["check command"] = check_command
 jobs["what errors say"] = errors
 jobs["long sum"] = long_sum
 jobs["shared conditions"] = conditions

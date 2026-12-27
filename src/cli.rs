@@ -11,6 +11,7 @@ const USAGE: &str = concat!(
     "  new FOLDER                        start a program, with notes for AI agents\n",
     "  test [--profile] PATH [--no-cache] [--list]\n",
     "                                    run the tests that an edit could affect\n",
+    "  check PATH                        report mistakes without running the program or tests\n",
     "  watch PATH                        run them again on every save\n",
     "  run [--profile] PATH [ARGUMENTS]  run main() right away\n",
     "  --profile                         show CPU time by function and line\n",
@@ -426,6 +427,10 @@ pub fn main() {
         if profile { jit::profile::enable(p.file_names()); }
     };
     let code = match (cmd.as_str(), rest) {
+        ("check", []) => {
+            refresh(&mut p);
+            !p.check(|_| ()) as i32
+        }
         ("watch", []) => match on_save(&mut p, |_| (), |p, start| { p.test(start, true, false); }) {
             Ok(()) => 0,
             Err(e) => fail(&format!("{path}: {e}")),

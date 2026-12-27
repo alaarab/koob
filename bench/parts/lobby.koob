@@ -1,0 +1,35 @@
+import { openLobby, SeatAction, seatCommand, receiveSeat, finishRound } from "../../examples/parts/lobby"
+
+// Eight players, 32 rounds. Replace a player every eight rounds and
+// redeliver a command from the previous ballot before each fresh vote.
+export function lobby(seed: int): int {
+  const base = (seed & 65535) + 1
+  let room = openLobby(base, 8)
+  let total = 0
+  for (let i = 0; i < 8; i++) {
+    if (receiveSeat(room, base + i, seatCommand(room, i, SeatAction.Sit))) total++
+  }
+  let late = seatCommand(room, 0, SeatAction.Rematch)
+  let previous = base
+  for (let r = 0; r < 32; r++) {
+    const first = (base + r * 3) & 7
+    if (r > 0 && (r & 7) == 0) {
+      const sender = room.seats[first].player
+      if (receiveSeat(room, sender, seatCommand(room, first, SeatAction.Leave))) total++
+      if (receiveSeat(room, base + r, seatCommand(room, first, SeatAction.Sit))) total++
+    }
+    if (receiveSeat(room, previous, late)) total -= 1000
+    const action = (r & 7) == 0 ? SeatAction.Ready : SeatAction.Rematch
+    late = seatCommand(room, first, action)
+    previous = room.seats[first].player
+    for (let i = 0; i < 8; i++) {
+      const seat = (first + i) & 7
+      const sender = room.seats[seat].player
+      if (receiveSeat(room, sender, seatCommand(room, seat, action))) {
+        total += sender * (room.votes + 1)
+      }
+    }
+    if (finishRound(room, base, r + 1)) total += room.round
+  }
+  return total + room.version
+}

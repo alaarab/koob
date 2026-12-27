@@ -1,0 +1,51 @@
+// A sparse schedule. Only ticks with pending events take up space.
+// Record the enqueue order in the replay, since it breaks ties on a tick.
+export type TickEvents<T> = { tick: int, pending: Record<int, T[]> }
+
+export function tickEvents<T>(firstTick: int): TickEvents<T> {
+  return { tick: firstTick, pending: {} }
+}
+
+export function enqueueAt<T>(ref q: TickEvents<T>, tick: int, item: T): boolean {
+  if (tick < q.tick) return false
+  if (tick in q.pending) q.pending[tick].push(item)
+  else q.pending[tick] = [item]
+  return true
+}
+
+// Call once per simulation tick. Handlers can only schedule later ticks.
+export function nextEvents<T>(ref q: TickEvents<T>): T[] {
+  const now = q.tick
+  q.tick++
+  if (!(now in q.pending)) return []
+  const items = q.pending[now]
+  delete q.pending[now]
+  return items
+}
+
+test("deliver a tick in enqueue order, including duplicates", () => {
+  let q = tickEvents<string>(4)
+  expect(enqueueAt(q, 6, "end"))
+  expect(enqueueAt(q, 4, "open"))
+  expect(enqueueAt(q, 4, "score"))
+  expect(enqueueAt(q, 4, "score"))
+  expect(nextEvents(q)).toBe(["open", "score", "score"])
+  expect(!enqueueAt(q, 4, "late"))
+  expect(nextEvents(q).length).toBe(0)
+  expect(nextEvents(q)).toBe(["end"])
+  expect(q.pending.length).toBe(0)
+})
+
+test("a replay keeps its own pending events and cursor", () => {
+  let q = tickEvents<int[]>(0)
+  let move = [7]
+  enqueueAt(q, 1000000000, [0])
+  enqueueAt(q, 0, move)
+  let replay = q
+  move[0] = 8
+  enqueueAt(q, 0, move)
+  expect(nextEvents(q)).toBe([[7], [8]])
+  expect(replay.tick).toBe(0)
+  expect(nextEvents(replay)).toBe([[7]])
+  expect(replay).toBe(q)
+})

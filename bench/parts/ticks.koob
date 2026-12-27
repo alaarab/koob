@@ -1,0 +1,17 @@
+import { after, cooldown, tryUse, takeDue } from "../../examples/parts/ticks"
+
+// Ten seconds at 60 Hz for 128 units, each attacking and taking periodic damage.
+export function ticks(seed: int): int {
+  let score = 0
+  for (let unit = 0; unit < 128; unit++) {
+    const phase = (unit + (seed & 15)) & 15
+    let attack = cooldown()
+    let poison = after(0, phase)
+    for (let tick = 0; tick < 600; tick++) {
+      if (tryUse(attack, tick, 15 + phase)) score += tick + unit
+      const hits = takeDue(poison, tick, 20)
+      if (hits > 0) score -= hits * (tick + 1)
+    }
+  }
+  return score
+}

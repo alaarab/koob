@@ -1,0 +1,21 @@
+import { tickEvents, enqueueAt, nextEvents } from "../../examples/parts/events"
+
+// Each tick, eight actors schedule hits up to seven ticks ahead.
+export function events(seed: int): int {
+  let q = tickEvents<int>(0)
+  let total = 0
+  for (let tick = 0; tick < 71; tick++) {
+    if (tick < 64) {
+      for (let actor = 0; actor < 8; actor++) {
+        const hit = (seed & 65535) + tick * 8 + actor
+        enqueueAt(q, tick + ((hit ^ (hit >> 3)) & 7), hit)
+      }
+    }
+    let order = 0
+    for (const hit of nextEvents(q)) {
+      order++
+      total += (tick + 1) * order * hit
+    }
+  }
+  return total
+}

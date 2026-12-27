@@ -1,0 +1,15 @@
+import { shortestPath } from "../../examples/parts/path"
+
+// Cross a 32 by 24 board with scattered walls. The left and bottom edges stay open.
+export function path(seed: int): int {
+  let state = seed & 0xffffffff
+  let walls: boolean[] = []
+  for (let i = 0; i < 768; i++) {
+    state = (state * 1664525 + 1013904223) & 0xffffffff
+    walls.push(i % 32 != 0 && i < 736 && state < 0x40000000)
+  }
+  const route = shortestPath({ width: 32, walls }, 0, 767)
+  let result = 0
+  for (const tile of route) result = (result * 31 + tile) & 0xffffffff
+  return result
+}

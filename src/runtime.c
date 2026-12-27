@@ -2142,11 +2142,15 @@ static void stop_helpers(void) {
 #ifdef _WIN32
 static DWORD WINAPI helper_thread(void *unused) { return helper(unused), 0; }
 static int64_t core_count(void) {
+    // The mask is 0 if the process has processors of several groups.
+    DWORD_PTR allowed, all;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &all) && allowed) return __builtin_popcountll(allowed);
     SYSTEM_INFO i;
     GetSystemInfo(&i);
     return i.dwNumberOfProcessors;
 }
 #else
+// How many processors this process may use. macOS can't keep a process to some of them.
 static int64_t core_count(void) {
 #ifdef __linux__
     cpu_set_t allowed;

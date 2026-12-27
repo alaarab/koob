@@ -88,13 +88,34 @@ static void short_loop(void) {
     assert(helper_count == 0);
 }
 
-int main(void) {
+// A process can be kept to fewer processors than the computer has.
+static void allowed_cores(void) {
 #ifdef __linux__
-    // A process can be restricted to fewer CPUs than the machine has.
-    cpu_set_t allowed;
-    if (sched_getaffinity(0, sizeof allowed, &allowed) == 0)
-        assert(core_count() == CPU_COUNT(&allowed));
+    cpu_set_t before, one;
+    assert(sched_getaffinity(0, sizeof before, &before) == 0);
+    int k = 0;
+    while (!CPU_ISSET(k, &before)) k++;
+    CPU_ZERO(&one);
+    CPU_SET(k, &one);
+    assert(sched_setaffinity(0, sizeof one, &one) == 0);
+    assert(core_count() == 1);
+    assert(sched_setaffinity(0, sizeof before, &before) == 0);
+    assert(core_count() == CPU_COUNT(&before));
+#elif defined(_WIN32)
+    DWORD_PTR before, all;
+    assert(GetProcessAffinityMask(GetCurrentProcess(), &before, &all));
+    // Without a mask, the process has processors of several groups.
+    if (before) {
+        assert(SetProcessAffinityMask(GetCurrentProcess(), before & (0 - before)));
+        assert(core_count() == 1);
+        assert(SetProcessAffinityMask(GetCurrentProcess(), before));
+    }
 #endif
+    assert(core_count() >= 1);
+}
+
+int main(void) {
+    allowed_cores();
     short_loop();
     retained_sort();
     searches();

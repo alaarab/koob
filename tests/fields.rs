@@ -198,3 +198,20 @@ function swap(ref a: Grid, ref b: Grid) { let tmp = a; a = b; b = tmp }
     assert_eq!(swap.call(([1; 64], [2; 64])).unwrap(), ([2; 64], [1; 64]));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn raw_case_after_sixty_four_fields() {
+    let fields = (0..64).map(|i| format!("f{i}: int")).collect::<Vec<_>>().join(", ");
+    let dir = folder("wide-case", &format!("
+        enum Side {{ Left, Right }}
+        type Row = {{ {fields}, side: Side }}
+        function empty(): Row[] {{ return [] }}
+    "));
+    let script = Script::load(&dir).unwrap();
+    let mut rows = script.call("empty", []).unwrap();
+    type Row = ([i64; 64], UncheckedCase);
+    let items: Vec<Row> = vec![([7; 64], UncheckedCase(1)), ([9; 64], UncheckedCase(0))];
+    rows.write("", "", items.clone()).unwrap();
+    assert_eq!(rows.read::<Row>("", "").unwrap(), items);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -1,0 +1,22 @@
+// Sum the positions inside a moving interval. The positions are sorted.
+function inside(xs: int[], begin: int, end: int, lo: int, hi: int): int {
+  if (begin == end) return 0
+  const mid = Math.floor((begin + end) / 2)
+  const x = xs[mid]
+  let total = x >= lo && x <= hi ? x : 0
+  if (lo < x) total += inside(xs, begin, mid, lo, hi)
+  if (x < hi) total += inside(xs, mid + 1, end, lo, hi)
+  return total
+}
+
+function main() uses Console {
+  const rounds = parseInt(args()[0])
+  let xs: int[] = []
+  for (let i = 0; i < 4095; i++) xs.push(5 * i + i % 3)
+  let answer = 0
+  for (let i = 0; i < rounds; i++) {
+    const center = i * 101 % 20480
+    answer += inside(xs, 0, xs.length, center - 29, center + 29)
+  }
+  console.log(answer)
+}

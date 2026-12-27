@@ -36,13 +36,18 @@ export function forNeighbors(grid: SpatialGrid, i: int, radius: int, visit: (j: 
   const top = Math.trunc(Math.max(0, p.y - r) / grid.size)
   const right = Math.min(grid.columns - 1, Math.trunc((p.x + r) / grid.size))
   const bottom = Math.min(grid.rows - 1, Math.trunc((p.y + r) / grid.size))
+  const squared = r * r
   for (let y = top; y <= bottom; y++) {
-    for (let x = left; x <= right; x++) {
-      let j = grid.first[y * grid.columns + x]
+    const row = y * grid.columns
+    const end = row + right
+    for (let cell = row + left; cell <= end; cell++) {
+      let j = grid.first[cell]
       while (j >= 0) {
-        const dx = grid.points[j].x - p.x
-        const dy = grid.points[j].y - p.y
-        if (j != i && dx * dx + dy * dy <= r * r) visit(j)
+        if (j != i) {
+          const dx = grid.points[j].x - p.x
+          const dy = grid.points[j].y - p.y
+          if (dx * dx + dy * dy <= squared) visit(j)
+        }
         j = grid.next[j]
       }
     }

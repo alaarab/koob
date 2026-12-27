@@ -10,7 +10,12 @@ struct SpatialGrid {
 fn spatial_grid(points: Vec<(i64, i64)>, width: i64, height: i64, size: i64) -> SpatialGrid {
     if width <= 0 || height <= 0 || width > 0x7fffffff || height > 0x7fffffff || size <= 0 {
         return SpatialGrid {
-            points: vec![], columns: 0, rows: 0, size: 1, first: vec![], next: vec![],
+            points: vec![],
+            columns: 0,
+            rows: 0,
+            size: 1,
+            first: vec![],
+            next: vec![],
         };
     }
     let columns = 1 + (width - 1) / size;
@@ -25,7 +30,14 @@ fn spatial_grid(points: Vec<(i64, i64)>, width: i64, height: i64, size: i64) -> 
         next[i] = first[cell];
         first[cell] = i as i64;
     }
-    SpatialGrid { points, columns, rows, size, first, next }
+    SpatialGrid {
+        points,
+        columns,
+        rows,
+        size,
+        first,
+        next,
+    }
 }
 
 fn for_neighbors(grid: &SpatialGrid, i: usize, radius: i64, mut visit: impl FnMut(usize)) {
@@ -38,15 +50,19 @@ fn for_neighbors(grid: &SpatialGrid, i: usize, radius: i64, mut visit: impl FnMu
     let top = (py - r).max(0) / grid.size;
     let right = (grid.columns - 1).min((px + r) / grid.size);
     let bottom = (grid.rows - 1).min((py + r) / grid.size);
+    let squared = r * r;
     for y in top..=bottom {
-        for x in left..=right {
-            let mut j = grid.first[(y * grid.columns + x) as usize];
+        let row = y * grid.columns;
+        for cell in row + left..=row + right {
+            let mut j = grid.first[cell as usize];
             while j >= 0 {
-                let (qx, qy) = grid.points[j as usize];
-                let dx = qx - px;
-                let dy = qy - py;
-                if j as usize != i && dx * dx + dy * dy <= r * r {
-                    visit(j as usize);
+                if j as usize != i {
+                    let (qx, qy) = grid.points[j as usize];
+                    let dx = qx - px;
+                    let dy = qy - py;
+                    if dx * dx + dy * dy <= squared {
+                        visit(j as usize);
+                    }
                 }
                 j = grid.next[j as usize];
             }

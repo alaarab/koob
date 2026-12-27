@@ -151,3 +151,36 @@ At 131,072 units, eight million HP reads with the lock took 11.1 ms built and
 12.1 and 11.7 ms respectively. This run gave no consistent reason to split the
 fields of a list automatically, even before counting the cost of maintaining
 the column. Load on this machine limits the precision of the timings.
+
+## Runtime operations
+
+`python3 bench/memory.py --events` builds with clang source coverage, reads function
+entries using `llvm-profdata` and `llvm-cov`, and subtracts the zero-tick counts. The
+instrumented executable is checked against release Rust separately and never timed.
+These are logical calls in the built program. An allocation may reuse a free block.
+The nested columns count individual reference visits inside lists.
+
+| Default workload | Allocations | List copies or growth | Slice calls | Nested retains | Nested releases |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prediction with `SKIP_WHOLE_SLICE=1` | 2,080 | 32 | 2,048 | 16,777,216 | 16,777,216 |
+| Prediction, slice or assignment | 64 | 64 | 0 | 262,144 | 262,144 |
+| Visible queue | 2,816 | 2,816 | 0 | 0 | 0 |
+| Direct, both lookups and both HP scans | 0 | 0 | 0 | 0 | 0 |
+
+On the 32 changing ticks, prediction now copies the outer list and one inventory.
+The previous eager slice allocated the outer list on all 2,048 ticks. Sharing adds
+2,048 single retains while avoiding over 16 million nested retains. The queue
+makes 1,408,404 pushes and requests a block 11 times per tick, including the
+first allocation. Its remaining growth copies are an opportunity for workloads
+that repeatedly rebuild queues of similar size. Each map case does two million
+searches and allocates nothing during lookup.
+
+## Check against other workloads
+
+One run of all 14 workloads in `bench/suite` with one core gave the same numerical
+results in release Rust, built Koob and live Koob. Counting the complete processes
+including startup gave 13.24 billion instructions for Rust, 13.12 billion built
+and 19.92 billion live. Turning off just the inline push raised live to 20.02 billion.
+That is a 0.46% saving across this mix. Live still used 50% more instructions than Rust.
+The aggregate cannot attribute that gap to particular functions. These totals weight
+the longest computations most heavily and do not establish parity on individual programs.

@@ -48,6 +48,7 @@ pub(super) struct Profile {
     pub(super) place: i64,
     /// Where the blocks of its machine code start.
     pub(super) blocks: HashMap<FuncId, Vec<u32>>,
+    pub(super) edges: HashMap<FuncId, Vec<(u32, u32)>>,
 }
 
 /// The same places, but up to `size` and without gaps. Cranelift has no location for what it made itself, such as the steps of a
@@ -72,6 +73,31 @@ fn fill<T: Copy>(known: &[(u32, u32, T)], blocks: &[u32], size: u32) -> Vec<(u32
         if at < to { out.push((at, to, last)); }
     }
     out
+}
+/// A branch can need a block just to shuffle registers. If every incoming
+/// branch is on the same line, the shuffle belongs to that line as well.
+/// Never use the previous block in memory as evidence of control flow.
+fn branches<T: Copy + Eq>(spans: &mut [(u32, u32, Option<T>)], blocks: &[u32], edges: &[(u32, u32)]) {
+    if !spans.iter().any(|s| s.2.is_none()) { return; }
+    let mut incoming = HashMap::new();
+    for &(from, to) in edges {
+        let Ok(k) = blocks.binary_search(&from) else { continue };
+        let end = blocks.get(k + 1).copied().unwrap_or(u32::MAX);
+        let last = spans.partition_point(|s| s.0 < end);
+        let site = last.checked_sub(1).and_then(|i| spans[i].2);
+        let entry = incoming.entry(to).or_insert(site);
+        if *entry != site { *entry = None; }
+    }
+    for (start, _, site) in spans {
+        if site.is_none() { *site = incoming.get(start).copied().flatten(); }
+    }
+}
+#[test]
+fn branches_only_supply_an_unambiguous_line() {
+    let blocks = [0, 10, 20, 30, 40, 50];
+    let mut spans = fill(&[(0, 5, 'a'), (5, 8, 'b'), (12, 15, 'c')], &blocks, 60);
+    branches(&mut spans, &blocks, &[(0, 20), (0, 30), (10, 30), (10, 40), (50, 40)]);
+    assert_eq!(&spans[spans.len() - 4..], &[(20, 30, Some('b')), (30, 40, None), (40, 50, None), (50, 60, None)]);
 }
 #[test]
 fn code_without_a_location_stays_in_its_block() {
@@ -239,7 +265,9 @@ impl Profile {
             let mut add = |start: u32, end: u32, site| {
                 if start < end { spans.push((base + start as usize, base + end as usize, site)); }
             };
-            for (start, end, site) in before.into_iter().chain(fill(&known, &self.blocks[id], *size)).chain([(*size, *size, None)]) {
+            let mut filled = fill(&known, &self.blocks[id], *size);
+            branches(&mut filled, &self.blocks[id], &self.edges[id]);
+            for (start, end, site) in before.into_iter().chain(filled).chain([(*size, *size, None)]) {
                 // Code that nobody told us about only makes a profile less exact. Our tests want to know.
                 assert!(start == at || !check, "a profile has to know all code of a function, but {at} is followed by {start}");
                 add(at, start, own);
@@ -282,7 +310,7 @@ pub(super) fn call_place() -> i64 {
     unsafe { rt_call_place() as i64 }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Site {
     Line(usize, u32),
     Call(&'static str, Option<(usize, u32)>),

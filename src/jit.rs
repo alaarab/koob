@@ -487,7 +487,10 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         let placed = buffer.get_srclocs_sorted().iter().filter(|s| !s.loc.as_abs().is_default());
         let spans: Vec<_> = placed.map(|s| (s.start, s.end, s.loc.as_abs().bits())).collect();
         let relocs: Vec<_> = buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &cx.func, id)).collect();
-        let blocks = profiling.then(|| cx.compiled_code().unwrap().bb_starts.clone());
+        let blocks = profiling.then(|| {
+            let code = cx.compiled_code().unwrap();
+            (code.bb_starts.clone(), code.bb_edges.clone())
+        });
         let result = (id, buffer.min_alignment as u64, buffer.data().to_vec(), relocs, spans, blocks);
         cx.clear();
         let _ = give_back.send(cx);
@@ -570,8 +573,9 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         done
     });
     for (id, alignment, bytes, relocs, spans, blocks) in &mut compiled {
-        if let (Some(pr), Some(blocks)) = (&mut profile, blocks.take()) {
+        if let (Some(pr), Some((blocks, edges))) = (&mut profile, blocks.take()) {
             pr.blocks.insert(*id, blocks);
+            pr.edges.insert(*id, edges);
             pr.sources.push((*id, bytes.len() as u32, spans.clone()));
             for (_, _, loc) in spans { *loc = pr.trace_site(*loc); }
         }

@@ -1,0 +1,52 @@
+export type Address = { round: int, target: int }
+export type Command<T> = { seen: Address, action: T }
+
+export function send<T>(seen: Address, action: T): Command<T> {
+  return { seen, action }
+}
+
+// Each event occurs at most once. Try shorter orders first, even when a
+// longer one would undo the mistake. Keep counting after the first failure.
+export function orders<W, E>(name: string, events: E[], limit: int, initial: W,
+    advance: (world: W, event: E) => W, valid: (world: W) => boolean) uses Console, Files {
+  expect(events.length == 2 || events.length == 3)
+  expect(limit >= 1 && limit <= events.length)
+  for (const e of events) expect(events.filter(x => x == e).length == 1)
+  expect(valid(initial))
+
+  let tried = 0
+  let shortest: E[] = []
+  let prefixes: E[][] = [[]]
+  for (let depth = 1; depth <= limit; depth++) {
+    let next: E[][] = []
+    for (const prefix of prefixes) {
+      for (const event of events) {
+        if (prefix.includes(event)) continue
+        const order = [...prefix, event]
+        next.push(order)
+        let world = initial
+        for (const e of order) world = advance(world, e)
+        tried++
+        if (!valid(world) && shortest.length == 0) shortest = order
+      }
+    }
+    prefixes = next
+  }
+  console.log(`${name}: tried ${tried} orders up to ${limit} events`)
+  if (shortest.length > 0) {
+    console.log(`shortest failure: ${shortest}`)
+    let script = ""
+    // Inside a list the printer keeps the enum name (Event.Queue).
+    for (const e of shortest) script += `input ${String([e]).slice(1, -1)}\n+0.017\n`
+    script += "expect valid(world)\n"
+    let path = name + ".play"
+    let i = 1
+    while (fileExists(path) && readFile(path) != script) {
+      path = `${name}-${i}.play`
+      i++
+    }
+    if (!fileExists(path)) writeFile(path, script)
+    console.log(`saved ${path}`)
+    expect(shortest.length == 0)
+  }
+}

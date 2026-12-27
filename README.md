@@ -37,7 +37,9 @@ target/release/koob new
 ```
 
 `koob new` makes a puzzle in `game`, runs its tests and plays the first two moves in your terminal.
-Each digit flips a light and its neighbours. Add one digit to `koob run game 14` to light all seven.
+Each digit flips a light and its neighbours. At the prompt, press one more digit and Enter to light
+all seven. With input or output redirected it finishes automatically. Try your own moves with
+`koob run game 14`.
 To play with taps and see changes on save, run `koob play game` and open the address it prints.
 Use `koob new FOLDER --game` to choose another new or empty folder.
 

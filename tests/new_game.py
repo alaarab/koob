@@ -49,4 +49,24 @@ press Space
     call("new", "app")
     assert "pass greet" in call("test", "app", "--list")
 
+# A person at a terminal can finish the puzzle in the same command. Use
+# pipes above to verify that redirected commands never wait for input.
+if sys.platform in ("linux", "darwin"):
+    import os, pty
+    with tempfile.TemporaryDirectory() as folder:
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen([compiler, "new"], cwd=folder, stdin=slave, stdout=slave, stderr=slave) as p:
+                os.write(master, b"7\n")
+                try:
+                    assert p.wait(timeout=15) == 0
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                output = os.read(master, 4096).decode()
+                assert "#####.." in output and "All on in 3 moves" in output, output
+        finally:
+            os.close(master)
+            os.close(slave)
+
 print("created, tested, solved and restarted a game without a window")

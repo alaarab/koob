@@ -3,6 +3,7 @@ use crate::jit::{self, Outcome};
 use crate::project::{entry, reachable, Problem, Project};
 use crate::syntax::Test;
 use crate::{bots, cgen, check, drive, editor, hash, live, objects, page, web, NAME};
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -97,7 +98,23 @@ fn create(args: &[String]) -> Result<(), String> {
         if !project.test(start, true, false) || run(&mut project) != 0 {
             return Err(format!("could not start the game in {folder}"));
         }
-        println!("In {folder}, add a digit to `{NAME} run . 14` to finish, or try `{NAME} play .` for the browser.");
+        // Let a terminal player finish the puzzle. A command in a pipe must
+        // neither wait for a move nor consume input meant for the next command.
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            println!("Which light finishes the row? Type 1 to 7 and press Enter, or just Enter to skip.");
+            let mut reply = String::new();
+            std::io::stdin().read_line(&mut reply).map_err(why)?;
+            let key = reply.trim();
+            if matches!(key.as_bytes(), [b'1'..=b'7']) {
+                // Use the generated program's rules and display for the last move too.
+                let status = std::process::Command::new(std::env::current_exe().map_err(why)?)
+                    .args(["run", folder, &format!("14{key}")]).status().map_err(why)?;
+                if !status.success() {
+                    return Err(format!("could not play the last move in {folder}"));
+                }
+            }
+        }
+        println!("In {folder}, try your own moves with `{NAME} run . 14` or play in the browser with `{NAME} play .`.");
     }
     Ok(())
 }

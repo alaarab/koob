@@ -9,7 +9,8 @@ koob new
 ```
 
 This makes a puzzle in `game`, runs its tests and plays the first two moves in the terminal.
-Add a digit to `koob run game 14` to light all seven lights. Or use `koob play game` for the browser.
+Type the last digit and press Enter to light all seven. Try your own moves with `koob run game 14`
+or use `koob play game` for the browser.
 
 To start a command-line program instead, give `new` a folder name.
 

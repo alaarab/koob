@@ -49,6 +49,7 @@ pub struct Project {
     /// What an editor holds and may not have saved, which goes before the files on disk.
     pub open: HashMap<PathBuf, String>,
     pub passed: HashSet<Hash>,
+    pub references: bool,
 }
 
 /// Runs `f` with enough stack for code that is as deep as the parser allows, also in a compiler that
@@ -120,7 +121,7 @@ impl Project {
             let bytes = std::fs::read(cache_file(&dir)).unwrap_or_default();
             passed.extend(bytes.chunks_exact(32).map(|c| Hash::try_from(c).unwrap()));
         }
-        Project { dir, names, prelude, files: vec![], missed: false, imported: HashSet::new(), open: HashMap::new(), passed }
+        Project { dir, names, prelude, files: vec![], missed: false, imported: HashSet::new(), open: HashMap::new(), passed, references: false }
     }
 
     /// Reads the files that changed since the last call, and those that they import. Returns whether
@@ -340,7 +341,7 @@ impl Project {
                 *f = new.as_ref().unwrap_or(f);
             }
             let names = &*names;
-            let done = if page::used(&files) { page::check(&files, names, then) } else { check::check(&files, names).map(|p| then(&p)) };
+            let done = if page::used(&files) { page::check(&files, names, self.references, then) } else { check::check(&files, names, None, self.references).map(|p| then(&p)) };
             match done {
                 Ok(()) => return Ok(()),
                 Err(es) => errors.extend(es.into_iter().map(|(i, e)| (i, e.line, if paths.is_empty() { Names::without_tags(&e.msg) } else { linked.homes.explain(i, &e.msg, &paths) }))),

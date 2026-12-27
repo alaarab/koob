@@ -55,8 +55,20 @@ extern "C" {
 
 struct Error(usize, String);
 
+/// One generated entry, with the first script line for each implicit call.
+/// Expressions in the script already have their own line numbers.
+#[derive(Default)]
+pub(crate) struct ScriptEntry {
+    name: String,
+    preceding: u32,
+    pub start: u32,
+    pub step: Option<u32>,
+    pub draw: Option<u32>,
+}
+
 #[derive(Default)]
 struct Writer {
+    entry: ScriptEntry,
     /// Keep each script's line functions private to its entry point.
     prefix: String,
     /// The functions, on the same lines as in the script, and what calls them.
@@ -138,6 +150,7 @@ impl Writer {
         if !self.has_input {
             return Err(format!("begin with what the player does, as in `0 input ...`, which takes the game's {}", self.input));
         }
+        self.entry.step.get_or_insert((self.lines.len() - 1) as u32);
         let random = if self.random { format!("input = {MADE}.random(input, step, {}); ", self.game) } else { String::new() };
         let after = &self.after;
         let mut release = String::new();
@@ -161,6 +174,9 @@ impl Writer {
         let prefix = self.prefix.clone();
         // What a script shows can be called `at` too.
         let at = Names::written("at");
+        if matches!(word, "draw" | "picture") {
+            self.entry.draw.get_or_insert(line as u32);
+        }
         match word {
             "hold" | "press" => {
                 let names = self.keys(rest)?;
@@ -295,7 +311,7 @@ fn seconds(s: &str) -> Option<f64> {
 }
 
 /// Writes the script as code: functions that keep its line numbers, and the game's loop.
-fn translate(script: &str, game: &Game, track: bool, prefix: &str) -> Result<[String; 2], Error> {
+fn translate(script: &str, game: &Game, track: bool, prefix: &str) -> Result<(String, String, ScriptEntry), Error> {
     // Only code that the compiler writes has such names.
     if let Some(i) = script.lines().position(|l| l.contains(Names::TAG)) {
         return Err(Error(i + 1, "unexpected character".into()));
@@ -329,6 +345,9 @@ fn translate(script: &str, game: &Game, track: bool, prefix: &str) -> Result<[St
         let text = text.trim();
         if text.is_empty() || text.starts_with('#') {
             continue;
+        }
+        if w.entry.start == 0 {
+            w.entry.start = line as u32;
         }
         let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let (later, time) = word.strip_prefix('+').map_or((false, word), |t| (true, t));
@@ -370,7 +389,9 @@ let step = 0
 {}return 0\n}}\n",
         w.sample, w.main
     );
-    Ok([w.lines[1..].join("\n") + "\n", main])
+    w.entry.start = w.entry.start.max(1); // Even an empty script calls start.
+    w.entry.name = format!("{MADE}.{prefix}main");
+    Ok((w.lines[1..].join("\n") + "\n", main, w.entry))
 }
 
 static CANVAS: Mutex<Option<Canvas>> = Mutex::new(None);
@@ -387,37 +408,46 @@ extern "C" fn save_picture(path: *const c_char, len: i64, draws: *const Draw, n:
     }
 }
 
-/// Compile the game and its helpers once. Each script has its own source file
-/// for diagnostics and a separate entry so the heap, seed and timer start fresh.
-fn play(
-    p: &mut Project, game: &Game, scripts: &[(&str, &str)], timeout_ms: i64, track: bool,
-    mut each: impl FnMut(usize, Outcome) -> bool,
-) -> Result<bool, String> {
+/// Type-check all script expressions and loops together. Map can stop here.
+pub(crate) fn checked_scripts(
+    p: &mut Project, game: &Game, scripts: &[(&str, &str)], track: bool,
+    then: impl FnOnce(&Program, u32, &[ScriptEntry]),
+) -> Result<(), String> {
     let mut main = if game.keys { game.helpers() } else { String::new() };
     main += &game.checks();
     writeln!(main, "function {MADE}.time(step: int): string {{ return `${{(step / {STEPS}).{}(2)}} s ` }}", Names::written("toFixed")).unwrap();
-    let first = p.file_names().len() - page::FILES.len();
-    let driver = first + scripts.len();
     let shared_lines = main.lines().count() as u32;
     let mut preceding = 0;
     let mut files = Vec::new();
     let mut entries = Vec::new();
     for (i, &(name, text)) in scripts.iter().enumerate() {
         let prefix = if i == 0 { String::new() } else { format!("r{i}_") };
-        let [functions, body] = translate(text, game, track, &prefix).map_err(|Error(line, e)| format!("{name}:{line}: {e}"))?;
+        let (functions, body, mut entry) = translate(text, game, track, &prefix).map_err(|Error(line, e)| format!("{name}:{line}: {e}"))?;
         files.push((name, functions));
-        entries.push((format!("{MADE}.{prefix}main"), preceding));
+        entry.preceding = preceding;
+        entries.push(entry);
         preceding += body.lines().count() as u32;
         main += &body;
     }
     let lines: Vec<_> = files.iter().map(|(name, text)| (*name, text.as_str())).collect();
+    p.with(&lines, &[("the script", &main)], |p| p.checked(|prog| then(prog, shared_lines, &entries)))
+}
+
+/// Compile the game and its helpers once. Each script has its own source file
+/// for diagnostics and a separate entry so the heap, seed and timer start fresh.
+fn play(
+    p: &mut Project, game: &Game, scripts: &[(&str, &str)], timeout_ms: i64, track: bool,
+    mut each: impl FnMut(usize, Outcome) -> bool,
+) -> Result<bool, String> {
+    let first = p.file_names().len() - page::FILES.len();
+    let driver = first + scripts.len();
     let mut complete = true;
     let dir = if p.dir.is_dir() { p.dir.clone() } else { p.dir.parent().unwrap().to_path_buf() };
-    p.with(&lines, &[("the script", &main)], |p| p.checked(|prog| {
+    checked_scripts(p, game, scripts, track, |prog, shared_lines, entries| {
         let (width, height) = web::size(prog);
         *CANVAS.lock().unwrap() = Some(Canvas::new(width, height, &dir));
         unsafe { jit_picture = Some(save_picture) };
-        let roots: Vec<_> = entries.iter().map(|(name, _)| entry(prog, name).unwrap()).collect();
+        let roots: Vec<_> = entries.iter().map(|e| entry(prog, &e.name).unwrap()).collect();
         let h = hash::hash(prog);
         let code = jit::compile(prog, &reachable(&h.func_calls, roots.iter()), &[], true, None);
         for (i, root) in roots.into_iter().enumerate() {
@@ -428,8 +458,8 @@ fn play(
             // A single replay has one script file followed by one driver.
             // Report traps in generated code at the same place in either mode.
             if let Outcome::Failed(_, Some((file, line))) = &mut result {
-                if *file == driver && *line > shared_lines + entries[i].1 {
-                    *line -= entries[i].1;
+                if *file == driver && *line > shared_lines + entries[i].preceding {
+                    *line -= entries[i].preceding;
                 }
                 if *file == first + i {
                     *file = first;
@@ -443,7 +473,7 @@ fn play(
             }
         }
         code.free();
-    }))?;
+    })?;
     Ok(complete)
 }
 

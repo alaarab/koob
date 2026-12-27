@@ -90,7 +90,7 @@ function Page.press(state: {ty}, what: string, key: string): {ty} {uses} {{
 
 /// Checks a program that has HTML in it. `files` starts with the library. What the compiler adds
 /// counts as the files after those.
-pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Result<(), Vec<(usize, Error)>> {
+pub fn check(files: &[&File], names: &Names, references: bool, then: impl FnOnce(&Program)) -> Result<(), Vec<(usize, Error)>> {
     let mut names = names.clone();
     let own = files.len();
     let view = names.intern("view");
@@ -148,7 +148,7 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
     let mut captures: HashMap<Sym, Vec<(Sym, String)>> = HashMap::new();
     {
         let all: Vec<&File> = files.iter().copied().chain([&prelude, &first]).collect();
-        let p = check::check_with(&all, &names, Some(state.name))?;
+        let p = check::check(&all, &names, Some(state.name), false)?;
         for (n, v) in p.captures.borrow().iter() {
             captures.insert(*n, v.iter().map(|c| (c.0, p.show(c.1))).collect());
         }
@@ -223,7 +223,7 @@ pub fn check(files: &[&File], names: &Names, then: impl FnOnce(&Program)) -> Res
         handlers.push(File { funcs: vec![func], file: Some(k.file), ..File::default() });
     }
     let all: Vec<&File> = files.iter().copied().chain([&prelude, &second]).chain(&handlers).collect();
-    let p = check::check_with(&all, &names, Some(state.name))?;
+    let p = check::check(&all, &names, Some(state.name), references)?;
     then(&p);
     Ok(())
 }

@@ -4,7 +4,7 @@ mod count;
 #[path = "../src/model.rs"]
 mod model;
 use koob::{Engine, Script};
-use model::Candidate;
+use model::{Candidate, Unit};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -12,15 +12,6 @@ const N: usize = 200;
 const K: usize = 12;
 type Near = [[i64; K]; N];
 type Targets = [i64; N];
-
-struct Unit {
-    id: i64,
-    team: i64,
-    x: f64,
-    y: f64,
-    health: f64,
-    velocity: f64,
-}
 
 struct Wave {
     units: Vec<Unit>,
@@ -148,4 +139,23 @@ fn main() -> Result<(), String> {
     let mut rules: Vec<(&str, &Rule)> = vec![("Rust", &rust), ("built packed", &*built)];
     if let Some(live) = &live { rules.push(("live packed", &**live)); }
     bench(&rules)
+}
+
+#[test]
+fn offsets_and_declarations_come_from_the_host() {
+    use koob::Row;
+    #[derive(rows::Row)]
+    struct Padded {
+        flag: bool,
+        #[row(skip)]
+        _private: String,
+        width: f32,
+        r#move: i64,
+    }
+    let mut types = koob::Declarations::default();
+    types.row::<Padded>().unwrap();
+    types.row::<Padded>().unwrap();
+    assert_eq!(types.source(), "type Padded = { flag: boolean, width: number, move: int }\n");
+    assert_eq!(Padded::FIELDS[2].offset, std::mem::offset_of!(Padded, r#move));
+    assert_eq!(Padded::FIELDS[1].kind, koob::Cell::Single);
 }

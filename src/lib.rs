@@ -6,6 +6,7 @@ pub mod build;
 mod built;
 mod declarations;
 mod layout;
+mod row;
 mod script;
 
 macro_rules! modules {
@@ -20,6 +21,7 @@ pub mod cli;
 
 pub use built::Built;
 pub use declarations::Declarations;
+pub use row::{Row, RowField, RowScalar};
 pub use script::{Args, Batch, Engine, Flat, Gives, List, Object, Quick, Script, UncheckedCase, Value};
 #[doc(hidden)]
 pub use layout::Cell;

@@ -5,11 +5,8 @@ use koob::{Engine, Script, Value};
 use std::hint::black_box;
 use std::time::Instant;
 
-koob::fields! {
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    struct Source { x: f64, y: f64, power: f64, radius: f64 }
-}
+mod model;
+use model::Source;
 
 fn damage(all: &[Source], x: f64, y: f64) -> f64 {
     all.iter().map(|s| {
@@ -107,29 +104,29 @@ fn edit(m: &Meter, kib: usize) -> Result<(), String> {
     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!("damage.{}", koob::NAME));
     let save = |source: &str| std::fs::write(&file, source).map_err(|e| e.to_string());
-    let original = include_str!("../rules/damage.koob");
+    let original = include_str!(concat!(env!("OUT_DIR"), "/damage.koob"));
     let changed = original.replace("SCALE = 1.0", "SCALE = 2.0");
     save(original)?;
     let mut live = Script::load(&dir)?;
     let all = sources(kib);
     let mut state = live.quick::<&[Source], Value>("keep")?.call(&all)?;
-    let bind = |s: &Script| s.quick::<(Value, f64, f64), f64>("damage");
+    let bind = |s: &Script| s.quick::<(&Value, f64, f64), f64>("damage");
     let expected = damage(&all, 1., 2.);
     let old = bind(&live)?;
     save("function incomplete(")?;
     assert!(live.reload().is_err());
-    assert_eq!(bind(&live)?.call((state.clone(), 1., 2.))?, expected);
+    assert_eq!(bind(&live)?.call((&state, 1., 2.))?, expected);
     let mut double = false;
     m.run(&format!("edit to answer, {kib} KiB"), 1, |_| {
         double = !double;
         save(if double { &changed } else { original }).unwrap();
         let (rule, next) = live.reload_with(|s| Ok((bind(s)?, s.adopt(&state)?))).unwrap().unwrap();
         state = next;
-        let result = rule.call((state.clone(), 1., 2.)).unwrap();
+        let result = rule.call((&state, 1., 2.)).unwrap();
         assert_eq!(result, if double { expected * 2. } else { expected });
     });
     // A stale handle still belongs to the previous version.
-    assert!(old.call((state.clone(), 1., 2.)).is_err());
+    assert!(old.call((&state, 1., 2.)).is_err());
     std::fs::remove_dir_all(dir).map_err(|e| e.to_string())
 }
 
@@ -138,7 +135,7 @@ fn main() -> Result<(), String> {
     let built = Script::built(koob::built!("rules"), Engine::default())?;
     bench(&m, "built", &built)?;
     if Script::LIVE {
-        let live = Script::load(concat!(env!("CARGO_MANIFEST_DIR"), "/rules"))?;
+        let live = Script::load(concat!(env!("OUT_DIR"), "/damage.koob"))?;
         bench(&m, "live", &live)?;
         edit(&m, 2)?;
         edit(&m, 200)?;

@@ -86,3 +86,59 @@ cloning removed 606 instructions per damage call in both modes. At 64
 sources live still took 26% longer than Rust. Batch work into one call
 when possible. The benchmark tests recovery from an out-of-range index
 while Rust holds a slice and verifies the next result.
+
+## What the host writes
+
+The example's [model](../../bench/inside/src/model.rs) is the Rust type
+definition shared by the build script and host. Wrap plain named records in
+`koob::fields!` and fieldless enums in `koob::cases!`. These generate
+the conversions and name checks. [build.rs](../../bench/inside/build.rs)
+generates the Koob declarations as well, including nested records and enums.
+
+```rust
+let mut types = koob::Declarations::default();
+types.add::<Source>()?;
+let rules = types.source() + include_str!("rules/damage.koob");
+```
+
+The generated file goes in Cargo's OUT_DIR. No second field list to update.
+Conflicting definitions of the same name fail. Both float widths become
+`number` and the rule module controls precision. Arrays, tuples and raw
+case numbers lack names for generation. They still work for the existing
+positional interface. This approach needs the Rust definitions in a module
+the build script can compile. It does not inspect arbitrary external types.
+
+The host still names the functions and binds their signatures once with
+`quick`. It chooses the reload boundary, decides whether to preserve
+a snapshot and registers any engine callbacks with `Engine::give`.
+The [rule](../../bench/inside/rules/damage.koob) needs no callbacks.
+If the engine has a different internal layout, start by adapting only the
+small subset of state that the rule needs.
+
+## Failure and deployment
+
+An invalid edit leaves the previous script in service. Bind and adopt
+inside `reload_with` so a changed signature can also reject the candidate.
+Previously bound handles keep their original version. A bounds error,
+division by zero or step exhaustion returns an error through the hosted
+call boundary. Rust-held roots stay live during cleanup, while moved
+arguments are consumed. Effects already performed by engine callbacks
+are not rolled back. Rust callback panics can be caught only in unwinding
+builds. Process aborts and native faults are outside this guarantee.
+Set `Script::limit` before binding. A step budget does not cap memory.
+
+Use [the host manifest](../../bench/inside/Cargo.toml) with default
+features disabled on the runtime. Enable only `build` on the build
+dependency. Cargo runs the compiler on the development machine and links
+the resulting C for the destination. Load with
+`Script::built(koob::built!("rules"), Engine::default())?`. Reloading a
+built script reports no change. Enable `live` locally for desktop editing.
+
+The [platform test](../../tests/built/src/lib.rs) checks the borrowed
+interface, a failed call followed by a successful one, and the full
+expected transcript. The native build without the live compiler and
+the wasm32-unknown-unknown build under wasm-bindgen and Node matched
+all 59 lines. Node exercises the JavaScript guard, without a browser
+window. Standalone Wasm without JavaScript aborts on a trap. See the
+[platform workflow](../../.github/workflows/platforms.yml) for the Android
+NDK and Apple SDK target settings.

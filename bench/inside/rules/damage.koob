@@ -1,5 +1,3 @@
-type Source = { x: number, y: number, power: number, radius: number }
-
 const SCALE = 1.0
 function damage(all: Source[], x: number, y: number): number {
   let total = 0.0

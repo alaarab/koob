@@ -7,6 +7,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import time
 
 here = pathlib.Path(__file__).resolve().parent
 target = pathlib.Path(sys.argv[1]).resolve()
@@ -51,30 +52,67 @@ processors = cpus()
 checks = {}
 
 
-def run(way, case, steps, threads):
+def invoke(cmd, threads):
     if "QUIET_FILE" in os.environ and pathlib.Path(os.environ["QUIET_FILE"]).exists():
         sys.exit("quiet")
     assert threads <= len(processors)
     env = dict(os.environ, MAX_CORES=str(threads), RAYON_NUM_THREADS=str(threads))
     for k in ("SHARE_ALL", "SKIP_OPTIMIZER", "SHOW_CODE"):
         env.pop(k, None)
-    cmd = [*ways[way], case, str(cases[case][0]), str(steps)]
     # Block on a pipe until the counter and the affinity mask are in place.
     with subprocess.Popen(["/bin/sh", "-c", 'read go && exec "$@"', "sh", *cmd],
                           env=env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         os.sched_setaffinity(p.pid, processors[:threads])
         with os.fdopen(counter(p.pid), "rb", buffering=0) as fd:
             try:
+                start = time.monotonic_ns()
                 out, _ = p.communicate("go\n", timeout=30)
+                elapsed = (time.monotonic_ns() - start) / 1e6
             except subprocess.TimeoutExpired:
                 p.kill()
                 raise
             count, enabled, running = struct.unpack("QQQ", fd.read(24))
     assert p.returncode == 0 and count and enabled == running, (cmd, p.returncode, count, enabled, running)
+    return count, elapsed, out
+
+
+def run(way, case, steps, threads):
+    cmd = [*ways[way], case, str(cases[case][0]), str(steps)]
+    count, _, out = invoke(cmd, threads)
     result, ms = map(int, out.split())
     assert result == checks.setdefault((case, steps), result), (cmd, result, checks)
     return count, ms
 
+
+def feedback():
+    # A small edit through to a visible result, including compiler startup.
+    # Rebuild only the Rust application, with Rayon already compiled.
+    builds = {
+        "live": [],
+        "built": [compiler, "build", ways["live"][-1], "-o", target / "ticks"],
+        "rayon": ["cargo", "build", "--release", "--locked", "--offline", "-j4",
+                  "--manifest-path", here / "Cargo.toml", "--target-dir", target / "rs"],
+    }
+    rows = {way: [] for way in builds}
+    for _ in range(samples):
+        for way, build in builds.items():
+            if way == "rayon":
+                (here / "ticks.rs").touch()
+            count, elapsed, _ = invoke(build, 4) if build else (0, 0, "")
+            more, wait, out = invoke([*ways[way], "scale", "8193", "1"], 4)
+            result = int(out.split()[0])
+            assert result == checks.setdefault("feedback", result), (way, result, checks)
+            rows[way].append((count + more, elapsed + wait))
+    print("way hash instructions ms min max")
+    for way, row in rows.items():
+        counts, times = zip(*row)
+        print(way, checks["feedback"], statistics.median(counts),
+              statistics.median(times), min(times), max(times))
+
+
+if sys.argv[2:] == ["feedback"]:
+    feedback()
+    sys.exit()
 
 print("case threads way hash instructions/step ms/step min max", flush=True)
 for threads in map(int, sys.argv[2:] or [1, 4, 8, 16, 32]):

@@ -33,11 +33,11 @@ use {
     crate::hash,
     crate::jit,
     crate::project::{find, moved, reachable, roomy, settled, Project},
-    crate::syntax::{Names, Sym},
+    crate::syntax::Names,
 };
 
 mod flat;
-mod save;
+pub(crate) mod save;
 pub use flat::{names_of_cases, names_within, Args, Big, Bigs, Engine, Gives, Flat, Part, Quick, Rows, Sink, Source, Takes, UncheckedCase};
 #[cfg(any(target_family = "wasm", windows))]
 mod host;
@@ -281,19 +281,72 @@ impl Code {
     }
 }
 
-/// One version of the code. Values keep the version that made them alive.
-struct Version {
-    /// Where the values of this version are, and nothing else.
-    heap: Arc<Heap>,
-    code: Option<Code>,
+/// The same type and layout information drives live scripts and web saves.
+struct Types {
     structs: Vec<Struct>,
     enums: Vec<Enum>,
     lists: Vec<Ty>,
     /// The types of each map's keys and values, and of the lists that hold them.
     maps: Vec<([Ty; 2], [u32; 2])>,
-    functions: HashMap<String, Function>,
-    /// Whether Floats have 32 bits.
     single: bool,
+}
+impl Types {
+    #[cfg(feature = "build")]
+    fn new(p: &crate::check::Program, names: &crate::syntax::Names, files: [&[String]; 2]) -> Self {
+        let name = |s| names.plain(s);
+        Self {
+            single: p.single,
+            structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
+                name: p.shown(s.name, crate::check::Global::Struct(i)),
+                home: files.map(|f| crate::build::home(p, f, Ty::Struct(i))),
+                fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
+                slots: s.slots.to_vec(),
+            }).collect(),
+            enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
+                name: p.shown(e.name, crate::check::Global::Enum(i)),
+                home: files.map(|f| crate::build::home(p, f, Ty::Enum(i))),
+                cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
+                slots: e.slots.to_vec(),
+            }).collect(),
+            maps: (0..p.types.map_count()).map(|m| (p.types.map(m).into(), p.types.map_lists(m))).collect(),
+            lists: (0..p.types.list_count()).map(|l| p.types.item(l)).collect(),
+        }
+    }
+    fn slots(&self, t: Ty) -> Cow<'_, [Slot]> {
+        Cow::Borrowed(match t {
+            Ty::Int => &[Slot::Int],
+            Ty::Bool => &[Slot::Byte],
+            Ty::Enum(e) => &self.enums[e as usize].slots,
+            Ty::Float => &[Slot::Float],
+            Ty::Text => &[Slot::Text],
+            Ty::List(l) => return vec![Slot::List(l)].into(),
+            Ty::Map(m) => return self.maps[m as usize].1.map(Slot::List).to_vec().into(),
+            Ty::Struct(s) => &self.structs[s as usize].slots,
+            Ty::Unit | Ty::Never | Ty::Empty => &[],
+        })
+    }
+    fn count(&self, t: Ty) -> usize {
+        match t {
+            Ty::Struct(s) => self.structs[s as usize].slots.len(),
+            Ty::Enum(e) => self.enums[e as usize].slots.len(),
+            Ty::Map(_) => 2,
+            Ty::Unit | Ty::Never | Ty::Empty => 0,
+            _ => 1,
+        }
+    }
+}
+impl std::ops::Deref for Version {
+    type Target = Types;
+    fn deref(&self) -> &Types { &self.types }
+}
+
+/// One version of the code. Values keep the version that made them alive.
+struct Version {
+    /// Where the values of this version are, and nothing else.
+    heap: Arc<Heap>,
+    code: Option<Code>,
+    types: Types,
+    functions: HashMap<String, Function>,
     /// The code refers to these by address.
     _engine: Engine,
     /// Code that is a part of this program finds them here.
@@ -322,12 +375,8 @@ impl Version {
         let v = Version {
             heap: Heap::new()?,
             code: Some(Code::Built(b, a.locs)),
-            structs: a.structs,
-            enums: a.enums,
-            lists: a.lists,
-            maps: a.maps,
+            types: Types { structs: a.structs, enums: a.enums, lists: a.lists, maps: a.maps, single: a.single },
             functions: a.functions,
-            single: a.single,
             _engine: engine.clone(),
             given,
         };
@@ -335,7 +384,6 @@ impl Version {
     }
     #[cfg(live)]
     fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: [&[String]; 2]) -> Result<Version, String> {
-        let name = |s: Sym| names.plain(s);
         let heap = Heap::new()?;
         let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
         let functions = all.iter().enumerate().filter_map(|(k, &i)| {
@@ -348,40 +396,13 @@ impl Version {
             heap,
             _engine: engine.clone(),
             functions: functions.collect(),
-            single: p.single,
+            types: Types::new(p, names, files),
             code: Some(Code::Jit(code)),
             given: vec![],
-            structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
-                name: p.shown(s.name, crate::check::Global::Struct(i)),
-                home: files.map(|f| crate::build::home(p, f, Ty::Struct(i))),
-                fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
-                slots: s.slots.to_vec(),
-            }).collect(),
-            enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
-                name: p.shown(e.name, crate::check::Global::Enum(i)),
-                home: files.map(|f| crate::build::home(p, f, Ty::Enum(i))),
-                cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
-                slots: e.slots.to_vec(),
-            }).collect(),
-            maps: (0..p.types.map_count()).map(|m| (p.types.map(m).into(), p.types.map_lists(m))).collect(),
-            lists: (0..p.types.list_count()).map(|l| p.types.item(l)).collect(),
         })
     }
     fn code(&self) -> &Code {
         self.code.as_ref().unwrap()
-    }
-    fn slots(&self, t: Ty) -> Cow<'_, [Slot]> {
-        Cow::Borrowed(match t {
-            Ty::Int => &[Slot::Int],
-            Ty::Bool => &[Slot::Byte],
-            Ty::Enum(e) => &self.enums[e as usize].slots,
-            Ty::Float => &[Slot::Float],
-            Ty::Text => &[Slot::Text],
-            Ty::List(l) => return vec![Slot::List(l)].into(),
-            Ty::Map(m) => return self.maps[m as usize].1.map(Slot::List).to_vec().into(),
-            Ty::Struct(s) => &self.structs[s as usize].slots,
-            Ty::Unit | Ty::Never | Ty::Empty => &[],
-        })
     }
     /// What each slot of a type is called.
     fn paths(&self, t: Ty) -> Vec<Name> {
@@ -399,15 +420,6 @@ impl Version {
         let l = layout(&self.slots(item), self.single);
         let cells: Arc<[_]> = l.cells.into();
         move |i| Place { at: ((x as usize + HEADER) as *mut u8).add(i * l.size as usize), cells: cells.clone(), first: 0 }
-    }
-    fn count(&self, t: Ty) -> usize {
-        match t {
-            Ty::Struct(s) => self.structs[s as usize].slots.len(),
-            Ty::Enum(e) => self.enums[e as usize].slots.len(),
-            Ty::Map(_) => 2,
-            Ty::Unit | Ty::Never | Ty::Empty => 0,
-            _ => 1,
-        }
     }
     fn show(&self, t: Ty) -> String {
         match t {

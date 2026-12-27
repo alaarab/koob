@@ -562,6 +562,19 @@ def browser(game, steps):
     return f"{steps} steps are the same in all three"
 
 
+def save_web():
+    with tempfile.TemporaryDirectory() as d:
+        folder = root / "tests/save_web"
+        pages = []
+        for version in ("old", "new"):
+            path = pathlib.Path(d) / version
+            run(compiler, "web", folder / f"{version}.{name}", "-o", path)
+            pages.append(path / "index.html")
+        got = run("node", folder / "test.mjs", *pages).strip()
+        assert got == (folder / "start.txt").read_text().strip(), got
+        return "the same bytes as Rust, and a changed program played on"
+
+
 def decimal_cache():
     """Two literals with the same 64 bits can give different answers with 32."""
     with tempfile.TemporaryDirectory() as d:
@@ -968,6 +981,7 @@ jobs["line breaks of Windows"] = windows_lines
 jobs["speed of an executable"] = speed
 jobs["runtime work"] = runtime_work
 if shutil.which("node"):
+    jobs["saving in a web page"] = save_web
     jobs["numbers as text"] = lambda: run("node", "tests/numbers.mjs", compiler, name).strip()
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in

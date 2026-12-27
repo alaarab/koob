@@ -289,6 +289,7 @@ fn build(p: &mut Project, out: &str) -> bool {
 /// The game's page, with its code inside. In a `live` page the code comes later.
 pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, web::Parts), String> {
     let names = p.file_names();
+    let inside = p.inside();
     let mut made = Err(String::new());
     let dir = p.dir.clone();
     p.checked(|prog| {
@@ -301,7 +302,7 @@ pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, we
         made = target.and_then(|(roots, target)| {
             let h = hash::hash(prog);
             let funcs = reachable(&h.func_calls, roots.iter());
-            let (code, locs) = cgen::generate(prog, &funcs, target);
+            let (code, locs) = cgen::generate(prog, &funcs, target, &inside);
             let wasm = std::env::temp_dir().join(format!("{NAME}-{}.wasm", std::process::id()));
             let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib", "-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
             let ok = with_source(&code, |c| clang(&[&flags[..], &[wasm.to_str().unwrap()]].concat(), c));

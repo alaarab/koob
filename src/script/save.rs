@@ -46,7 +46,7 @@ fn sum(bytes: &[u8]) -> [u8; 8] {
 
 /// Only a collision needs the module path. The first home is relative to the program
 /// and uses forward slashes, including when a different computer builds the code.
-fn saved_name(v: &Version, t: Ty) -> Cow<'_, str> {
+fn saved_name(v: &Types, t: Ty) -> Cow<'_, str> {
     let (name, home, shared) = match t {
         Ty::Struct(i) => {
             let s = &v.structs[i as usize];
@@ -62,12 +62,19 @@ fn saved_name(v: &Version, t: Ty) -> Cow<'_, str> {
 }
 
 struct Writer<'a> {
-    v: &'a Version,
+    v: &'a Types,
     out: Vec<u8>,
     types: Vec<Ty>,
     room: Budget,
 }
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    fn new(v: &'a Types, ty: Ty) -> Self {
+        let mut w = Self { v, out: START.to_vec(), types: vec![], room: Budget(MAX_BYTES) };
+        w.out.push(v.single as u8);
+        w.find(ty);
+        w.table();
+        w
+    }
     /// Seven bits in each byte, and the highest says whether more follow.
     fn number(&mut self, mut x: u64) {
         while x > 127 {
@@ -208,7 +215,7 @@ struct Items {
     step: usize,
 }
 impl Items {
-    fn new(v: &Version, list: i64, item: Ty) -> Items {
+    fn new(v: &Types, list: i64, item: Ty) -> Items {
         let l = layout(&v.slots(item), v.single);
         Items { place: Place { at: (list as usize + HEADER) as *mut u8, cells: l.cells.into(), first: 0 }, step: l.size as usize }
     }
@@ -638,10 +645,7 @@ impl Value {
     pub fn save(&self) -> Result<Vec<u8>, String> {
         let Value::Object(o) = self else { return Err("only a list, a map, a struct or an enum that the code made can be saved".into()) };
         let v = &*o.version;
-        let mut w = Writer { v, out: START.to_vec(), types: vec![], room: Budget(MAX_BYTES) };
-        w.out.push(v.single as u8);
-        w.find(o.ty);
-        w.table();
+        let mut w = Writer::new(v, o.ty);
         let _heap = v.heap.lock();
         unsafe { w.value(o.ty, &o.slots, 0)? };
         if w.out.len() > MAX_BYTES - 8 {
@@ -716,4 +720,33 @@ impl Script {
             Ok((Value::Object(Object::with(v, ty, slots)), plans.messages()))
         }
     }
+}
+
+/// The browser uses exactly the same header. The offsets that follow it are
+/// private to this build. They never go into a save or come from a player.
+#[cfg(feature = "build")]
+pub(crate) fn web(p: &crate::check::Program, inside: &[String], root: Ty) -> (Vec<u8>, Vec<u32>) {
+    let v = Types::new(p, p.names, [inside, &[]]);
+    let mut w = Writer::new(&v, root);
+    let mut lists = vec![];
+    for t in w.types.clone() {
+        let mut column = |l| {
+            let layout = p.layout(l);
+            lists.push(l);
+            w.number(layout.size as u64);
+            w.number(layout.cells.len() as u64);
+            for (at, kind) in layout.cells {
+                w.number(at as u64);
+                w.number(match kind { Cell::Byte => 1, Cell::Single => 4, _ => 8 });
+            }
+        };
+        match t {
+            Ty::Struct(s) => v.structs[s as usize].fields.iter().for_each(|f| w.number(f.2 as u64)),
+            Ty::Enum(e) => v.enums[e as usize].cases.iter().flat_map(|c| &c.1).for_each(|f| w.number(f.1 as u64)),
+            Ty::List(l) => column(l),
+            Ty::Map(m) => v.maps[m as usize].1.into_iter().for_each(column),
+            _ => unreachable!(),
+        }
+    }
+    (w.out, lists)
 }

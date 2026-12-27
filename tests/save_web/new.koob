@@ -1,0 +1,13 @@
+enum Mood { Busy, Calm }
+enum Step { Next(Step), Stop }
+type World = { hp: int, path: Step, log: Record<Mood, string[]>, name: string, pos: number[], more: int }
+function start(): World {
+  return { hp: -17, path: Step.Next(Step.Stop), log: {}, name: "é", pos: [1.5, -0.0], more: 0 }
+}
+function update(ref w: World, input: Input, dt: number) {
+  expect(w.hp == -16 && w.name == "é" && w.more == 0 && w.pos[0] == 1.5 && 1 / w.pos[1] < 0)
+  expect(w.path == Step.Next(Step.Stop))
+  expect(w.log.length == 2 && w.log[Mood.Calm][0] == "a" && w.log[Mood.Busy][0] == "b")
+  w.hp++
+}
+function draw(w: World) {}

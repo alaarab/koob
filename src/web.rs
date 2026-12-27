@@ -23,7 +23,7 @@ pub struct Game {
 
 const PAGE: &str = include_str!("page.html");
 const DRAW: &str = include_str!("draw.js");
-const HOST: &str = include_str!("host.js");
+const HOST: &str = concat!(include_str!("host.js"), include_str!("state.js"));
 const APP: &str = include_str!("app.html");
 const DOM: &str = include_str!("dom.js");
 const LIVE_APP: &str = include_str!("live_app.js");

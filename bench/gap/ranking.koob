@@ -1,0 +1,15 @@
+type Entry = { id: int, score: int }
+
+// League standings use signup order to break ties.
+function run(seed: int): int {
+  let entries: Entry[] = []
+  let draw = seed
+  for (let id = 0; id < 4096; id++) {
+    draw = draw * 48271 % 2147483647
+    entries.push({ id, score: draw % 1000 })
+  }
+  const ranked = entries.sortBy(p => -p.score)
+  let result = 0
+  for (const p of ranked) result = (result * 31 + p.id * 1000 + p.score) & 0xffffffff
+  return result
+}

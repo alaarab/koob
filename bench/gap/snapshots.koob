@@ -1,0 +1,22 @@
+// Retain eight frames for rollback and send a state digest every tick.
+type Unit = { x: int, y: int, hp: int }
+
+function run(seed: int): int {
+  let units: Unit[] = []
+  for (let i = 0; i < 256; i++) {
+    units.push({ x: (i * 17 + seed) & 1023, y: (i * 37 + seed) & 1023, hp: 100 })
+  }
+  let history: Unit[][] = []
+  let digest = 0
+  for (let tick = 0; tick < 64; tick++) {
+    if (tick < 8) history.push(units)
+    else history[tick % 8] = units
+    for (const u of units) {
+      u.x = (u.x + 1 + (u.y & 3)) & 1023
+      u.y = (u.y + (u.x & 7)) & 1023
+      if (u.x < 128) u.hp--
+    }
+    digest ^= hash(units)
+  }
+  return (digest ^ hash(history[seed % 8])) & 0x7fffffff
+}

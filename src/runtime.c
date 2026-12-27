@@ -3049,6 +3049,19 @@ RT void rt_play_step(void) {
     if (took > jit_played.slowest) jit_played.slowest = took;
     step_start = now;
 }
+// Only instrumented replays sample the state. Keep allocation out of the
+// timed step, which can be interrupted at any instruction.
+static int64_t samples[65536][2];
+int64_t jit_sample_count;
+RT void rt_play_sample(int64_t hash) {
+    if (jit_sample_count < 0 || jit_sample_count == (int64_t)(sizeof samples / sizeof *samples)) {
+        jit_sample_count = -1;
+        rt_fail(TIMEOUT, -1);
+    }
+    samples[jit_sample_count][0] = jit_played.step;
+    samples[jit_sample_count++][1] = hash;
+}
+const int64_t *jit_samples(void) { return samples[0]; }
 RT void rt_play_record(void) { recording = 1, draw_count = 0; }
 RT void rt_play_picture(int64_t path) {
     recording = 0;
@@ -3427,7 +3440,7 @@ static const struct { const char *name; void *address; } table[] = {
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),
-    F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_record), F(play_picture), F(expect), F(expect_values),
+    F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_sample), F(play_record), F(play_picture), F(expect), F(expect_values),
 };
 const char *jit_symbol(int64_t i, void **address) {
     if (i >= (int64_t)(sizeof table / sizeof *table)) return NULL;

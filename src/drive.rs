@@ -47,6 +47,8 @@ pub struct Played {
     slowest: i64,
 }
 extern "C" {
+    static mut jit_sample_count: i64;
+    fn jit_samples() -> *const [i64; 2];
     static mut jit_played: Played;
     static mut jit_picture: Option<extern "C" fn(*const c_char, i64, *const Draw, i64)>;
 }
@@ -60,6 +62,8 @@ struct Writer {
     main: String,
     /// What happens after each step.
     after: String,
+    /// Code to record the state after each change, only for impact.
+    sample: String,
     keys: BTreeSet<String>,
     /// The latest press of each temporary key. Its release time is known only at run time after `until`.
     pressed: BTreeMap<String, usize>,
@@ -140,7 +144,7 @@ impl Writer {
             let when = times.iter().map(|line| format!("step == up{line}")).collect::<Vec<_>>().join(" || ");
             release = format!("if ({when}) {{ {} }}; ", self.key_state());
         }
-        writeln!(self.main, "while (step < {step}) {{ {random}before = world; {}; step++; Play.step(); {}{release}broken = {MADE}.rules(before, world); if (broken > 0) return broken; {after}}}", self.update, self.held).unwrap();
+        writeln!(self.main, "while (step < {step}) {{ {random}before = world; {}; step++; Play.step(); {}{}{release}broken = {MADE}.rules(before, world); if (broken > 0) return broken; {after}}}", self.update, self.sample, self.held).unwrap();
         Ok(())
     }
     fn function(&mut self, line: usize, kind: &str, params: &str, returns: &str, body: &str) {
@@ -226,7 +230,7 @@ impl Writer {
             "set" => {
                 needs("a change, such as `world.score = 10`")?;
                 self.function(line, "Set", &own, &format!(": {world}"), &format!("{rest}; return world"));
-                writeln!(self.main, "world = {MADE}.set{line}(world)").unwrap();
+                writeln!(self.main, "world = {MADE}.set{line}(world); {}", self.sample).unwrap();
             }
             "input" => {
                 needs("what the player does, as a value of the type that the game takes")?;
@@ -245,7 +249,12 @@ impl Writer {
                 if !rest.ends_with(".png") {
                     return Err("a picture's name has to end in .png".into());
                 }
-                writeln!(self.main, "Play.record(); draw(world); Play.picture({:?})", rest).unwrap();
+                if self.sample.is_empty() {
+                    writeln!(self.main, "Play.record(); draw(world); Play.picture({:?})", rest).unwrap();
+                } else {
+                    // Compare the simulation without replacing the user's pictures on each save.
+                    writeln!(self.main, "draw(world)").unwrap();
+                }
             }
             "random" => {
                 self.game = rest.parse().map_err(|_| "this is `random NUMBER`, and each number gives other input")?;
@@ -283,12 +292,15 @@ fn seconds(s: &str) -> Option<f64> {
 }
 
 /// Writes the script as code: functions that keep its line numbers, and the game's loop.
-fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
+fn translate(script: &str, game: &Game, track: bool) -> Result<[String; 2], Error> {
     // Only code that the compiler writes has such names.
     if let Some(i) = script.lines().position(|l| l.contains(Names::TAG)) {
         return Err(Error(i + 1, "unexpected character".into()));
     }
     let mut w = Writer { update: game.update(), held: game.held().into(), input: game.input.clone(), draws: game.draws, ..Writer::default() };
+    if track {
+        w.sample = format!("Play.sample({}(world)); ", Names::written("hash"));
+    }
     w.now = Some(0);
     if game.keys {
         w.main += &format!("let input = {}()\n", Names::written("noInput"));
@@ -349,7 +361,7 @@ fn translate(script: &str, game: &Game) -> Result<[String; 2], Error> {
 function {MADE}.main(): int uses Console, Canvas, Clock, Random {{
 Play.game({seed})
 let world = start()
-let before = world
+{}let before = world
 let broken = {MADE}.begins(world)
 if (broken > 0) return broken
 let step = 0
@@ -357,7 +369,7 @@ let step = 0
         if game.keys { game.helpers() } else { String::new() },
         game.checks(),
         Names::written("toFixed"),
-        w.main
+        w.sample, w.main
     );
     Ok([w.lines[1..].join("\n") + "\n", main])
 }
@@ -394,7 +406,7 @@ fn play(p: &mut Project, script: (&str, &str), main: &str, timeout_ms: i64) -> R
     Ok(out.unwrap())
 }
 
-fn game(p: &Project) -> Result<Game, String> {
+pub(crate) fn game(p: &Project) -> Result<Game, String> {
     let mut out = Err(String::new());
     p.checked(|prog: &Program| out = Game::of(prog))?;
     out
@@ -407,8 +419,8 @@ pub fn played() -> Played {
 /// What went wrong while a script played, and where.
 type Wrong = (Option<(usize, u32)>, String);
 
-fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) -> Result<(), Wrong> {
-    let [functions, main] = translate(text, game).map_err(|Error(line, e)| (None, format!("{name}:{line}: {e}")))?;
+fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64, track: bool) -> Result<(), Wrong> {
+    let [functions, main] = translate(text, game, track).map_err(|Error(line, e)| (None, format!("{name}:{line}: {e}")))?;
     let r = play(p, (name, &functions), &main, timeout_ms).map_err(|e| (None, e))?;
     let after = format!(", after {:.2} s of the game", played().step as f64 / STEPS);
     match r {
@@ -425,18 +437,35 @@ fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) ->
 
 /// Whether a script that nobody has seen yet runs, and something goes wrong in it.
 pub fn shows(p: &mut Project, game: &Game, text: &str) -> bool {
-    let Ok([functions, main]) = translate(text, game) else { return false };
+    let Ok([functions, main]) = translate(text, game, false) else { return false };
     !matches!(play(p, ("the replay", &functions), &main, crate::cli::TIMEOUT_MS), Err(_) | Ok(Outcome::Done(0, _)))
+}
+
+/// Pairs of tick and state hash. Like jit_played, the buffer belongs to the
+/// command line's one game at a time. Read it before the next game starts.
+pub(crate) fn samples(p: &mut Project, game: &Game, name: &str, text: &str) -> (Vec<[i64; 2]>, Result<(), String>) {
+    unsafe { jit_sample_count = 0 };
+    let result = run(p, game, name, text, crate::cli::TIMEOUT_MS, true);
+    let n = unsafe { jit_sample_count };
+    if n < 0 {
+        return (vec![], Err(format!("{name}: too many samples in one replay")));
+    }
+    let result = result.map_err(|(at, e)| match at {
+        Some((file, line)) => format!("{}:{line}: {e}", p.file_names()[file]),
+        None => e,
+    });
+    // A later assertion can fail long after the states first diverged.
+    (unsafe { std::slice::from_raw_parts(jit_samples(), n as usize) }.to_vec(), result)
 }
 
 /// Plays a saved script again.
 pub fn replay(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<(), Wrong> {
-    run(p, game, name, text, crate::cli::TIMEOUT_MS)
+    run(p, game, name, text, crate::cli::TIMEOUT_MS, false)
 }
 
 pub fn script(p: &mut Project, name: &str, text: &str) -> Result<bool, String> {
     let game = game(p)?;
-    let r = run(p, &game, name, text, 0);
+    let r = run(p, &game, name, text, 0, false);
     match &r {
         Ok(()) => {
             let Played { all_steps, nanoseconds, slowest, .. } = played();

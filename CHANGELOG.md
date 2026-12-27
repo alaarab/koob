@@ -15,6 +15,8 @@
 - Small functions that call themselves more than once, as for trees, are faster in `run`, `test` and executables.
 - `match` on a parameter that the function doesn't change is faster, because it no longer counts who holds the value.
 - Loops that call a function with a `match` on its parameter can now run on several cores.
+- `koob impact PATH` compares recorded games after each save and reports the first tick that changed,
+  even if the final state agrees. Add `--against BASE` to compare two versions once.
 
 ## 0.1.4
 

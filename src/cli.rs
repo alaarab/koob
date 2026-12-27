@@ -21,6 +21,8 @@ const USAGE: &str = concat!(
     "  drive PATH --random GAMES [--seconds N] [--always EXPRESSION]\n",
     "                                    play many games with random input, to find one that\n",
     "                                    fails or breaks a rule\n",
+    "  impact PATH                       compare saved replays to the first run on every save\n",
+    "  impact PATH --against BASE        compare two versions once\n",
     "  web PATH -o DIR                   make a page that plays the game (needs clang and lld)\n",
     "  guide                             the language and its library on one page, for people and AI agents\n",
     "  editor                            show mistakes and failed tests while you type (a language server)\n",
@@ -442,6 +444,24 @@ pub fn main() {
             Ok(()) => 0,
             Err(e) => fail(&e),
         },
+        ("impact", [flag, base]) if flag == "--against" => {
+            let mut old = Project::open(base, false);
+            old.refresh().unwrap_or_else(|e| fail(&format!("{base}: {e}")));
+            refresh(&mut p);
+            let mut baseline = None;
+            if crate::impact::report(&mut old, &mut baseline) == 0 {
+                crate::impact::report(&mut p, &mut baseline)
+            } else {
+                2
+            }
+        }
+        ("impact", []) => {
+            let mut baseline = None;
+            match on_save(&mut p, |_| (), |p, _| { crate::impact::report(p, &mut baseline); }) {
+                Ok(()) => 0,
+                Err(e) => fail(&format!("{path}: {e}")),
+            }
+        }
         ("drive", []) => {
             println!("{}", drive::HELP);
             0

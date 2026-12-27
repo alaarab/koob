@@ -33,12 +33,21 @@ Windows the compiler itself needs LLVM's `clang-cl`.
 
 ```
 cargo build --release
+target/release/koob new
+```
+
+`koob new` makes a puzzle in `game`, runs its tests and plays the first two moves in your terminal.
+Each digit flips a light and its neighbours. Add one digit to `koob run game 14` to light all seven.
+To play with taps and see changes on save, run `koob play game` and open the address it prints.
+Use `koob new FOLDER --game` to choose another new or empty folder.
+
+```
 target/release/koob test examples/squeeze
 target/release/koob watch examples/squeeze
 target/release/koob play examples/squeeze             # then open the address it prints
 target/release/koob web examples/squeeze -o page      # open page/index.html
 target/release/koob run examples/count .
-target/release/koob new my-app                           # start a program, with notes for AI agents
+target/release/koob new my-app                       # start a command-line program
 target/release/koob build examples/count -o count
 cargo run --release --example engine
 ```

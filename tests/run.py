@@ -954,6 +954,7 @@ def new():
         run(compiler, "new", f"{d}/app")
         return run(compiler, "test", f"{d}/app", "--no-cache").strip()
 jobs["a new program"] = new
+jobs["a new game"] = lambda: run(sys.executable, "tests/new_game.py", compiler).strip()
 jobs["tests that run out of time or stack"] = lambda: run(sys.executable, "tests/ends.py", compiler).strip()
 def windows_lines():
     """Git can give each file the line breaks of Windows."""

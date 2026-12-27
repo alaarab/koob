@@ -1,0 +1,105 @@
+# Checking the branches together
+
+On 27 December 2026 the trial started with version-0.1.5 at 41c3b27. The other
+tips were fast-0.1.6 at 3fa0cb0, profile-loops at 8eca104, late-orders at
+c2f9390, wider-structs at 3a8c052, state-0.1.6 at cee9168 and right-results at
+2f8f5d0. The trial tree stays local.
+
+## Where the changes meet
+
+I checked all 21 pairs with `git merge-tree --write-tree`. Six pairs had
+text conflicts. The base already contained the changes from profile-loops
+and wider-structs, so it repeated their conflicts.
+
+| Pair | Files | What to keep |
+| --- | --- | --- |
+| State with profile or base | CHANGELOG.md | Both entries under Unreleased |
+| Results with profile or base | src/ir.rs, src/jit.rs, tests/runtime.c | Keep the instruction origins and the current line alongside the host table. Pass the call site to Given. Run the profile hooks around Lower::with_host. Keep the Linux affinity check and the memory fixtures in main(argc, argv). |
+| Results with wider or base | src/script/flat.rs, tests/errors.txt | Use the variable width conversion buffer for raw enum checks too. Keep both groups of errors, separated by `---`. |
+| Results with fast | tests/lists.koob, tests/numbers.koob | Close each test separately. Git places the last closing brace outside the conflict. |
+
+A clean pair here means Git could combine the text. It says nothing about
+whether the resulting program works. The all-branch build exposed a second
+dependency in `Version::check_cases`. Keeping the wide conversion helper
+and the enum error message still leaves a reference to the removed constant
+`MOST` at the allocation site.
+
+## A valid write that panicked
+
+Keeping `MOST = 64` to get the trial building makes a valid Rust call
+panic. A list item with 64 integers followed by a two-case enum needs
+65 slots. Writing case 1 through `Value::write` panicked before the first
+item was checked, with “range end index 65 out of range for slice of
+length 64”. The test is `raw_case_after_sixty_four_fields` in
+`tests/fields.rs`.
+
+In the local trial I removed `MOST` and wrapped the validation loop and
+its final `Ok(())` in `with_slots::<64, _>(kinds.len(), |slots| { … })`.
+That keeps the small buffer on the stack and allocates once per wide
+column. All 32 release tests in fields, border, reload and save passed,
+including rejection of invalid case numbers. The change belongs where
+the two branches meet. The regression test also works with the original
+wide-row API.
+
+## Reproducing one program
+
+Run `python3 tests/fuzz_torture.py target/release/koob 271241 1` with Node
+installed. Each seed stands alone. The last argument counts consecutive
+seeds. A failing check prints its seed and source.
+
+The first 63 programs (271241 through 271303) and the two from the test
+runner (411772 and 411773) agreed. Each updates lists inside maps inside a
+list, changes one field of a deeply wrapped wide record while keeping the
+old record, and builds a recursive tree through map entries. Python
+computes the expected text. The unoptimized and optimized live program
+and the executable must print it. The WebAssembly check compares the
+initial state's hash in Node with the native hash. That last comparison
+is subject to hash collisions.
+
+The separate Chromium checks used a headless browser with GPU rendering
+disabled. All four passed, including reload, seeking to an earlier state
+and replaying the same input without a browser.
+
+## Recursive range queries
+
+The programs in [bench/torture](../../bench/torture) sum the positions
+inside a moving interval in a sorted list of 4,095 positions. Both visit
+the midpoint and descend only into halves that can contain another hit.
+Rust takes borrowed subslices. Koob passes the list and two bounds to
+avoid copying. Both use signed 64-bit positions and totals. Rust was
+compiled with `rustc -C opt-level=3`. Koob used a release compiler on the
+first trial above, with the wide write correction and `MAX_CORES=1`.
+
+Each run checked the complete answer against Python using two binary
+searches and a prefix sum. The sums were 1,201,620,579 for 10,000 queries
+and 121,905,159,936 for 1,010,000. The table subtracts the smaller run's
+median from the larger one's to separate repeated work from startup.
+Linux counted retired user instructions from exec, including child
+threads, in three runs per size. Seven separate runs per size measured
+elapsed time under the capture lock. The order rotated.
+
+| Per million extra queries | Instructions | Relative to Rust | Elapsed |
+| --- | ---: | ---: | ---: |
+| Rust | 973,928,892 | 1.00× | 94.5 ms |
+| Koob built | 1,371,791,164 | 1.41× | 94.1 ms |
+| Koob live | 1,812,020,921 | 1.86× | 119.2 ms |
+
+The long runs varied from 80 to 196 ms in Rust, 86 to 150 ms built and
+98 to 233 ms live. The elapsed samples overlap too much to claim a win.
+The instruction gap repeated. The built Koob function has two recursive
+call sites, a bounds check and overflow branches on midpoint and sum
+arithmetic. Release Rust turns the right descent into a loop and indexes
+the midpoint without a bounds branch. The checks protect programs that
+use other inputs. A useful optimization would have to prove the bounds
+or preserve the failure. I did not isolate the extra live instructions.
+This measures one kind of query and excludes time to edit or compile.
+
+## Large texts and numeric boundaries
+
+Seeds 271304 through 271343 added UTF-8 slices and searches in long
+repetitions, signed division near both integer limits, clamping large
+floats and reading subnormals. The next 80 seeds, 271344 through 271423,
+also ran an update that checks the complete expected text inside
+WebAssembly. All passed. The generator now checks the full text before
+comparing hashes, so two different strings with the same hash would fail
+the check too.

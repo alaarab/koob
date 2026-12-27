@@ -154,7 +154,44 @@ fn main() {
         Some("cores") => cores(),
         Some("call") => call(),
         Some("state") => state::race(&ways()),
+        Some("count") => state::count(std::env::args().skip(2)),
         Some("panic") => panic(),
-        _ => println!("matches, fail, long, cores, call, state or panic"),
+        _ => println!("matches, fail, long, cores, call, state, count or panic"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct Count;
+    thread_local! { static ALLOCS: Cell<usize> = const { Cell::new(0) }; }
+    #[global_allocator]
+    static HEAP: Count = Count;
+
+    unsafe impl GlobalAlloc for Count {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.set(ALLOCS.get() + 1);
+            System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            System.dealloc(p, layout)
+        }
+    }
+
+    #[test]
+    fn scalar_calls_need_no_allocation_after_setup() {
+        for (how, s) in ways() {
+            let quick = s.quick::<i64, i64>("add").unwrap();
+            assert_eq!(s.call("add", [3.into()]).unwrap().int(), 4);
+            let before = ALLOCS.get();
+            let n = s.call("add", [4.into()]).unwrap().int();
+            assert_eq!(quick.call(n).unwrap(), 6);
+            assert_eq!(ALLOCS.get() - before, 0, "{how}");
+            assert!(s.call("add", [i64::MAX.into()]).unwrap_err().contains("overflow"));
+            assert!(s.call("add", [false.into()]).is_err());
+        }
     }
 }

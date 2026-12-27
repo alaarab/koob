@@ -456,6 +456,15 @@ fn a_loop_that_fills_a_map_has_an_origin_for_each_register() {
 "#);
 }
 #[test]
+fn guards_on_arithmetic_choices_keep_register_origins_aligned() {
+    operations(r#"function main() uses Console {
+  let n = parseInt(args()[0])
+  while (n > 1) n = n % 2 == 0 ? Math.trunc(n / 2) : 3 * n + 1
+  console.log(n)
+}
+"#);
+}
+#[test]
 fn only_the_one_caller_of_a_library_function_is_named() {
     let (_, callers) = operations(r#"function once(s: string): int {
   return s.split("b").length + s.trim().length

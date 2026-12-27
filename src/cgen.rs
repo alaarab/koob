@@ -8,6 +8,9 @@ use crate::page::Page;
 use crate::web::Game;
 use std::rc::Rc;
 
+#[path = "choices.rs"]
+mod choices;
+
 pub const RUNTIME: &str = include_str!("runtime.c");
 /// What a `Part` uses of the runtime that the program around it has. Its functions follow.
 const PART: &str = r#"
@@ -84,6 +87,7 @@ struct Out {
     /// The place of the function that is being written.
     line: usize,
     single: bool,
+    choices: Option<choices::Facts>,
 }
 
 fn c_type(float: bool) -> &'static str {
@@ -340,6 +344,7 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
     let mut blocks = Blocks::default();
     let bodies = funcs.iter().map(|&i| blocks.lower(p, i, names[&i])).collect();
     let (bodies, funcs) = opt::program(p, &mut Locs::default(), funcs, bodies, &mut [], |i| i == main, true);
+    let optimize = std::env::var_os("SKIP_OPTIMIZER").is_none();
 
     // The rounds of a loop that cores share come after the function that has the loop.
     let place: HashMap<usize, usize> = funcs.iter().enumerate().map(|(k, &f)| (f, k)).collect();
@@ -423,6 +428,9 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
             heads.insert(k);
             heads.extend(called(k));
             let start = o.code.len();
+            // Only clang can select the result without a branch. The live
+            // compiler would keep the branch and pay extra for the guard.
+            if optimize { o.choices = choices::Facts::new(&bodies[k]); }
             o.func(funcs[k], &bodies[k]);
             if seen(k) {
                 o.code.replace_range(start..start + "static ".len(), "");
@@ -526,7 +534,7 @@ impl Out {
     fn new(p: &Program) -> Out {
         Out {
             code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
-            part: false, line: 0, single: p.single,
+            part: false, line: 0, single: p.single, choices: None,
         }
     }
     fn name(&self, i: usize) -> String {
@@ -608,7 +616,7 @@ impl Out {
             let check = if opt::has_calls(&b.code) { format!("CHECK_STACK({}) ", self.line) } else { String::new() };
             writeln!(self.code, "{check}COUNT_STEP({})", self.line).unwrap();
         }
-        self.block(&b.code, b);
+        self.block(&b.code, b, false);
         self.code.push_str("__builtin_unreachable();\n}\n");
     }
     fn cast(&self, at: R) -> &'static str {
@@ -617,10 +625,13 @@ impl Out {
     fn value(&self, r: R) -> &'static str {
         if self.places[r as usize] { "" } else { "VAL" }
     }
-    fn block(&mut self, code: &[Inst], b: &Body) {
-        code.iter().for_each(|i| self.inst(i, b));
+    fn block(&mut self, code: &[Inst], b: &Body, in_loop: bool) {
+        for i in code {
+            if in_loop && self.guarded(i, b) { continue; }
+            self.inst(i, b, in_loop);
+        }
     }
-    fn inst(&mut self, i: &Inst, b: &Body) {
+    fn inst(&mut self, i: &Inst, b: &Body, in_loop: bool) {
         let list = |v: &[R]| v.iter().map(|r| format!("r{r}")).collect::<Vec<_>>().join(", ");
         let pass = |v: &[R]| if !self.part { list(v) } else if v.is_empty() { "run".into() } else { format!("run, {}", list(v)) };
         let line = match i {
@@ -743,10 +754,10 @@ impl Out {
             }
             Inst::If(c, x, y) => {
                 writeln!(self.code, "if (r{c}) {{").unwrap();
-                self.block(x, b);
+                self.block(x, b, in_loop);
                 if !y.is_empty() {
                     self.code.push_str("} else {\n");
-                    self.block(y, b);
+                    self.block(y, b, in_loop);
                 }
                 "}".into()
             }
@@ -770,7 +781,7 @@ impl Out {
                 if self.part && !counted {
                     writeln!(self.code, "COUNT_STEP({})", self.line).unwrap();
                 }
-                self.block(code, b);
+                self.block(code, b, true);
                 self.apart = outer;
                 "}\n}".into()
             }

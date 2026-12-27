@@ -798,6 +798,16 @@ function main() uses Console {
 test("t", () => { let s = "x"; while (s != "") { s = s + s } })
 """)
         run(compiler, "build", d, "-o", f"{d}/native")
+        # A built program with a small memory limit must also start in a small address space.
+        if sys.platform == "linux":
+            # Set the limit in a separate interpreter. The test runner already has threads.
+            limited = """import os, resource, sys
+resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+            r = subprocess.run([sys.executable, "-c", limited, f"{d}/native", "much"], capture_output=True,
+                               text=True, timeout=20, env={**os.environ, "MAX_MEMORY": "0.125"})
+            assert (r.returncode, r.stderr.splitlines()[0]) == (1, says(1 << 27)), r
         # Each process has its own limit. Both requests fail before touching the memory.
         together = [start([*cmd, "much"], env={**os.environ, "MAX_MEMORY": limit})
                     for cmd, limit in (([compiler, "run", d], "0.125"), ([f"{d}/native"], "1"))]
@@ -960,6 +970,7 @@ for e in sorted((root / "examples").iterdir()):
     if any("function draw(" in f.read_text() for f in e.glob(f"*.{name}")):
         jobs[f"{e.name} in the browser"] = lambda e=e: browser(f"examples/{e.name}", 12000)
 jobs[f"loops that count {seed}"] = lambda: run(sys.executable, "tests/fuzz_counts.py", compiler, seed, seconds).strip()
+jobs[f"small choices {seed}"] = lambda: run(sys.executable, "tests/fuzz_choices.py", compiler, seed, seconds).strip()
 jobs[f"order and names {seed}"] = lambda: run(sys.executable, "tests/fuzz_order.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
     jobs[f"random programs {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_values.py", compiler, s, seconds).strip()
@@ -974,6 +985,8 @@ jobs[f"results across builds {seed}"] = lambda: run(sys.executable, "tests/fuzz_
 jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/fuzz_numbers.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
 jobs["copy coverage limits"] = copy_coverage
+if shutil.which("node"):
+    jobs[f"nested values across builds {seed}"] = lambda: run(sys.executable, "tests/fuzz_torture.py", compiler, seed).strip()
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()

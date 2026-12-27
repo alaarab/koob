@@ -1,5 +1,6 @@
 // The programs of lang/main.koob in ordinary, safe Rust. With the argument `cores` it uses all cores, with rayon, where a loop
 // can do that and gets faster. The other programs stay as they are.
+mod game;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::hint::black_box;
@@ -312,6 +313,8 @@ mod cores {
 // Counted in whole milliseconds, as Date.now() does, so that both are rounded the same way.
 fn now() -> u128 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() }
 fn show<T: std::fmt::Display>(name: &str, f: impl Fn() -> T) {
+    let mut only = std::env::args().skip(1).filter(|a| a != "cores").peekable();
+    if only.peek().is_some() && !only.any(|a| a == name) { return; }
     let t = now();
     println!("{name} {}", f());
     println!("{}", now() - t);
@@ -334,4 +337,9 @@ fn main() {
     show("collatz", || if all { cores::collatz(black_box(3_000_000)) } else { collatz(black_box(3_000_000)) });
     show("enemies", enemies);
     show("rollback", rollback);
+    show("fight", || game::matches(black_box(96), all, game::fight));
+    show("contacts", || game::matches(black_box(48), all, game::contacts));
+    show("path", || game::matches(black_box(1500), all, game::path));
+    show("rules", || game::matches(black_box(128), all, game::rules));
+    show("replay", || game::matches(black_box(160), all, game::replay));
 }

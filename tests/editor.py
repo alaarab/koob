@@ -416,3 +416,18 @@ function readUnit(u: Unit): int { return health(u) }
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+
+# Two inferred declarations with the same name and line still have distinct types.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    main = root / f"main.{ext}"
+    source = 'function f(): int { const x = 1; if (true) { const x = "hi"; expect(x == "hi") } return x }'
+    main.write_text(source)
+    e = Editor(compiler, root)
+    for i, ty in [(source.rindex("x"), "int"), (source.index('x =='), "string")]:
+        hover = e.ask("textDocument/hover", at(main, 0, i))
+        assert not any(e.marks.values()), e.marks
+        assert f"x: {ty}" in hover["contents"]["value"], hover
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0

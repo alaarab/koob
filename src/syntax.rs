@@ -317,7 +317,8 @@ pub enum Method {
 
 #[derive(Clone)]
 pub enum StmtKind {
-    Let { name: Sym, mutable: bool, ty: Option<TypeExpr>, value: Expr },
+    /// A source binding keeps its site even when lowering introduces more names.
+    Let { name: Sym, mutable: bool, ty: Option<TypeExpr>, value: Expr, binding: Option<usize> },
     /// `place = value`, or `place op= value`.
     Assign(Expr, Option<Op>, Expr),
     /// A change to a list in place, such as `place.push(value)`.
@@ -1217,7 +1218,7 @@ fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, names: &mut Names) {
                 let line = i.line;
                 let mut named = |value| {
                     let name = names.made_up();
-                    out.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    out.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } });
                     Expr::new(line, Kind::Var(name))
                 };
                 let mut at = named(std::mem::replace(&mut **i, Expr::new(line, Kind::Int(0))));
@@ -1225,7 +1226,7 @@ fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, names: &mut Names) {
                     let name = names.made_up();
                     let length = Expr::new(line, Kind::Field(x.clone(), names.intern("length")));
                     let value = from_end(at.clone(), Expr::new(line, Kind::Bin(Op::Add, Box::new(length), Box::new(at))));
-                    out.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    out.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } });
                     at = Expr::new(line, Kind::Var(name));
                 }
                 **i = at;
@@ -1251,7 +1252,7 @@ fn through(name: Sym, mut list: Expr, mut body: Block, names: &mut Names) -> Stm
     });
     let size = || Box::new(new(Kind::Field(Box::new(list.clone()), length)));
     let end = grows.then(|| names.made_up());
-    stmts.extend(end.map(|n| Stmt { line, kind: StmtKind::Let { name: n, mutable: false, ty: None, value: *size() } }));
+    stmts.extend(end.map(|n| Stmt { line, kind: StmtKind::Let { binding: None, name: n, mutable: false, ty: None, value: *size() } }));
     let item = Kind::Index(Box::new(list.clone()), Box::new(new(Kind::Var(i))), false);
     let mut taken = vec![i];
     list.clone().each_mut(&mut |e| if let Kind::Var(n) = e.kind { taken.push(n) });
@@ -1262,7 +1263,7 @@ fn through(name: Sym, mut list: Expr, mut body: Block, names: &mut Names) -> Stm
         cond = Kind::Bin(Op::And, Box::new(new(before(Box::new(new(Kind::Var(n)))))), Box::new(new(cond)));
     }
     let step = StmtKind::Assign(new(Kind::Var(i)), Some(Op::Add), new(Kind::Int(1)));
-    stmts.push(Stmt { line, kind: StmtKind::Let { name: i, mutable: true, ty: None, value: new(Kind::Int(0)) } });
+    stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name: i, mutable: true, ty: None, value: new(Kind::Int(0)) } });
     stmts.push(Stmt { line, kind: StmtKind::While(new(cond), body, Some(Box::new(Stmt { line, kind: step }))) });
     StmtKind::Expr(new(Kind::Block(Block { stmts, tail: None })))
 }
@@ -1437,7 +1438,7 @@ impl<'a> Parser<'a, '_> {
             let name = self.made_up();
             let call = std::mem::replace(e, Expr::new(line, Kind::Int(0)));
             let (mut stmts, value, then) = self.taken(call);
-            let first = Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } };
+            let first = Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } };
             let tail = Some(Box::new(Expr::new(line, Kind::Var(name))));
             stmts.push(first);
             stmts.extend(then);
@@ -1624,8 +1625,8 @@ impl<'a> Parser<'a, '_> {
         let back = new(Kind::Bin(Op::Add, Box::new(new(Kind::Var(from))), Box::new(length.clone())));
         let back = new(Kind::Call(max, vec![back, new(Kind::Int(0))]));
         let first = from_end(new(Kind::Var(from)), back);
-        stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
-        stmts.push(Stmt { line, kind: StmtKind::Let { name: at, mutable: false, ty: None, value: first } });
+        stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name: from, mutable: false, ty: None, value: i } });
+        stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name: at, mutable: false, ty: None, value: first } });
         let there = new(Kind::Bin(Op::Lt, Box::new(new(Kind::Var(at))), Box::new(length)));
         let out = Stmt { line, kind: StmtKind::Mutate(place, Method::Remove, Some(new(Kind::Var(at)))) };
         stmts.push(Stmt { line, kind: StmtKind::Expr(new(Kind::If(Box::new(there), Block { stmts: vec![out], tail: None }, None))) });
@@ -1640,18 +1641,18 @@ impl<'a> Parser<'a, '_> {
         let (mut stmts, place) = self.pinned_for(place, act || acts(&i));
         let (from, slice, max) = (self.made_up(), self.names.builtin("slice"), self.names.builtin("Math.max"));
         let at = || new(Kind::Var(from));
-        stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
+        stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name: from, mutable: false, ty: None, value: i } });
         let (mut count, mut items) = (count, items);
         if act {
             // These come before the list is read. They get their types from a list of the same type.
             if let Some(count) = &mut count {
                 let name = self.made_up();
                 let value = std::mem::replace(count, new(Kind::Var(name)));
-                stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } });
             }
             let name = self.made_up();
             let value = new(Kind::Method(slice, vec![place.clone(), new(Kind::Int(0)), new(Kind::Int(0))]));
-            stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: true, ty: None, value } });
+            stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: true, ty: None, value } });
             let list = new(Kind::List(std::mem::take(&mut items)));
             stmts.push(Stmt { line, kind: StmtKind::Assign(new(Kind::Var(name)), None, list) });
             items.push(new(Kind::Spread(Box::new(new(Kind::Var(name))))));
@@ -2071,13 +2072,13 @@ impl<'a> Parser<'a, '_> {
             if matches!(&then, Some(Stmt { kind: StmtKind::Mutate(place, ..), .. }) if variables(place).contains(&name)) {
                 // `const xs = xs.pop()` takes the item out of the old one, and `const i = rows[i].pop()` out of the old row.
                 let item = self.made_up();
-                b.stmts.push(Stmt { line, kind: StmtKind::Let { name: item, mutable: false, ty: None, value } });
+                b.stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name: item, mutable: false, ty: None, value } });
                 b.stmts.extend(then);
                 let value = Expr::new(line, Kind::Var(item));
-                b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } });
+                b.stmts.push(Stmt { line, kind: StmtKind::Let { binding: Some(id), name, mutable, ty, value } });
                 return Ok(());
             }
-            b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } });
+            b.stmts.push(Stmt { line, kind: StmtKind::Let { binding: Some(id), name, mutable, ty, value } });
             b.stmts.extend(then);
             return Ok(());
         } else if self.word("if") {
@@ -2164,24 +2165,24 @@ impl<'a> Parser<'a, '_> {
                 let first = b.stmts.len();
                 for value in items {
                     let name = self.made_up();
-                    b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    b.stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } });
                 }
-                for (i, (_, own, _, _)) in parts.into_iter().enumerate() {
+                for (i, (_, own, id, _)) in parts.into_iter().enumerate() {
                     let StmtKind::Let { name, .. } = b.stmts[first + i].kind else { unreachable!() };
                     let value = Expr::new(line, Kind::Var(name));
-                    b.stmts.push(Stmt { line, kind: StmtKind::Let { name: own, mutable, ty: None, value } });
+                    b.stmts.push(Stmt { line, kind: StmtKind::Let { binding: Some(id), name: own, mutable, ty: None, value } });
                 }
                 return Ok(());
             }
             kind => Expr { kind, ..value },
         };
         let whole = self.made_up();
-        let mut name = |name, mutable, value| b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty: None, value } });
-        name(whole, false, value);
-        for (i, (field, own, _, site)) in parts.into_iter().enumerate() {
+        let mut name = |name, mutable, value, binding| b.stmts.push(Stmt { line, kind: StmtKind::Let { binding, name, mutable, ty: None, value } });
+        name(whole, false, value, None);
+        for (i, (field, own, id, site)) in parts.into_iter().enumerate() {
             let from = Box::new(Expr::new(line, Kind::Var(whole)));
             let part = if list { Kind::Index(from, Box::new(Expr::new(line, Kind::Int(i as i64))), false) } else { Kind::Field(from, field) };
-            name(own, mutable, Expr { site, ..Expr::new(line, part) });
+            name(own, mutable, Expr { site, ..Expr::new(line, part) }, Some(id));
         }
         Ok(())
     }
@@ -2277,7 +2278,7 @@ impl<'a> Parser<'a, '_> {
                         let some = block(p, inner, Some(n));
                         any |= some;
                         if some && left.is_none() {
-                            out.push(Stmt { line, kind: StmtKind::Let { name: n, mutable: true, ty: None, value: new(Kind::Bool(false)) } });
+                            out.push(Stmt { line, kind: StmtKind::Let { binding: None, name: n, mutable: true, ty: None, value: new(Kind::Bool(false)) } });
                         }
                         out.push(s);
                         if some {
@@ -2413,7 +2414,7 @@ impl<'a> Parser<'a, '_> {
         let value = self.expr()?;
         self.need(";")?;
         self.bind(id, false);
-        let stmts = vec![Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } }, self.rounds(line)?];
+        let stmts = vec![Stmt { line, kind: StmtKind::Let { binding: Some(id), name, mutable, ty, value } }, self.rounds(line)?];
         out.stmts.push(Stmt { line, kind: StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None }))) });
         Ok(())
     }
@@ -2518,7 +2519,7 @@ impl<'a> Parser<'a, '_> {
                         // The key comes first.
                         let name = self.made_up();
                         let has = Expr::new(line, Kind::Call(has, vec![right, Expr::new(line, Kind::Var(name))]));
-                        Kind::Block(Block { stmts: vec![Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value: left } }], tail: Some(Box::new(has)) })
+                        Kind::Block(Block { stmts: vec![Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value: left } }], tail: Some(Box::new(has)) })
                     }
                 }
                 _ => {
@@ -2737,13 +2738,13 @@ impl<'a> Parser<'a, '_> {
         if lazy && keys.len() > 1 {
             let order = self.made_up();
             let mut stmts = vec![Stmt { line, kind: StmtKind::Let {
-                name: order, mutable: true, ty: None, value: *new(Kind::Int(0)),
+                binding: None, name: order, mutable: true, ty: None, value: *new(Kind::Int(0)),
             } }];
             for (x, y, _) in keys {
                 let [l, r] = [self.made_up(), self.made_up()];
                 let mut compare = vec![];
                 for (name, value) in [(l, x), (r, y)] {
-                    let kind = StmtKind::Let { name, mutable: false, ty: None, value: value.clone() };
+                    let kind = StmtKind::Let { binding: None, name, mutable: false, ty: None, value: value.clone() };
                     compare.push(Stmt { line: value.line, kind });
                 }
                 let choose = |op, n, rest| {

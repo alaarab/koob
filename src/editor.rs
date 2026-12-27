@@ -5,6 +5,7 @@ mod changes;
 mod navigation;
 mod repair;
 
+use crate::check::Local;
 use crate::project::{Problem, Project};
 use crate::{jit, syntax, NAME};
 use serde_json::{json, Value};
@@ -29,7 +30,7 @@ struct Program {
     fixes: HashMap<PathBuf, Vec<Value>>,
     checked: bool,
     baseline: Option<changes::Checked>,
-    types: HashMap<(usize, u32, syntax::Sym), String>,
+    types: HashMap<(usize, Local), String>,
     fields: HashMap<(usize, usize), Vec<(usize, syntax::Sym)>>,
 }
 
@@ -324,7 +325,7 @@ impl Program {
         let checked = self.project.problems_in(active.as_deref(), |p| {
             match &active {
                 Some(a) => {
-                    self.types.retain(|(file, _, _), _| a.get(*file) == Some(&false));
+                    self.types.retain(|(file, _), _| a.get(*file) == Some(&false));
                     self.fields.retain(|(file, _), _| a.get(*file) == Some(&false));
                 }
                 None => {
@@ -343,9 +344,12 @@ impl Program {
                 }
             }
             if let Some(locals) = &p.locals {
-                for &(file, line, name, ty) in locals.borrow().iter() {
-                    let Some(n) = self.project.names.find(&p.names.plain(name)) else { continue };
-                    self.types.entry((file, line, n)).or_insert_with(|| syntax::Names::without_tags(&p.show(ty)));
+                for &(file, mut local, ty) in locals.borrow().iter() {
+                    if let Local::Line(line, name) = local {
+                        let Some(n) = self.project.names.find(&p.names.plain(name)) else { continue };
+                        local = Local::Line(line, n);
+                    }
+                    self.types.entry((file, local)).or_insert_with(|| syntax::Names::without_tags(&p.show(ty)));
                 }
             }
             // Never run tests with real effects. A pure test either passed earlier

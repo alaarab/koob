@@ -326,6 +326,13 @@ impl Given {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Local {
+    Binding(usize),
+    /// Loop variables, lambda arguments and names introduced by match arms.
+    Line(u32, Sym),
+}
+
 static PROGRAMS: AtomicU32 = AtomicU32::new(1);
 
 pub struct Program<'a> {
@@ -356,7 +363,7 @@ pub struct Program<'a> {
     sees: HashMap<usize, &'a HashMap<Sym, Sym>>,
     pub changing: Changing,
     /// Inferred local types for editor hovers, before the checked program goes away.
-    pub locals: Option<RefCell<Vec<(usize, u32, Sym, Ty)>>>,
+    pub locals: Option<RefCell<Vec<(usize, Local, Ty)>>>,
     /// (file, occurrence, type file, type name) before specializations disappear.
     pub fields: Option<RefCell<Vec<(usize, usize, usize, Sym)>>>,
     pub names: &'a Names,
@@ -1394,14 +1401,14 @@ impl<'p, 'a> Checker<'p, 'a> {
         self.vars.truncate(depth);
         Ok(if ends { Ty::Never } else { t })
     }
-    fn local_type(&self, line: u32, name: Sym, ty: Ty) {
+    fn local_type(&self, local: Local, ty: Ty) {
         if let Some(locals) = &self.p.locals {
-            locals.borrow_mut().push((self.file, line, name, ty));
+            locals.borrow_mut().push((self.file, local, ty));
         }
     }
     fn stmt(&mut self, s: &Stmt, ends: &mut bool) -> Res<()> {
         match &s.kind {
-            StmtKind::Let { name, mutable, ty, value } => {
+            StmtKind::Let { binding, name, mutable, ty, value } => {
                 let t = match ty {
                     Some(t) => {
                         let t = self.p.resolve(t, s.line)?;
@@ -1418,7 +1425,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         return err(s.line, format!("say what it holds, as in `{n}: int[] = []` or `{n}: Record<string, int> = {{}}`"));
                     }
                     _ => {
-                        self.local_type(s.line, *name, t);
+                        self.local_type(binding.map_or(Local::Line(s.line, *name), Local::Binding), t);
                         self.vars.push((*name, t, *mutable));
                     }
                 }
@@ -1484,7 +1491,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         return err(s.line, format!("`for` needs a list or a string, not {t}"));
                     }
                 };
-                self.local_type(s.line, *name, t);
+                self.local_type(Local::Line(s.line, *name), t);
                 self.vars.push((*name, t, false));
                 self.items.push(*name);
                 self.body(body)?;
@@ -1701,7 +1708,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         if names[..i].contains(&Some(*n)) {
                             return err(arm.line, format!("`{}` is used twice", p.names.get(*n)));
                         }
-                        self.local_type(arm.line, *n, p.types.held(&e.cases[c], i));
+                        self.local_type(Local::Line(arm.line, *n), p.types.held(&e.cases[c], i));
                         self.vars.push((*n, p.types.held(&e.cases[c], i), false));
                     }
                 }
@@ -1797,7 +1804,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             (Special::Map, Ty::List(w)) => self.p.types.item(w),
             _ => Ty::Unit,
         };
-        self.local_type(args[1].line, *x, self.p.types.item(l));
+        self.local_type(Local::Line(args[1].line, *x), self.p.types.item(l));
         self.vars.push((*x, self.p.types.item(l), false));
         self.items.push(*x);
         let (loops, each) = (std::mem::replace(&mut self.loops, 0), std::mem::replace(&mut self.each, true));

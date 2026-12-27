@@ -169,7 +169,9 @@ impl<'a> View<'a> {
             }
         }
         if matches!(site.role, Role::Local(_)) {
-            if let Some(ty) = self.program.types.get(&(d.number, site.line, site.name)).filter(|_| self.program.checked) {
+            let lookup = |key| self.program.types.get(&(d.number, key));
+            let ty = lookup(Local::Binding(def.index)).or_else(|| lookup(Local::Line(site.line, site.name)));
+            if let Some(ty) = ty.filter(|_| self.program.checked) {
                 return format!("{name}: {ty}");
             }
         } else if let Some(f) = d.file.funcs.iter().find(|f| f.name == site.name) {

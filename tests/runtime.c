@@ -1,5 +1,7 @@
 // Check the amount of work directly, so the tests don't depend on machine speed.
 #define _GNU_SOURCE
+// Some compilers leave out `assert` when they optimize.
+#undef NDEBUG
 #include <assert.h>
 #include <string.h>
 static size_t compared;

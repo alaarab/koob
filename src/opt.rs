@@ -118,6 +118,7 @@ fn body(p: &Program, b: &mut Body) {
     let mut o = Opt::new(p, std::mem::take(&mut b.regs), b.params);
     b.code = o.block(code);
     b.regs = o.regs;
+    b.new_origins();
     remove_unused(b);
 }
 
@@ -221,8 +222,10 @@ fn inline_self(b: &mut Body, f: usize, locs: &mut Locs, left: &mut usize) {
     }
     *left -= n * total;
     let mut regs = b.regs.clone();
-    let code = inline_block(b.code.clone(), &mut regs, &mut total, locs, &|g| (g == f).then_some(&*b));
+    let mut origins = b.origins.clone();
+    let code = inline_block(b.code.clone(), &mut regs, &mut origins, &mut total, locs, &|g| (g == f).then_some(&*b));
     b.regs = regs;
+    b.origins = origins;
     b.code = code;
 }
 
@@ -232,18 +235,18 @@ fn inline<'b>(b: &mut Body, locs: &mut Locs, find: &impl Fn(usize) -> Option<&'b
     if has_calls {
         let mut total = size(&b.code);
         let code = std::mem::take(&mut b.code);
-        b.code = inline_block(code, &mut b.regs, &mut total, locs, find);
+        b.code = inline_block(code, &mut b.regs, &mut b.origins, &mut total, locs, find);
     }
 }
-fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, total: &mut usize, locs: &mut Locs, find: &impl Fn(usize) -> Option<&'b Body>) -> Vec<Inst> {
+fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, origins: &mut Vec<u32>, total: &mut usize, locs: &mut Locs, find: &impl Fn(usize) -> Option<&'b Body>) -> Vec<Inst> {
     let mut out = Vec::with_capacity(code.len());
     for i in code {
         match i {
             Inst::If(c, x, y) => {
-                let x = inline_block(x, regs, total, locs, find);
-                out.push(Inst::If(c, x, inline_block(y, regs, total, locs, find)));
+                let x = inline_block(x, regs, origins, total, locs, find);
+                out.push(Inst::If(c, x, inline_block(y, regs, origins, total, locs, find)));
             }
-            Inst::Loop(x) => out.push(Inst::Loop(inline_block(x, regs, total, locs, find))),
+            Inst::Loop(x) => out.push(Inst::Loop(inline_block(x, regs, origins, total, locs, find))),
             Inst::Call(outs, f, args, site) => {
                 let copy = find(f).filter(|g| {
                     let n = size(&g.code);
@@ -258,7 +261,12 @@ fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, total: &mut usize, lo
                     inside(&mut code, call, locs, &mut (NO_CALL, NO_CALL));
                 }
                 *total += size(&code);
-                regs.extend(&copy.unwrap().regs);
+                let g = copy.unwrap();
+                if !g.origins.is_empty() {
+                    origins.resize(regs.len(), 0);
+                    origins.extend(&g.origins);
+                }
+                regs.extend(&g.regs);
                 out.extend(args.iter().enumerate().map(|(k, &a)| Inst::Copy(first + k as R, a)));
                 out.extend(code);
             }
@@ -366,6 +374,7 @@ fn remove_unused(b: &mut Body) {
     // Callers copy the whole register table. Keep the parameters in order and number the
     // rest as we see them, including unused results of calls that have to stay.
     let mut regs = b.regs[..b.params].to_vec();
+    let mut origins: Vec<u32> = b.origins.iter().take(b.params).copied().collect();
     let mut names = uses;
     names.fill(NOWHERE);
     cores::rename(&mut b.code, &mut |r, _| {
@@ -374,11 +383,13 @@ fn remove_unused(b: &mut Body) {
             if names[k] == NOWHERE {
                 names[k] = regs.len() as R;
                 regs.push(b.regs[k]);
+                origins.extend(b.origins.get(k));
             }
             *r = names[k];
         }
     });
     b.regs = regs;
+    b.origins = origins;
 }
 
 #[test]
@@ -386,7 +397,7 @@ fn inlining_keeps_only_live_registers() {
     let mut project = crate::project::Project::open("", false);
     project.add("identity", "function identity(x: int): int { return x }");
     project.checked(|p| {
-        let identity = || Body { params: 1, regs: vec![false], single: vec![], returns: vec![false], code: vec![Inst::Return(vec![0])] };
+        let identity = || Body { params: 1, regs: vec![false], origins: vec![], single: vec![], returns: vec![false], code: vec![Inst::Return(vec![0])] };
         let mut previous = identity();
         for _ in 0..25 {
             let mut next = identity();

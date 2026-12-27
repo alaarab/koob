@@ -19,6 +19,10 @@ use std::ffi::{c_char, c_void, CStr};
 use std::rc::Rc;
 use std::sync::{mpsc::Sender, Mutex};
 
+#[path = "profile.rs"]
+pub(crate) mod profile;
+use profile::Profile;
+
 pub type Entry = extern "C" fn() -> i64;
 
 extern "C" {
@@ -185,6 +189,8 @@ pub struct Code {
     spans: Vec<(usize, usize, u32)>,
     names: HashMap<usize, String>,
     locs: Locs,
+    /// Which thread the code is for, if it has a profile.
+    place: Option<i64>,
     // The code refers to these by address.
     _texts: Vec<Box<[u64]>>,
     _kinds: Vec<Box<[Kind]>>,
@@ -267,6 +273,8 @@ impl Code {
             state[2 * e as usize] = 1;
             state[2 * e as usize + 1] = start;
         }
+        // On another one, the time in the runtime would count for the wrong calls.
+        assert!(self.place.is_none_or(|p| p == profile::call_place()), "code with a profile runs on the thread that compiled it");
         let mut r = Report::empty();
         let mut trace = Trace::default();
         let code = unsafe { jit_run(f, state.as_ptr(), timeout_ms, memory, &mut r, (&raw const *self).cast(), record, &mut trace) };
@@ -331,6 +339,10 @@ fn contexts_are_reused_for_call_wrappers_too() {
 
 /// `embed` adds what is needed to call each function from outside.
 pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>) -> Code {
+    compile_inner(p, funcs, tests, optimize, embed, None)
+}
+
+fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>, mut profile: Option<&mut Profile>) -> Code {
     let callable = embed.is_some();
     let (run, given) = embed.map_or_else(|| (unsafe { jit_first() }, HashMap::new()), |e| (e.run, e.given));
     let mut flags = settings::builder();
@@ -345,6 +357,8 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
     set("enable_probestack", "true");
     set("probestack_strategy", "inline");
     set("enable_multi_ret_implicit_sret", "true");
+    // Where each block starts.
+    set("machine_code_cfg_info", if profile.is_some() { "true" } else { "false" });
     let isa = cranelift_native::builder().unwrap().finish(settings::Flags::new(flags)).unwrap();
     let mut jit = JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
     for i in 0.. {
@@ -371,20 +385,29 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
     runtime.push(("out_of_stack", vec![false], None));
     runtime.push(("given", vec![false; 4], None));
     runtime.push(("cores", vec![false; 6], None));
+    if profile.is_some() { runtime.push(("call_place", vec![], Some(false))); }
     for (name, params, ret) in runtime {
         let s = sig(&module, &params, ret.as_slice());
         let id = module.declare_function(&format!("rt_{name}"), Linkage::Import, &s).unwrap();
         ids.runtime.insert(name, id);
     }
+    let profiling = profile.is_some();
     let mut locs = Locs::default();
     if !callable {
-        locs.1 = Some(Default::default());
+        locs.1 = Some(Calls { profiling, ..Calls::default() });
     }
     let bodies: Vec<Body> = funcs.iter().map(|&i| match given.get(&i) {
         Some(&at) => given_body(p, i, at),
-        None => Lower::func(p, &mut locs, i),
+        None => {
+            if let Some(pr) = &mut profile { pr.function(p, &mut locs, i); }
+            Lower::func(p, &mut locs, i)
+        }
     }).collect();
-    let mut test_bodies: Vec<Body> = tests.iter().map(|&i| Lower::test(p, &mut locs, i)).collect();
+    let mut test_bodies: Vec<Body> = tests.iter().map(|&i| {
+        if let Some(pr) = &mut profile { pr.test(p, &mut locs, i); }
+        Lower::test(p, &mut locs, i)
+    }).collect();
+    if let Some(pr) = &mut profile { pr.calls(&locs, &bodies, &test_bodies); }
     // Show a named argument where the parameter is called. Leave out only
     // the call that forwards to it, before the optimizer copies any code.
     if let Some(calls) = &mut locs.1 {
@@ -402,7 +425,10 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
     }
     let called = funcs;
     let (bodies, kept) = opt::program(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable);
+    if let Some(pr) = &mut profile { pr.first_call = locs.0.len() as u32; }
     let funcs = &kept[..];
+    debug_assert!(!profiling || bodies.iter().chain(&test_bodies).all(|b| b.origins.is_empty() || b.origins.len() == b.regs.len()));
+    let helped = profile.as_mut().map_or_else(Default::default, |pr| pr.on_helpers(funcs, &bodies, &test_bodies));
     // Only code that runs inside another program counts its steps. Windows can't stop a loop
     // from outside, so there the others look whether their time is up.
     let watch = if callable { Watch::Count } else if cfg!(windows) { Watch::Look } else { Watch::Nothing };
@@ -445,7 +471,8 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
         let placed = buffer.get_srclocs_sorted().iter().filter(|s| !s.loc.as_abs().is_default());
         let spans: Vec<_> = placed.map(|s| (s.start, s.end, s.loc.as_abs().bits())).collect();
         let relocs: Vec<_> = buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &cx.func, id)).collect();
-        let result = (id, buffer.min_alignment as u64, buffer.data().to_vec(), relocs, spans);
+        let blocks = profiling.then(|| cx.compiled_code().unwrap().bb_starts.clone());
+        let result = (id, buffer.min_alignment as u64, buffer.data().to_vec(), relocs, spans, blocks);
         cx.clear();
         let _ = give_back.send(cx);
         result
@@ -459,7 +486,7 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
         }
     };
     let mut calls = vec![];
-    let compiled = std::thread::scope(|scope| {
+    let mut compiled = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..helpers).map(|_| give_back.clone()).map(|g| scope.spawn(|| work(g))).collect();
         // When the queue fills, help compile instead of building up contexts. With no
         // helpers the queue has no slots and this thread compiles every function.
@@ -470,7 +497,7 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
                 done.push(compile_one(id, cx, &give_back));
             }
         };
-        for ((&id, body), &line) in all.iter().zip(bodies.iter().chain(&test_bodies)).zip(&lines) {
+        for (k, ((&id, body), &line)) in all.iter().zip(bodies.iter().chain(&test_bodies)).zip(&lines).enumerate() {
             let mut cx = context();
             cx.func.signature = signature(&module, body);
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
@@ -486,7 +513,10 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
             // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
-            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run };
+            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
+                g.find_place();
+            }
             g.stack(&body.code);
             g.step();
             g.code(&body.code);
@@ -523,7 +553,12 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
         threads.into_iter().for_each(|t| done.extend(t.join().unwrap()));
         done
     });
-    for (id, alignment, bytes, relocs, _) in &compiled {
+    for (id, alignment, bytes, relocs, spans, blocks) in &mut compiled {
+        if let (Some(pr), Some(blocks)) = (&mut profile, blocks.take()) {
+            pr.blocks.insert(*id, blocks);
+            pr.sources.push((*id, bytes.len() as u32, spans.clone()));
+            for (_, _, loc) in spans { *loc = pr.trace_site(*loc); }
+        }
         module.define_function_bytes(*id, *alignment, bytes, relocs).unwrap();
     }
     module.finalize_definitions().unwrap();
@@ -550,7 +585,7 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
         }
     }
     let _texts = data.texts.into_values().collect();
-    Code { module, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, _texts, _kinds: data.kinds, descs: data.descs }
+    Code { module, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs }
 }
 
 struct Ids {
@@ -575,6 +610,9 @@ struct Gen<'x, 'p, 'a> {
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
     run: *mut Run,
+    profile: Option<&'x mut Profile>,
+    /// Where the thread keeps the number of the runtime call that it is in, if this function can run on any.
+    place: Option<Value>,
 }
 
 /// What a function does in each call and in each round of a loop, to stop when it takes too long.
@@ -618,6 +656,21 @@ impl Gen<'_, '_, '_> {
             let v = self.b.inst_results(c)[i];
             self.set(o, v);
         }
+    }
+    /// For a function that several threads can run at once. Each has its own number, so the function asks where that is.
+    fn find_place(&mut self) {
+        let f = self.module.declare_func_in_func(self.ids.runtime["call_place"], self.b.func);
+        let c = self.b.ins().call(f, &[]);
+        self.place = Some(self.b.inst_results(c)[0]);
+    }
+    /// With a profile, says which runtime call comes next, for the samples in there, or with 0 that it is over.
+    /// On a processor from before SSE4.1, `floor` and `ceil` are calls too, but have no number, so their time has no name.
+    fn next_call(&mut self, number: i64) {
+        let Some(own) = self.profile.as_ref().map(|p| p.place) else { return };
+        let at = self.place.unwrap_or_else(|| self.b.ins().iconst(I64, own));
+        let n = self.b.ins().iconst(I64, number);
+        // Volatile, because a signal reads it. Cranelift leaves out stores that it thinks nobody needs.
+        self.b.ins().store(MemFlagsData::trusted().with_volatile(true), n, at, 0);
     }
     /// Counts a call or a round of a loop, and fails when there were too many.
     fn step(&mut self) {
@@ -681,10 +734,23 @@ impl Gen<'_, '_, '_> {
         let at = self.b.ins().iadd(list, offset);
         self.b.ins().iadd_imm_s(at, HEADER as i64)
     }
+    /// A loop or an arm of an `if`. What has no location at its start gets the first one that comes there, and not that of the code in
+    /// front, which can run a lot less often.
+    fn part(&mut self, code: &[Inst]) {
+        if self.profile.is_some() {
+            if let Some(loc) = profile::first_place(code, self.body) { self.b.set_srcloc(SourceLoc::new(loc)); }
+        }
+        self.code(code);
+    }
     fn code(&mut self, code: &[Inst]) {
         code.iter().for_each(|i| self.inst(i));
     }
     fn inst(&mut self, i: &Inst) {
+        if let Some(pr) = &mut self.profile {
+            if let Some(loc) = pr.location(i, self.body) {
+                self.b.set_srcloc(SourceLoc::new(loc));
+            }
+        }
         let flags = MemFlagsData::trusted();
         match i {
             Inst::Int(r, n) => {
@@ -709,6 +775,8 @@ impl Gen<'_, '_, '_> {
                     self.b.ins().store(flags, v, at, 8 * k as i32);
                 }
                 let f = self.module.declare_func_in_func(self.ids.funcs[f], self.b.func);
+                // The only compiled code that the runtime can call: nothing else gives it an address. `--profile` relies on that, see `call`
+                // in runtime.c. It never has an `Inst::Given`, which could run a script, because only `embed` makes those.
                 let f = self.b.ins().func_addr(I64, f);
                 let (n, m) = (self.b.ins().iconst(I64, args.len() as i64), self.b.ins().iconst(I64, outs.len() as i64));
                 let (from, to) = (self.get(*from), self.get(*to));
@@ -752,9 +820,9 @@ impl Gen<'_, '_, '_> {
             Inst::Bin(op, r, a, b, loc) => {
                 let compares = matches!(op, ir::Bin::FEq | ir::Bin::FNe | ir::Bin::FLt | ir::Bin::FLe | ir::Bin::FGt | ir::Bin::FGe);
                 let [a, b] = if compares || self.body.is_single(*r) { self.get_all([*a, *b]) } else { [self.get(*a), self.get(*b)] };
-                self.b.set_srcloc(SourceLoc::new(*loc));
+                if self.profile.is_none() { self.b.set_srcloc(SourceLoc::new(*loc)); }
                 let v = self.bin(*op, a, b);
-                self.b.set_srcloc(SourceLoc::default());
+                if self.profile.is_none() { self.b.set_srcloc(SourceLoc::default()); }
                 self.set(*r, v);
             }
             Inst::Un(op, r, a) => {
@@ -825,9 +893,10 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Call(outs, f, args, site) => {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
+                let previous = self.b.srcloc();
                 self.b.set_srcloc(SourceLoc::new(*site));
                 self.call(self.ids.funcs[f], &args, outs);
-                self.b.set_srcloc(SourceLoc::default());
+                self.b.set_srcloc(previous);
             }
             Inst::Runtime(out, name, args, site) => {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
@@ -850,27 +919,35 @@ impl Gen<'_, '_, '_> {
                     }
                     return;
                 }
-                self.b.set_srcloc(SourceLoc::new(*site));
+                let previous = self.b.srcloc();
+                if self.profile.is_none() { self.b.set_srcloc(SourceLoc::new(*site)); }
                 if *name == "fail" {
                     // Arithmetic that always fails. It stops here as any other does, so that Windows can show the calls, too.
                     // Not `trap`: Cranelift moves that to the branch before it, which has no location.
                     let yes = self.b.ins().iconst(I64, 1);
                     self.b.ins().trapnz(yes, TrapCode::INTEGER_OVERFLOW);
                 } else {
+                    let number = self.profile.as_ref().map_or(0, |p| p.last_call());
+                    self.next_call(number);
                     self.call(self.ids.runtime[name], &args, out.as_slice());
+                    self.next_call(0);
                 }
-                self.b.set_srcloc(SourceLoc::default());
+                self.b.set_srcloc(previous);
             }
             Inst::If(c, a, z) => {
                 let c = self.get(*c);
                 let (x, y, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                // What comes after it runs as often as what came before, and an arm perhaps never.
+                let place = self.b.srcloc();
                 self.b.ins().brif(c, x, &[], y, &[]);
                 self.b.switch_to_block(x);
-                self.code(a);
+                self.part(a);
                 self.b.ins().jump(after, &[]);
+                self.b.set_srcloc(place);
                 self.b.switch_to_block(y);
-                self.code(z);
+                self.part(z);
                 self.b.ins().jump(after, &[]);
+                self.b.set_srcloc(place);
                 self.b.switch_to_block(after);
             }
             Inst::Rounds(i, end) => {
@@ -888,9 +965,12 @@ impl Gen<'_, '_, '_> {
                     self.step();
                 }
                 self.loops.push((head, after));
-                self.code(code);
+                let place = self.b.srcloc();
+                self.b.set_srcloc(SourceLoc::default());
+                self.part(code);
                 self.loops.pop();
                 self.b.ins().jump(head, &[]);
+                self.b.set_srcloc(place);
                 self.b.switch_to_block(after);
             }
             Inst::Break => {

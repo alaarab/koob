@@ -306,6 +306,11 @@ static LOCAL struct {
     // Where its stack is.
     uintptr_t low, high;
 #endif
+#ifdef JIT
+    // Only for a profile: the number of the call to the runtime that runs here, or 0. Compiled code sets it before each one and takes it back
+    // after it. If a runtime function called compiled code, the rest of its time would have no name. Only `rt_cores` does, which has none.
+    volatile int64_t call;
+#endif
 } thread
 #ifdef JIT
     = {&first}
@@ -1559,6 +1564,7 @@ static inline __attribute__((always_inline)) void radix_sort(uint64_t *a, uint64
 enum { FEW = 256 };
 // Puts the items in the order of their keys, a list of anything but lists. Items with equal
 // keys stay in the order that they had. Uses up `x`, which can be the list of keys itself.
+// Compiled code worked out the keys before. A runtime function that calls it, for a comparison say, has to put back `thread.call`.
 RT int64_t rt_sort_by(int64_t x, int64_t desc, int64_t keys) {
     int64_t n = OBJ(x)->len;
     if (n < 2) return x;
@@ -2042,6 +2048,12 @@ static void after_overflow(void) {
     _resetstkoflw();
 #endif
 }
+// A failure jumps past the code that takes the number back.
+static inline void no_call(void) {
+#ifdef JIT
+    thread.call = 0;
+#endif
+}
 static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
 #ifdef JIT
     thread.trap_address = 0;
@@ -2054,6 +2066,7 @@ static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
         rounds(VAL(args), from, to);
     }
     in_rounds = 0;
+    no_call();
     if (code == STACK) after_overflow();
     return code;
 }
@@ -3078,11 +3091,24 @@ static void set_timer(int64_t ms) {
 }
 #else
 static struct sigaction before[32];
+// Whether these signals are ours. In a program in Rust they are not.
+static int own_timers;
+// A jump out of a handler leaves the signals blocked that this one, or one that it came in, had blocked. Without them, the time of the
+// next test never runs out, and a profile gets no more samples.
+static void unblock(void) {
+    if (!own_timers) return;
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGALRM);
+    sigaddset(&s, SIGPROF);
+    pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+}
 #ifdef __APPLE__
 // A jump out of a handler would leave macOS believing that the thread still runs on the handler's stack. The next time the stack runs
 // out, it would then have no other one. So the handler returns, and the thread goes on in here.
 static LOCAL int end_code;
 static _Noreturn void landed(void) {
+    unblock();
     if (in_rounds) JUMP(rounds_env, end_code);
     JUMP(*thread.env, end_code);
 }
@@ -3104,6 +3130,7 @@ static void end_with(int code, void *context) {
 #else
 static void end_with(int code, void *context) {
     (void)context;
+    unblock();
     if (in_rounds) JUMP(rounds_env, code);
     JUMP(*thread.env, code);
 }
@@ -3153,6 +3180,7 @@ void jit_init(int argc, char **argv, int timers) {
     sa.sa_sigaction = on_signal;
     sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_NODEFER;
     int sigs[] = {SIGILL, SIGFPE, SIGSEGV, SIGBUS};
+    own_timers = timers;
     if (timers) sigaction(SIGALRM, &sa, &before[SIGALRM]);
     for (unsigned i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, &before[sigs[i]]);
 }
@@ -3293,6 +3321,8 @@ static void empty_heap(void) {
     first.live = 0;
 }
 Run *jit_first(void) { return &first.run; }
+// Where this thread keeps the number of the call that runs, for a profile.
+int64_t *rt_call_place(void) { return (int64_t *)&thread.call; }
 // Runs f from a clean start, with 0 for `memory` if it may use what a program may. `fakes` holds a flag and a starting value for each effect.
 int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out, const void *map, Record visit, Trace *calls) {
     lines = map;
@@ -3319,6 +3349,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
         value = f();
     }
     thread.active = 0;
+    no_call();
     if (timeout_ms) set_timer(0);
     if (code == STACK) after_overflow();
     run_frame = 0;
@@ -3340,7 +3371,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(given), F(unique), F(push), F(remove), F(last),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),

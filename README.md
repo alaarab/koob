@@ -55,6 +55,20 @@ cargo run --release --example engine
 - `examples/engine` is a program in Rust that runs Koob rules, takes snapshots, goes back in
   time, and takes over new rules while it runs.
 
+## Where the time goes
+
+On Linux and macOS, `koob run --profile PATH [ARGUMENTS]` and `koob test --profile PATH`
+print a profile to standard error. The test profile covers the `test` blocks, including
+those that passed last time. It leaves out games played by bots. The first
+line gives elapsed time and the number of CPU samples. Each percentage is a share of
+all samples, across cores. The busiest lines appear beside their function, even if it
+was copied into its caller. Work whose line isn't known shows only its function, and
+library work shows the calling line only if there is just one. `unknown` is time in
+neither, for example while cores wait for each other.
+Some systems take only about 100 samples for each second of CPU time, so let it run for
+a few seconds.
+Waiting for input uses little CPU, and a short run can finish before the first sample.
+
 ## If you know JavaScript
 
 [GUIDE.md](GUIDE.md) has the language and its whole library on one page. `koob guide` prints it, so an AI agent

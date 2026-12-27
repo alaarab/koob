@@ -60,6 +60,7 @@ fn cost(code: &[Inst], plain: &Plain) -> u64 {
 /// What a function knows about its registers.
 struct Func {
     regs: Vec<bool>,
+    origins: Vec<u32>,
     /// How often each one is written and read.
     writes: Vec<u32>,
     reads: Vec<u32>,
@@ -69,7 +70,7 @@ struct Func {
 impl Func {
     fn new(regs: Vec<bool>, params: usize, code: &[Inst]) -> Func {
         let n = regs.len();
-        let mut f = Func { regs, writes: vec![0; n], reads: vec![0; n], defs: HashMap::new() };
+        let mut f = Func { regs, origins: vec![], writes: vec![0; n], reads: vec![0; n], defs: HashMap::new() };
         f.writes[..params].fill(1);
         count(code, &mut f.writes, &mut f.reads);
         each(code, &mut |i| {
@@ -125,7 +126,10 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
         Some(first) => {
             f = Func::new(f.regs, b.params, &code);
             let groups = groups(&f, &code);
-            share(&mut f, code, plain, &groups, first, chunks)
+            f.origins = std::mem::take(&mut b.origins);
+            let code = share(&mut f, code, plain, &groups, first, chunks);
+            b.origins = std::mem::take(&mut f.origins);
+            code
         }
         None => {
             f = Func::new(f.regs, b.params, &code);
@@ -133,6 +137,7 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
         }
     };
     b.regs = f.regs;
+    b.new_origins();
 }
 
 /// A loop that counts up by one to a limit that stays the same.
@@ -700,7 +705,14 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, sums: &[R], id: usize, plain:
     shared.push(Inst::If(fine, commit, vec![]));
     out.push(Inst::If(many, shared, vec![]));
     out.push(Inst::If(done, vec![], vec![]));
-    Body { regs, single: vec![], params: 3, returns: vec![], code: inner }
+    let mut origins = vec![];
+    if !f.origins.is_empty() {
+        origins.resize(regs.len(), 0);
+        for (old, new) in names {
+            origins[new as usize] = f.origins.get(old as usize).copied().unwrap_or(0);
+        }
+    }
+    Body { regs, origins, single: vec![], params: 3, returns: vec![], code: inner }
 }
 pub(super) fn rename(code: &mut [Inst], f: &mut impl FnMut(&mut R, bool)) {
     for i in code {

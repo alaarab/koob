@@ -83,6 +83,8 @@ pub enum Inst {
 pub struct Body {
     /// Whether each register holds a Float. The first ones are the parameters.
     pub regs: Vec<bool>,
+    /// For a profile only, where each register was made, before optimization.
+    pub origins: Vec<u32>,
     /// Which of them only hold numbers of 32 bits, as far as `single` found out.
     pub single: Vec<bool>,
     pub params: usize,
@@ -90,6 +92,12 @@ pub struct Body {
     pub code: Vec<Inst>,
 }
 impl Body {
+    /// Registers that were added after lowering have no origin. Whoever adds some calls this before the next one does.
+    pub fn new_origins(&mut self) {
+        if !self.origins.is_empty() {
+            self.origins.resize(self.regs.len(), 0);
+        }
+    }
     pub fn is_single(&self, r: R) -> bool {
         self.single.get(r as usize) == Some(&true)
     }
@@ -102,6 +110,7 @@ pub struct Locs(pub Vec<(usize, u32)>, pub Option<Calls>, pub u32);
 
 #[derive(Default)]
 pub struct Calls {
+    pub profiling: bool,
     pub sites: Vec<Site>,
     /// The function made for a named argument and the name it calls.
     pub wrappers: HashMap<usize, Sym>,
@@ -117,6 +126,9 @@ pub enum Site {
 pub const NO_CALL: u32 = u32::MAX;
 
 impl Locs {
+    fn profiling(&self) -> bool {
+        self.1.as_ref().is_some_and(|c| c.profiling)
+    }
     pub fn add(&mut self, at: (usize, u32), site: Site) -> u32 {
         let id = self.2 + self.0.len() as u32;
         self.0.push(at);
@@ -281,7 +293,7 @@ pub fn given_body(p: &Program, i: usize, at: i64) -> Body {
     regs.extend(&returns);
     let outs: Vec<R> = (params as R..regs.len() as R).collect();
     let code = vec![Inst::Given(outs.clone(), at, (0..params as R).collect()), Inst::Return(outs)];
-    Body { regs, single: vec![], params, returns, code }
+    Body { regs, origins: vec![], single: vec![], params, returns, code }
 }
 
 fn inline(name: &str) -> Option<Un> {
@@ -336,6 +348,8 @@ pub struct Lower<'p, 'a> {
     p: &'p Program<'a>,
     locs: &'p mut Locs,
     file: usize,
+    here: u32,
+    origins: Vec<u32>,
     regs: Vec<bool>,
     code: Vec<Inst>,
     live: Vec<Live>,
@@ -399,7 +413,7 @@ fn literal_operands_are_checked_once() {
 impl<'p, 'a> Lower<'p, 'a> {
     fn new(p: &'p Program<'a>, locs: &'p mut Locs, file: usize, ret: Ty) -> Self {
         Lower {
-            p, locs, file, ret, refs: &[], regs: vec![], code: vec![], live: vec![], params: 0, loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
+            p, locs, file, ret, here: 0, origins: vec![], refs: &[], regs: vec![], code: vec![], live: vec![], params: 0, loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
         }
     }
     pub fn func(p: &'p Program<'a>, locs: &'p mut Locs, i: usize) -> Body {
@@ -427,12 +441,18 @@ impl<'p, 'a> Lower<'p, 'a> {
         let mut slots = types.slots(self.ret);
         slots.extend(self.refs.iter().flat_map(|&i| types.slots(self.live[i].ty)));
         let returns = slots.iter().map(|&s| s == Slot::Float).collect();
-        Body { regs: self.regs, single: vec![], params, returns, code: self.code }
+        // Whoever adds registers other than with `reg` also has to make `origins` longer, with 0 for the new ones. After this, `new_origins`
+        // would hide that some are missing, and later ones would have the origins of others.
+        assert!(!self.locs.profiling() || !cfg!(any(test, debug_assertions)) || self.origins.len() == self.regs.len(), "each register needs an origin");
+        Body { regs: self.regs, origins: self.origins, single: vec![], params, returns, code: self.code }
     }
 
     // ---- Small pieces ----
 
     fn reg(&mut self, float: bool) -> R {
+        if self.locs.profiling() {
+            self.origins.push(self.here);
+        }
         self.regs.push(float);
         self.regs.len() as R - 1
     }
@@ -484,7 +504,10 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.round(r)
     }
     fn run(&mut self, name: &'static str, args: Vec<R>) {
-        self.emit(Inst::Runtime(None, name, args, NO_CALL));
+        // A release has no result register. Keep the line that gives the value back
+        // before inlining can make the outer call look like its only location.
+        let site = if name == "release" && self.locs.profiling() { self.here } else { NO_CALL };
+        self.emit(Inst::Runtime(None, name, args, site));
     }
     fn bin(&mut self, op: Bin, a: R, b: R, loc: u32) -> R {
         let float = matches!(op, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv | Bin::FMin | Bin::FMax);
@@ -840,6 +863,9 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.emit(if ends { Inst::Break } else { Inst::Continue });
     }
     fn stmt(&mut self, s: &'p Stmt) {
+        if self.locs.profiling() {
+            self.here = self.loc(s.line);
+        }
         match &s.kind {
             StmtKind::Let { name, ty, value, .. } => {
                 let want = ty.as_ref().map_or(Ty::Unit, |t| self.p.resolve(t, s.line).unwrap());
@@ -1444,6 +1470,10 @@ impl<'p, 'a> Lower<'p, 'a> {
         }
     }
     fn expr(&mut self, e: &'p Expr, want: Ty) -> Val {
+        let old = self.here;
+        if self.locs.profiling() {
+            self.here = self.loc(e.line);
+        }
         let mut v = self.evaluate(e, want);
         match e.cast.get() {
             Cast::None => {}
@@ -1459,6 +1489,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 v = self.into_text(v);
             }
         }
+        self.here = old;
         if v.ty == Ty::Never && want != Ty::Unit {
             // Code after this never runs, but it still needs registers to name.
             return Val { ty: want, regs: self.fresh(want), owned: true };

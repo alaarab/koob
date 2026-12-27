@@ -93,6 +93,14 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
             }
             "set to a number" => {
                 let path = ["mids.0.leaves.0.xs.0", "mids.1.leaves.0.n", "grid.0.0.0", "mids.0.by.a.0", "spare.xs.0", "id"][r.below(6)];
+                if let Some(list) = path.strip_suffix(".0") {
+                    let old = w.clone();
+                    let before = old.slice::<i64>(list).unwrap();
+                    let was = before[0];
+                    w.slice_mut::<i64>(list).unwrap()[0] = n + 1;
+                    assert_eq!(w.get(path).unwrap().int(), n + 1);
+                    assert_eq!(before[0], was, "{after}");
+                }
                 w.set(path, n).unwrap();
                 assert_eq!(w.get(path).unwrap().int(), n);
             }
@@ -171,7 +179,12 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
                 // Sometimes one value is both of them.
                 let both = if r.below(4) == 0 { w.clone() } else { from };
                 let same = both == w;
+                let borrowed = s.quick::<(&Value, &Value, i64, i64, i64), (Vec<String>, Value, Value)>("pair").unwrap();
+                let had = [text(&w), text(&both)];
+                let result = borrowed.call((&w, &both, how, then, n)).unwrap();
+                assert_eq!([text(&w), text(&both)], had, "{after}");
                 let (names, new, other) = quick.call((w, both, how, then, n)).unwrap();
+                assert_eq!((&result.0, &result.1, &result.2), (&names, &new, &other), "{after}");
                 assert_eq!(names, new.read::<String>("names", "").unwrap(), "{after}");
                 if !same {
                     assert_eq!((text(&new), text(&other)), (text(&slow), text(&slow_from)), "{after}");
@@ -195,7 +208,13 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
             }
             "a state for quick that fails" => {
                 let quick = s.quick::<(Value, Value, i64, i64), i64>("fails").unwrap();
+                let borrowed = s.quick::<(&Value, &Value, i64, i64), i64>("fails").unwrap();
+                let held = w.slice::<i64>("grid.0.0").unwrap();
+                let had = held.to_vec();
+                let failed = borrowed.call((&w, &from, how, then)).unwrap_err();
                 let e = quick.call((w.clone(), from, how, then)).unwrap_err();
+                assert_eq!(e, failed);
+                assert_eq!(held, had, "{after}");
                 assert!(e.contains("there is no item"), "{e}");
             }
             _ => {

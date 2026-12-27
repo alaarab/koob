@@ -32,6 +32,7 @@ pub(crate) fn home(p: &Program, files: &[String], t: Ty) -> String {
     let (file, g) = match t {
         Ty::Struct(s) => (p.structs[s as usize].0, Global::Struct(s)),
         Ty::Enum(e) => (p.enums[e as usize].0, Global::Enum(e)),
+        Ty::Array(i) => return home(p, files, p.types.array(i).item),
         Ty::List(l) => return home(p, files, p.types.item(l)),
         Ty::Map(m) => return format!("{} {}", home(p, files, p.types.map(m).0), home(p, files, p.types.map(m).1)),
         _ => return String::new(),
@@ -130,6 +131,12 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String], inside: &
         w.list(&e.slots, |w, &s| w.slot(s));
     });
     w.list(0..p.types.list_count(), |w, l| w.ty(p.types.item(l)));
+    w.list(0..p.types.array_count(), |w, i| {
+        let a = p.types.array(i);
+        w.ty(a.item);
+        w.ty(a.index);
+        w.int(a.len);
+    });
     w.list(0..p.types.map_count(), |w, m| {
         let ((key, value), lists) = (p.types.map(m), p.types.map_lists(m));
         [key, value].into_iter().for_each(|t| w.ty(t));

@@ -318,6 +318,10 @@ impl Rewrite for Change<'_> {
                 v.iter_mut().for_each(|t| self.ty(t));
             }
             TypeExpr::List(t) => self.ty(t),
+            TypeExpr::Array(t, size) => {
+                self.ty(t);
+                if let crate::syntax::Size::Name(n) = size { self.name(n); }
+            }
             TypeExpr::Map(k, v) => {
                 self.ty(k);
                 self.ty(v);

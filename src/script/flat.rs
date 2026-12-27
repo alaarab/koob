@@ -658,6 +658,10 @@ impl Version {
     /// For each slot of a type the type of the items, if the slot is a list and not a part of a map.
     fn lists_in(&self, t: Ty) -> Vec<Option<u32>> {
         match t {
+            Ty::Array(i) => {
+                let a = self.arrays[i as usize];
+                self.lists_in(a.item).repeat(a.len)
+            }
             Ty::List(l) => vec![Some(l)],
             Ty::Struct(s) => self.structs[s as usize].fields.iter().flat_map(|f| self.lists_in(f.1)).collect(),
             _ => vec![None; self.count(t)],
@@ -895,7 +899,7 @@ impl Version {
                         start += self.count(t);
                         from == at && start > from
                     });
-                    let Some(&ty @ (Ty::Struct(_) | Ty::Enum(_) | Ty::List(_) | Ty::Map(_))) = ty else {
+                    let Some(&ty @ (Ty::Array(_) | Ty::Struct(_) | Ty::Enum(_) | Ty::List(_) | Ty::Map(_))) = ty else {
                         let what = ty.map_or("no whole value".into(), |&t| self.show(t));
                         return Err(format!("{what} where Rust has a `Value`, which stands for a whole struct, enum, list or map"));
                     };

@@ -1252,7 +1252,15 @@ static void show_value(Show *s, const char *type, const int64_t *slots) {
         if (k < index) p += n + 1;
     }
     char kind = *p++;
-    if (kind == 'S') {
+    if (kind == 'A') {
+        int64_t n = shape_int(&p), width = shape_int(&p);
+        show_bytes(s, "[", 1);
+        for (int64_t i = 0; i < n; i++) {
+            if (i) show_bytes(s, ", ", 2);
+            show_value(s, p, slots + i * width);
+        }
+        show_bytes(s, "]", 1);
+    } else if (kind == 'S') {
         if (*p == '\n') return show_bytes(s, "{}", 2);
         const char *between = "{ ";
         while (*p != '\n') {

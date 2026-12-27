@@ -65,11 +65,26 @@ pub struct Types {
     pub enums: Grow<EnumInfo>,
     /// What each list type holds.
     lists: RefCell<Vec<Ty>>,
+    arrays: RefCell<Vec<Array>>,
     /// The types of each map type's keys and values.
     maps: RefCell<Vec<(Ty, Ty)>>,
 }
 
 impl Types {
+    pub(crate) fn array(&self, a: u32) -> Array {
+        self.arrays.borrow()[a as usize]
+    }
+    pub fn array_count(&self) -> u32 {
+        self.arrays.borrow().len() as u32
+    }
+    pub(crate) fn array_of(&self, a: Array) -> Ty {
+        let mut all = self.arrays.borrow_mut();
+        let i = all.iter().position(|x| *x == a).unwrap_or_else(|| {
+            all.push(a);
+            all.len() - 1
+        });
+        Ty::Array(i as u32)
+    }
     pub fn list_of(&self, t: Ty) -> Ty {
         let mut l = self.lists.borrow_mut();
         let i = l.iter().position(|&x| x == t).unwrap_or_else(|| {
@@ -110,6 +125,10 @@ impl Types {
         match t {
             Ty::Struct(s) => self.structs[s as usize].slots.len(),
             Ty::Enum(e) => self.enums[e as usize].slots.len(),
+            Ty::Array(i) => {
+                let a = self.array(i);
+                a.len.saturating_mul(self.width(a.item))
+            }
             Ty::Map(_) => 2,
             Ty::Unit | Ty::Never | Ty::Empty => 0,
             _ => 1,
@@ -122,6 +141,10 @@ impl Types {
             Ty::Enum(e) => self.enums[e as usize].slots.to_vec(),
             Ty::Float => vec![Slot::Float],
             Ty::Text => vec![Slot::Text],
+            Ty::Array(i) => {
+                let a = self.array(i);
+                self.slots(a.item).repeat(a.len)
+            }
             Ty::List(l) => vec![Slot::List(l)],
             Ty::Map(m) => self.map_lists(m).map(Slot::List).to_vec(),
             Ty::Struct(s) => self.structs[s as usize].slots.to_vec(),
@@ -211,7 +234,7 @@ impl<'a> Generic<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Special {
     Text, Print, Min, Max, Abs, Hash, Sort, SortBy, Float, Int, Floor, Ceil, Round, Trunc, Has, Get, Map, Filter, Any, All, Position, Sum,
-    Reduce, Includes, IndexOf, Slice, Reverse, CharCode,
+    Reduce, Fill, ToList, Includes, IndexOf, Slice, Reverse, CharCode,
 }
 
 impl Special {
@@ -228,7 +251,7 @@ impl Special {
     }
 }
 
-pub const SPECIALS: [(&str, Special); 29] = [
+pub const SPECIALS: [(&str, Special); 31] = [
     ("String", Special::Text), ("console.log", Special::Print), ("Math.min", Special::Min),
     ("Math.max", Special::Max), ("Math.abs", Special::Abs), ("hash", Special::Hash),
     ("sort", Special::Sort), ("sortBy", Special::SortBy), ("Number", Special::Float), ("int", Special::Int),
@@ -237,6 +260,7 @@ pub const SPECIALS: [(&str, Special); 29] = [
     ("filter", Special::Filter), ("some", Special::Any), ("every", Special::All),
     ("findIndex", Special::Position), ("sum", Special::Sum), ("reduce", Special::Reduce),
     ("includes", Special::Includes), ("indexOf", Special::IndexOf), ("slice", Special::Slice),
+    ("fill", Special::Fill), ("toList", Special::ToList),
     ("reverse", Special::Reverse), ("charCodeAt", Special::CharCode), ("toString", Special::Text),
 ];
 
@@ -433,6 +457,11 @@ impl<'a> Program<'a> {
     }
     pub fn show(&self, t: Ty) -> String {
         match t {
+            Ty::Array(i) => {
+                let a = self.types.array(i);
+                let size = if a.index == Ty::Int { a.len.to_string() } else { self.show(a.index) };
+                format!("{}[{size}]", self.show(a.item))
+            }
             Ty::List(l) => format!("{}[]", self.show(self.types.item(l))),
             Ty::Map(m) => {
                 let (k, v) = self.types.map(m);
@@ -529,8 +558,67 @@ impl<'a> Program<'a> {
         }
         Ok(())
     }
+    // Sizes are needed before function signatures or table initializers exist.
+    pub fn fixed_int(&self, e: &Expr, depth: usize) -> Option<i64> {
+        if depth > 100 { return None }
+        let value = |e| self.fixed_int(e, depth + 1);
+        match &e.kind {
+            Kind::Int(n) => Some(*n),
+            Kind::Neg(x) => value(x)?.checked_neg(),
+            Kind::Var(n) => match *self.by_name.get(n)? {
+                Global::Const(i) => value(&self.consts[i].1.value),
+                _ => None,
+            },
+            Kind::Bin(op, x, y) => {
+                let (a, b) = (value(x)?, value(y)?);
+                match op {
+                    Op::Add => a.checked_add(b),
+                    Op::Sub => a.checked_sub(b),
+                    Op::Mul => a.checked_mul(b),
+                    Op::Rem => a.checked_rem(b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn array_width(&self, t: Ty) -> usize {
+        match t {
+            Ty::Array(i) => {
+                let a = self.types.array(i);
+                a.len.saturating_mul(self.array_width(a.item))
+            }
+            Ty::Struct(s) if self.types.structs[s as usize].laid.get() != Laid::Yes => 1,
+            Ty::Enum(e) if self.types.enums[e as usize].laid.get() != Laid::Yes => 1,
+            _ => self.types.width(t).max(1),
+        }
+    }
     pub fn resolve(&self, t: &TypeExpr, line: u32) -> Res<Ty> {
         match t {
+            TypeExpr::Array(t, size) => {
+                let item = self.resolve(t, line)?;
+                let (index, n) = match *size {
+                    Size::Count(n) => (Ty::Int, n),
+                    Size::Name(n) => match self.by_name.get(&n) {
+                        Some(&Global::Enum(e)) => {
+                            let info = &self.enums[e as usize].1;
+                            if info.cases.iter().any(|(_, fields)| !fields.is_empty()) {
+                                return err(line, format!("`{}` has cases with values. An array index needs cases without values", self.names.get(n)));
+                            }
+                            (Ty::Enum(e), info.cases.len() as i64)
+                        }
+                        Some(&Global::Const(i)) => (Ty::Int, self.fixed_int(&self.consts[i].1.value, 0)
+                            .ok_or_else(|| Error { line, msg: format!("`{}` needs to be a whole-number constant to size an array", self.names.get(n)) })?),
+                        _ => return err(line, format!("`{}` is not a constant or an enum for an array size", self.names.get(n))),
+                    },
+                };
+                if !(1..=65535).contains(&n) {
+                    return err(line, "an array size must be between 1 and 65535".into());
+                }
+                let ty = self.types.array_of(Array { item, index, len: n as usize });
+                check_width(line, self.array_width(ty), "this array")?;
+                Ok(ty)
+            }
             TypeExpr::List(t) => Ok(self.types.list_of(self.resolve(t, line)?)),
             TypeExpr::Map(k, v) => {
                 let (k, v) = (self.resolve(k, line)?, self.resolve(v, line)?);
@@ -887,6 +975,7 @@ impl<'a> Program<'a> {
     /// Lays out what `t` contains.
     fn layout_inner(&self, t: Ty) -> Res<()> {
         match t {
+            Ty::Array(a) => self.layout_inner(self.types.array(a).item),
             Ty::Struct(i) => self.layout_struct(i as usize),
             Ty::Enum(i) => self.layout_enum(i as usize),
             _ => Ok(()),
@@ -943,6 +1032,7 @@ impl<'a> Program<'a> {
             return Ok(false);
         }
         seen.push(t);
+        if let Ty::Array(a) = t { return self.holds(self.types.array(a).item, i, seen); }
         let inner = |t: &TypeExpr, line, seen: &mut _| self.resolve(t, line).and_then(|t| self.holds(t, i, seen));
         match t {
             Ty::Struct(s) => {
@@ -1505,6 +1595,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             StmtKind::Mutate(place, m, arg) => {
                 let l = match (self.place(place)?, m, arg) {
+                    (Ty::Array(_), ..) => return err(s.line, "an array has a fixed length. Use `.toList()` for a copy that can grow or shrink".into()),
                     (Ty::List(_), Method::Delete, _) => return err(s.line, "`delete` takes a key out of a map. For a list, use `list.splice(i, 1)`".into()),
                     (Ty::List(l), ..) => l,
                     (Ty::Map(t), Method::Delete, Some(e)) => return self.value(e, self.p.types.map(t).0, "the key"),
@@ -1529,6 +1620,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             StmtKind::For(name, from, body) => {
                 let t = match self.expr(from, Ty::Unit)? {
+                    Ty::Array(a) => self.p.types.array(a).item,
                     Ty::List(l) => self.p.types.item(l),
                     // Its characters.
                     Ty::Text => Ty::Text,
@@ -1632,6 +1724,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             Kind::Index(x, i, _) => {
                 let (key, what, item) = match self.place(x)? {
+                    Ty::Array(a) => return self.array_index(a, i),
                     Ty::List(l) => (Ty::Int, "the index", self.p.types.item(l)),
                     Ty::Map(m) => (self.p.types.map(m).0, "the key", self.p.types.map(m).1),
                     _ => return err(e.line, "only the items of a list or a map can change".into()),
@@ -1641,6 +1734,21 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             _ => err(e.line, "this can't be changed".into()),
         }
+    }
+    fn array_index(&mut self, i: u32, index: &Expr) -> Res<Ty> {
+        let a = self.p.types.array(i);
+        self.value(index, a.index, "the array index")?;
+        if a.index == Ty::Int {
+            let local = matches!(index.kind, Kind::Var(n) if self.vars.iter().any(|v| v.0 == n));
+            if !local {
+                if let Some(n) = self.p.fixed_int(index, 0) {
+                    if n < 0 || n as usize >= a.len {
+                        return err(index.line, format!("index {n} is outside {}. Its indexes go from 0 to {}", self.p.show(Ty::Array(i)), a.len - 1));
+                    }
+                }
+            }
+        }
+        Ok(a.item)
     }
     fn field(&self, t: Ty, f: Sym, line: u32) -> Res<Ty> {
         let name = self.p.names.get(f);
@@ -1823,11 +1931,12 @@ impl<'p, 'a> Checker<'p, 'a> {
     /// `map(list, x => value)` and the like. `want` is for the result.
     fn over_list(&mut self, s: Special, name: &str, args: &[Expr], want: Ty) -> Res<Ty> {
         let t = self.expr(&args[0], Ty::Unit)?;
-        let Ty::List(l) = t else {
-            return err(args[0].line, format!("`{name}` works on a list, not {}", self.p.show(t)));
+        let item = match t {
+            Ty::Array(a) if matches!(s, Special::Map | Special::Sum | Special::Any | Special::All) => self.p.types.array(a).item,
+            Ty::List(l) => self.p.types.item(l),
+            _ => return err(args[0].line, format!("`{name}` works on a list, not {}", self.p.show(t))),
         };
         if let (Special::Sum, None) = (s, args.get(1)) {
-            let item = self.p.types.item(l);
             return if matches!(item, Ty::Int | Ty::Float) { Ok(item) } else { err(args[0].line, format!("`sum` needs numbers, not {}", self.p.show(item))) };
         }
         let Kind::Each(xs, body) = &self.each_of(&args[1], 1).kind else {
@@ -1837,16 +1946,24 @@ impl<'p, 'a> Checker<'p, 'a> {
             return err(args[1].line, format!("`{name}` gives its function one value, so it is `x => value`"));
         };
         let hint = match (s, want) {
+            (Special::Map, Ty::Array(a)) => self.p.types.array(a).item,
             (Special::Map, Ty::List(w)) => self.p.types.item(w),
             _ => Ty::Unit,
         };
-        self.vars.push((*x, self.p.types.item(l), false));
+        self.vars.push((*x, item, false));
         self.items.push(*x);
         let (loops, each) = (std::mem::replace(&mut self.loops, 0), std::mem::replace(&mut self.each, true));
         let v = self.expr(body, hint)?;
         self.vars.pop();
         (self.loops, self.each) = (loops, each);
         let (ok, out) = match s {
+            Special::Map if matches!(t, Ty::Array(_)) => {
+                let Ty::Array(i) = t else { unreachable!() };
+                let a = Array { item: body.ty.get(), ..self.p.types.array(i) };
+                let mapped = self.p.types.array_of(a);
+                check_width(body.line, self.p.array_width(mapped), "this array")?;
+                (!matches!(a.item, Ty::Unit | Ty::Never | Ty::Empty), mapped)
+            }
             Special::Map => (!matches!(body.ty.get(), Ty::Unit | Ty::Never | Ty::Empty), self.p.types.list_of(body.ty.get())),
             Special::Sum => (matches!(v, Ty::Int | Ty::Float), v),
             Special::SortBy => (matches!(v, Ty::Int | Ty::Float | Ty::Text), t),
@@ -2112,7 +2229,7 @@ impl<'p, 'a> Checker<'p, 'a> {
     fn unknown(t: &TypeExpr, known: &[(Sym, Option<Ty>)]) -> bool {
         match t {
             TypeExpr::Name(n) => known.contains(&(*n, None)),
-            TypeExpr::List(t) => Self::unknown(t, known),
+            TypeExpr::Array(t, _) | TypeExpr::List(t) => Self::unknown(t, known),
             TypeExpr::Map(k, v) => Self::unknown(k, known) || Self::unknown(v, known),
             TypeExpr::With(_, v) => v.iter().any(|t| Self::unknown(t, known)),
             TypeExpr::Func(v, ret) => v.iter().any(|t| Self::unknown(&t.1, known)) || ret.as_ref().is_some_and(|t| Self::unknown(t, known)),
@@ -2146,6 +2263,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                     _ => {}
                 }
             }
+            (TypeExpr::Array(q, _), Ty::Array(i)) => self.learn(q, p.types.array(i).item, known, loose, false),
             (TypeExpr::List(q), Ty::List(l)) => self.learn(q, p.types.item(l), known, loose, false),
             (TypeExpr::Map(k, v), Ty::Map(m)) => {
                 self.learn(k, p.types.map(m).0, known, loose, false);
@@ -2286,7 +2404,7 @@ impl<'p, 'a> Checker<'p, 'a> {
         }
         let mut all: Vec<Ty> = known.iter().map(|k| k.1.unwrap()).collect();
         // `Option.Some([1])` as an `Option<number[]>`: what it is used as says it all, and the values become that.
-        if let (Some(TypeExpr::With(..) | TypeExpr::List(_) | TypeExpr::Map(..)), true) = (ret, functions.is_empty()) {
+        if let (Some(TypeExpr::With(..) | TypeExpr::List(_) | TypeExpr::Array(..) | TypeExpr::Map(..)), true) = (ret, functions.is_empty()) {
             let mut used: Vec<(Sym, Option<Ty>)> = known.iter().map(|k| (k.0, None)).collect();
             self.learn(ret.unwrap(), want, &mut used, &mut vec![], false);
             let used: Vec<Ty> = used.iter().filter_map(|k| k.1).collect();
@@ -2758,7 +2876,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                     }
                 }
                 let t = self.expr(x, Ty::Unit)?;
-                if *f == p.len && matches!(t, Ty::Text | Ty::List(_) | Ty::Map(_)) {
+                if *f == p.len && matches!(t, Ty::Text | Ty::Array(_) | Ty::List(_) | Ty::Map(_)) {
                     return Ok(Ty::Int);
                 }
                 if let Ty::Map(m) = t {
@@ -2772,6 +2890,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             Kind::Index(x, i, _) => {
                 let t = self.expr(x, Ty::Unit)?;
+                if let Ty::Array(a) = t { return self.array_index(a, i); }
                 if let Ty::Map(m) = t {
                     let (key, value) = p.types.map(m);
                     self.value(i, key, "the key")?;
@@ -2783,6 +2902,18 @@ impl<'p, 'a> Checker<'p, 'a> {
                     Ty::Text => Ty::Text,
                     t => return err(e.line, format!("{} has no items", p.show(t))),
                 }
+            }
+            Kind::List(items) if matches!(want, Ty::Array(_)) => {
+                let Ty::Array(i) = want else { unreachable!() };
+                let a = p.types.array(i);
+                if a.index != Ty::Int {
+                    return err(e.line, format!("give one value for each case of {} in `{{ }}`", p.show(a.index)));
+                }
+                if items.len() != a.len {
+                    return err(e.line, format!("{} needs {} items, got {}", p.show(want), a.len, items.len()));
+                }
+                for x in items { self.value(x, a.item, "the array item")?; }
+                want
             }
             Kind::List(items) if items.is_empty() && matches!(want, Ty::Map(_)) => return err(e.line, "an empty map is `{}`".into()),
             Kind::List(items) => {
@@ -2831,6 +2962,25 @@ impl<'p, 'a> Checker<'p, 'a> {
                 list
             }
             Kind::Spread(_) => return err(e.line, "`...` only works in a list, or first in `{ }`".into()),
+            Kind::Object(None, entries) if matches!(want, Ty::Array(_)) => {
+                let Ty::Array(i) = want else { unreachable!() };
+                let a = p.types.array(i);
+                let Ty::Enum(index) = a.index else { return err(e.line, format!("write the items of {} in `[ ]`", p.show(want))) };
+                let info = &p.types.enums[index as usize];
+                let mut seen = vec![false; a.len];
+                for x in entries {
+                    let Some(k) = x.name.and_then(|n| info.find(n)) else {
+                        return err(x.key.line, format!("expected a case of {} as an array index", p.show(a.index)));
+                    };
+                    if seen[k] { return err(x.key.line, format!("`{}` is given twice", p.names.get(info.cases[k].name))); }
+                    seen[k] = true;
+                    self.value(&x.value, a.item, "the array item")?;
+                }
+                if let Some(k) = seen.iter().position(|s| !s) {
+                    return err(e.line, format!("{} also needs `{}`", p.show(want), p.names.get(info.cases[k].name)));
+                }
+                want
+            }
             Kind::Object(None, entries) if matches!(want, Ty::Map(_)) || entries.iter().any(|x| x.name.is_none()) => {
                 let (mut key, mut value) = if let Ty::Map(m) = want { p.types.map(m) } else { (Ty::Unit, Ty::Unit) };
                 for x in entries {
@@ -3072,6 +3222,17 @@ impl<'p, 'a> Checker<'p, 'a> {
                         }
                         self.uses(name, uses, e.line)?;
                         if LISTS.contains(&runtime) { p.types.list_of(Ty::Text) } else { ret }
+                    }
+                    Some(Global::Special(Special::Fill)) => {
+                        count(1)?;
+                        let Ty::Array(a) = want else { return err(e.line, "give `fill` an array type, as in `let scores: int[8] = fill(0)`".into()) };
+                        self.value(&args[0], p.types.array(a).item, "the array item")?;
+                        want
+                    }
+                    Some(Global::Special(Special::ToList)) => {
+                        count(1)?;
+                        let Ty::Array(a) = self.expr(&args[0], Ty::Unit)? else { return err(e.line, "`toList` needs a fixed array".into()) };
+                        p.types.list_of(p.types.array(a).item)
                     }
                     Some(&Global::Special(s @ (Special::Has | Special::Get))) => {
                         count(if s == Special::Has { 2 } else { 3 })?;

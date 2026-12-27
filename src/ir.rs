@@ -50,6 +50,8 @@ pub enum Inst {
     Text(R, Rc<str>),
     /// One slot of an outside constant, by declaration and position.
     Table(R, usize, usize),
+    /// One column of an inline array. Read one slot or replace it and return the column.
+    Array { out: Vec<R>, values: Vec<R>, index: R, put: Option<R>, loc: u32 },
     /// The address of the description of a list type.
     Desc(R, u32),
     Copy(R, R),
@@ -224,6 +226,10 @@ fn shape_of(p: &Program, t: Ty) -> String {
                 }
                 s
             }
+            Ty::Array(i) => {
+                let a = p.types.array(i);
+                format!("A{}:{}:{}", a.len, p.types.slots(a.item).len(), part(p, a.item, &mut seen))
+            }
             Ty::List(l) => format!("L{}", part(p, p.types.item(l), &mut seen)),
             Ty::Map(m) => {
                 let (key, value) = p.types.map(m);
@@ -328,7 +334,10 @@ struct Head {
 }
 
 /// Where a changeable value is.
+#[derive(Clone)]
 enum Home {
+    /// Parent storage, array type, index, first slot within the item, source location.
+    Array(Box<Home>, u32, R, usize, u32),
     Regs(Vec<R>),
     /// The address of an item, the type of its list, and which of its slots is the first.
     Memory(R, u32, u32),
@@ -938,36 +947,45 @@ impl<'p, 'a> Lower<'p, 'a> {
         let loc = self.loc(line);
         let (p, lent) = (self.p, self.lent.len());
         let v = self.lend(from, |n| b.changes(n) || p.changing.passes(p.names, b, n));
-        let list = self.copy(&v)[0];
-        let end = self.reg(false);
-        self.emit(Inst::Len(end, list));
-        self.live.push(Live { name: None, ty: v.ty, regs: vec![list], owned: v.owned });
-        let kind = match v.ty {
-            Ty::List(kind) => Some(kind),
-            Ty::Text => None,
-            // `[]` holds nothing, so what its items would be doesn't matter.
+        let regs = self.copy(&v);
+        let item = match v.ty {
+            Ty::List(l) => p.types.item(l),
+            Ty::Array(a) => p.types.array(a).item,
+            Ty::Text => Ty::Text,
             _ => return self.lent.truncate(lent),
         };
-        let (start, item) = (self.int(0), kind.map_or(Ty::Text, |k| self.p.types.item(k)));
+        let end = if let Ty::Array(a) = v.ty {
+            self.int(p.types.array(a).len as i64)
+        } else {
+            let end = self.reg(false);
+            self.emit(Inst::Len(end, regs[0]));
+            end
+        };
+        self.live.push(Live { name: None, ty: v.ty, regs: regs.clone(), owned: v.owned });
+        let start = self.int(0);
         let (i, end_copy, one) = (self.reg(false), self.reg(false), self.int(1));
         self.emit(Inst::Copy(i, start));
         self.emit(Inst::Copy(end_copy, end));
         let (code, _) = self.inside(|l| {
             let more = l.bin(Bin::Lt, i, end_copy, loc);
             l.emit(Inst::If(more, vec![], vec![Inst::Break]));
-            let regs = match kind {
-                Some(kind) => {
-                    let at = l.known_item(kind, list, i);
+            let regs = match v.ty {
+                Ty::Array(a) => {
+                    let at = Home::Array(Box::new(Home::Regs(regs.clone())), a, i, 0, loc);
                     l.read(&at, item).regs
                 }
-                None => {
+                Ty::List(kind) => {
+                    let at = l.known_item(kind, regs[0], i);
+                    l.read(&at, item).regs
+                }
+                _ => {
                     let loc = l.int(loc as i64);
-                    vec![l.runtime("char_at", vec![list, i, loc], false)]
+                    vec![l.runtime("char_at", vec![regs[0], i, loc], false)]
                 }
             };
             let next = l.bin(Bin::Add, i, one, loc);
             l.emit(Inst::Copy(i, next));
-            if kind.is_none() {
+            if v.ty == Ty::Text {
                 // Nothing starts at the other bytes of a character. The one that does is new.
                 let len = l.reg(false);
                 l.emit(Inst::Len(len, regs[0]));
@@ -1030,6 +1048,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 self.p.types.field(s, *f).unwrap().0
             }
             Kind::Index(x, _, _) => match self.place_type(x) {
+                Ty::Array(a) => self.p.types.array(a).item,
                 Ty::List(l) => self.p.types.item(l),
                 Ty::Map(m) => self.p.types.map(m).1,
                 _ => unreachable!(),
@@ -1048,7 +1067,11 @@ impl<'p, 'a> Lower<'p, 'a> {
         v
     }
     fn key_type(&self, t: Ty) -> Ty {
-        if let Ty::Map(m) = t { self.p.types.map(m).0 } else { Ty::Int }
+        match t {
+            Ty::Map(m) => self.p.types.map(m).0,
+            Ty::Array(a) => self.p.types.array(a).index,
+            _ => Ty::Int,
+        }
     }
     fn done_all(&mut self, vals: &[Val]) {
         vals.iter().for_each(|v| self.done(v));
@@ -1077,6 +1100,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     /// The parts of a map at `h`: its keys and its values.
     fn map_part(h: &Home, k: usize) -> Home {
         match h {
+            Home::Array(base, a, i, first, loc) => Home::Array(base.clone(), *a, *i, first + k, *loc),
             Home::Regs(r) => Home::Regs(vec![r[k]]),
             Home::Memory(r, l, o) => Home::Memory(*r, *l, o + k as u32),
         }
@@ -1203,12 +1227,17 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let (ty, at) = self.p.types.field(s, *f).unwrap();
                 let len = self.p.types.slots(ty).len();
                 (match h {
+                    Home::Array(base, a, i, first, loc) => Home::Array(base, a, i, first + at, loc),
                     Home::Regs(r) => Home::Regs(r[at..at + len].to_vec()),
                     Home::Memory(r, l, o) => Home::Memory(r, l, o + at as u32),
                 }, ty)
             }
-            Kind::Index(x, _, _) => {
+            Kind::Index(x, sub, _) => {
                 let (h, t) = self.home(x, indices);
+                if let Ty::Array(a) = t {
+                    let i = indices.next().unwrap().regs[0];
+                    return (self.array_place(h, a, sub, i, e.line), self.p.types.array(a).item);
+                }
                 if let Ty::Map(m) = t {
                     let keys = self.read(&Self::map_part(&h, 0), Ty::Int).regs[0];
                     let at = self.find_key(keys, indices.next().unwrap());
@@ -1234,8 +1263,39 @@ impl<'p, 'a> Lower<'p, 'a> {
             _ => unreachable!(),
         }
     }
+    fn array_place(&mut self, h: Home, a: u32, sub: &Expr, index: R, line: u32) -> Home {
+        // A known index is a field. A computed one needs addressable slots.
+        let array = self.p.types.array(a);
+        let known = match &sub.kind {
+            Kind::Int(n) => Some(*n as usize),
+            Kind::Field(x, f) if matches!(x.kind, Kind::Var(n) if self.find(n).is_none()) => {
+                if let Ty::Enum(e) = array.index { self.p.types.enums[e as usize].find(*f) } else { None }
+            }
+            _ => None,
+        };
+        if let Some(i) = known.filter(|&i| i < array.len) {
+            let width = self.p.types.slots(array.item).len();
+            let start = width * i;
+            return match h {
+                Home::Regs(r) => Home::Regs(r[start..start + width].to_vec()),
+                Home::Memory(r, l, at) => Home::Memory(r, l, at + start as u32),
+                Home::Array(base, a, i, first, loc) => Home::Array(base, a, i, first + start, loc),
+            };
+        }
+        Home::Array(Box::new(h), a, index, 0, self.loc(line))
+    }
     fn read(&mut self, h: &Home, ty: Ty) -> Val {
         let regs = match h {
+            Home::Array(base, a, index, first, loc) => {
+                let all = self.read(base, Ty::Array(*a));
+                let width = self.p.types.slots(self.p.types.array(*a).item).len();
+                let regs = self.fresh(ty);
+                for (k, &r) in regs.iter().enumerate() {
+                    let values = all.regs.iter().skip(first + k).step_by(width).copied().collect();
+                    self.emit(Inst::Array { out: vec![r], values, index: *index, put: None, loc: *loc });
+                }
+                regs
+            }
             Home::Regs(r) => r.clone(),
             Home::Memory(at, l, o) => {
                 let (to, layout) = (self.fresh(ty), self.p.layout(*l));
@@ -1248,8 +1308,24 @@ impl<'p, 'a> Lower<'p, 'a> {
         Val { ty, regs, owned: false }
     }
     fn write(&mut self, h: &Home, from: &[R]) {
+        if let Home::Array(base, a, index, first, loc) = h {
+            let mut all = self.read(base, Ty::Array(*a)).regs;
+            let width = self.p.types.slots(self.p.types.array(*a).item).len();
+            for (k, &r) in from.iter().enumerate() {
+                let mut values = vec![];
+                let mut out = vec![];
+                for cell in all.iter_mut().skip(first + k).step_by(width) {
+                    values.push(*cell);
+                    *cell = self.reg(self.regs[r as usize]);
+                    out.push(*cell);
+                }
+                self.emit(Inst::Array { out, values, index: *index, put: Some(r), loc: *loc });
+            }
+            return self.write(base, &all);
+        }
         for (i, &r) in from.iter().enumerate() {
             match h {
+                Home::Array(..) => unreachable!(),
                 Home::Regs(to) => self.emit(Inst::Copy(to[i], r)),
                 Home::Memory(at, l, o) => {
                     let (from, cell) = self.p.layout(*l).cells[*o as usize + i];
@@ -1554,6 +1630,12 @@ impl<'p, 'a> Lower<'p, 'a> {
             // The name of a function, such as `Math.sqrt`.
             Kind::Field(..) if self.p.written(e).is_some() => self.named_argument(e, want),
             Kind::Field(..) | Kind::Index(..) => self.part(e),
+            Kind::List(items) if matches!(source, Ty::Array(_)) => {
+                let Ty::Array(a) = source else { unreachable!() };
+                let es: Vec<_> = items.iter().collect();
+                let vals = self.all_with(&es, &vec![self.p.types.array(a).item; es.len()], |_| true);
+                Val { ty: source, regs: vals.into_iter().flat_map(|v| v.regs).collect(), owned: true }
+            }
             Kind::List(items) if items.iter().any(|x| matches!(x.kind, Kind::Spread(_))) => {
                 self.spread(items, source)
             }
@@ -1577,6 +1659,17 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             Kind::Spread(_) => unreachable!(),
             Kind::Object(_, entries) => match (source, want) {
+                (Ty::Array(a), _) => {
+                    let a = self.p.types.array(a);
+                    let Ty::Enum(index) = a.index else { unreachable!() };
+                    let cases = &self.p.types.enums[index as usize];
+                    // Evaluate in source order, store in declaration order.
+                    let es: Vec<_> = entries.iter().map(|e| &e.value).collect();
+                    let vals = self.all_with(&es, &vec![a.item; es.len()], |_| true);
+                    let mut rows = vec![vec![]; a.len];
+                    for (e, v) in entries.iter().zip(vals) { rows[cases.find(e.name.unwrap()).unwrap()] = v.regs; }
+                    Val { ty: source, regs: rows.concat(), owned: true }
+                }
                 (Ty::Struct(s), _) => self.object(s, e),
                 (Ty::Map(m), _) | (_, Ty::Map(m)) => self.map(m, entries),
                 // An empty map that nothing gave a type.
@@ -1805,6 +1898,10 @@ impl<'p, 'a> Lower<'p, 'a> {
             Kind::Field(x, f) => {
                 let (h, t, holder) = self.locate(x);
                 if *f == self.p.len && !matches!(t, Ty::Struct(_)) {
+                    if let Ty::Array(a) = t {
+                        let len = self.int(self.p.types.array(a).len as i64);
+                        return (Home::Regs(vec![len]), Ty::Int, holder);
+                    }
                     let v = self.read(&h, t);
                     let r = self.reg(false);
                     self.emit(Inst::Len(r, v.regs[0]));
@@ -1818,6 +1915,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let (ty, at) = self.p.types.field(s, *f).unwrap();
                 let len = self.p.types.slots(ty).len();
                 (match h {
+                    Home::Array(base, a, i, first, loc) => Home::Array(base, a, i, first + at, loc),
                     Home::Regs(r) => Home::Regs(r[at..at + len].to_vec()),
                     Home::Memory(r, l, o) => Home::Memory(r, l, o + at as u32),
                 }, ty, holder)
@@ -1826,6 +1924,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let (h, t, mut holder) = self.locate(x);
                 let mut list = self.read(&h, t);
                 let key = self.key_type(t);
+                let sub = i;
                 let i = if self.has_block(i) {
                     // The index could change what this reads from, so hold on to it.
                     list = self.own(list);
@@ -1841,6 +1940,10 @@ impl<'p, 'a> Lower<'p, 'a> {
                 } else {
                     self.expr(i, key)
                 };
+                if let Ty::Array(a) = t {
+                    let at = self.array_place(Home::Regs(list.regs), a, sub, i.regs[0], e.line);
+                    return (at, self.p.types.array(a).item, holder);
+                }
                 let loc = self.loc(e.line);
                 if let Ty::Map(m) = t {
                     let at = self.find_key(list.regs[0], &i);
@@ -2036,6 +2139,49 @@ impl<'p, 'a> Lower<'p, 'a> {
         let at = self.known_item(l, list, last);
         self.write(&at, item);
     }
+    fn over_array(&mut self, s: Special, xs: &Val, a: u32, each: Option<(Sym, &'p Expr)>, line: u32) -> Val {
+        let array = self.p.types.array(a);
+        let made = each.map_or(array.item, |e| e.1.ty.get());
+        let ty = match s {
+            Special::Map => self.p.types.array_of(Array { item: made, ..array }),
+            Special::Sum => made,
+            _ => Ty::Bool,
+        };
+        let out = self.fresh(ty);
+        for &r in &out {
+            self.emit(if self.regs[r as usize] { Inst::Float(r, 0.0) } else { Inst::Int(r, (s == Special::All) as i64) });
+        }
+        let (i, one, len) = (self.int(0), self.int(1), self.int(array.len as i64));
+        let loc = self.loc(line);
+        let (code, _) = self.inside(|m| {
+            let more = m.bin(Bin::Lt, i, len, loc);
+            m.emit(Inst::If(more, vec![], vec![Inst::Break]));
+            let at = Home::Array(Box::new(Home::Regs(xs.regs.clone())), a, i, 0, loc);
+            let x = m.read(&at, array.item);
+            m.live.push(Live { name: each.map(|e| e.0), ty: x.ty, regs: x.regs.clone(), owned: false });
+            let v = each.map_or(x, |e| m.expr(e.1, made));
+            match ty {
+                Ty::Array(to) => {
+                    let v = m.own(v);
+                    let place = Home::Array(Box::new(Home::Regs(out.clone())), to, i, 0, loc);
+                    m.write(&place, &v.regs);
+                }
+                Ty::Bool => {
+                    let stop = vec![Inst::Copy(out[0], v.regs[0]), Inst::Break];
+                    m.emit(if s == Special::Any { Inst::If(v.regs[0], stop, vec![]) } else { Inst::If(v.regs[0], vec![], stop) });
+                }
+                _ => {
+                    let r = m.arithmetic(Op::Add, &Val { ty, regs: out.clone(), owned: false }, &v, line);
+                    m.emit(Inst::Copy(out[0], r));
+                }
+            }
+            m.live.pop();
+            let next = m.bin(Bin::Add, i, one, loc);
+            m.emit(Inst::Copy(i, next));
+        });
+        self.repeat(code, line);
+        Val { ty, regs: out, owned: true }
+    }
     /// Runs `body` for each item `x`, and makes one value out of the results.
     fn over_list(&mut self, s: Special, list: &'p Expr, each: Option<(Sym, &'p Expr)>, line: u32) -> Val {
         let (p, lent) = (self.p, self.lent.len());
@@ -2050,6 +2196,14 @@ impl<'p, 'a> Lower<'p, 'a> {
         // `body` runs many times, so it can't move a variable out.
         let old = std::mem::take(&mut self.movable);
         self.live.push(Live { name: None, ty: xs.ty, regs: xs.regs.clone(), owned: xs.owned });
+        if let Ty::Array(a) = xs.ty {
+            let v = self.over_array(s, &xs, a, each, line);
+            self.live.pop();
+            self.done(&xs);
+            self.movable = old;
+            self.lent.truncate(lent);
+            return v;
+        }
         let Ty::List(l) = xs.ty else { unreachable!() };
         let item = self.p.types.item(l);
         // `sum(list)` is short for `sum(list, x => x)`.
@@ -2326,6 +2480,28 @@ impl<'p, 'a> Lower<'p, 'a> {
                 };
                 vals.iter().for_each(|v| self.done(v));
                 Val { ty: ret, regs: out, owned: true }
+            }
+            Global::Special(Special::Fill) => {
+                let Ty::Array(i) = e.ty.get() else { unreachable!() };
+                let a = self.p.types.array(i);
+                let v = self.owned(&args[0], a.item);
+                for _ in 1..a.len { self.retain(&v); }
+                Val { ty: Ty::Array(i), regs: v.regs.repeat(a.len), owned: true }
+            }
+            Global::Special(Special::ToList) => {
+                let v = self.owned(&args[0], Ty::Unit);
+                let Ty::Array(i) = v.ty else { unreachable!() };
+                let a = self.p.types.array(i);
+                let Ty::List(l) = self.p.types.list_of(a.item) else { unreachable!() };
+                let (d, n) = (self.desc(l), self.int(a.len as i64));
+                let list = self.runtime("list", vec![d, n], false);
+                let width = self.p.types.slots(a.item).len();
+                for k in 0..a.len {
+                    let index = self.int(k as i64);
+                    let at = self.known_item(l, list, index);
+                    self.write(&at, &v.regs[k * width..(k + 1) * width]);
+                }
+                Val { ty: Ty::List(l), regs: vec![list], owned: true }
             }
             Global::Special(Special::Reduce) => self.reduce(args, line),
             Global::Special(s @ (Special::Includes | Special::IndexOf | Special::Slice | Special::Reverse | Special::CharCode)) => self.sequence(s, &es, line),

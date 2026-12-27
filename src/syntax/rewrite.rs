@@ -152,7 +152,7 @@ impl Rewrite for Put<'_> {
                     *t = TypeExpr::Known(p.1);
                 }
             }
-            TypeExpr::List(t) => self.ty(t),
+            TypeExpr::List(t) | TypeExpr::Array(t, _) => self.ty(t),
             TypeExpr::Map(k, v) => {
                 self.ty(k);
                 self.ty(v);
@@ -194,6 +194,10 @@ pub fn renamed(f: &File, to: &HashMap<Sym, Sym>, types: &HashMap<Sym, Sym>, name
                     v.iter_mut().for_each(|t| self.ty(t));
                 }
                 TypeExpr::List(t) => self.ty(t),
+                TypeExpr::Array(t, size) => {
+                    self.ty(t);
+                    if let crate::syntax::Size::Name(n) = size { self.name(n); }
+                }
                 TypeExpr::Map(k, v) => {
                     self.ty(k);
                     self.ty(v);

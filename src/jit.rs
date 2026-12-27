@@ -693,6 +693,19 @@ impl Gen<'_, '_, '_> {
         let b = self.b.create_block();
         self.b.switch_to_block(b);
     }
+    fn bounds(&mut self, i: Value, len: Value, loc: u32) {
+        let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+        let (bad, after) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(bad);
+        self.b.ins().brif(ok, after, &[], bad, &[]);
+        self.b.switch_to_block(bad);
+        self.b.set_srcloc(SourceLoc::new(loc));
+        let loc = self.b.ins().iconst(I64, loc as i64);
+        self.call(self.ids.runtime["fail_index"], &[i, len, loc], &[]);
+        self.b.set_srcloc(SourceLoc::default());
+        self.b.ins().trap(TrapCode::unwrap_user(1));
+        self.b.switch_to_block(after);
+    }
     fn item(&mut self, list: Value, i: Value, size: u32) -> Value {
         let offset = self.b.ins().imul_imm_s(i, size as i64);
         let at = self.b.ins().iadd(list, offset);
@@ -830,20 +843,36 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().load(I64, flags, a, 8);
                 self.set(*r, v);
             }
+            Inst::Array { out, values, index, put, loc } => {
+                let i = self.get(*index);
+                let len = self.b.ins().iconst(I64, values.len() as i64);
+                self.bounds(i, len, *loc);
+                let bytes = 8 * values.len() as u32;
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
+                let start = self.b.ins().stack_addr(I64, slot, 0);
+                for (k, &r) in values.iter().enumerate() {
+                    let v = self.get(r);
+                    self.b.ins().store(flags, v, start, k as i32 * 8);
+                }
+                let offset = self.b.ins().imul_imm_s(i, 8);
+                let at = self.b.ins().iadd(start, offset);
+                let ty = if self.body.regs[values[0] as usize] { F64 } else { I64 };
+                if let Some(r) = put {
+                    let v = self.get(*r);
+                    self.b.ins().store(flags, v, at, 0);
+                    for (k, &r) in out.iter().enumerate() {
+                        let v = self.b.ins().load(ty, flags, start, k as i32 * 8);
+                        self.set(r, v);
+                    }
+                } else {
+                    let v = self.b.ins().load(ty, flags, at, 0);
+                    self.set(out[0], v);
+                }
+            }
             Inst::Item(r, list, i, slots, loc) => {
                 let (list, i) = (self.get(*list), self.get(*i));
                 let len = self.b.ins().load(I64, flags, list, 8);
-                let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
-                let (bad, after) = (self.b.create_block(), self.b.create_block());
-                self.b.set_cold_block(bad);
-                self.b.ins().brif(ok, after, &[], bad, &[]);
-                self.b.switch_to_block(bad);
-                self.b.set_srcloc(SourceLoc::new(*loc));
-                let loc = self.b.ins().iconst(I64, *loc as i64);
-                self.call(self.ids.runtime["fail_index"], &[i, len, loc], &[]);
-                self.b.set_srcloc(SourceLoc::default());
-                self.b.ins().trap(TrapCode::unwrap_user(1));
-                self.b.switch_to_block(after);
+                self.bounds(i, len, *loc);
                 let v = self.item(list, i, *slots);
                 self.set(*r, v);
             }

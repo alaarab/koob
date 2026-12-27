@@ -1,11 +1,11 @@
 //! Code that was built into this program. `build` writes it as C, with a description of its
 //! types and functions that this reads.
-use crate::layout::{Slot, Ty};
+use crate::layout::{Array, Slot, Ty};
 use crate::script::{Call, Enum, Function, Struct};
 use std::collections::HashMap;
 
 /// Goes up when what `build` writes changes.
-pub(crate) const FORMAT: i64 = 3;
+pub(crate) const FORMAT: i64 = 4;
 
 /// The end of the C that `build` writes.
 #[repr(C)]
@@ -109,6 +109,7 @@ pub(crate) struct About {
     pub structs: Vec<Struct>,
     pub enums: Vec<Enum>,
     pub lists: Vec<Ty>,
+    pub arrays: Vec<Array>,
     pub maps: Vec<([Ty; 2], [u32; 2])>,
     pub functions: HashMap<String, Function>,
     pub wanted: Vec<Wanted>,
@@ -162,6 +163,7 @@ impl Reader<'_> {
             7 => Ty::List(i),
             8 => Ty::Map(i),
             9 => Ty::Struct(i),
+            11 => Ty::Array(i),
             _ => Ty::Enum(i),
         }
     }
@@ -210,6 +212,7 @@ impl Writer {
             Ty::Map(i) => i as usize * 16 + 8,
             Ty::Struct(i) => i as usize * 16 + 9,
             Ty::Enum(i) => i as usize * 16 + 10,
+            Ty::Array(i) => i as usize * 16 + 11,
         });
     }
 }
@@ -225,6 +228,7 @@ impl About {
             structs: r.list(|r| Struct { home: Default::default(), name: r.text(), fields: r.list(|r| (r.text(), r.ty(), r.int())), slots: r.list(|r| r.slot()) }),
             enums: r.list(|r| Enum { home: Default::default(), name: r.text(), cases: r.list(|r| (r.text(), r.list(|r| (r.ty(), r.int(), false)))), slots: r.list(|r| r.slot()) }),
             lists: r.list(|r| r.ty()),
+            arrays: r.list(|r| Array { item: r.ty(), index: r.ty(), len: r.int() }),
             maps: r.list(|r| ([r.ty(), r.ty()], [r.int() as u32, r.int() as u32])),
             functions: r.list(|r| {
                 let call = built.call(r.int());

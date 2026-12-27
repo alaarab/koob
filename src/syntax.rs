@@ -137,10 +137,17 @@ impl Op {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Size {
+    Count(i64),
+    Name(Sym),
+}
+
 #[derive(Clone)]
 pub enum TypeExpr {
     Name(Sym),
     List(Box<TypeExpr>),
+    Array(Box<TypeExpr>, Size),
     /// `Record<K, V>`.
     Map(Box<TypeExpr>, Box<TypeExpr>),
     /// A type that has parameters of its own, as in `Pair<int, string>`.
@@ -1727,8 +1734,17 @@ impl<'a> Parser<'a, '_> {
         while self.at("[") && !self.new_line() {
             self.higher()?;
             self.pos += 1;
-            self.need("]")?;
-            t = list(t);
+            if self.eat("]") {
+                t = list(t);
+            } else {
+                let size = match self.peek() {
+                    Tok::Int(n) => { self.pos += 1; Size::Count(n) }
+                    Tok::Ident(_) => Size::Name(self.name()?),
+                    _ => return self.fail("an array needs a whole-number size or an enum, as in `int[8]` or `int[Direction]`"),
+                };
+                self.need("]")?;
+                t = TypeExpr::Array(Box::new(t), size);
+            }
         }
         if self.at("|") && self.alone {
             return self.fail("a value has one type. For one of several, use an enum, such as `enum Found { None, At(int) }`. Expected the end of the type");

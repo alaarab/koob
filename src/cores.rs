@@ -39,7 +39,7 @@ fn is_plain(code: &[Inst], plain: &Plain, stores: bool) -> bool {
         Inst::Runtime(_, name, _, _) => fine &= PLAIN.contains(name),
         Inst::Call(_, f, ..) => fine &= plain.contains_key(f),
         Inst::Store(..) => fine &= stores,
-        Inst::Cores { .. } | Inst::Given(..) => fine = false,
+        Inst::Array { .. } | Inst::Cores { .. } | Inst::Given(..) => fine = false,
         _ => {}
     });
     fine
@@ -274,7 +274,7 @@ fn moves_early(f: &Func, code: &[Inst]) -> Option<Counted> {
 fn never_fails(code: &[Inst]) -> bool {
     let mut fine = true;
     each(code, &mut |i| match i {
-        Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..) | Inst::Item(..) => fine = false,
+        Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..) | Inst::Item(..) | Inst::Array { .. } => fine = false,
         Inst::Runtime(_, name, _, _) => fine &= ["sin", "cos", "atan2", "exp", "ln", "pow", "noise", "fmod"].contains(name),
         Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. } | Inst::Loop(..) | Inst::Rounds(..) | Inst::Return(_) => fine = false,
         _ => {}

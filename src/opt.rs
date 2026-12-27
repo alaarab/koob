@@ -173,6 +173,11 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             f(a, false);
             f(b, false);
         }
+        Inst::Array { out, values, index, put, .. } => {
+            f(index, false);
+            values.iter_mut().chain(put).for_each(|r| f(r, false));
+            out.iter_mut().for_each(|r| f(r, true));
+        }
         Inst::Call(outs, _, args, _) | Inst::Given(outs, _, args) => {
             args.iter_mut().for_each(|r| f(r, false));
             outs.iter_mut().for_each(|r| f(r, true));
@@ -297,7 +302,7 @@ fn inside(code: &mut [Inst], site: u32, locs: &mut Locs, last: &mut (u32, u32)) 
             Inst::Loop(x, _) => inside(x, site, locs, last),
             Inst::Runtime(_, _, _, at) if *at == NO_CALL => *at = site,
             Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, _, _, _, at)
-            | Inst::Item(_, _, _, _, at) | Inst::Call(_, _, _, at) | Inst::Runtime(_, _, _, at) => {
+            | Inst::Array { loc: at, .. } | Inst::Item(_, _, _, _, at) | Inst::Call(_, _, _, at) | Inst::Runtime(_, _, _, at) => {
                 if last.0 != *at {
                     *last = (*at, locs.add(locs.0[*at as usize], Site::Inside(*at, site)));
                 }
@@ -847,6 +852,16 @@ impl<'p, 'a> Opt<'p, 'a> {
             Inst::If(c, x, y) => self.branch(out, c, x, y),
             Inst::Loop(code, at) => self.repeat(out, code, at),
             Inst::Break | Inst::Continue => out.push(i),
+            Inst::Array { out: results, values, index, put, loc } => {
+                let index = self.best(index);
+                let put = put.map(|r| self.best(r));
+                let values: Vec<_> = values.into_iter().map(|r| self.best(r)).collect();
+                for &r in &results {
+                    let v = self.value();
+                    self.set(r, v);
+                }
+                out.push(Inst::Array { out: results, values, index, put, loc });
+            }
             Inst::Given(outs, f, args) => {
                 let args = args.into_iter().map(|a| self.best(a)).collect();
                 for &r in &outs {
@@ -1405,7 +1420,7 @@ pub fn written(code: &[Inst]) -> Vec<R> {
     each(code, &mut |i| match i {
         Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
         | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
-        Inst::Call(outs, ..) | Inst::Given(outs, ..) => v.extend(outs),
+        Inst::Array { out: outs, .. } | Inst::Call(outs, ..) | Inst::Given(outs, ..) => v.extend(outs),
         _ => {}
     });
     v.sort_unstable();

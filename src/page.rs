@@ -15,6 +15,11 @@ const PRELUDE: &str = include_str!("page.txt");
 fn type_text(t: &TypeExpr, names: &Names) -> String {
     match t {
         TypeExpr::Name(n) => names.get(*n).into(),
+        TypeExpr::Array(t, size) => {
+            use crate::syntax::Size;
+            let size = match size { Size::Count(n) => n.to_string(), Size::Name(n) => names.get(*n).to_string() };
+            format!("{}[{size}]", type_text(t, names))
+        }
         TypeExpr::List(t) => format!("{}[]", type_text(t, names)),
         TypeExpr::With(n, v) => format!("{}<{}>", names.get(*n), v.iter().map(|t| type_text(t, names)).collect::<Vec<_>>().join(", ")),
         TypeExpr::Known(_) | TypeExpr::Func(..) => unreachable!("only the checker makes these, and a function has no handlers"),

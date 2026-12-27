@@ -11,11 +11,20 @@ pub enum Ty {
     Never,
     /// The type of `[]` until something says what it holds.
     Empty,
+    Array(u32),
     List(u32),
     /// Two lists of the same length: the keys in order, and their values.
     Map(u32),
     Struct(u32),
     Enum(u32),
+}
+
+/// Fixed arrays keep all the slots of one item together, in index order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Array {
+    pub item: Ty,
+    pub index: Ty,
+    pub len: usize,
 }
 
 /// What a value consists of: one or more slots, and a struct's slots are its fields', one

@@ -19,7 +19,7 @@
 use crate::built::{of_enum, within, About, Built, Wanted};
 #[doc(hidden)]
 pub use crate::built::Name;
-use crate::layout::{layout, Cell, Slot, Ty};
+use crate::layout::{layout, Array, Cell, Slot, Ty};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
@@ -292,6 +292,7 @@ struct Version {
     lists: Vec<Ty>,
     /// The types of each map's keys and values, and of the lists that hold them.
     maps: Vec<([Ty; 2], [u32; 2])>,
+    arrays: Vec<Array>,
     functions: HashMap<String, Function>,
     /// Whether Floats have 32 bits.
     single: bool,
@@ -327,6 +328,7 @@ impl Version {
             enums: a.enums,
             lists: a.lists,
             maps: a.maps,
+            arrays: a.arrays,
             functions: a.functions,
             single: a.single,
             _engine: engine.clone(),
@@ -364,6 +366,7 @@ impl Version {
                 cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
                 slots: e.slots.to_vec(),
             }).collect(),
+            arrays: (0..p.types.array_count()).map(|i| p.types.array(i)).collect(),
             maps: (0..p.types.map_count()).map(|m| (p.types.map(m).into(), p.types.map_lists(m))).collect(),
             lists: (0..p.types.list_count()).map(|l| p.types.item(l)).collect(),
         })
@@ -378,6 +381,10 @@ impl Version {
             Ty::Enum(e) => &self.enums[e as usize].slots,
             Ty::Float => &[Slot::Float],
             Ty::Text => &[Slot::Text],
+            Ty::Array(i) => {
+                let a = self.arrays[i as usize];
+                return self.slots(a.item).repeat(a.len).into();
+            }
             Ty::List(l) => return vec![Slot::List(l)].into(),
             Ty::Map(m) => return self.maps[m as usize].1.map(Slot::List).to_vec().into(),
             Ty::Struct(s) => &self.structs[s as usize].slots,
@@ -387,6 +394,10 @@ impl Version {
     /// What each slot of a type is called.
     fn paths(&self, t: Ty) -> Vec<Name> {
         match t {
+            Ty::Array(i) => {
+                let a = self.arrays[i as usize];
+                (0..a.len).flat_map(|_| self.paths(a.item)).collect()
+            }
             Ty::Struct(s) => self.structs[s as usize].fields.iter().flat_map(|f| within(&f.0, self.paths(f.1))).collect(),
             Ty::Enum(e) => {
                 let cases = &self.enums[e as usize].cases;
@@ -405,6 +416,10 @@ impl Version {
         match t {
             Ty::Struct(s) => self.structs[s as usize].slots.len(),
             Ty::Enum(e) => self.enums[e as usize].slots.len(),
+            Ty::Array(i) => {
+                let a = self.arrays[i as usize];
+                self.count(a.item) * a.len
+            }
             Ty::Map(_) => 2,
             Ty::Unit | Ty::Never | Ty::Empty => 0,
             _ => 1,
@@ -412,6 +427,11 @@ impl Version {
     }
     fn show(&self, t: Ty) -> String {
         match t {
+            Ty::Array(i) => {
+                let a = self.arrays[i as usize];
+                let size = if a.index == Ty::Int { a.len.to_string() } else { self.show(a.index) };
+                format!("{}[{size}]", self.show(a.item))
+            }
             Ty::List(l) => format!("{}[]", self.show(self.lists[l as usize])),
             Ty::Map(m) => {
                 let [k, v] = self.maps[m as usize].0;
@@ -431,6 +451,10 @@ impl Version {
     /// Check inline fields here. Lists are checked when their items are made.
     unsafe fn complete(&self, t: Ty, at: Place) -> bool {
         match t {
+            Ty::Array(i) => {
+                let a = self.arrays[i as usize];
+                (0..a.len).all(|k| self.complete(a.item, at.part(k * self.count(a.item))))
+            }
             Ty::Struct(s) => self.structs[s as usize].fields.iter().all(|f| self.complete(f.1, at.part(f.2))),
             Ty::Enum(e) => self.enums[e as usize].cases[at.get(0) as usize].1.iter().all(|&(t, i, boxed)| {
                 if boxed { len_of(at.get(i)) == 1 } else { self.complete(t, at.part(i)) }
@@ -688,12 +712,19 @@ impl Object {
     pub fn type_name(&self) -> String {
         self.version.show(self.ty)
     }
-    /// How many items a list or a map has, and 0 for anything else.
+    /// How many items an array, list or map has, and 0 for anything else.
     pub fn len(&self) -> usize {
+        if let Ty::Array(i) = self.ty { return self.version.arrays[i as usize].len }
         if let Ty::List(_) | Ty::Map(_) = self.ty { unsafe { len_of(self.slots[0]) } } else { 0 }
     }
     /// All items of a list at once, which is quicker than asking for each.
     pub fn items(&self) -> Vec<Value> {
+        if let Ty::Array(i) = self.ty {
+            let a = self.version.arrays[i as usize];
+            let count = self.version.count(a.item);
+            let _heap = self.version.heap.lock();
+            return (0..a.len).map(|k| unsafe { read(&self.version, a.item, &self.slots[k * count..(k + 1) * count]) }).collect();
+        }
         let Ty::List(l) = self.ty else { return vec![] };
         let _heap = self.version.heap.lock();
         let item = self.version.lists[l as usize];
@@ -740,6 +771,15 @@ impl Lookup<'_> {
                         ty = v.lists[l as usize];
                         at = v.items(at.get(0), ty)(0);
                     }
+                }
+                Ty::Array(i) => {
+                    let a = v.arrays[i as usize];
+                    let k = match a.index {
+                        Ty::Enum(e) => v.enums[e as usize].cases.iter().position(|c| c.0 == part),
+                        _ => None,
+                    }.or_else(|| part.parse().ok()).filter(|&k| k < a.len)
+                        .ok_or_else(|| format!("{} has no index `{part}`", v.show(ty)))?;
+                    (ty, at) = (a.item, at.part(k * v.count(a.item)));
                 }
                 Ty::List(l) => {
                     let len = len_of(at.get(0));
@@ -875,6 +915,27 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value, later: &mut Vec<Object>) -> 
             }
             return Ok(slots);
         }
+        (Ty::Array(i), Value::List(items)) => {
+            let a = v.arrays[i as usize];
+            let n = items.len();
+            if n != a.len {
+                for x in items { forget(v, x, later); }
+                return Err(format!("{} needs {} items, got {n}", v.show(ty), a.len));
+            }
+            let mut slots = Vec::with_capacity(v.count(ty));
+            let mut items = items.into_iter();
+            while let Some(x) = items.next() {
+                match lower(v, a.item, x, later) {
+                    Ok(part) => slots.extend(part),
+                    Err(e) => {
+                        for x in items { forget(v, x, later); }
+                        release(&v.slots(ty)[..slots.len()], &slots);
+                        return Err(e);
+                    }
+                }
+            }
+            return Ok(slots);
+        }
         (Ty::List(l), Value::List(items)) => {
             let item = v.lists[l as usize];
             let list = rt_list(v.code().desc(l), items.len() as i64);
@@ -1005,7 +1066,7 @@ impl fmt::Debug for Object {
                 }
                 d.finish()
             }
-            Ty::List(_) => f.debug_list().entries(self.items()).finish(),
+            Ty::Array(_) | Ty::List(_) => f.debug_list().entries(self.items()).finish(),
             Ty::Map(_) => {
                 let (keys, values) = (part("keys").object(), part("values").object());
                 f.debug_map().entries(keys.items().into_iter().zip(values.items())).finish()
@@ -1302,7 +1363,7 @@ impl Script {
         }
         held.iter().for_each(|&x| unsafe { rt_release(x) });
         Ok(match ret {
-            Ty::List(_) | Ty::Map(_) | Ty::Struct(_) | Ty::Enum(_) => Value::Object(unsafe { Object::with(v, ret, out) }),
+            Ty::Array(_) | Ty::List(_) | Ty::Map(_) | Ty::Struct(_) | Ty::Enum(_) => Value::Object(unsafe { Object::with(v, ret, out) }),
             _ => unsafe {
                 let x = read(v, ret, &out);
                 release(&v.slots(ret), &out);
@@ -1384,6 +1445,10 @@ impl Version {
     fn compatible(&self, t: Ty, other: &Version, u: Ty) -> bool {
         match (t, u) {
             (Ty::Struct(_), Ty::Struct(_)) | (Ty::Enum(_), Ty::Enum(_)) => self.same(t, other, u),
+            (Ty::Array(x), Ty::Array(y)) => {
+                let (x, y) = (self.arrays[x as usize], other.arrays[y as usize]);
+                (x.len == y.len || x.index != Ty::Int) && self.compatible(x.index, other, y.index) && self.compatible(x.item, other, y.item)
+            }
             (Ty::List(x), Ty::List(y)) => self.compatible(self.lists[x as usize], other, other.lists[y as usize]),
             (Ty::Map(x), Ty::Map(y)) => self.maps[x as usize].0.into_iter().zip(other.maps[y as usize].0)
                 .all(|(k, l)| self.compatible(k, other, l)),
@@ -1432,6 +1497,7 @@ impl Version {
         match t {
             Ty::Struct(_) => (0..self.structs.len() as u32).map(Ty::Struct).find(|&s| self.same(s, other, t)),
             Ty::Enum(_) => (0..self.enums.len() as u32).map(Ty::Enum).find(|&e| self.same(e, other, t)),
+            Ty::Array(_) => (0..self.arrays.len() as u32).map(Ty::Array).find(|&a| self.compatible(a, other, t)),
             Ty::List(_) => (0..self.lists.len() as u32).map(Ty::List).find(|&l| self.compatible(l, other, t)),
             Ty::Map(_) => (0..self.maps.len() as u32).map(Ty::Map).find(|&m| self.compatible(m, other, t)),
             _ => Some(t),
@@ -1455,6 +1521,20 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
     }
     let mut complete = true;
     match (ta, tb) {
+        (Ty::Array(x), Ty::Array(y)) => {
+            let (x, y) = (a.arrays[x as usize], b.arrays[y as usize]);
+            for j in 0..y.len {
+                let k = match (x.index, y.index) {
+                    (Ty::Enum(old), Ty::Enum(new)) => {
+                        let name = &b.enums[new as usize].cases[j].0;
+                        let Some(k) = a.enums[old as usize].cases.iter().position(|c| &c.0 == name) else { continue };
+                        k
+                    }
+                    _ => j,
+                };
+                complete &= carry(copied, a, x.item, from.part(k * a.count(x.item)), b, y.item, to.part(j * b.count(y.item)));
+            }
+        }
         (Ty::Struct(x), Ty::Struct(y)) => {
             for (name, t, at) in &b.structs[y as usize].fields {
                 if let Some(f) = a.structs[x as usize].fields.iter().find(|f| f.0 == *name) {

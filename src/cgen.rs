@@ -670,6 +670,17 @@ impl<'a> Out<'a> {
             Inst::Float(r, n) if n.is_nan() => format!("r{r} = ((union {{ uint64_t bits; double value; }}){{0x{:x}ULL}}).value;", n.to_bits()),
             Inst::Float(r, n) if n.is_finite() => format!("r{r} = {n:e};"),
             Inst::Float(r, n) => format!("r{r} = {}__builtin_inf();", if *n < 0.0 { "-" } else { "" }),
+            Inst::Array { out, values, index, put, loc } => {
+                let n = values.len();
+                let ty = if b.regs[values[0] as usize] { "double" } else { "int64_t" };
+                let access = if let Some(r) = put {
+                    let read: String = out.iter().enumerate().map(|(i, r)| format!(" r{r} = a[{i}];")).collect();
+                    format!("a[r{index}] = r{r};{read}")
+                } else {
+                    format!("r{} = a[r{index}];", out[0])
+                };
+                format!("{{ if (__builtin_expect((uint64_t)r{index} >= {n}, 0)) rt_fail_index(r{index}, {n}, {loc}); {ty} a[{n}] = {{{}}}; {access} }}", list(values))
+            }
             Inst::Table(r, i, k) => {
                 let id = self.tables.values[*i][*k] as usize;
                 self.used.insert(id);

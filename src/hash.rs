@@ -63,6 +63,7 @@ pub fn hash(p: &Program) -> Hashes {
             match t {
                 Ty::Struct(s) => all[i].push(structs + s as usize),
                 Ty::Enum(e) => all[i].push(enums + e as usize),
+                Ty::Array(a) => types.extend([p.types.array(a).index, p.types.array(a).item]),
                 Ty::List(l) => types.push(p.types.item(l)),
                 Ty::Map(m) => types.extend([p.types.map(m).0, p.types.map(m).1]),
                 _ => {}

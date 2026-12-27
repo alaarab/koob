@@ -1,0 +1,33 @@
+const COUNT = 3
+enum Direction { Up, Right, Down, Left }
+type World = { scores: int[COUNT], turns: int[Direction], ticks: int }
+const BONUS: int[Direction] = { Left: 4, Right: 2, Up: 1, Down: 3 }
+const START: int[3] = [10, 20, 30]
+function start(): World { return { scores: START, turns: BONUS, ticks: 0 } }
+function add(ref points: int, n: int) { points += n }
+function update(ref w: World, input: Input, seconds: number) {
+  let i = w.ticks % COUNT
+  const dir = i == 0 ? Direction.Left : Direction.Up
+  add(w.scores[i], w.turns[dir])
+  w.turns[dir]++
+  w.ticks++
+}
+function draw(w: World) uses Canvas {}
+test("fixed copies", () => {
+  let w = start()
+  const old = w
+  update(w, noInput(), 0.5)
+  expect(w.scores[0]).toBe(14)
+  expect(w.turns[Direction.Left]).toBe(5)
+  expect(old.scores).toBe(START)
+  expect(old.turns).toBe(BONUS)
+  expect(w.scores.length).toBe(3)
+  const zero: int[3] = fill(0)
+  expect(zero.toList()).toBe([0, 0, 0])
+  const twice: int[3] = START.map(n => n * 2)
+  expect(twice.sum(n => n)).toBe(120)
+  expect(twice.some(n => n == 40))
+  let total = 0
+  for (const n of twice) total += n
+  expect(total).toBe(120)
+})

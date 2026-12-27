@@ -1,0 +1,421 @@
+lines,number,edit,revision,command,ms,user_instructions
+1000,1,power,base,check,333.928,150550678
+1000,1,power,base,dev,89.56,378366532
+1000,1,power,base,release,132.389,334643918
+1000,1,power,base,test,2.999,17953656
+1000,1,power,base,watch,2.362,5952840
+1000,1,power,final,test,2.738,15991146
+1000,1,power,final,watch,1.776,3994436
+1000,2,double hit,base,check,41.17,150653193
+1000,2,double hit,base,dev,83.201,378442402
+1000,2,double hit,base,release,168.985,340080421
+1000,2,double hit,base,test,2.733,17856591
+1000,2,double hit,base,watch,2.409,5837028
+1000,2,double hit,final,test,2.844,15930192
+1000,2,double hit,final,watch,1.712,3905300
+1000,3,state field,base,check,42.858,154544905
+1000,3,state field,base,dev,90.814,382836304
+1000,3,state field,base,release,143.081,338726788
+1000,3,state field,base,test,2.553,18003766
+1000,3,state field,base,watch,2.328,6212618
+1000,3,state field,final,test,2.931,16040144
+1000,3,state field,final,watch,1.669,4215078
+1000,4,message,base,check,72.452,154699484
+1000,4,message,base,dev,79.234,382772161
+1000,4,message,base,release,114.261,338948840
+1000,4,message,base,test,2.445,17994399
+1000,4,message,base,watch,2.445,6196385
+1000,4,message,final,test,2.646,16064414
+1000,4,message,final,watch,1.76,4204504
+1000,5,unit kind,base,check,71.687,154776806
+1000,5,unit kind,base,dev,82.667,383206987
+1000,5,unit kind,base,release,138.813,339278600
+1000,5,unit kind,base,test,2.529,18032658
+1000,5,unit kind,base,watch,3.331,6187062
+1000,5,unit kind,final,test,2.402,16071830
+1000,5,unit kind,final,watch,1.728,4245414
+1000,6,rename across files,base,check,76.82,163169860
+1000,6,rename across files,base,dev,97.573,398987311
+1000,6,rename across files,base,release,115.242,353737423
+1000,6,rename across files,base,test,2.406,18047400
+1000,6,rename across files,base,watch,2.399,6202071
+1000,6,rename across files,final,test,2.286,16053792
+1000,6,rename across files,final,watch,1.678,4227407
+1000,7,reject old round,base,check,72.616,151956768
+1000,7,reject old round,base,dev,97.441,380566012
+1000,7,reject old round,base,release,118.78,337348228
+1000,7,reject old round,base,test,3.172,18270907
+1000,7,reject old round,base,watch,2.715,6292267
+1000,7,reject old round,final,test,2.396,16261961
+1000,7,reject old round,final,watch,1.832,4323376
+1000,8,seat check,base,check,70.918,152108455
+1000,8,seat check,base,dev,88.845,380843747
+1000,8,seat check,base,release,129.864,338505276
+1000,8,seat check,base,test,2.877,18258396
+1000,8,seat check,base,watch,2.88,6301412
+1000,8,seat check,final,test,2.575,16294297
+1000,8,seat check,final,watch,1.703,4391309
+1000,9,cap reward,base,check,71.581,152575058
+1000,9,cap reward,base,dev,115.322,381208516
+1000,9,cap reward,base,release,142.392,338098101
+1000,9,cap reward,base,test,2.944,18023898
+1000,9,cap reward,base,watch,3.584,6076658
+1000,9,cap reward,final,test,2.831,16072251
+1000,9,cap reward,final,watch,1.635,4099815
+1000,10,tap boundary,base,check,82.037,152837746
+1000,10,tap boundary,base,dev,96.58,381746285
+1000,10,tap boundary,base,release,108.768,339141498
+1000,10,tap boundary,base,test,2.759,18067355
+1000,10,tap boundary,base,watch,3.628,6112736
+1000,10,tap boundary,final,test,2.751,16110176
+1000,10,tap boundary,final,watch,1.592,4148591
+1000,11,drag threshold,base,check,82.445,153101709
+1000,11,drag threshold,base,dev,144.781,382372653
+1000,11,drag threshold,base,release,106.809,340344643
+1000,11,drag threshold,base,test,2.828,18364982
+1000,11,drag threshold,base,watch,2.794,6447126
+1000,11,drag threshold,final,test,2.428,16394550
+1000,11,drag threshold,final,watch,1.72,4450470
+1000,12,repeat bonus,base,check,87.276,153328638
+1000,12,repeat bonus,base,dev,165.446,382853239
+1000,12,repeat bonus,base,release,116.672,341603459
+1000,12,repeat bonus,base,test,2.691,18492661
+1000,12,repeat bonus,base,watch,3.122,6490206
+1000,12,repeat bonus,final,test,2.389,16449508
+1000,12,repeat bonus,final,watch,1.93,4507269
+1000,13,reset cooldown,base,check,73.006,153873916
+1000,13,reset cooldown,base,dev,185.528,383492806
+1000,13,reset cooldown,base,release,136.786,343291862
+1000,13,reset cooldown,base,test,3.154,18480813
+1000,13,reset cooldown,base,watch,3.589,6536120
+1000,13,reset cooldown,final,test,2.323,16491024
+1000,13,reset cooldown,final,watch,1.918,4540979
+1000,14,restore score,base,check,89.166,154177268
+1000,14,restore score,base,dev,183.839,384064038
+1000,14,restore score,base,release,108.756,344353630
+1000,14,restore score,base,test,3.013,18565602
+1000,14,restore score,base,watch,2.822,6640051
+1000,14,restore score,final,test,2.303,16562640
+1000,14,restore score,final,watch,1.893,4588416
+1000,15,include last tick,base,check,69.793,154434697
+1000,15,include last tick,base,dev,201.366,384593085
+1000,15,include last tick,base,release,98.881,345783710
+1000,15,include last tick,base,test,3.022,18651520
+1000,15,include last tick,base,watch,2.94,6661257
+1000,15,include last tick,final,test,2.175,16605075
+1000,15,include last tick,final,watch,1.836,4653088
+1000,16,wrong type,base,check,99.113,163446068
+1000,16,wrong type,base,dev,69.813,164600354
+1000,16,wrong type,base,release,58.053,164771653
+1000,16,wrong type,base,test,2.461,14709636
+1000,16,wrong type,base,watch,1.727,2507103
+1000,16,wrong type,final,test,2.043,14706967
+1000,16,wrong type,final,watch,1.398,2507717
+1000,17,missing fields,base,check,78.955,185359188
+1000,17,missing fields,base,dev,73.49,186465539
+1000,17,missing fields,base,release,53.691,186623398
+1000,17,missing fields,base,test,2.52,14749588
+1000,17,missing fields,base,watch,1.631,2311821
+1000,17,missing fields,final,test,1.899,14716084
+1000,17,missing fields,final,watch,1.334,2336284
+1000,18,missing argument,base,check,67.639,140467573
+1000,18,missing argument,base,dev,77.697,141643565
+1000,18,missing argument,base,release,46.992,141797834
+1000,18,missing argument,base,test,2.14,14769910
+1000,18,missing argument,base,watch,1.746,2776757
+1000,18,missing argument,final,test,1.802,14772873
+1000,18,missing argument,final,watch,1.453,2739033
+1000,19,bad index,base,check,53.445,150402574
+1000,19,bad index,base,dev,154.361,375934343
+1000,19,bad index,base,release,106.162,328612049
+1000,19,bad index,base,test,2.81,19653262
+1000,19,bad index,base,watch,2.719,7575502
+1000,19,bad index,final,test,2.26,17663875
+1000,19,bad index,final,watch,1.977,5529281
+1000,20,wrong expectation,base,check,45.396,154453846
+1000,20,wrong expectation,base,dev,130.929,384410181
+1000,20,wrong expectation,base,release,126.145,346547010
+1000,20,wrong expectation,base,test,2.472,18628226
+1000,20,wrong expectation,base,watch,2.218,6624445
+1000,20,wrong expectation,final,test,2.214,16613829
+1000,20,wrong expectation,final,watch,1.741,4603274
+20000,1,power,base,check,115.94,735801995
+20000,1,power,base,dev,172.93,977606635
+20000,1,power,base,release,215.872,933351272
+20000,1,power,base,test,35.309,243113405
+20000,1,power,base,watch,17.047,88610051
+20000,1,power,final,test,15.764,190603883
+20000,1,power,final,watch,3.668,36436450
+20000,2,double hit,base,check,111.335,735431957
+20000,2,double hit,base,dev,172.567,978433929
+20000,2,double hit,base,release,314.258,939133569
+20000,2,double hit,base,test,24.972,243236289
+20000,2,double hit,base,watch,16.148,88240610
+20000,2,double hit,final,test,19.022,190389345
+20000,2,double hit,final,watch,3.782,36193786
+20000,3,state field,base,check,114.854,793466292
+20000,3,state field,base,dev,186.779,1035564366
+20000,3,state field,base,release,328.239,991632104
+20000,3,state field,base,test,24.819,243000563
+20000,3,state field,base,watch,17.069,89045832
+20000,3,state field,final,test,15.583,190744520
+20000,3,state field,final,watch,3.956,36639478
+20000,4,message,base,check,131.331,792801643
+20000,4,message,base,dev,179.652,1034820053
+20000,4,message,base,release,287.187,991040334
+20000,4,message,base,test,28.136,242988903
+20000,4,message,base,watch,17.083,88890529
+20000,4,message,final,test,16.928,190763841
+20000,4,message,final,watch,3.671,36577906
+20000,5,unit kind,base,check,112.48,793575044
+20000,5,unit kind,base,dev,218.331,1036027185
+20000,5,unit kind,base,release,244.324,991931228
+20000,5,unit kind,base,test,28.606,242978278
+20000,5,unit kind,base,watch,16.721,88933775
+20000,5,unit kind,final,test,16.721,190767100
+20000,5,unit kind,final,watch,3.93,36748748
+20000,6,rename across files,base,check,115.696,801548363
+20000,6,rename across files,base,dev,219.636,1051245302
+20000,6,rename across files,base,release,281.306,1005713949
+20000,6,rename across files,base,test,28.284,243124037
+20000,6,rename across files,base,watch,19.566,89054683
+20000,6,rename across files,final,test,18.462,190875647
+20000,6,rename across files,final,watch,3.922,36721394
+20000,7,reject old round,base,check,116.662,736843380
+20000,7,reject old round,base,dev,211.179,980179189
+20000,7,reject old round,base,release,227.392,936277519
+20000,7,reject old round,base,test,24.903,243184014
+20000,7,reject old round,base,watch,18.473,89083212
+20000,7,reject old round,final,test,17.101,191196532
+20000,7,reject old round,final,watch,4.323,36811434
+20000,8,seat check,base,check,96.956,736802957
+20000,8,seat check,base,dev,206.945,980244475
+20000,8,seat check,base,release,234.361,938081043
+20000,8,seat check,base,test,29.023,243148938
+20000,8,seat check,base,watch,17.391,89157988
+20000,8,seat check,final,test,15.997,190913542
+20000,8,seat check,final,watch,3.907,36827198
+20000,9,cap reward,base,check,103.939,737736650
+20000,9,cap reward,base,dev,206.022,981279900
+20000,9,cap reward,base,release,223.372,937195519
+20000,9,cap reward,base,test,30.041,242927579
+20000,9,cap reward,base,watch,14.491,88904462
+20000,9,cap reward,final,test,16.106,190811745
+20000,9,cap reward,final,watch,3.717,36595751
+20000,10,tap boundary,base,check,99.331,737492189
+20000,10,tap boundary,base,dev,184.067,980949963
+20000,10,tap boundary,base,release,196.88,938121627
+20000,10,tap boundary,base,test,28.353,243002205
+20000,10,tap boundary,base,watch,16.929,88795018
+20000,10,tap boundary,final,test,15.903,190818403
+20000,10,tap boundary,final,watch,3.594,36660935
+20000,11,drag threshold,base,check,108.845,737418476
+20000,11,drag threshold,base,dev,237.623,981696313
+20000,11,drag threshold,base,release,176.008,939564377
+20000,11,drag threshold,base,test,25.206,243289766
+20000,11,drag threshold,base,watch,13.148,89347981
+20000,11,drag threshold,final,test,15.169,191558050
+20000,11,drag threshold,final,watch,3.836,36942895
+20000,12,repeat bonus,base,check,104.744,737791618
+20000,12,repeat bonus,base,dev,203.371,982068890
+20000,12,repeat bonus,base,release,174.736,940796097
+20000,12,repeat bonus,base,test,21.942,243805766
+20000,12,repeat bonus,base,watch,18.876,89298583
+20000,12,repeat bonus,final,test,17.391,191134399
+20000,12,repeat bonus,final,watch,4.577,37050916
+20000,13,reset cooldown,base,check,97.069,738095917
+20000,13,reset cooldown,base,dev,190.948,982799620
+20000,13,reset cooldown,base,release,167.278,942342838
+20000,13,reset cooldown,base,test,24.49,243486741
+20000,13,reset cooldown,base,watch,18.869,89323239
+20000,13,reset cooldown,final,test,14.411,191187169
+20000,13,reset cooldown,final,watch,4.16,36907332
+20000,14,restore score,base,check,126.283,738517362
+20000,14,restore score,base,dev,199.186,983195230
+20000,14,restore score,base,release,173.063,943402949
+20000,14,restore score,base,test,25.537,243979348
+20000,14,restore score,base,watch,18.699,89539739
+20000,14,restore score,final,test,16.785,191720555
+20000,14,restore score,final,watch,5.045,37121684
+20000,15,include last tick,base,check,123.352,738598562
+20000,15,include last tick,base,dev,241.356,983532251
+20000,15,include last tick,base,release,159.746,944490810
+20000,15,include last tick,base,test,28.924,243395547
+20000,15,include last tick,base,watch,13.369,89487707
+20000,15,include last tick,final,test,14.847,191396842
+20000,15,include last tick,final,watch,5.106,37026706
+20000,16,wrong type,base,check,126.187,667964359
+20000,16,wrong type,base,dev,197.756,672001918
+20000,16,wrong type,base,release,103.257,671960019
+20000,16,wrong type,base,test,17.526,180346653
+20000,16,wrong type,base,watch,6.159,26117358
+20000,16,wrong type,final,test,15.431,180911862
+20000,16,wrong type,final,watch,3.042,25914499
+20000,17,missing fields,base,check,121.071,692117581
+20000,17,missing fields,base,dev,184.003,696221115
+20000,17,missing fields,base,release,105.366,696174644
+20000,17,missing fields,base,test,20.578,180913157
+20000,17,missing fields,base,watch,9.827,25948324
+20000,17,missing fields,final,test,16.269,180894510
+20000,17,missing fields,final,watch,2.893,25798359
+20000,18,missing argument,base,check,98.794,643949829
+20000,18,missing argument,base,dev,166.763,648113083
+20000,18,missing argument,base,release,102.97,648052245
+20000,18,missing argument,base,test,22.155,181289984
+20000,18,missing argument,base,watch,7.949,26215875
+20000,18,missing argument,final,test,15.483,181031819
+20000,18,missing argument,final,watch,2.836,26262457
+20000,19,bad index,base,check,125.367,735121927
+20000,19,bad index,base,dev,245.223,975672486
+20000,19,bad index,base,release,159.334,927945116
+20000,19,bad index,base,test,36.807,245091063
+20000,19,bad index,base,watch,13.651,90331406
+20000,19,bad index,final,test,17.155,192866084
+20000,19,bad index,final,watch,3.98,37969567
+20000,20,wrong expectation,base,check,137.903,738802180
+20000,20,wrong expectation,base,dev,238.246,983525011
+20000,20,wrong expectation,base,release,156.504,945399474
+20000,20,wrong expectation,base,test,37.361,243608660
+20000,20,wrong expectation,base,watch,18.226,89513132
+20000,20,wrong expectation,final,test,16.757,191761797
+20000,20,wrong expectation,final,watch,4.38,37106174
+200000,1,power,base,check,1047.495,6295354251
+200000,1,power,base,dev,1062.111,6685541932
+200000,1,power,base,release,980.626,6633595556
+200000,1,power,base,test,326.647,4880842103
+200000,1,power,base,watch,201.597,3382307690
+200000,1,power,final,test,156.022,1851288121
+200000,1,power,final,watch,47.343,353851614
+200000,2,double hit,base,check,1125.513,6297780007
+200000,2,double hit,base,dev,949.189,6679385768
+200000,2,double hit,base,release,1084.273,6640682258
+200000,2,double hit,base,test,304.569,4881792991
+200000,2,double hit,base,watch,190.417,3380893771
+200000,2,double hit,final,test,151.753,1849088035
+200000,2,double hit,final,watch,48.558,346891661
+200000,3,state field,base,check,1276.437,6878572531
+200000,3,state field,base,dev,1083.686,7252032001
+200000,3,state field,base,release,1117.15,7207787512
+200000,3,state field,base,test,330.348,4882180535
+200000,3,state field,base,watch,169.983,3383628437
+200000,3,state field,final,test,160.156,1848986478
+200000,3,state field,final,watch,47.202,346758521
+200000,4,message,base,check,1681.47,6878977427
+200000,4,message,base,dev,2526.794,7252106698
+200000,4,message,base,release,1133.205,7207951874
+200000,4,message,base,test,375.076,4882429006
+200000,4,message,base,watch,188.593,3382803655
+200000,4,message,final,test,154.394,1849568011
+200000,4,message,final,watch,46.818,347737970
+200000,5,unit kind,base,check,2020.848,6878847006
+200000,5,unit kind,base,dev,1577.438,7252583529
+200000,5,unit kind,base,release,1543.319,7207151032
+200000,5,unit kind,base,test,355.478,4881835944
+200000,5,unit kind,base,watch,168.02,3381384625
+200000,5,unit kind,final,test,146.8,1849378830
+200000,5,unit kind,final,watch,46.861,348035385
+200000,6,rename across files,base,check,2098.359,6891427240
+200000,6,rename across files,base,dev,1172.247,7272821707
+200000,6,rename across files,base,release,1342.362,7225667821
+200000,6,rename across files,base,test,353.995,4882602277
+200000,6,rename across files,base,watch,186.363,3383109150
+200000,6,rename across files,final,test,146.917,1849434129
+200000,6,rename across files,final,watch,45.501,346765059
+200000,7,reject old round,base,check,2558.489,6300698399
+200000,7,reject old round,base,dev,932.879,6688541427
+200000,7,reject old round,base,release,1210.411,6637862238
+200000,7,reject old round,base,test,330.211,4883721197
+200000,7,reject old round,base,watch,298.869,3383298431
+200000,7,reject old round,final,test,155.173,1849119854
+200000,7,reject old round,final,watch,47.742,349070181
+200000,8,seat check,base,check,2488.452,6300236750
+200000,8,seat check,base,dev,1808.749,6682492511
+200000,8,seat check,base,release,1089.692,6645145457
+200000,8,seat check,base,test,544.387,4884273385
+200000,8,seat check,base,watch,209.362,3380658388
+200000,8,seat check,final,test,166.988,1849135295
+200000,8,seat check,final,watch,67.711,347923262
+200000,9,cap reward,base,check,1920.127,6301806495
+200000,9,cap reward,base,dev,906.042,6683761926
+200000,9,cap reward,base,release,2107.78,6638714944
+200000,9,cap reward,base,test,477.336,4881974806
+200000,9,cap reward,base,watch,203.006,3381882724
+200000,9,cap reward,final,test,162.176,1849396639
+200000,9,cap reward,final,watch,71.155,348029117
+200000,10,tap boundary,base,check,1844.246,6302091990
+200000,10,tap boundary,base,dev,952.597,6683865568
+200000,10,tap boundary,base,release,2903.309,6639705312
+200000,10,tap boundary,base,test,523.193,4881747340
+200000,10,tap boundary,base,watch,201.178,3380822273
+200000,10,tap boundary,final,test,152.672,1849578388
+200000,10,tap boundary,final,watch,70.26,348170259
+200000,11,drag threshold,base,check,1526.042,6309188616
+200000,11,drag threshold,base,dev,984.397,6685487267
+200000,11,drag threshold,base,release,1029.724,6642031272
+200000,11,drag threshold,base,test,462.937,4882539825
+200000,11,drag threshold,base,watch,205.039,3382012906
+200000,11,drag threshold,final,test,154.642,1849367615
+200000,11,drag threshold,final,watch,48.63,348423211
+200000,12,repeat bonus,base,check,1221.681,6308965674
+200000,12,repeat bonus,base,dev,1041.698,6685669020
+200000,12,repeat bonus,base,release,996.142,6642589603
+200000,12,repeat bonus,base,test,587.937,4883280433
+200000,12,repeat bonus,base,watch,242.263,3371749735
+200000,12,repeat bonus,final,test,152.465,1852333801
+200000,12,repeat bonus,final,watch,64.598,348621861
+200000,13,reset cooldown,base,check,1138.269,6302285475
+200000,13,reset cooldown,base,dev,1548.458,6686392507
+200000,13,reset cooldown,base,release,1120.733,6642611151
+200000,13,reset cooldown,base,test,355.97,4883485327
+200000,13,reset cooldown,base,watch,238.789,3374193115
+200000,13,reset cooldown,final,test,162.105,1849269093
+200000,13,reset cooldown,final,watch,47.153,348417944
+200000,14,restore score,base,check,1347.916,6303141793
+200000,14,restore score,base,dev,2085.761,6686842163
+200000,14,restore score,base,release,961.498,6645724063
+200000,14,restore score,base,test,342.544,4883325684
+200000,14,restore score,base,watch,225.488,3374149782
+200000,14,restore score,final,test,155.781,1852036425
+200000,14,restore score,final,watch,72.053,350860783
+200000,15,include last tick,base,check,1887.214,6303464086
+200000,15,include last tick,base,dev,969.653,6686413114
+200000,15,include last tick,base,release,938.282,6645711451
+200000,15,include last tick,base,test,363.942,4886334286
+200000,15,include last tick,base,watch,248.71,3371869000
+200000,15,include last tick,final,test,153.865,1855046344
+200000,15,include last tick,final,watch,71.345,349221434
+200000,16,wrong type,base,check,1310.339,5462592792
+200000,16,wrong type,base,dev,789.586,5492861377
+200000,16,wrong type,base,release,735.015,5492678568
+200000,16,wrong type,base,test,213.058,1759782103
+200000,16,wrong type,base,watch,45.561,241536525
+200000,16,wrong type,final,test,152.042,1758291640
+200000,16,wrong type,final,watch,61.583,251916192
+200000,17,missing fields,base,check,1171.836,5517463203
+200000,17,missing fields,base,dev,855.43,5547843129
+200000,17,missing fields,base,release,669.378,5547758150
+200000,17,missing fields,base,test,156.108,1753549667
+200000,17,missing fields,base,watch,49.392,241683626
+200000,17,missing fields,final,test,145.809,1758307856
+200000,17,missing fields,final,watch,40.532,251290465
+200000,18,missing argument,base,check,1223.445,5434182320
+200000,18,missing argument,base,dev,776.09,5464480292
+200000,18,missing argument,base,release,847.807,5464301818
+200000,18,missing argument,base,test,186.306,1759141228
+200000,18,missing argument,base,watch,46.622,243153131
+200000,18,missing argument,final,test,139.033,1762090234
+200000,18,missing argument,final,watch,56.719,252007871
+200000,19,bad index,base,check,1461.632,6298123537
+200000,19,bad index,base,dev,995.345,6677882062
+200000,19,bad index,base,release,2672.845,6629877373
+200000,19,bad index,base,test,336.201,4881887795
+200000,19,bad index,base,watch,177.067,3371540747
+200000,19,bad index,final,test,158.822,1856025587
+200000,19,bad index,final,watch,71.321,349400598
+200000,20,wrong expectation,base,check,1931.594,6303328414
+200000,20,wrong expectation,base,dev,2970.602,6686323643
+200000,20,wrong expectation,base,release,2462.426,6648677265
+200000,20,wrong expectation,base,test,293.772,4887611272
+200000,20,wrong expectation,base,watch,203.911,3372171058
+200000,20,wrong expectation,final,test,154.599,1853865663
+200000,20,wrong expectation,final,watch,66.195,347397505

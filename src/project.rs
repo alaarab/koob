@@ -98,6 +98,24 @@ pub fn settled(time: SystemTime) -> bool {
     time.elapsed().is_ok_and(|d| d > Duration::from_millis(2500))
 }
 
+#[cfg(all(test, live))]
+thread_local! {
+    static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(live)]
+#[test]
+fn one_check_per_test_run_without_rules_or_replays() {
+    let mut project = Project::open("no-replays/turn", false);
+    project.add("turn", r#"test("turn", () => { expect(1 == 1) })"#);
+    for expected in ["1 passed, 0 cached", "0 passed, 1 cached"] {
+        CHECKS.set(0);
+        let (ok, summary) = project.results(std::time::Instant::now(), false, false, 0);
+        assert!(ok && summary.contains(expected), "{summary}");
+        assert_eq!(CHECKS.get(), 1);
+    }
+}
+
 impl Project {
     pub fn open(dir: &str, cached: bool) -> Project {
         let mut names = Names::default();
@@ -284,6 +302,8 @@ impl Project {
 
     /// Passes the program on if it has no mistakes. If it does, returns a list of them.
     pub fn checked(&self, then: impl FnOnce(&check::Program)) -> Result<(), String> {
+        #[cfg(all(test, live))]
+        CHECKS.set(CHECKS.get() + 1);
         self.problems(then).map_err(|errors| {
             if self.files.is_empty() {
                 return format!("there are no .{NAME} files in {}", self.dir.display());

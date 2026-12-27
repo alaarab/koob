@@ -739,6 +739,11 @@ impl Project {
         let mut game = None;
         let mut first = None;
         let replays = self.replay_paths();
+        // run_tests has already checked the program. A saved replay still runs after
+        // the last rule is removed, even when no source file mentions a rule.
+        if replays.is_empty() && !self.parsed_files().any(|(_, file)| !file.rules.is_empty()) {
+            return Ok(out);
+        }
         self.checked(|p| {
             first = p.rules.first().map(|r| (r.0, r.1.line, r.1.title.clone()));
             // What is saved is played also after the last rule is gone.

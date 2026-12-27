@@ -19,6 +19,8 @@ use std::ffi::{c_char, c_void, CStr};
 use std::rc::Rc;
 use std::sync::{mpsc::Sender, Mutex};
 
+#[path = "pairs.rs"]
+mod pairs;
 #[path = "profile.rs"]
 pub(crate) mod profile;
 use profile::Profile;
@@ -513,7 +515,8 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
-            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
+            let mut g = Gen { b, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -601,6 +604,7 @@ struct Gen<'x, 'p, 'a> {
     data: &'x mut Data,
     refs: HashMap<FuncId, FuncRef>,
     vars: Vec<Variable>,
+    pairs: Option<pairs::Uses>,
     body: &'x Body,
     /// Where `continue` and `break` go.
     loops: Vec<(Block, Block)>,
@@ -742,8 +746,16 @@ impl Gen<'_, '_, '_> {
         }
         self.code(code);
     }
-    fn code(&mut self, code: &[Inst]) {
-        code.iter().for_each(|i| self.inst(i));
+    fn code(&mut self, mut code: &[Inst]) {
+        while let Some((i, rest)) = code.split_first() {
+            if let Some(n) = self.pairs.as_ref().and_then(|uses| uses.width(code)) {
+                self.pair(&code[..n]);
+                code = &code[2 * n..];
+            } else {
+                self.inst(i);
+                code = rest;
+            }
+        }
     }
     /// Run complete groups of vectors. A worker can start at an odd index,
     /// so even an aligned list needs unaligned vector loads and stores.

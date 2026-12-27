@@ -222,6 +222,35 @@ function main() uses Console {
     built_units = run(f"{d}/built", **env)
     assert built_units.returncode == 0 and built_units.stdout == got.stdout, built_units
 
+    # A pair of matching field updates can share an instruction, unless
+    # the second one reads what the first just wrote.
+    path.write_text("""type Body = { x: number, y: number, z: number, w: number }
+function tick(ref a: Body[], dt: number) {
+  for (const p of a) {
+    p.x += p.z * dt
+    p.y += p.w * dt
+  }
+  for (const p of a) {
+    p.y = p.x * dt
+    p.z = p.y * dt
+  }
+}
+function main() uses Console {
+  let a: Body[] = []
+  for (let i = 0; i < 8193; i++) a.push({ x: i * 0.1, y: i * 0.2, z: i * 0.3, w: i * 0.4 })
+  tick(a, 0.375)
+  console.log(hash(a), a[16].z)
+}
+""")
+    want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
+    assert want.returncode == 0, want
+    log = run(compiler, "build", path, "-o", f"{d}/built")
+    assert log.returncode == 0, log
+    for cores in ["1", "4"]:
+        live = run(compiler, "run", path, MAX_CORES=cores)
+        native = run(f"{d}/built", MAX_CORES=cores)
+        assert same(want, live) and same(want, native, True), (want, live, native)
+
     # Unaligned starts, complete vectors, every tail size and a saved copy.
     # MAX_CORES=1 takes the full chunk. SHARE_ALL with helpers forces
     # one-element pieces, which by themselves don't exercise packed loads.

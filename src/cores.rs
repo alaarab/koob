@@ -105,7 +105,7 @@ pub fn shallow(i: &Inst) -> Inst {
         i => i.clone(),
     }
 }
-fn count(code: &[Inst], writes: &mut [u32], reads: &mut [u32]) {
+pub(super) fn count(code: &[Inst], writes: &mut [u32], reads: &mut [u32]) {
     each(code, &mut |i| {
         registers(&mut shallow(i), &mut |r, w| if w { writes[*r as usize] += 1 } else { reads[*r as usize] += 1 });
     });

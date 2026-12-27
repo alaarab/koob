@@ -74,3 +74,14 @@ test("integer floor division rounds down across the entire signed range", () => 
   expect(Math.floor(9 / -8) == -2)
   expect(Math.trunc(-9 / 8) == -1)
 })
+
+test("a zero remainder has no sign", () => {
+  for (const x of [-9223372036854775808, -9, -8, -1, 0, 7, 8, 9223372036854775807]) {
+    const rest = x % 8
+    expect((x % 8 == 0) == (rest == 0))
+    expect((0 != x % 8) == (rest != 0))
+    expect(x % 1 == 0)
+  }
+  expect(-9 % 8 == -1)
+  expect(8.5 % 8 != 0)
+})

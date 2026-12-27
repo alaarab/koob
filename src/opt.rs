@@ -956,7 +956,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 let safe = (bl > 0 || bh < 0) && (al > i64::MIN || bl > -1 || bh < -1);
                 let range = match op {
                     Bin::Div if bl > 0 => wide(|a, b| a / b.max(1)).map(|(l, h)| if al >= 0 { (l.max(0), h) } else { (l, h) }).unwrap_or(ANY),
-                    Bin::Rem if bl > 0 => (if al >= 0 { 0 } else { al.max(-(bh - 1)) }, if ah <= 0 { 0 } else { ah.min(bh - 1) }),
+                    Bin::Rem if bl >= 0 && bh > 0 => (if al >= 0 { 0 } else { al.max(-(bh - 1)) }, if ah <= 0 { 0 } else { ah.min(bh - 1) }),
                     _ => ANY,
                 };
                 let power = (bl == bh && bl > 1 && bl.count_ones() == 1 && al >= 0).then_some(bl);
@@ -1020,6 +1020,12 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
         if key == Bin::Sub && bl > 0 {
             self.add_less(v, x);
+        }
+        // A remainder by a length is below that length. If it was zero,
+        // the checked remainder above already failed. The lower bound
+        // still depends on the sign of the dividend.
+        if key == Bin::Rem && bl >= 0 && bh > 0 {
+            self.add_less(v, y);
         }
     }
 
@@ -1480,5 +1486,22 @@ fn many_recursions_share_a_limit() {
         assert!(all(&with) > all(&without) && all(&with) <= all(&without) * 5 / 4, "{} from {}", all(&with), all(&without));
         // The same functions get their share each time.
         assert_eq!(with, sizes(true));
+    }).unwrap();
+}
+
+#[test]
+fn only_nonnegative_wrapped_indices_are_in_bounds() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("wrap", "function atOffset(xs: int[], i: int): int { return xs[i % xs.length] }
+        function atTick(xs: int[], i: int): int { return xs[Math.max(i, 0) % xs.length] }");
+    project.checked(|p| {
+        for (name, checked) in [("atOffset", true), ("atTick", false)] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            let mut b = crate::ir::Lower::func(p, &mut Default::default(), i);
+            body(p, &mut b);
+            assert!(b.code.iter().any(|i| matches!(i, Inst::Bin(Bin::Rem, ..))));
+            assert_eq!(b.code.iter().any(|i| matches!(i, Inst::Item(..))), checked);
+            assert_eq!(b.code.iter().any(|i| matches!(i, Inst::KnownItem(..))), !checked);
+        }
     }).unwrap();
 }

@@ -8,6 +8,9 @@ use crate::ir::{Bin, Body, Inst, Spot, Un, R};
 use crate::opt::{each, registers, written};
 use std::collections::{HashMap, HashSet};
 
+#[path = "tally.rs"]
+mod tally;
+
 /// Runtime functions that only compute something.
 const PLAIN: [&str; 18] = [
     "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "fmod", "to_int", "text_eq", "text_cmp", "find_int", "find_text", "known",
@@ -120,7 +123,7 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
     }
     let code = std::mem::take(&mut b.code);
     let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code);
-    let code = room(&mut f, code);
+    let code = room(&mut f, code, first.is_some());
     b.code = match first {
         Some(first) => {
             f = Func::new(f.regs, b.params, &code);
@@ -284,17 +287,22 @@ fn never_fails(code: &[Inst]) -> bool {
 
 // ---- Making room ----
 
-fn room(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
+fn room(f: &mut Func, code: Vec<Inst>, counts: bool) -> Vec<Inst> {
     let mut out = Vec::with_capacity(code.len());
     for i in code {
         match i {
             Inst::If(c, x, y) => {
-                let x = room(f, x);
-                out.push(Inst::If(c, x, room(f, y)));
+                let x = room(f, x, counts);
+                out.push(Inst::If(c, x, room(f, y, counts)));
             }
             Inst::Loop(x) => {
-                let mut x = room(f, x);
+                let mut x = room(f, x, counts);
+                let mut finish = None;
                 if let Some(l) = counted(f, &x, true) {
+                    // Script step limits can fail before the count does.
+                    if counts {
+                        finish = tally::count(f, &mut x, &l, &mut out);
+                    }
                     let mut end = None;
                     let mut k = l.at;
                     while k + 4 < x.len() {
@@ -315,6 +323,9 @@ fn room(f: &mut Func, code: Vec<Inst>) -> Vec<Inst> {
                     }
                 }
                 out.push(Inst::Loop(x));
+                if let Some(finish) = finish {
+                    out.extend(finish);
+                }
             }
             i => out.push(i),
         }

@@ -11,6 +11,11 @@ use std::{env, fs, path::Path};
 #[path = "gap/fight.rs"] mod fight;
 #[path = "gap/path.rs"] mod path;
 
+#[cfg(lobby)]
+mod seats {
+    include!(concat!(env!("PARTS_ROOT"), "/bench/parts/lobby.rs"));
+}
+
 const SEEDS: usize = 48;
 
 // A save takes wall time, including scheduler delays. For throughput on
@@ -50,21 +55,20 @@ fn median(run: &impl Fn(i64) -> i64, answers: &[i64]) -> f64 {
     samples[2]
 }
 
-fn measure(file: &Path, name: &str, rust: fn(i64) -> i64) {
-    let source = fs::read_to_string(format!("bench/gap/{name}.{NAME}")).unwrap();
+fn measure(file: &Path, name: &str, rust: fn(i64) -> i64, source: String, entry: &str) {
     let changed = source.replacen("  return ", "  return 1 + ", 1);
     assert_ne!(changed, source);
     let answers: Vec<_> = (1..=SEEDS as i64).map(rust).collect();
     fs::write(file, source).unwrap();
     let mut script = Script::load(file).unwrap();
-    let old = script.quick::<i64, i64>("run").unwrap();
+    let old = script.quick::<i64, i64>(entry).unwrap();
     assert_eq!(old.call(1).unwrap(), answers[0]);
     let expected: Vec<_> = answers.iter().map(|v| v + 1).collect();
 
     let save = Instant::now();
     fs::write(file, &changed).unwrap();
     assert!(script.reload().unwrap());
-    let quick = script.quick::<i64, i64>("run").unwrap();
+    let quick = script.quick::<i64, i64>(entry).unwrap();
     let run = |seed| quick.call(seed).unwrap();
     assert_eq!(run(1), expected[0]);
     let first = save.elapsed().as_secs_f64() * 1e3;
@@ -81,7 +85,7 @@ fn measure(file: &Path, name: &str, rust: fn(i64) -> i64) {
     let save = Instant::now();
     fs::write(file, unrelated).unwrap();
     assert!(script.reload().unwrap());
-    let next = script.quick::<i64, i64>("run").unwrap();
+    let next = script.quick::<i64, i64>(entry).unwrap();
     assert_eq!(next.call(1).unwrap(), expected[0]);
     let second = save.elapsed().as_secs_f64() * 1e3;
     let reused = batch(&|seed| next.call(seed).unwrap(), &expected);
@@ -94,20 +98,32 @@ fn measure(file: &Path, name: &str, rust: fn(i64) -> i64) {
 }
 
 fn main() {
-    let workloads: [(&str, fn(i64) -> i64); 5] = [
+    let workloads: &[(&str, fn(i64) -> i64)] = &[
         ("projectiles", projectiles::run), ("shop", shop::run), ("particles", particles::run),
         ("fight", fight::run), ("path", path::run),
+        #[cfg(lobby)]
+        ("lobby", seats::lobby),
     ];
     let names: Vec<_> = env::args().skip(1).collect();
     assert!(names.iter().all(|n| workloads.iter().any(|(name, _)| n == name)));
-    let dir = env::temp_dir().join(format!("{NAME}-live-{}", std::process::id()));
+    #[cfg(lobby)]
+    let parent = Path::new(env!("PARTS_ROOT")).join("bench");
+    #[cfg(not(lobby))]
+    let parent = env::temp_dir();
+    let dir = parent.join(format!("{NAME}-live-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let file = dir.join(format!("main.{NAME}"));
     println!("Save and edit in wall ms. Calls in {} µs per seed.", if cfg!(target_os = "linux") { "thread CPU" } else { "wall" });
     println!("workload      save ms   0.1s µs  Rust µs  ratio     1s µs  Rust µs  ratio     5s µs  Rust µs  ratio   edit ms  reuse µs");
-    for (name, rust) in workloads {
+    for &(name, rust) in workloads {
         if names.is_empty() || names.iter().any(|n| n == name) {
-            measure(&file, name, rust);
+            let (folder, entry) = if name == "lobby" {
+                (dir.parent().unwrap().join("parts"), "lobby")
+            } else {
+                ("bench/gap".into(), "run")
+            };
+            let source = fs::read_to_string(folder.join(format!("{name}.{NAME}"))).unwrap();
+            measure(&file, name, rust, source, entry);
         }
     }
     fs::remove_file(file).unwrap();

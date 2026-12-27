@@ -157,6 +157,23 @@ pub(crate) fn hot_header(bindings: &str) -> String {
     part_header(&mut s);
     s.push_str(bindings);
     s.push_str(QUICK);
+    // Keep common operations in the loop where clang can reuse the length.
+    // The runtime still handles growth, sharing, shifting, references and errors.
+    s.push_str(r#"
+static inline int64_t quick_last(int64_t x) { return OBJ(x)->len - 1; }
+static inline int64_t quick_push(int64_t x, int64_t d) {
+    Obj *o = OBJ(x);
+    if (__builtin_expect(o->count != 1 || o->len == o->cap, 0)) return rt_push(x, d);
+    o->len++;
+    return x;
+}
+static inline int64_t quick_remove(int64_t x, int64_t i, int64_t loc) {
+    Obj *o = OBJ(x);
+    if (i < 0 || i != o->len - 1 || o->desc->refs) return rt_remove(x, i, loc);
+    o->len--;
+    return x;
+}
+"#);
     s
 }
 
@@ -747,7 +764,9 @@ impl Out {
             },
             Inst::Runtime(out, name, args, _) => {
                 let set = out.map_or(String::new(), |r| format!("r{r} = "));
-                let how = if (self.part || self.hot) && ["retain", "release", "unique"].contains(name) { "quick" } else { "rt" };
+                let quick = (self.part || self.hot) && ["retain", "release", "unique"].contains(name)
+                    || self.hot && ["last", "push", "remove"].contains(name);
+                let how = if quick { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))
             }
             Inst::Given(outs, f, args) => {

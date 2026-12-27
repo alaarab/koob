@@ -832,15 +832,24 @@ unsafe fn read(v: &Arc<Version>, ty: Ty, slots: &[i64]) -> Value {
         }
     }
 }
+/// Numbers and booleans fit in one slot and hold no references.
+fn scalar(v: &Version, ty: Ty, x: &Value) -> Option<i64> {
+    Some(match (ty, x) {
+        (Ty::Int, Value::Int(x)) => *x,
+        (Ty::Bool, Value::Bool(x)) => *x as i64,
+        (Ty::Float, Value::Float(x)) if v.single => (*x as f32 as f64).to_bits() as i64,
+        (Ty::Float, Value::Float(x)) => x.to_bits() as i64,
+        _ => return None,
+    })
+}
 /// Turns a value into slots, which own what they refer to. The heap is locked. Objects from other
 /// heaps, which are a mistake, go to `later`. Dropping them here would wait for their lock.
 unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value, later: &mut Vec<Object>) -> Result<Vec<i64>, String> {
     let wrong = |found: &str| Err(format!("this has to be {}, not {found}", v.show(ty)));
+    if let Some(n) = scalar(v, ty, &x) {
+        return Ok(vec![n]);
+    }
     Ok(vec![match (ty, x) {
-        (Ty::Int, Value::Int(x)) => x,
-        (Ty::Bool, Value::Bool(x)) => x as i64,
-        (Ty::Float, Value::Float(x)) if v.single => (x as f32 as f64).to_bits() as i64,
-        (Ty::Float, Value::Float(x)) => x.to_bits() as i64,
         (Ty::Text, Value::Text(s)) => jit_text(s.as_ptr(), s.len() as i64),
         (Ty::Enum(_), Value::Text(s)) => return lower(v, ty, Value::Case(s, vec![]), later),
         (Ty::Enum(e), Value::Case(s, mut items)) => {
@@ -1265,6 +1274,25 @@ impl Script {
             [t] => t,
             _ => return Err(format!("`{name}` gives back {} values, and only `quick` can take more than one", f.gives.len())),
         };
+        // Small calls with no references need neither a vector per argument nor one for the result.
+        // Leave mismatches to lower, which also knows how to dispose of objects from another heap.
+        if N <= 8 && matches!(ret, Ty::Int | Ty::Float | Ty::Bool | Ty::Unit) {
+            let mut slots = [0; N];
+            let fits = args.iter().zip(&f.params).zip(&mut slots).all(|((x, &(ty, _)), slot)| {
+                let Some(n) = scalar(v, ty, x) else { return false };
+                *slot = n;
+                true
+            });
+            if fits {
+                let _heap = v.heap.lock();
+                let mut out = [0];
+                let mut report = Report::empty();
+                if unsafe { jit_call(f.call, self.limit, v.given.as_ptr(), slots.as_ptr(), out.as_mut_ptr(), &mut report) } != 0 {
+                    return Err(failure(v, &self.stamps, report));
+                }
+                return Ok(unsafe { read(v, ret, &out) });
+            }
+        }
         // These go after the lock.
         let mut later = vec![];
         let _heap = v.heap.lock();

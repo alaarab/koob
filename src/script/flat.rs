@@ -917,8 +917,13 @@ impl Version {
         Ok((bigs, ret, whole))
     }
 }
+#[inline]
 fn zeros(room: &mut [MaybeUninit<i64>]) -> &mut [i64] {
-    room.fill(MaybeUninit::new(0));
+    if let [one] = room {
+        one.write(0);
+    } else {
+        room.fill(MaybeUninit::new(0));
+    }
     // Each of them has a value now.
     unsafe { &mut *(room as *mut [MaybeUninit<i64>] as *mut [i64]) }
 }
@@ -947,9 +952,18 @@ impl<A: Args, R: Gives> Quick<A, R> {
         // Also if reading the result panics. Then no `Value` has what comes after that place.
         struct Done<'a>(&'a [usize], &'a [usize], &'a [i64], Source<'a>);
         impl Drop for Done<'_> {
+            #[inline]
             fn drop(&mut self) {
+                for &k in self.0 {
+                    unsafe { rt_release(self.2[k]) }
+                }
+                // A whole value already read owns all its slots.
                 let read = self.2.len() - self.3.0.len();
-                self.0.iter().chain(self.1.iter().filter(|&&k| k >= read)).for_each(|&k| unsafe { rt_release(self.2[k]) });
+                for &k in self.1 {
+                    if k >= read {
+                        unsafe { rt_release(self.2[k]) }
+                    }
+                }
             }
         }
         let mut done = Done(&self.ret, &self.whole, to, Source(to.iter()));

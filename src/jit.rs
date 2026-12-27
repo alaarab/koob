@@ -3,7 +3,7 @@ use crate::check::{Cell, Program, Slot};
 use crate::ir::{self, kind, Body, Calls, Inst, Locs, Lower, Site, NO_CALL, R};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    types::{F32, F64, F64X2, I64},
+    types::{F32, F32X4, F64, F64X2, I64},
     AbiParam, Block, FuncRef, InstBuilder, InstructionData, MemFlagsData, Opcode, SourceLoc, StackSlotData, StackSlotKind, TrapCode, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
@@ -785,15 +785,17 @@ impl Gen<'_, '_, '_> {
     fn code(&mut self, code: &[Inst]) {
         code.iter().for_each(|i| self.inst(i));
     }
-    /// Run complete groups of pairs. A worker can start at an odd index,
+    /// Run complete groups of vectors. A worker can start at an odd index,
     /// so even an aligned list needs unaligned vector loads and stores.
-    fn wide(&mut self, index: R, end: R, ops: &[ir::Packed]) {
+    fn wide(&mut self, index: R, end: R, cell: Cell, ops: &[ir::Packed]) {
         use ir::Packed::*;
         let flags = MemFlagsData::new().with_notrap();
-        let pairs = if ops.len() <= 12 { 4 } else { 1 };
+        let vector = if cell == Cell::Single { F32X4 } else { F64X2 };
+        let groups = if ops.len() <= 12 { 4 } else { 1 };
+        let width = groups * (16 / cell.size()) as i64;
         let (start, end) = (self.get(index), self.get(end));
         let n = self.bin(ir::Bin::Distance, end, start);
-        let whole = self.b.ins().band_imm_s(n, -2 * pairs);
+        let whole = self.b.ins().band_imm_s(n, -width);
         let stop = self.b.ins().iadd(start, whole);
         let (head, body, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         let mut values = vec![end; ops.len()];
@@ -803,7 +805,8 @@ impl Gen<'_, '_, '_> {
                 Number(n) => self.b.ins().f64const(n),
                 _ => continue,
             };
-            values[k] = self.b.ins().splat(F64X2, v);
+            let v = if cell == Cell::Single { self.b.ins().fdemote(F32, v) } else { v };
+            values[k] = self.b.ins().splat(vector, v);
         }
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(head);
@@ -812,19 +815,19 @@ impl Gen<'_, '_, '_> {
         let full = self.b.ins().icmp(IntCC::SignedLessThan, i, stop);
         self.b.ins().brif(full, body, &[], after, &[]);
         self.b.switch_to_block(body);
-        for pair in 0..pairs {
-            let offset = (16 * pair) as i32;
+        for group in 0..groups {
+            let offset = (16 * group) as i32;
             for (k, op) in ops.iter().enumerate() {
                 values[k] = match *op {
                     Load(r) => {
                         let list = self.get(r);
-                        let at = self.item(list, i, 8);
-                        self.b.ins().load(F64X2, flags, at, offset)
+                        let at = self.item(list, i, cell.size());
+                        self.b.ins().load(vector, flags, at, offset)
                     }
                     Bin(op, a, b) => self.bin(op, values[a], values[b]),
                     Store(r, v) => {
                         let list = self.get(r);
-                        let at = self.item(list, i, 8);
+                        let at = self.item(list, i, cell.size());
                         self.b.ins().store(flags, values[v], at, offset);
                         continue;
                     }
@@ -832,7 +835,7 @@ impl Gen<'_, '_, '_> {
                 };
             }
         }
-        let next = self.b.ins().iadd_imm_s(i, 2 * pairs);
+        let next = self.b.ins().iadd_imm_s(i, width);
         self.set(index, next);
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(after);
@@ -1072,7 +1075,7 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(place);
                 self.b.switch_to_block(after);
             }
-            Inst::Wide { i, end, ops } => self.wide(*i, *end, ops),
+            Inst::Wide { i, end, cell, ops } => self.wide(*i, *end, *cell, ops),
             Inst::Rounds(i, end) => {
                 if self.watch == Watch::Count {
                     self.counted = true;

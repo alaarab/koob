@@ -191,7 +191,7 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             args.iter_mut().chain([from, to]).for_each(|r| f(r, false));
             outs.iter_mut().for_each(|r| f(r, true));
         }
-        Inst::Wide { i, end, ops } => {
+        Inst::Wide { i, end, ops, .. } => {
             use crate::ir::Packed::*;
             let mut from = *i;
             f(&mut from, false);

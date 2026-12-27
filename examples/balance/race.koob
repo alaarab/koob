@@ -1,0 +1,57 @@
+import { roll } from "./matches"
+
+type Boost = { cost: int, speed: int }
+
+function boost(revised: boolean): Boost {
+  return revised ? { cost: 3, speed: 6 } : { cost: 2, speed: 4 }
+}
+
+// Both boosts give two steps per charge. A tailwind doubles the distance
+// gained on the turn we spend it. The rival wins ties after 24 turns.
+function race(seed: int, opponent: int, b: Boost, record: (extra: int, margin: int) => void): int {
+  let rng = seed
+  let charge = 0
+  let player = 0
+  let rival = 0
+  for (let turn = 0; turn < 24; turn++) {
+    charge += roll(rng, 3)
+    const wind = 1 + roll(rng, 2)
+    player += 3 + roll(rng, 5)
+    rival += 5 + opponent + roll(rng, 4)
+    let extra = 0
+    if (charge >= b.cost) {
+      charge -= b.cost
+      extra = b.speed * wind
+      player += extra
+    }
+    record(extra, player - rival)
+  }
+  return player - rival
+}
+
+export function play(seed: int, opponent: int, revised: boolean): int {
+  return race(seed, opponent, boost(revised), (extra, margin) => {})
+}
+
+function trace(seed: int, opponent: int, revised: boolean): string {
+  let turns: string[] = []
+  race(seed, opponent, boost(revised), (extra, margin) => turns.push(`${extra}/${margin}`))
+  return "boost/margin " + turns.join(" ")
+}
+
+export function replay(seed: int, opponent: int): string {
+  return `old ${trace(seed, opponent, false)}\nnew ${trace(seed, opponent, true)}`
+}
+
+test("missing a boost on the last turn costs the race", () => {
+  expect(play(3, 2, false)).toBe(3)
+  expect(play(3, 2, true)).toBe(-1)
+  const turns = replay(3, 2).lines()
+  expect(turns[0].endsWith("0/3 4/3"))
+  expect(turns[1].endsWith("0/3 0/-1"))
+})
+
+test("the rival takes a tie", () => {
+  expect(play(8, 1, false)).toBe(8)
+  expect(play(8, 1, true)).toBe(0)
+})

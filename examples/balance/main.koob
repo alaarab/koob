@@ -1,0 +1,61 @@
+import { paired, measure, summary, Report } from "./balance"
+import { play as volley, analysis, replay as volleyReplay } from "./volley"
+import { play as race, replay as raceReplay } from "./race"
+
+function question(game: string, full: boolean): Report {
+  let seeds: int[] = []
+  for (let i = 1; i <= 250; i++) seeds.push(i)
+  const grid = paired(seeds, [0, 1, 2, 3])
+  const batch = full ? seeds.length : 25
+  if (game == "volley") return measure("wins", grid, batch, volley)
+  return measure("wins", grid, batch, race)
+}
+
+function replay(game: string, seed: int, opponent: int): string {
+  if (game == "volley") return volleyReplay(seed, opponent)
+  return raceReplay(seed, opponent)
+}
+
+function main() uses Console {
+  const a = args()
+  expect(a.length > 0 && (a[0] == "volley" || a[0] == "race"))
+  const game = a[0]
+  if (a.length == 3) {
+    const seed = parseInt(a[1])
+    const opponent = parseInt(a[2])
+    expect(seed > 0 && seed < 2147483647 && opponent >= 0 && opponent < 4)
+    console.log(replay(game, seed, opponent))
+    return
+  }
+  expect(a.length == 1 || (a.length == 2 && a[1] == "full"))
+  const full = a.length == 2
+  const result = question(game, full)
+  console.log(summary(result))
+  if (full) return
+  if (game == "volley") {
+    console.log("old", analysis(false))
+    console.log("new", analysis(true))
+  }
+  for (const r of result.recordings) {
+    console.log(`\n${game} ${r.seed} ${r.opponent}`)
+    console.log(replay(game, r.seed, r.opponent))
+  }
+}
+
+test("one thousand paired volleys", () => {
+  const r = question("volley", true)
+  expect(r.played == 1000 && r.old == 280 && r.new == 508)
+  expect(r.gained == 228 && r.lost == 0)
+  expect(r.recordings.map(p => p.seed)).toBe([128, 160, 13])
+  const short = question("volley", false)
+  expect(short.played < r.played && short.estimate.low > 0)
+  expect(short.estimate.low <= r.estimate.change && r.estimate.change <= short.estimate.high)
+})
+
+test("one thousand paired races", () => {
+  const r = question("race", true)
+  expect(r.played == 1000 && r.old == 484 && r.new == 460)
+  expect(r.gained == 20 && r.lost == 44 && r.changed == 64)
+  expect(r.recordings.map(p => p.seed)).toBe([28, 112, 102])
+  expect(question("race", false).played == 1000)
+})

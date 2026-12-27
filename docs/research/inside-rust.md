@@ -1,8 +1,22 @@
 # One rule inside a Rust program
 
-Run `cargo run --release --manifest-path bench/inside/Cargo.toml --features live`.
-Omit `--features live` for a host with only the built rules. The package is
-separate so its normal dependency on the runtime can omit the compiler.
+Try the [running Rust host](../../bench/inside/examples/play.rs) from the repository root.
+
+```sh
+cargo run --release --manifest-path bench/inside/Cargo.toml --example play --features live
+```
+
+It starts with 6,400 sources (200 KiB) and prints `Damage 64000.00`.
+Change `SCALE` to `2.0` in [damage.koob](../../bench/inside/rules/damage.koob)
+and press Enter. The same process should print `Damage 128000.00` and how
+long the edit took. A parse error or a failed first tick keeps the last
+good rule. Restore the original multiplier before benchmarking. Type
+`q` to quit. Omit `--features live` for a single tick with only built rules.
+
+To repeat the measured comparisons, run
+`cargo run --release --manifest-path bench/inside/Cargo.toml --features live`.
+That command edits a temporary module automatically. The separate Cargo
+package keeps the compiler out of the normal runtime dependencies.
 
 ## Starting point (41c3b27)
 

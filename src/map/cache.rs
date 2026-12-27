@@ -31,9 +31,10 @@ type Saved = (
     Vec<(usize, u32, String, Vec<(usize, u32)>)>,
 );
 
+pub(super) const MINIMUM: usize = 1000;
 const MAX: u64 = 64 << 20;
 
-pub(super) fn load(p: &Project) -> Option<(View, Graph)> {
+pub(super) fn load(p: &Project) -> Option<Vec<(View, Graph)>> {
     let cache = path(p);
     let meta = cache.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX { return None; }
@@ -44,10 +45,23 @@ pub(super) fn load(p: &Project) -> Option<(View, Graph)> {
     let bytes = fs::read(cache).ok()?;
     let (checksum, data) = bytes.split_at_checked(32)?;
     if checksum != key(hashes.into_iter()).update(data).finalize().as_bytes() { return None; }
-    let (tests, definitions, imports, (start, end), nodes): Saved = serde_json::from_slice(data).ok()?;
+    let mut remaining = files.as_slice();
+    let mut parts = vec![];
+    for saved in serde_json::Deserializer::from_slice(data).into_iter::<Saved>() {
+        let saved = saved.ok()?;
+        let (paths, rest) = remaining.split_at_checked(saved.0.len())?;
+        if paths.is_empty() || parts.len() == 4 { return None; }
+        parts.push(decode(saved, paths)?);
+        remaining = rest;
+    }
+    (remaining.is_empty() && !parts.is_empty()).then_some(parts)
+}
+
+fn decode(saved: Saved, files: &[PathBuf]) -> Option<(View, Graph)> {
+    let (tests, definitions, imports, (start, end), nodes) = saved;
     let count = files.len();
     let valid = |i| (1..=count).contains(&i);
-    if tests.len() != count || start > end || end > nodes.len() ||
+    if start > end || end > nodes.len() ||
         tests.iter().try_fold(0usize, |n, &k| n.checked_add(k))? != end - start ||
         definitions.iter().any(|d| !valid(d.0)) || imports.iter().any(|m| !valid(m.0) || !valid(m.2)) ||
         nodes[start..end].iter().any(|n| !valid(n.0)) || nodes.iter().any(|n| n.3.iter().any(|u| u.0 >= nodes.len())) {
@@ -60,21 +74,29 @@ pub(super) fn load(p: &Project) -> Option<(View, Graph)> {
     Some((View { paths, definitions, imports, tests }, Graph { nodes, tests: start..end }))
 }
 
-pub(super) fn save(p: &Project, view: &View, graph: &Graph, sources: impl Iterator<Item = (PathBuf, blake3::Hash)>) {
-    // External imports are outside find's scan. Small projects are quick
-    // enough without writing an index beside the sources.
-    if !p.dir.is_dir() || !p.outside().is_empty() || view.definitions.len() < 1000 { return; }
+pub(super) fn encode(view: &View, graph: &Graph) -> Vec<u8> {
     let definitions: Vec<_> = view.definitions.iter().map(|d| (d.file, d.line, &d.name, &d.description)).collect();
     let imports: Vec<_> = view.imports.iter().map(|m| (m.file, m.line, m.target, &m.name, &m.alias)).collect();
     let nodes: Vec<_> = graph.nodes.iter().map(|n| (n.file, n.line, &n.name, &n.users)).collect();
     let tests = (graph.tests.start, graph.tests.end);
-    let Ok(data) = serde_json::to_vec(&(&view.tests, definitions, imports, tests, nodes)) else { return };
-    if data.len() as u64 + 32 > MAX { return; }
-    let checksum = key(sources).update(&data).finalize();
+    serde_json::to_vec(&(&view.tests, definitions, imports, tests, nodes)).unwrap()
+}
+
+// Independent groups keep their own numbering. The checksum covers all
+// sources and groups together, so an edit invalidates the entire index.
+pub(super) fn save(p: &Project, sources: impl Iterator<Item = (PathBuf, blake3::Hash)>, groups: &[&[u8]]) {
+    let mut h = key(sources);
+    let mut size = 32;
+    for data in groups {
+        size += data.len() as u64;
+        if size > MAX { return; }
+        h.update(data);
+    }
+    let checksum = h.finalize();
     let dest = path(p);
     let tmp = dest.with_extension(std::process::id().to_string());
     let Ok(mut f) = fs::File::create_new(&tmp) else { return };
-    let written = f.write_all(checksum.as_bytes()).and_then(|_| f.write_all(&data));
+    let written = f.write_all(checksum.as_bytes()).and_then(|_| groups.iter().try_for_each(|data| f.write_all(data)));
     drop(f);
     if written.is_err() || fs::rename(&tmp, dest).is_err() {
         let _ = fs::remove_file(tmp);

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 struct Part {
     view: View,
     graph: Graph,
+    encoded: Vec<u8>,
     inputs: Vec<(PathBuf, blake3::Hash)>,
     names: HashSet<String>,
 }
@@ -28,10 +29,12 @@ fn check(paths: &[PathBuf]) -> Option<Part> {
     let view = View::new(&p);
     let inputs = p.source_hashes().collect();
     let names = p.names.spellings().map(String::from).collect();
-    Some(Part { view, graph: graph?, inputs, names })
+    let graph = graph?;
+    let encoded = cache::encode(&view, &graph);
+    Some(Part { view, graph, inputs, names, encoded })
 }
 
-pub(super) fn independent(p: &Project) -> Option<(View, Graph)> {
+pub(super) fn independent(p: &Project) -> Option<Vec<(View, Graph)>> {
     let mut paths = vec![];
     find(&p.dir, &mut paths).ok()?;
     let workers = std::thread::available_parallelism().ok()?.get().min(4);
@@ -56,37 +59,10 @@ pub(super) fn independent(p: &Project) -> Option<(View, Graph)> {
             }
         }
     }
-    // Keep tests contiguous and in source order, after all other nodes.
-    let first = parts.iter().map(|part| part.graph.nodes.len() - part.graph.tests.len()).sum::<usize>();
-    let mut view = View { paths: vec![String::new()], definitions: vec![], tests: vec![], imports: vec![] };
-    let mut nodes = Vec::with_capacity(first);
-    let mut tests = vec![];
-    let mut inputs = vec![];
-    for Part { view: mut v, graph, inputs: files, .. } in parts {
-        let offset = view.tests.len();
-        for d in &mut v.definitions { d.file += offset; }
-        view.paths.extend(v.paths.into_iter().skip(1).take(v.tests.len()));
-        view.tests.extend(v.tests);
-        view.definitions.extend(v.definitions);
-        inputs.extend(files);
-        let base = nodes.len();
-        let test = first + tests.len();
-        for (i, mut node) in graph.nodes.into_iter().enumerate() {
-            if node.file != 0 { node.file += offset; }
-            for (user, _) in &mut node.users {
-                *user = if graph.tests.contains(user) {
-                    test + (*user - graph.tests.start)
-                } else if *user < graph.tests.start {
-                    base + *user
-                } else {
-                    base + *user - graph.tests.len()
-                };
-            }
-            if graph.tests.contains(&i) { tests.push(node); } else { nodes.push(node); }
-        }
+    if parts.iter().map(|part| part.view.definitions.len()).sum::<usize>() >= cache::MINIMUM {
+        let inputs = parts.iter().flat_map(|part| part.inputs.iter().cloned());
+        let groups: Vec<_> = parts.iter().map(|part| part.encoded.as_slice()).collect();
+        cache::save(p, inputs, &groups);
     }
-    nodes.extend(tests);
-    let graph = Graph { tests: first..nodes.len(), nodes };
-    cache::save(p, &view, &graph, inputs.into_iter());
-    Some((view, graph))
+    Some(parts.into_iter().map(|part| (part.view, part.graph)).collect())
 }

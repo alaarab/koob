@@ -26,7 +26,7 @@ pub(crate) fn run(path: &str, args: &[String]) -> Result<(), String> {
     // Recordings need the source trees to check the generated driver.
     let scripts = tests && !p.replay_paths().is_empty();
     let index = if cached && !scripts { cache::load(&p).or_else(|| parts::independent(&p)) } else { None };
-    let (view, graph) = if let Some(index) = index {
+    let index = if let Some(index) = index {
         index
     } else {
         p.references = true;
@@ -35,13 +35,31 @@ pub(crate) fn run(path: &str, args: &[String]) -> Result<(), String> {
         p.checked(|prog| graph = Some(Graph::new(prog)))?;
         let graph = graph.unwrap();
         let view = View::new(&p);
-        if cached { cache::save(&p, &view, &graph, p.source_hashes()); }
-        (view, graph)
+        // External imports aren't part of the directory scan on a warm lookup.
+        if cached && p.dir.is_dir() && p.outside().is_empty() && view.definitions.len() >= cache::MINIMUM {
+            cache::save(&p, p.source_hashes(), &[&cache::encode(&view, &graph)]);
+        }
+        vec![(view, graph)]
     };
     if let Some(name) = query {
-        print!("{}", view.lookup(scripts.then_some(&mut p), &graph, name, tests)?);
+        let mut out = String::new();
+        for (view, graph) in index {
+            out += &view.lookup(scripts.then_some(&mut p), &graph, name, tests)?;
+        }
+        if out.is_empty() { return Err(format!("no declaration named {name}")); }
+        print!("{out}");
     } else {
-        print!("{}", view.page());
+        let mut views = index.into_iter().map(|(view, _)| view);
+        let mut whole = views.next().unwrap();
+        for mut v in views {
+            let offset = whole.tests.len();
+            for d in &mut v.definitions { d.file += offset; }
+            whole.paths.truncate(1 + offset);
+            whole.paths.extend(v.paths.into_iter().skip(1));
+            whole.tests.extend(v.tests);
+            whole.definitions.extend(v.definitions);
+        }
+        print!("{}", whole.page());
     }
     Ok(())
 }
@@ -268,7 +286,6 @@ impl View {
                 }
             }
         }
-        if out.is_empty() { return Err(format!("no declaration named {query}")); }
         Ok(out)
     }
 }

@@ -125,3 +125,36 @@ test("a new occupant or roster needs a fresh view", () => {
   expect(receiveSeat(room, 9, seatCommand(room, 0, SeatAction.Sit)))
   expect(!receiveSeat(room, 9, ready))
 })
+
+test("check every sender, seat and action across three ballots", () => {
+  let room = openLobby(1, 2)
+  for (let i = 0; i < 2; i++) expect(receiveSeat(room, i + 1, seatCommand(room, i, SeatAction.Sit)))
+  for (let round = 1; round <= 3; round++) {
+    const ballot = round == 1 ? SeatAction.Ready : SeatAction.Rematch
+    const first = seatCommand(room, 0, ballot)
+    const second = seatCommand(room, 1, ballot)
+    for (const action of [SeatAction.Sit, SeatAction.Leave, SeatAction.Ready, SeatAction.Rematch]) {
+      for (let seat = -1; seat <= 2; seat++) {
+        const cmd = seatCommand(room, seat, action)
+        for (let sender = 0; sender <= 3; sender++) {
+          let probe = room
+          const owns = seat >= 0 && seat < 2 && sender == seat + 1
+          const accepted = receiveSeat(probe, sender, cmd)
+          expect(accepted == (owns && (action == ballot || action == SeatAction.Leave)))
+          if (!accepted) expect(probe).toBe(room)
+          else if (action == SeatAction.Leave) {
+            expect(probe.seats[seat].player == 0 && probe.phase == LobbyPhase.Waiting)
+            expect(!receiveSeat(probe, 1, first))
+          } else {
+            expect(probe.votes == 1 && hasVoted(probe, seat))
+            expect(!receiveSeat(probe, sender, cmd))
+          }
+        }
+      }
+    }
+    expect(receiveSeat(room, 1, first))
+    expect(receiveSeat(room, 2, second))
+    expect(finishRound(room, 1, round))
+    expect(!receiveSeat(room, 1, first))
+  }
+})

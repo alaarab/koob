@@ -630,6 +630,7 @@ enum Def {
     Add(R, R),
     Sub(R, R),
     Unique(R),
+    Remove(R),
     Load,
     Other,
     /// What it held before the loop, or nothing yet.
@@ -1270,6 +1271,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 Inst::Bin(Bin::Sub | Bin::SubFast, r, a, b, _) => (r, Def::Sub(a, b)),
                 Inst::Load(r, ..) => (r, Def::Load),
                 Inst::Runtime(Some(r), "unique", ref v, _) => (r, Def::Unique(v[0])),
+                Inst::Runtime(Some(r), "remove", ref v, _) => (r, Def::Remove(v[0])),
                 Inst::Store(_, s, _) => {
                     spots.insert(s);
                     return;
@@ -1285,11 +1287,20 @@ impl<'p, 'a> Opt<'p, 'a> {
 
         // A list that is only changed in place stays the same list, once nothing else holds it.
         let mut stable: Vec<R> = vec![];
+        let mut shorter = vec![];
         for &r in &watch {
+            if self.get(r) == 0 {
+                continue;
+            }
             let one = |a: R| defs.get(&a).filter(|d| d.len() == 1).map(|d| d[0]);
-            let same = |d: &Def| matches!(d, Def::Copy(u) if matches!(one(*u), Some(Def::Unique(l)) if l == r));
-            if self.get(r) != 0 && in_loop(&defs[&r]).all(same) {
+            let owned = |u| matches!(one(u), Some(Def::Unique(l)) if l == r);
+            let same = |d: &Def| matches!(d, Def::Copy(u) if owned(*u));
+            let remove = |d: &Def| matches!(d, Def::Copy(t) if matches!(one(*t), Some(Def::Remove(u)) if owned(u)));
+            if in_loop(&defs[&r]).all(same) {
                 stable.push(r);
+            } else if in_loop(&defs[&r]).all(|d| same(d) || remove(d)) && self.shortens(&code, r, &defs) {
+                stable.push(r);
+                shorter.push(r);
             }
         }
         let shares = self.sharing(&code, &defs, &mut stable);
@@ -1299,10 +1310,16 @@ impl<'p, 'a> Opt<'p, 'a> {
         let mut entry = None;
         let mut guarded = vec![];
         stable.retain(|&r| {
+            // Removing an item keeps the list unique, but its length and items can
+            // change. Give it a fresh value number on the way in and out of the loop.
+            let shrinks = shorter.contains(&r);
             if self.is_unique(self.get(r)) {
-                return true;
+                if shrinks {
+                    guarded.push(r);
+                }
+                return !shrinks;
             }
-            let Some(d) = first_unique(&code, r).filter(|_| always_unique(&code, r)) else { return false };
+            let Some(d) = first_unique(&code, r).filter(|_| shrinks || always_unique(&code, r)) else { return false };
             let Some(l) = self.desc_of(d, &defs) else { return false };
             let Some(c) = *entry.get_or_insert_with(|| self.entry(out, &code)) else { return false };
             if self.known(self.get(c)) == Some(0) {
@@ -1313,7 +1330,7 @@ impl<'p, 'a> Opt<'p, 'a> {
             let make = vec![Inst::Runtime(Some(u), "unique", vec![r, d], NO_CALL), Inst::Copy(r, u)];
             self.branch(out, c, make, vec![]);
             guarded.push(r);
-            true
+            !shrinks
         });
         let kept: Vec<R> = stable.into_iter().filter(|&r| guarded.contains(&r) || self.is_unique(self.get(r))).collect();
         if shares {
@@ -1344,6 +1361,22 @@ impl<'p, 'a> Opt<'p, 'a> {
                 out.push(Inst::Loop(code));
             }
         }
+    }
+    /// A loop that updates or removes a plain item on every round. Only the
+    /// entry test can break out, and nothing in the loop can keep a copy.
+    fn shortens(&self, code: &[Inst], r: R, defs: &Map<R, Vec<Def>>) -> bool {
+        let (mut exits, mut plain) = (0, true);
+        each(code, &mut |i| match i {
+            Inst::Break => exits += 1,
+            Inst::Runtime(_, "unique", v, _) => plain &= self.desc_of(v[1], defs).is_some_and(|l| !self.holds_refs(l)),
+            Inst::Runtime(_, "remove" | "last", ..) => {}
+            Inst::Store(_, s, _) => plain &= !self.holds_refs(s.list),
+            Inst::Runtime(..) | Inst::Given(..) | Inst::Call(..) | Inst::Loop(_) | Inst::Continue | Inst::Return(_) => plain = false,
+            _ => {}
+        });
+        plain && exits == 1 && (always_unique(code, r) || code.iter().any(|i| {
+            matches!(i, Inst::If(_, a, b) if always_unique(a, r) && always_unique(b, r))
+        }))
     }
     fn desc_of(&self, d: R, defs: &Map<R, Vec<Def>>) -> Option<u32> {
         match defs.get(&d).map(|d| &d[..]) {
@@ -1593,5 +1626,35 @@ fn reading_a_row_borrows_it_until_a_change() {
             body(p, &mut b);
             assert_eq!(b.code.iter().any(|i| matches!(i, Inst::Runtime(_, "retain", ..))), keep);
         }
+    }).unwrap();
+}
+
+#[test]
+fn one_check_for_a_loop_that_shortens_a_list() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("update", "type Unit = { x: int, hp: int }
+        function update(ref units: Unit[]) {
+            let i = 0
+            while (i < units.length) {
+                let u = units[i]
+                if (u.hp <= 0) {
+                    const tail = units.pop()
+                    if (i < units.length) units[i] = tail
+                } else {
+                    u.x++
+                    units[i] = u
+                    i++
+                }
+            }
+        }");
+    project.checked(|p| {
+        let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == "update").unwrap();
+        let mut b = crate::ir::Lower::func(p, &mut Default::default(), i);
+        body(p, &mut b);
+        let mut checks = 0;
+        each(&b.code, &mut |i| checks += matches!(i, Inst::Runtime(_, "unique", ..)) as u32);
+        assert_eq!(checks, 1);
+        let code = b.code.iter().find_map(|i| if let Inst::Loop(code) = i { Some(code) } else { None }).unwrap();
+        each(code, &mut |i| assert!(!matches!(i, Inst::Runtime(_, "unique", ..))));
     }).unwrap();
 }

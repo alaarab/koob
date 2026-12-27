@@ -96,3 +96,24 @@ test("positions of text keys change when a large map grows and shrinks", () => {
   delete values["0"]
   for (let i = 0; i < 65536; i++) expect(values[String(100000 + i)] == i)
 })
+
+test("moving the last unit into a hole visits each live unit once", () => {
+  let xs = [0, 1, 2, 0, 3]
+  const snapshot = xs
+  let i = 0
+  while (i < xs.length) {
+    if (xs[i] == 0) {
+      const last = xs.pop()
+      if (i < xs.length) xs[i] = last
+    } else {
+      xs[i]++
+      i++
+    }
+  }
+  expect(xs == [4, 2, 3] && snapshot == [0, 1, 2, 0, 3])
+  while (xs.length > 0) {
+    const before = xs
+    xs.pop()
+    expect(xs.length + 1 == before.length)
+  }
+})

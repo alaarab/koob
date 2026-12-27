@@ -4,6 +4,7 @@ import ctypes
 import os
 from pathlib import Path
 import platform
+import select
 import statistics
 import struct
 import subprocess
@@ -71,6 +72,8 @@ def sample(cmd, n, counter, timed):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               env={**os.environ, "MAX_CORES": "1"}) as p:
             def expect(marker):
+                if not select.select([p.stderr], [], [], 60)[0]:
+                    raise TimeoutError(f"{cmd}: still waiting for {marker!r}")
                 line = p.stderr.readline()
                 if line != marker:
                     raise RuntimeError(f"{cmd}: expected {marker!r}, got {line!r}")
@@ -82,11 +85,14 @@ def sample(cmd, n, counter, timed):
                     raise OSError(ctypes.get_errno(), "perf_event_open needs a user-mode hardware counter")
                 with os.fdopen(fd, "rb", buffering=0) as event:
                     if timed:
-                        before = time.perf_counter_ns()
+                        clock = counter.cpu_clock(p.pid)
+                        if clock == -1:
+                            raise RuntimeError("process clock unavailable")
+                        before = time.clock_gettime_ns(clock)
                     os.close(signal)
                     signal = None
                     expect(b"done\n")
-                    elapsed = time.perf_counter_ns() - before if timed else None
+                    elapsed = time.clock_gettime_ns(clock) - before if timed else None
                     data = event.read(8)
                     if len(data) != 8:
                         raise RuntimeError("hardware instruction counter unavailable")
@@ -143,7 +149,7 @@ def run():
     parser.add_argument("workloads", nargs="*", help="default: all pairs")
     parser.add_argument("--seeds", type=int, default=32)
     parser.add_argument("--trials", type=int, default=3)
-    parser.add_argument("--time", action="store_true", help="also report elapsed time on an idle machine")
+    parser.add_argument("--time", action="store_true", help="also report process CPU time")
     args = parser.parse_args()
     if not 1 <= args.seeds < 10000 or args.trials < 1:
         parser.error("need 1..9999 seeds and at least one trial")
@@ -157,8 +163,8 @@ def run():
     subprocess.run(["cc", "-shared", "-fPIC", sources / "counter.c", "-o", out / "counter.so"], check=True)
     counter = ctypes.CDLL(str(out / "counter.so"), use_errno=True)
     print(f"{args.trials} trials, {args.seeds} seeds. B = built, L = live. Live also needs {compiler.stat().st_size} bytes for the compiler.")
-    print("workload        Rust MI     B/R     L/R     peak KiB R    B      L      bytes R       B       L"
-          + ("     Rust us     B/R     L/R" if args.time else ""))
+    print("workload        Rust MI     B/R     L/R    R KiB  B KiB  L KiB   R bytes B bytes L bytes"
+          + ("   R CPU us     B/R     L/R" if args.time else ""))
     for name in args.workloads or sorted(names):
         compare(name, args, counter)
 

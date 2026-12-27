@@ -25,8 +25,8 @@ It rotates the order of the three programs between trials.
 - **Rust MI** is millions of retired user instructions per seed, median of
   three batches of 32 seeds. **B/R** and **L/R** divide built and live counts
   by Rust's. Below one means fewer instructions. With `--time`, the last three
-  columns give elapsed microseconds and their own ratios, including scheduling
-  delay. Instruction counts alone cannot predict elapsed time.
+  columns give process CPU microseconds and their own ratios. Time spent
+  waiting for another job to leave the CPU is excluded. Instruction counts alone cannot predict elapsed time.
 - **Peak KiB** is the maximum process high-water RSS through completion
   (`VmHWM`), including startup, runtime, allocator and the live compiler.
   It is a coarse process measurement, especially for small workloads.

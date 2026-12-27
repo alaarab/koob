@@ -549,7 +549,13 @@ static COLD void region_grow(size_t need) {
 #endif
     if (!region_limit) region_limit = most_memory();
     if (!first.region) {
-        first.region = mmap(NULL, MOST_MEMORY, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        // Only the live runner reuses this region for programs with different limits.
+#ifdef JIT
+        size_t reserve = MOST_MEMORY;
+#else
+        size_t reserve = region_limit;
+#endif
+        first.region = mmap(NULL, reserve, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (first.region == MAP_FAILED) { first.region = NULL; rt_fail(MEMORY, -1); }
         first.region_next = first.region;
     }

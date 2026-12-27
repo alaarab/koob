@@ -126,3 +126,22 @@ fn edited_tables_leave_state_alone() {
     assert_eq!(s.call("rows", []).unwrap().get("0.0").unwrap().int(), 8);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn array_cases_follow_their_names() {
+    let dir = std::env::temp_dir().join(format!("directions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join(format!("main.{NAME}"));
+    let save = |cases: &str| std::fs::write(&main, format!(
+        "enum Direction {{ {cases} }}\nfunction values(): int[Direction] {{ return {{ Up: 1, Down: 2 }} }}\n"
+    )).unwrap();
+    save("Up, Down");
+    let mut s = Script::load(&dir).unwrap();
+    let old = s.call("values", []).unwrap();
+    save("Down, Up");
+    assert!(s.reload().unwrap());
+    let adopted = s.adopt(&old).unwrap();
+    assert_eq!(adopted.get("0").unwrap().int(), 2);
+    assert_eq!(adopted.get("Up").unwrap().int(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}

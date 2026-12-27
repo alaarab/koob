@@ -531,6 +531,20 @@ impl<'a> Program<'a> {
     pub fn is_made(&self, i: usize) -> bool {
         matches!(self.funcs[i].1, Of::Made(_))
     }
+    /// Existing programs may define fill(from, to). Keep such calls working
+    /// while allowing the one-argument initializer in an array context.
+    pub fn array_fill(&self, n: Sym, count: usize, want: Ty) -> bool {
+        if count != 1 || !matches!(want, Ty::Array(_)) || self.names.get(n) != "fill" { return false; }
+        let f = match self.by_name.get(&n) {
+            Some(&Global::Func(i)) => &*self.funcs[i].1,
+            Some(&Global::Generic(k)) => match &self.generics[k].1 {
+                Generic::Func(f) => f,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        f.params.get(1).is_some_and(|q| q.default.is_none())
+    }
     /// Initializers have already run. A script needs their values, never their code.
     pub fn runtime_functions(&self) -> impl Iterator<Item = usize> + use<'_, 'a> {
         (0..self.funcs.len()).filter(|&i| {
@@ -3213,7 +3227,8 @@ impl<'p, 'a> Checker<'p, 'a> {
                     let s = if want == 1 { "" } else { "s" };
                     err(e.line, format!("`{name}` takes {want} argument{s}, not {}", args.len()))
                 };
-                match p.by_name.get(&n) {
+                let target = if p.array_fill(n, args.len(), want) { Some(&Global::Special(Special::Fill)) } else { p.by_name.get(&n) };
+                match target {
                     Some(&Global::Builtin(i)) => {
                         let (_, params, ret, uses, runtime) = BUILTINS[i];
                         count(params.len())?;

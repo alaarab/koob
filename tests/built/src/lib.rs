@@ -92,6 +92,24 @@ fn wide(s: &Script) -> Result<(), String> {
 
 fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     wide(s)?;
+    let rotate = s.quick::<[i64; 3], [i64; 3]>("rotate")?;
+    assert_eq!(rotate.call([3, 5, 7])?, [5, 7, 3]);
+    let row = s.call("rotate", [vec![3_i64, 5, 7].into()])?;
+    assert_eq!(row.get("2")?.int(), 3);
+    assert!(s.call("rotate", [vec![3_i64, 5].into()]).unwrap_err().contains("needs 3 items"));
+    for i in [-1_i64, 3] {
+        let e = s.call("lookup", [row.clone(), i.into()]).unwrap_err();
+        assert!(e.contains("there is no item"), "{e}");
+    }
+    let original = s.call("grid", [])?;
+    let moved = s.call("moved", [original.clone(), 2_i64.into(), s.call("axis", [])?])?;
+    assert_eq!(original.get("labels.Y")?.text(), "y");
+    assert_eq!(moved.get("labels.Y")?.text(), "y!");
+    assert_eq!(moved.get("values.2")?.float(), 3.25);
+    let mut other = Script::built(built!("parts"), engine())?.adopt(&moved)?;
+    other.set("labels.1", "new")?;
+    assert_eq!(other.get("labels.Y")?.text(), "new");
+    assert_eq!(moved.get("labels.Y")?.text(), "y!");
     assert!(s.call("unknownNumber", [])?.float().is_nan());
     let rows = s.call("samples", [])?;
     let (name, changed) = s.quick::<Value, (String, Value)>("changed")?.call(rows.clone())?;

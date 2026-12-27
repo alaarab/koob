@@ -276,6 +276,10 @@ pub(crate) fn wanted(p: &Program, names: &Names) -> Vec<(usize, Wanted)> {
 /// What each slot of a type is called.
 fn paths(p: &Program, names: &Names, t: Ty) -> Vec<Name> {
     match t {
+        Ty::Array(i) => {
+            let a = p.types.array(i);
+            (0..a.len).flat_map(|_| paths(p, names, a.item)).collect()
+        }
         Ty::Struct(s) => p.types.structs[s as usize].fields.iter().flat_map(|f| within(names.get(f.0), paths(p, names, f.1))).collect(),
         Ty::Enum(e) => of_enum(p.types.enums[e as usize].cases.iter().map(|c| names.get(c.name).into()).collect(), p.types.slots(t).len(), p.types.enums[e as usize].cases.iter().flat_map(|c| &c.fields).map(|&(t, at)| (at, paths(p, names, t)))),
         _ => vec![Name::default(); p.types.slots(t).len()],
@@ -2453,7 +2457,8 @@ impl<'p, 'a> Lower<'p, 'a> {
             return self.call_func(i, &all.iter().collect::<Vec<_>>(), &want, line);
         }
         let es: Vec<&'p Expr> = args.iter().collect();
-        match self.p.by_name[&n] {
+        let target = if self.p.array_fill(n, args.len(), e.ty.get()) { Global::Special(Special::Fill) } else { self.p.by_name[&n] };
+        match target {
             Global::Builtin(i) => {
                 let (_, params, ret, _, name) = BUILTINS[i];
                 let vals = self.all(&es, params);

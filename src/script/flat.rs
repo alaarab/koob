@@ -706,12 +706,13 @@ impl Value {
     fn list(&self) -> Result<&Object, String> {
         if let Value::Object(o) = self { Ok(o) } else { Err(format!("{self:?} holds no lists")) }
     }
-    /// How many items the list or map at a path has.
+    /// How many items the array, list or map at a path has.
     pub fn len_at(&self, path: &str) -> Result<usize, String> {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
         unsafe {
             let (ty, at) = o.lookup().find(path)?;
+            if let Ty::Array(i) = ty { return Ok(o.version.arrays[i as usize].len); }
             if let Ty::List(_) | Ty::Map(_) = ty { Ok(len_of(at.get(0))) } else { Err(format!("{} isn't a list", place(path))) }
         }
     }

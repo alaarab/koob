@@ -31,3 +31,34 @@ test("fixed copies", () => {
   for (const n of twice) total += n
   expect(total).toBe(120)
 })
+
+type Cell = { tags: int[], title: string }
+enum Result { None, Board(Cell[2][2]) }
+function edit(ref a: Cell[2][2], i: int, j: int) {
+  a[i][j].tags.push(4)
+  a[i][j].title += "!"
+}
+function second<T>(a: T[2]): T { return a[1] }
+test("references inside arrays", () => {
+  let board: Cell[2][2] = fill(fill({ tags: [3], title: "a" }))
+  const old = board
+  let many = [board, board]
+  edit(many[0], 1, 0)
+  expect(many[1]).toBe(old)
+  expect(many[0][1][0].tags).toBe([3, 4])
+  expect(many[0][1][1].title).toBe("a")
+  expect(second(many[0])[0].title).toBe("a!")
+  const result = Result.Board(many[0])
+  expect(match (result) { Board(b) => b[1][0].tags.length, None => 0 }).toBe(2)
+  expect(hash(board)).toBe(hash(old))
+  let more = board.toList()
+  edit(board, 0, 0)
+  expect(more[0][0].tags).toBe([3])
+  expect(String(START)).toBe("[10, 20, 30]")
+  let xs = START.map(i => [i])
+  let ys = xs
+  let i = 1
+  ys[i].push(99)
+  expect(xs[1]).toBe([20])
+  expect(ys[1]).toBe([20, 99])
+})

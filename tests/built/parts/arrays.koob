@@ -1,0 +1,13 @@
+enum Axis { X, Y, Z }
+type VectorData = { values: number[3], labels: string[Axis], flags: boolean[2] }
+function grid(): VectorData {
+  return { values: [1, 2, 3], labels: { Y: "y", Z: "z", X: "x" }, flags: fill(false) }
+}
+function moved(ref g: VectorData, k: int, dir: Axis) {
+  g.labels[dir] += "!"
+  g.values[k] += 0.25
+  g.flags[0] = true
+}
+function axis(): Axis { return Axis.Y }
+function rotate(row: int[3]): int[3] { return [row[1], row[2], row[0]] }
+function lookup(row: int[3], i: int): int { return row[i] }

@@ -5,6 +5,11 @@ const CART: Item[] = [{ name: KEY, cost: FIRST, tags: COLORS }]
 const ORDER = Order.Items(CART)
 const PRICES: Record<string, int> = { tea: 5, coffee: 8 }
 const TOTAL = CART.sum(x => x.cost)
+const TITLE = "Costs " + String(TOTAL)
+const WIDTH = TOTAL * 100
+const HEIGHT = 300 + 60
+const ID = same(COLORS)
+function same<T>(x: T): T { return x }
 type Item = { name: string, cost: int, tags: int[] }
 enum Order { Empty, Items(Item[]) }
 type World = { cost: int, items: Item[] }
@@ -17,6 +22,7 @@ function update(ref w: World, input: Input, seconds: number) {
   w.items[0].tags[0]++
   w.cost += COLORS[0] + PRICES[KEY]
   expect(COLORS == [1, 2])
+  expect(ID == [1, 2])
   expect(CART[0].tags == [1, 2])
 }
 function draw(w: World) uses Canvas {}

@@ -267,7 +267,8 @@ $ koob map . step --tests
 Look up a function, type, constant, import alias or quoted rule title. If
 several files have their own `step`, each gets a separate answer. The first
 location on a caller line is its declaration. The second, when present, is
-the use. Effects are those in the declaration.
+the use. Map shows declared effects separately from those that callbacks
+can add in the checked program.
 
 `--tests` follows calls backwards, including through other functions. Put
 a test in any source file under the project directory. The compiler also

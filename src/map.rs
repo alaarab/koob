@@ -6,7 +6,7 @@ mod parts;
 mod recordings;
 
 use crate::project::Project;
-use crate::syntax::{effect_names, Func, Limit, Names, TypeExpr, RULE};
+use crate::syntax::{effect_names, Effects, Func, Limit, Names, TypeExpr, RULE};
 use crate::{check, modules, NAME};
 use graph::Graph;
 use std::collections::{BTreeSet, HashMap};
@@ -31,10 +31,7 @@ pub(crate) fn run(path: &str, args: &[String]) -> Result<(), String> {
     } else {
         p.references = true;
         p.refresh().map_err(|e| format!("{path}: {e}"))?;
-        let mut graph = None;
-        p.checked(|prog| graph = Some(Graph::new(prog)))?;
-        let graph = graph.unwrap();
-        let view = View::new(&p);
+        let (view, graph) = checked(&p)?;
         // External imports aren't part of the directory scan on a warm lookup.
         if cached && p.dir.is_dir() && p.outside().is_empty() && view.definitions.len() >= cache::MINIMUM {
             cache::save(&p, p.source_hashes(), &[&cache::encode(&view, &graph)]);
@@ -64,6 +61,12 @@ pub(crate) fn run(path: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn checked(p: &Project) -> Result<(View, Graph), String> {
+    let mut result = None;
+    p.checked(|prog| result = Some((View::new(p, prog), Graph::new(prog))))?;
+    Ok(result.unwrap())
+}
+
 fn reaches(p: &check::Program, file: usize, name: &str) -> Vec<bool> {
     Graph::new(p).reaches(file, name)
 }
@@ -86,7 +89,7 @@ fn reference(by_ref: bool) -> &'static str {
     if by_ref { "ref " } else { "" }
 }
 
-fn signature(f: &Func, names: &Names) -> String {
+fn signature(f: &Func, names: &Names, instances: Effects) -> String {
     let mut out = format!("function {}", names.plain(f.name));
     if !f.types.is_empty() {
         let params: Vec<_> = f.types.iter().map(|t| {
@@ -110,7 +113,19 @@ fn signature(f: &Func, names: &Names) -> String {
     if let Some(ret) = &f.ret {
         write!(out, ": {}", ty(ret, names)).unwrap();
     }
-    if f.uses == 0 { out += " · no effects"; } else { write!(out, " uses {}", effect_names(f.uses)).unwrap(); }
+    if f.uses != 0 {
+        write!(out, " uses {}", effect_names(f.uses)).unwrap();
+    }
+    if f.takes_functions() {
+        let extra = instances & !f.uses;
+        if extra != 0 {
+            write!(out, " · callbacks may use {}", effect_names(extra)).unwrap();
+        } else {
+            out += " · effects depend on callbacks";
+        }
+    } else if f.uses == 0 {
+        out += " · no effects";
+    }
     out
 }
 
@@ -137,7 +152,15 @@ struct View {
 }
 
 impl View {
-    fn new(p: &Project) -> Self {
+    fn new(p: &Project, prog: &check::Program) -> Self {
+        // A function parameter can add effects at a particular call. Show
+        // the union for this declaration, keeping other files separate.
+        let mut effects = HashMap::new();
+        for (i, (file, f)) in prog.funcs.iter().enumerate() {
+            if f.uses != 0 && prog.is_made(i) {
+                *effects.entry((*file, prog.names.plain(f.name))).or_insert(0) |= f.uses;
+            }
+        }
         let paths = p.file_names();
         let sources: Vec<_> = p.source_hashes().map(|(path, _)| path).collect();
         let by_path: HashMap<_, _> = sources.iter().enumerate().map(|(i, path)| (modules::normal(path), i + 1)).collect();
@@ -159,7 +182,8 @@ impl View {
                 let desc = if names.get(f.name).starts_with(RULE) {
                     format!("rule {:?}", rules[&f.name])
                 } else {
-                    signature(f, names)
+                    let uses = if f.takes_functions() { effects.get(&(file, names.plain(f.name))).copied().unwrap_or(0) } else { 0 };
+                    signature(f, names, uses)
                 };
                 add(f.line, f.name, desc);
             }

@@ -24,12 +24,9 @@ fn check(paths: &[PathBuf]) -> Option<Part> {
     if modules || !operations.is_empty() || p.parsed_files().any(|(_, f)| f.page) {
         return None;
     }
-    let mut graph = None;
-    p.checked(|prog| graph = Some(Graph::new(prog))).ok()?;
-    let view = View::new(&p);
+    let (view, graph) = super::checked(&p).ok()?;
     let inputs = p.source_hashes().collect();
     let names = p.names.spellings().map(String::from).collect();
-    let graph = graph?;
     let encoded = cache::encode(&view, &graph);
     Some(Part { view, graph, inputs, names, encoded })
 }

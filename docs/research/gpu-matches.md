@@ -1,5 +1,8 @@
 # Running 10,000 matches from one set of rules
 
+See [longer contests and the time needed to beat Rust](gpu-next.md) for
+the follow-up. The hardware timings below cover the original 64-turn rules.
+
 **Yes, for a small pure integer step.** One Radeon AI PRO R9700 ran 10,000
 matches from the same Koob file as the CPU. Every signed margin agreed bit for
 bit with live Koob, built Koob and release Rust. For this question I would
@@ -92,7 +95,7 @@ differences and cannot assign the gap to any one of them.
 ## From the checked program to SPIR-V
 
 The optional `compute` feature uses the normal parser, module resolution and type checker.
-Only functions reachable from `runMatch(seed: int): int` need to fit. The game can call
+In the original mode, only functions reachable from `runMatch(seed: int): int` need to fit. The game can call
 the same `step` as the match loop. Unrelated UI and console code can stay in the project.
 The benchmark crate alone needs Rayon. The compiler itself gains no dependencies.
 
@@ -109,9 +112,9 @@ experiment. Use plain pure functions, ints, booleans, flat structs of ints, loca
 One loop is allowed in the entry point, of the form `for (let i = 0; i < 64; i++)`
 with a literal bound up to 4096. It cannot change the counter in its body.
 Calls are limited to 16 deep. No host calls, effects, recursion or `ref`.
-Pass the random state as a value. **Decimals are refused**, including `/` and implicit
-conversions. Rounding and denormal handling can differ between devices. Use scaled
-integers for a decision that must agree across processors.
+Pass the random state as a value. **Decimals are refused**, including ordinary `/` and implicit
+conversions. Rounding and denormal handling can differ between devices. Use
+[fixed thousandths](#which-decimals-can-decide-a-match) for a decision that must agree across processors.
 
 The [Vulkan compute guide](https://docs.vulkan.org/guide/latest/compute_shaders.html)
 describes dispatch and workgroups. There is one invocation per seed. Each writes a
@@ -226,7 +229,7 @@ and discard a batch on any error or disagreement.
 
 The runner now fills all records with an invalid error code **before every
 submission**, inside the timer, so a missing write cannot pass by reusing
-yesterday's answer. The earlier timings only included this fill at setup.
+a previous answer. The earlier timings only included this fill at setup.
 
 ## Longer contests
 

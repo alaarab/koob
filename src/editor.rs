@@ -2,7 +2,7 @@
 //! the edit could affect, and marks mistakes and failed tests in the code. It speaks the
 //! protocol that most editors know: https://microsoft.github.io/language-server-protocol
 use crate::project::{Problem, Project};
-use crate::{jit, NAME};
+use crate::{jit, syntax, NAME};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read, Write};
@@ -18,6 +18,9 @@ struct Program {
     changed: bool,
     /// The files that have marks now.
     marked: HashSet<PathBuf>,
+    /// Results belong only to the most recent check, including cached passes.
+    hints: HashMap<PathBuf, Vec<Value>>,
+    fixes: HashMap<PathBuf, Vec<Value>>,
     /// Where each name is defined, as of the last time that the program had no mistakes.
     places: HashMap<String, Vec<(PathBuf, u32)>>,
 }
@@ -42,7 +45,7 @@ pub fn serve() {
     let mut s = Server::default();
     loop {
         let next = if s.programs.values().any(|p| p.changed) {
-            rx.recv_timeout(Duration::from_millis(20))
+            rx.recv_timeout(Duration::from_millis(5))
         } else {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         };
@@ -173,6 +176,8 @@ impl Server {
             changed: true,
             marked: HashSet::new(),
             places: HashMap::new(),
+            hints: HashMap::new(),
+            fixes: HashMap::new(),
         }))
     }
     fn handle(&mut self, m: &Value) {
@@ -186,6 +191,8 @@ impl Server {
                         "textDocumentSync": { "openClose": true, "change": 1, "save": true },
                         "definitionProvider": true,
                         "hoverProvider": true,
+                        "inlayHintProvider": true,
+                        "codeActionProvider": {"codeActionKinds": ["quickfix"]},
                     },
                     "serverInfo": { "name": NAME, "version": env!("CARGO_PKG_VERSION") },
                 })
@@ -209,6 +216,25 @@ impl Server {
             }
             ("textDocument/definition", Some(f)) => self.definition(f, &q["position"]),
             ("textDocument/hover", Some(f)) => self.hover(f, &q["position"]),
+            ("textDocument/inlayHint" | "textDocument/codeAction", Some(f)) => {
+                let Some(p) = self.program(f) else { return send(json!({"id": m["id"], "result": []})) };
+                if p.changed {
+                    p.update();
+                }
+                let range = &q["range"];
+                let pos = |at: &Value| (at["line"].as_u64().unwrap_or(0), at["character"].as_u64().unwrap_or(0));
+                let (from, to) = (pos(&range["start"]), pos(&range["end"]));
+                if m["method"] == "textDocument/inlayHint" {
+                    p.hints.get(f).iter().flat_map(|v| v.iter()).filter(|h| (from..=to).contains(&pos(&h["position"]))).cloned().collect()
+                } else if q["context"]["only"].as_array().is_some_and(|a| !a.iter().any(|k| k == "quickfix")) {
+                    json!([])
+                } else {
+                    p.fixes.get(f).iter().flat_map(|v| v.iter()).filter(|action| {
+                        let at = &action["diagnostics"][0]["range"];
+                        pos(&at["start"]) <= to && pos(&at["end"]) >= from
+                    }).cloned().collect()
+                }
+            }
             ("shutdown", _) => Value::Null,
             (_, _) if m["id"].is_null() => return,
             (name, _) => {
@@ -292,14 +318,44 @@ impl Program {
         let from = units(text) - units(text.trim_start());
         json!({ "start": { "line": line, "character": from }, "end": { "line": line, "character": units(text) } })
     }
+    /// Only concrete compiler suggestions make edits. Never substitute an
+    /// example with placeholders, or guess which of two identical words to fix.
+    fn repair(&self, file: &Path, problem: &Problem) -> Option<(Value, String)> {
+        let (word, replacement) = match problem.text.as_str() {
+            "there is no `var` here: use `let`" => ("var", "let"),
+            "there is no `fn` here: use `function`" => ("fn", "function"),
+            message => {
+                let (before, after) = message.split_once(". Did you mean `")?;
+                let replacement = after.strip_suffix("`?")?;
+                let word = before.strip_suffix('`')?.rsplit_once('`')?.1;
+                if word.contains('.') || replacement.starts_with('.') {
+                    return None;
+                }
+                (word, replacement)
+            }
+        };
+        let start = syntax::identifier(&self.text(file), problem.line, word)?;
+        let line = problem.line.saturating_sub(1);
+        let range = json!({
+            "start": {"line": line, "character": start},
+            "end": {"line": line, "character": start + word.encode_utf16().count()},
+        });
+        Some((range, replacement.into()))
+    }
+
     /// Checks the program, runs the tests, and sends the marks for each file.
     fn update(&mut self) {
         self.changed = false;
+        self.hints.clear();
+        self.fixes.clear();
         if self.project.refresh().is_err() {
             return;
         }
         let files: Vec<PathBuf> = self.project.file_names().into_iter().map(PathBuf::from).collect();
         let mut places = HashMap::new();
+        let mut problems: Vec<(Problem, Option<String>)> = vec![];
+        let mut results = vec![];
+        let mut passed = vec![];
         let checked = self.project.problems(|p| {
             let mut add = |name, file: usize, line| {
                 // The first file is the library, which has no place on disk.
@@ -318,28 +374,58 @@ impl Program {
                 add(e.name, i, e.line);
                 e.cases.iter().for_each(|c| add(c.0, i, e.line));
             }
+            // Never run tests with real effects. A pure test either passed earlier
+            // with the same inputs or gets a fresh result here.
+            let mut failed = HashMap::new();
+            if !p.tests.is_empty() {
+                (_, passed) = self.project.checked_tests(p, Instant::now(), |_| false, TIMEOUT_MS, |i, error| {
+                    if let Some(problem) = error {
+                        failed.insert(i, problem.text.clone());
+                        problems.push((problem, Some(p.tests[i].1.name.clone())));
+                    }
+                });
+            }
+            for (i, &(file, t)) in p.tests.iter().enumerate() {
+                if t.uses == 0 {
+                    results.push((file, t.line, failed.remove(&i)));
+                }
+            }
         });
         let mut marks: HashMap<PathBuf, Vec<Value>> = self.marked.drain().map(|f| (f, vec![])).collect();
-        let mut problems: Vec<(Problem, Option<String>)> = vec![];
         match checked {
             Ok(()) => {
                 self.places = places;
-                // Tests that touch real files or the clock never run by themselves here.
-                let _ = self.project.run_tests(Instant::now(), false, |_| false, TIMEOUT_MS, |t, p| {
-                    problems.extend(p.map(|p| (p, Some(t.name.clone()))));
-                });
+                self.project.passed.extend(passed);
+                for (file, line, failure) in results {
+                    let path = &files[file];
+                    let mut hint = json!({
+                        "position": self.range(path, line)["end"], "paddingLeft": true,
+                        "label": if failure.is_some() { "failed" } else { "passed" },
+                    });
+                    if let Some(why) = failure {
+                        hint["tooltip"] = json!(why);
+                    }
+                    self.hints.entry(path.clone()).or_default().push(hint);
+                }
             }
             Err(errors) => problems.extend(errors.into_iter().map(|e| (e, None))),
         }
         for (p, test) in problems {
             let file = &files[p.file];
+            let repair = test.is_none().then(|| self.repair(file, &p)).flatten();
             let text = match test {
                 Some(t) => format!("the test \"{t}\" failed: {}", p.text),
                 None => p.text,
             };
-            marks.entry(file.clone()).or_default().push(json!({
-                "range": self.range(file, p.line), "severity": 1, "source": NAME, "message": text,
-            }));
+            let range = repair.as_ref().map_or_else(|| self.range(file, p.line), |r| r.0.clone());
+            let mark = json!({ "range": range, "severity": 1, "source": NAME, "message": text });
+            if let Some((_, replacement)) = repair {
+                self.fixes.entry(file.clone()).or_default().push(json!({
+                    "title": format!("Replace with `{replacement}`"), "kind": "quickfix", "diagnostics": [mark],
+                    "edit": { "changes": { (uri_of(file)): [{ "range": range, "newText": replacement }] } },
+                }));
+            }
+            marks.entry(file.clone()).or_default().push(mark);
         }
         for (file, marks) in marks {
             send(json!({

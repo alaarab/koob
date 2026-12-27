@@ -268,3 +268,19 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 }
+
+/// A diagnostic can suggest replacing a word. Only offer the edit when the token
+/// is unambiguous, including in code embedded in text. LSP counts UTF-16 units.
+#[cfg(live)]
+pub(crate) fn identifier(src: &str, line: u32, word: &str) -> Option<usize> {
+    let mut matches = lex(src).ok()?.into_iter().filter_map(|(tok, at)| match tok {
+        Tok::Ident(s) if at == line && s == word => Some(s),
+        _ => None,
+    });
+    let token = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let before = &src[..token.as_ptr() as usize - src.as_ptr() as usize];
+    Some(before.rsplit('\n').next()?.encode_utf16().count())
+}

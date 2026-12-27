@@ -162,46 +162,11 @@ impl Project {
         timeout: i64,
         mut each: impl FnMut(&Test, Option<Problem>),
     ) -> Result<Ran, String> {
-        let mut new = vec![];
-        let mut ran = Ran::default();
-        let names = self.file_names();
+        let mut result = None;
         self.checked(|p| {
-            let front = start.elapsed();
-            let h = hash::hash(p);
-            let pending: Vec<usize> = (0..p.tests.len())
-                .filter(|&i| if p.tests[i].1.uses != 0 { real(p.tests[i].1) } else { !self.passed.contains(&h.tests[i]) })
-                .collect();
-            let funcs = reachable(&h.func_calls, pending.iter().flat_map(|&i| &h.test_calls[i]));
-            let hashed = start.elapsed();
-            let code = (!pending.is_empty()).then(|| jit::compile(p, &funcs, &pending, false, None));
-            let compiled = start.elapsed();
-            for (k, &i) in pending.iter().enumerate() {
-                let (file, t) = p.tests[i];
-                let code = code.as_ref().unwrap();
-                match code.run_with_files(code.test(k), &t.fakes, timeout, TEST_MEMORY, &names) {
-                    Outcome::Done(_, leaked) => {
-                        // This can only be a mistake in the compiler.
-                        assert_eq!(leaked, 0, "{} left {leaked} values in memory", t.name);
-                        if t.uses == 0 {
-                            new.push(h.tests[i]);
-                        }
-                        each(t, None);
-                    }
-                    Outcome::Failed(why, at) => {
-                        ran.failed += 1;
-                        let (file, line) = at.unwrap_or((file, t.line));
-                        each(t, Some(Problem { file, line, text: why.to_string() }));
-                    }
-                }
-            }
-            if let Some(c) = code {
-                c.free();
-            }
-            ran.passed = pending.len() - ran.failed;
-            ran.cached = p.tests.len() - pending.len();
-            ran.functions = funcs.len() + pending.len();
-            ran.times = [front, hashed, compiled, start.elapsed()];
+            result = Some(self.checked_tests(p, start, real, timeout, |i, failure| each(p.tests[i].1, failure)));
         })?;
+        let (ran, new) = result.unwrap();
         if !new.is_empty() {
             self.passed.extend(new);
             if cached {
@@ -209,6 +174,57 @@ impl Project {
             }
         }
         Ok(ran)
+    }
+
+    /// The editor also needs the checked program for navigation. Use the very same
+    /// check for tests, and identify failures by test index even if names coincide.
+    pub(crate) fn checked_tests(
+        &self,
+        p: &check::Program,
+        start: Instant,
+        real: impl Fn(&Test) -> bool,
+        timeout: i64,
+        mut each: impl FnMut(usize, Option<Problem>),
+    ) -> (Ran, Vec<hash::Hash>) {
+        let mut new = vec![];
+        let mut ran = Ran::default();
+        let names = &self.file_names();
+        let front = start.elapsed();
+        let h = hash::hash(p);
+        let pending: Vec<usize> = (0..p.tests.len())
+            .filter(|&i| if p.tests[i].1.uses != 0 { real(p.tests[i].1) } else { !self.passed.contains(&h.tests[i]) })
+            .collect();
+        let funcs = reachable(&h.func_calls, pending.iter().flat_map(|&i| &h.test_calls[i]));
+        let hashed = start.elapsed();
+        let code = (!pending.is_empty()).then(|| jit::compile(p, &funcs, &pending, false, None));
+        let compiled = start.elapsed();
+        for (k, &i) in pending.iter().enumerate() {
+            let (file, t) = p.tests[i];
+            let code = code.as_ref().unwrap();
+            match code.run_with_files(code.test(k), &t.fakes, timeout, TEST_MEMORY, names) {
+                Outcome::Done(_, leaked) => {
+                    // This can only be a mistake in the compiler.
+                    assert_eq!(leaked, 0, "{} left {leaked} values in memory", t.name);
+                    if t.uses == 0 {
+                        new.push(h.tests[i]);
+                    }
+                    each(i, None);
+                }
+                Outcome::Failed(why, at) => {
+                    ran.failed += 1;
+                    let (file, line) = at.unwrap_or((file, t.line));
+                    each(i, Some(Problem { file, line, text: why.to_string() }));
+                }
+            }
+        }
+        if let Some(c) = code {
+            c.free();
+        }
+        ran.passed = pending.len() - ran.failed;
+        ran.cached = p.tests.len() - pending.len();
+        ran.functions = funcs.len() + pending.len();
+        ran.times = [front, hashed, compiled, start.elapsed()];
+        (ran, new)
     }
 }
 

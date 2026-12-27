@@ -8,6 +8,8 @@ use std::rc::Rc;
 pub mod html;
 pub mod rewrite;
 mod lexer;
+#[cfg(live)]
+pub(crate) use lexer::identifier;
 use lexer::{lex, Lexer, Tok};
 
 pub type Sym = u32;

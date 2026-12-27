@@ -48,7 +48,7 @@ test("Space lifts once", () => {
 
 ## Programs
 
-`koob new app` starts a CLI project. `koob run .` calls `main()`. `koob build . -o app` builds it.
+`koob new` creates, tests and runs a game. `koob new app` starts a CLI project. `koob run .` calls `main()`. `koob build . -o app` builds it.
 Memory defaults to half of RAM. Set `MAX_MEMORY` in GB.
 
 ```js

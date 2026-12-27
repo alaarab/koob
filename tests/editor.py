@@ -14,7 +14,7 @@ class Editor:
     def __init__(self, folder):
         self.p = subprocess.Popen([compiler, "editor"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=folder)
         self.n, self.marks = 0, {}
-        self.ask("initialize", {"rootUri": folder.as_uri(), "capabilities": {}})
+        self.capabilities = self.ask("initialize", {"rootUri": folder.as_uri(), "capabilities": {}})["capabilities"]
         self.tell("initialized", {})
 
     def send(self, m):
@@ -108,6 +108,33 @@ with tempfile.TemporaryDirectory(prefix="é ") as d:
     where = {"textDocument": {"uri": helper.as_uri()}, "position": {"line": 0, "character": 20}}
     assert [p["uri"] for p in e.ask("textDocument/definition", where)] == [main.as_uri()]
     assert not e.marks.get(helper.as_uri()), e.marks
+    # A quick fix edits the identifier only, after an astral character and a decoy in a string.
+    typo = CODE + 'test("𝄞 twicf", () => { expect(twicf(2) == 4) })\n'
+    marks, _ = e.change(main, typo)
+    assert len(marks) == 1 and "twice" in marks[0][1], marks
+    doc = {"textDocument": {"uri": main.as_uri()}}
+    span = {"start": {"line": 4, "character": 0}, "end": {"line": 5, "character": 0}}
+    fixes = e.ask("textDocument/codeAction", {**doc, "range": span, "context": {"diagnostics": []}})
+    assert e.capabilities["codeActionProvider"] and len(fixes) == 1, fixes
+    fix, = fixes[0]["edit"]["changes"][main.as_uri()]
+    start = len(typo.splitlines()[4].split("expect(")[0]) + 8
+    assert fix == {"range": {"start": {"line": 4, "character": start}, "end": {"line": 4, "character": start + 5}}, "newText": "twice"}, fix
+    assert e.ask("textDocument/codeAction", {**doc, "range": {"start": where["position"], "end": where["position"]}, "context": {"diagnostics": []}}) == []
+    assert e.capabilities["inlayHintProvider"]
+    def hints(first, last):
+        lines = {"start": {"line": first, "character": 0}, "end": {"line": last, "character": 0}}
+        return e.ask("textDocument/inlayHint", {**doc, "range": lines})
+    assert hints(0, 5) == []
+    assert not e.change(main, CODE)[0]
+    passed, = hints(0, 4)
+    assert passed["label"] == "passed" and passed["position"] == {"line": 2, "character": len(CODE.splitlines()[2])}, passed
+    assert not hints(0, 2) and not hints(3, 4)
+    # A cached pass still has a result. A real test is never presented as passed.
+    assert hints(2, 3) == [passed]
+    assert e.change(main, CODE.replace("+ 1", "+ 3"))[0]
+    failed, = hints(0, 4)
+    assert failed["label"] == "failed" and "left side is 4" in failed["tooltip"], failed
+    assert not (d / "game" / "made").exists()
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0

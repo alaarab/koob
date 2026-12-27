@@ -1,0 +1,15 @@
+[package]
+name = "gpu-matches"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+koob = { path = "../.." }
+rayon = "1"
+libc = "0.2"
+
+[build-dependencies]
+koob = { path = "../..", default-features = false, features = ["build"] }
+
+[workspace]

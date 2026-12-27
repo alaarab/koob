@@ -1,0 +1,29 @@
+// Does a steady three points per turn beat a streak bonus?
+type Round = { seed: int, margin: int, streak: int }
+
+function roll(x: int): int {
+  x = (x ^ (x << 13)) & 0xffffffff
+  x = x ^ (x >> 17)
+  return (x ^ (x << 5)) & 0xffffffff
+}
+
+function step(r: Round, points: int): Round {
+  if (points > 0) {
+    r.streak += 1
+    if (r.streak >= 3) r.margin += 1
+  } else {
+    r.streak = 0
+  }
+  r.margin += points - 3
+  r.seed = roll(r.seed)
+  return r
+}
+
+function runMatch(seed: int): int {
+  const scores = [0, 0, 4, 7]
+  let r: Round = { seed: roll(seed), margin: 0, streak: 0 }
+  for (let i = 0; i < 64; i++) {
+    r = step(r, scores[r.seed & 3])
+  }
+  return r.margin
+}

@@ -1,0 +1,123 @@
+// Each measurement produces all margins, in seed order.
+#[cfg(target_os = "linux")]
+mod count;
+use koob::{built, Engine, Script};
+use rayon::prelude::*;
+use std::time::Instant;
+
+const MATCHES: usize = 10_000;
+const RULES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/rules.koob");
+
+fn roll(mut x: i64) -> i64 {
+    x = (x ^ (x << 13)) & 0xffffffff;
+    x ^= x >> 17;
+    (x ^ (x << 5)) & 0xffffffff
+}
+
+fn rust(seed: i64) -> i64 {
+    let scores = [0, 0, 4, 7];
+    let (mut seed, mut margin, mut streak) = (roll(seed), 0, 0);
+    for _ in 0..64 {
+        let points = scores[(seed & 3) as usize];
+        if points > 0 {
+            streak += 1;
+            if streak >= 3 {
+                margin += 1;
+            }
+        } else {
+            streak = 0;
+        }
+        margin += points - 3;
+        seed = roll(seed);
+    }
+    margin
+}
+
+fn fill(out: &mut [i64], first: usize, play: impl Fn(i64) -> i64) {
+    for (i, value) in out.iter_mut().enumerate() {
+        *value = play((first + i + 1) as i64);
+    }
+}
+
+fn verify(label: &str, got: &[i64], expected: &[i64]) {
+    assert_eq!(got.len(), expected.len());
+    for (i, (a, b)) in got.iter().zip(expected).enumerate() {
+        assert_eq!(a, b, "{label} seed {}", i + 1);
+    }
+}
+
+fn measure(label: &str, expected: &[i64], time: bool, mut run: impl FnMut(&mut [i64])) {
+    let mut out = vec![i64::MIN; MATCHES];
+    run(&mut out);
+    verify(label, &out, expected);
+    if time {
+        let mut samples = Vec::new();
+        for _ in 0..51 {
+            out.fill(i64::MIN);
+            let start = Instant::now();
+            run(&mut out);
+            samples.push(start.elapsed());
+            verify(label, &out, expected);
+        }
+        samples.sort();
+        println!("{label} median {:.1} us", samples[25].as_secs_f64() * 1e6);
+    } else {
+        println!("{label} checked");
+    }
+}
+
+fn cpu<T: Sync>(
+    name: &str,
+    expected: &[i64],
+    time: bool,
+    make: impl Fn() -> T,
+    play: impl Fn(&T, i64) -> i64 + Sync,
+) {
+    let n = rayon::current_num_threads().min(MATCHES);
+    let size = MATCHES.div_ceil(n);
+    let workers: Vec<_> = (0..n).map(|_| make()).collect();
+    let one = |out: &mut [i64]| fill(out, 0, |s| play(&workers[0], s));
+    measure(&format!("{name} 1"), expected, time, one);
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|a| a == "--count") {
+        let mut out = vec![i64::MIN; MATCHES];
+        let count = count::instructions(|| one(&mut out)).expect("Linux user instructions counter");
+        verify(name, &out, expected);
+        println!("{name} {count} instructions for one serial batch");
+    }
+    measure(&format!("{name} {n}"), expected, time, |out| {
+        out.par_chunks_mut(size).enumerate().for_each(|(i, chunk)| {
+            fill(chunk, i * size, |s| play(&workers[i], s));
+        });
+    });
+}
+
+fn main() {
+    let time = std::env::args().any(|a| a == "--time");
+    let mut expected = vec![0; MATCHES];
+    fill(&mut expected, 0, rust);
+    let wins = expected.iter().filter(|&&x| x > 0).count();
+    let draws = expected.iter().filter(|&&x| x == 0).count();
+    println!(
+        "{MATCHES} matches, streak wins {wins}, draws {draws}, steady wins {}",
+        MATCHES - wins - draws
+    );
+    cpu("Rust", &expected, time, || (), |_, s| rust(s));
+    for live in [false, true] {
+        let name = if live { "Koob live" } else { "Koob built" };
+        cpu(
+            name,
+            &expected,
+            time,
+            || {
+                let script = if live {
+                    Script::load(RULES)
+                } else {
+                    Script::built(built!("rules"), Engine::default())
+                };
+                script.unwrap().quick::<i64, i64>("runMatch").unwrap()
+            },
+            |f, s| f.call(s).unwrap(),
+        );
+    }
+}

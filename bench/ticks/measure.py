@@ -110,6 +110,29 @@ def feedback():
               statistics.median(times), min(times), max(times))
 
 
+def verify():
+    # Check individual slots as well as the aggregate hashes from the
+    # timing runs. Odd lengths leave a tail. No timing comparisons here.
+    threads = list(map(int, sys.argv[3:])) or range(1, min(32, len(processors)) + 1)
+    for case, n in [("units", 16385), ("matches", 16385), ("scale", 65539)]:
+        if os.environ.get("CASE", case) != case:
+            continue
+        args = [case, str(n), "7", "fields"]
+        _, _, want = invoke([*ways["serial"], *args], 1)
+        assert want.count("\n") == n, case
+        for t in threads:
+            for way in ("live", "built", "rayon"):
+                _, _, got = invoke([*ways[way], *args], t)
+                if got != want:
+                    row = next((i for i, (x, y) in enumerate(zip(want.splitlines(), got.splitlines())) if x != y), n)
+                    sys.exit(f"{case} {way} {t} workers differed at row {row} or in output length")
+        print(case, n, "rows matched serial Rust at", *threads, flush=True)
+
+
+if sys.argv[2:3] == ["verify"]:
+    verify()
+    sys.exit()
+
 if sys.argv[2:] == ["feedback"]:
     feedback()
     sys.exit()

@@ -349,6 +349,45 @@ fn arithmetic_failure_in_a_part() {
     assert_eq!(script.call("rule", [3.into()]).unwrap().int(), 1);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn hot_calls_inside_main_keep_their_failure_trace() {
+    use std::time::{Duration, Instant};
+    init_script();
+    let mut project = crate::project::Project::open("", false);
+    // Large enough to stay a separate call. Each run invokes it nine times.
+    let mix = "x = (x * 31 + i) % 10007\n".repeat(24);
+    let source = format!("function work(n: int): int {{
+        let x = 42
+        for (let i = 0; i < 10; i++) {{ {mix} }}
+        return x % n
+    }}
+    function main(): int {{
+        let answer = 0
+        for (let k = 8; k >= 0; k--) answer += work(k)
+        return answer
+    }}");
+    project.add("main", &source);
+    project.checked(|p| {
+        let main = crate::project::entry(p, "main").unwrap();
+        let work = crate::project::entry(p, "work").unwrap();
+        let (code, _) = profile::compile(p, &[work, main], &[], true);
+        let fail = || match code.run_with_files(code.func(main), &[], 0, 0, &project.file_names()) {
+            Outcome::Failed(message, Some(site)) => (message, site),
+            _ => panic!("the last call should fail"),
+        };
+        let before = fail();
+        assert!(before.0.contains("in work, called from"), "{before:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while code.promoted().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(code.promoted().is_some());
+        assert_eq!(fail(), before);
+        code.free();
+    }).unwrap();
+}
+
 #[test]
 fn contexts_are_reused_for_call_wrappers_too() {
     let mut project = crate::project::Project::open("", false);
@@ -480,7 +519,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
 
     #[cfg(target_os = "linux")]
     let _hot = if _hot && std::env::var_os("SKIP_HOT").is_none() {
-        hot::prepare(p, &bodies, callable)
+        hot::prepare(p, funcs, &bodies, locs.1.as_ref())
     } else { vec![] };
     let mut data = Data::default();
     let mut fcx = FunctionBuilderContext::new();

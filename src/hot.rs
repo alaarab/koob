@@ -107,22 +107,29 @@ static WORK: LazyLock<Sender<Weak<Unit>>> = LazyLock::new(|| {
     send
 });
 
-pub(super) fn prepare(p: &Program, bodies: &[Body], count: bool) -> Vec<Option<Arc<Unit>>> {
+pub(super) fn prepare(p: &Program, funcs: &[usize], bodies: &[Body], calls: Option<&Calls>) -> Vec<Option<Arc<Unit>>> {
     let mut cache = CACHE.lock().unwrap();
     cache.retain(|_, unit| unit.strong_count() != 0);
-    bodies.iter().map(|body| {
+    bodies.iter().zip(funcs).map(|(body, &i)| {
+        // Parallel loop bodies use a different calling convention.
+        if i >= p.funcs.len() { return None; }
         // After inlining, a leaf has no direct references to another
         // version's code, callbacks or parallel workers.
         let (mut loops, mut leaf) = (false, true);
         opt::each(&body.code, &mut |inst| match inst {
             Inst::Loop(_) => loops = true,
+            // The command reconstructs inlined frames from JIT instruction
+            // addresses. Keep those sites in the JIT for an exact trace.
+            Inst::Runtime(_, _, _, site) if calls.is_some() && *site != NO_CALL => leaf = false,
+            Inst::Bin(_, _, _, _, site) | Inst::Item(_, _, _, _, site)
+                if matches!(calls.and_then(|c| c.sites.get(*site as usize)), Some(Site::Inside(..))) => leaf = false,
             Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. } => leaf = false,
             _ => {}
         });
         if !loops || !leaf || body.params + body.returns.len() > 128 {
             return None;
         }
-        let source = cgen::hot(p, body, count);
+        let source = cgen::hot(p, body, calls.is_none());
         // Includes inlined callees, ABI, layouts, literals and any embedded
         // location numbers. Each version resolves them against its own map.
         let key = blake3::hash(source.as_bytes());

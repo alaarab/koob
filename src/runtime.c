@@ -2114,7 +2114,6 @@ STATE struct {
     const Slot *args;
     Slot *sums;
     int64_t arg_count, sum_count, from, to, piece;
-    _Atomic(uint64_t) next;
     _Atomic(int64_t) failed_at;
     int code;
     int64_t loc, a, b;
@@ -2122,9 +2121,11 @@ STATE struct {
 #ifdef JIT
     Trace trace;
 #endif
+    // Keep piece claims and arrivals off the line that idle helpers poll.
+    _Alignas(64) _Atomic(uint64_t) next;
+    _Alignas(64) _Atomic(int) busy;
     // Changes with each job. It is odd while helpers may still join.
-    _Atomic(uint32_t) turn;
-    _Atomic(int) busy;
+    _Alignas(64) _Atomic(uint32_t) turn;
 } job;
 
 static int64_t nanoseconds(void) {
@@ -2242,16 +2243,29 @@ static void *helper(void *unused) {
     add_alt_stack();
 #endif
     for (uint32_t seen = 0;;) {
-        for (int k = 0; k < SPIN && (job.turn == seen || !(job.turn & 1)); k++) pause_core();
-        lock(&job_lock);
-        while (job.turn == seen || !(job.turn & 1)) wait_for(&job_ready, &job_lock);
-        seen = job.turn;
+        uint32_t turn = job.turn;
+        for (int k = 0; k < SPIN && (turn == seen || !(turn & 1)); k++) {
+            pause_core();
+            turn = job.turn;
+        }
+        if (turn == seen || !(turn & 1)) {
+            lock(&job_lock);
+            while ((turn = job.turn) == seen || !(turn & 1)) wait_for(&job_ready, &job_lock);
+            unlock(&job_lock);
+        }
+        // Announce before looking again. With sequentially consistent atomics,
+        // either the caller sees us in busy or we see that it closed the job.
+        // Never touch the arguments until the second look succeeds.
         job.busy++;
-        unlock(&job_lock);
-        share_job();
-        lock(&job_lock);
-        if (--job.busy == 0) ring(&job_done);
-        unlock(&job_lock);
+        if (job.turn == turn) {
+            seen = turn;
+            share_job();
+        }
+        if (--job.busy == 0 && !(job.turn & 1)) {
+            lock(&job_lock);
+            ring(&job_done);
+            unlock(&job_lock);
+        }
     }
     return unused;
 }
@@ -2354,13 +2368,13 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         ring(&job_ready);
         unlock(&job_lock);
         share_job();
-        lock(&job_lock);
         job.turn++;
-        unlock(&job_lock);
         for (int k = 0; k < SPIN && job.busy; k++) pause_core();
-        lock(&job_lock);
-        while (job.busy) wait_for(&job_done, &job_lock);
-        unlock(&job_lock);
+        if (job.busy) {
+            lock(&job_lock);
+            while (job.busy) wait_for(&job_done, &job_lock);
+            unlock(&job_lock);
+        }
         sharing = 0;
         // With sums, the loop starts over on one core, which finds the failure again.
         if (job.code && (m == 0 || job.code == TIMEOUT)) {

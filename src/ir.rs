@@ -1056,11 +1056,18 @@ impl<'p, 'a> Lower<'p, 'a> {
                 return;
             }
             l.live.push(Live { name: Some(name), ty: item, regs, owned: false });
-            // Leave the index at this item until the step, as in a counted
-            // loop. This lets the same proof split the work and place pushes.
-            l.body(b, Some(Step::Advance(i, next)), i);
-            if !ends(b) {
+            if !l.loops.is_empty() && matches!(from.kind, Kind::Index(..)) {
+                // A bucket inside an outer loop can be empty or very short.
+                // Advance immediately and avoid a worker dispatch check per bucket.
                 l.emit(Inst::Copy(i, next));
+                l.body(b, None, i);
+            } else {
+                // Leave the index at this item until the step, as in a counted
+                // loop. This lets the same proof split the work and place pushes.
+                l.body(b, Some(Step::Advance(i, next)), i);
+                if !ends(b) {
+                    l.emit(Inst::Copy(i, next));
+                }
             }
             l.live.pop();
         });

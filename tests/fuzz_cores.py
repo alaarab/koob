@@ -150,6 +150,23 @@ function main() uses Console {
     want = sum((5 + i) % 1000 if i % 2 == 0 else [4, 8, 15][i % 3] + 1 for i in range(100))
     assert got.returncode == 0 and got.stdout.strip() == str(want) and "Cores {" in got.stderr, got
 
+    # Visiting an indexed bucket advances exactly once even on continue.
+    path.write_text("""function main() uses Console {
+  const buckets = [[1, 2, 3], [], [4, 5], [6]]
+  let sum = 0
+  for (let k = 0; k < buckets.length; k++) {
+    for (const x of buckets[k]) {
+      if (x == 2) continue
+      if (x == 5) break
+      sum = 10 * sum + x
+    }
+  }
+  console.log(sum)
+}
+""")
+    got = run(compiler, "run", path, MAX_CORES="4")
+    assert got.returncode == 0 and got.stdout.strip() == "1346", got
+
     # Each seed starts a whole simulation. Keep the prefix and the order
     # of scores, and advance exactly once on continue.
     path.write_text("""function play(seed: int): int {

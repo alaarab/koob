@@ -3439,6 +3439,28 @@ Heap *jit_enter(Heap *h) {
     HEAP = h;
     return before;
 }
+// A batch enters the ordinary failure guard once. The calls stay in C so a
+// failure never has to jump over a Rust frame. Each row has its own budget.
+typedef struct {
+    Call call;
+    int64_t steps;
+    const uint8_t *input;
+    size_t len, in_bytes, out_bytes;
+    size_t *index;
+} RowsToCall;
+static void call_rows(const int64_t *args, int64_t *result, Run *run) {
+    const RowsToCall *rows = (const RowsToCall *)args;
+    const uint8_t *from = rows->input;
+    uint8_t *to = (uint8_t *)result;
+    for (size_t i = 0; i < rows->len; i++) {
+        *rows->index = i;
+        run->steps = rows->steps;
+        rows->call((const int64_t *)from, (int64_t *)to, run);
+        from += rows->in_bytes;
+        to += rows->out_bytes;
+    }
+}
+
 // Calls f for a program that has values of its own in the heap that this thread uses.
 int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, int64_t *result, Report *out) {
     Run *run = &HEAP->run;
@@ -3488,6 +3510,12 @@ int jit_short(void) {
     thread.short_of_memory = 0;
     return was;
 }
+int jit_batch(Call call, int64_t steps, const int64_t *given, const uint8_t *input, uint8_t *output,
+              size_t len, size_t in_bytes, size_t out_bytes, size_t *index, Report *out) {
+    RowsToCall rows = {call, steps, input, len, in_bytes, out_bytes, index};
+    return jit_call(call_rows, steps, given, (const int64_t *)&rows, (int64_t *)output, out);
+}
+
 // Calls a function in Rust. The caller made sure that what it takes and returns fits.
 extern int64_t given_call(int64_t f, const int64_t *args, int64_t *result);
 RT void rt_given(int64_t f, int64_t args, int64_t result, int64_t loc) {

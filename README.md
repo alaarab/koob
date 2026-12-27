@@ -393,7 +393,7 @@ eight bytes of a text in one. In Rust,
 program around the code can put its own in place of, with `Engine::give` and `Script::load_with`. Calling it
 `uses Engine`. Tests use what is written there. `Value::read` and `Value::write` copy whole lists, or one field
 of all their items. With `""` as the path, that is the value itself, such as a list that a function returned.
-`Script::quick` finds a function whose types are only compared once, so that calls take less than 0.1 microseconds. It takes lists
+`Script::quick` finds a function whose types are only compared once. A [scalar increment](docs/research/inside-rust.md) took less than 0.1 microseconds per call. It takes lists
 as slices: `quick::<(&[Item], i64), i64>("pick")`. That is the way to give a small list to a rule many times.
 A state with lists inside of lists goes in and out as a `Value`, without a copy, and a `Vec` takes a list that comes back:
 `quick::<(Value, &[Event]), (Vec<Hit>, Value)>("step")` for `function step(ref world: World, events: Event[]): Hit[]`. What the function

@@ -191,7 +191,7 @@ unsafe extern "C" fn record(code: *const c_void, trace: &mut Trace, pc: usize) -
 pub struct Code {
     module: JITModule,
     #[cfg(target_os = "linux")]
-    _hot: Vec<Option<std::sync::Arc<hot::Unit>>>,
+    _hot: Vec<Option<hot::Binding>>,
     funcs: HashMap<usize, FuncId>,
     tests: Vec<FuncId>,
     calls: Vec<FuncId>,
@@ -256,7 +256,7 @@ impl Data {
 impl Code {
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn promoted(&self) -> Option<usize> {
-        self._hot.iter().flatten().find_map(|unit| unit.address())
+        self._hot.iter().flatten().find_map(|binding| binding.unit.address())
     }
 
     fn entry(&self, id: FuncId) -> Entry {
@@ -538,7 +538,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
 
     #[cfg(target_os = "linux")]
     let _hot = if promote {
-        hot::prepare(p, funcs, &bodies, locs.1.as_ref())
+        hot::prepare(p, funcs, &bodies, locs.1.as_ref(), &lines)
     } else { vec![] };
     let mut data = Data::default();
     let mut fcx = FunctionBuilderContext::new();
@@ -595,8 +595,8 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
             #[cfg(target_os = "linux")]
-            if let Some(Some(unit)) = _hot.get(k) {
-                if unit.dispatch(&mut b, entry, run, line) {
+            if let Some(Some(binding)) = _hot.get(k) {
+                if binding.unit.dispatch(&mut b, entry, run, binding.lines.as_ptr()) {
                     b.seal_all_blocks();
                     b.finalize(config);
                     submit(id, cx);

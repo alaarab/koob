@@ -1660,3 +1660,60 @@ function update(ref s: State, amount: number): number {
     assert_eq!(adopted.get("rows.12.values.0").unwrap().int(), 11);
     std::fs::remove_file(file).unwrap();
 }
+
+#[cfg(all(live, test, target_os = "linux"))]
+#[test]
+fn promote_a_loop_with_a_separate_command_handler() {
+    use std::time::{Duration, Instant};
+    let file = std::env::temp_dir().join(format!("hot-call-{}.{}", std::process::id(), crate::NAME));
+    // Both sides can return early, so the handler remains a separate call.
+    let source = "function handle(ref count: int, step: int): boolean {
+  if (step > 0) {
+    if (step == 4) return false
+  } else {
+    if (step == 0) return false
+  }
+  count += step
+  return true
+}
+function apply(n: int): int {
+  let count = n
+  for (let i = 0; i < 10; i++) handle(count, i)
+  return count
+}\n";
+    std::fs::write(&file, source).unwrap();
+    let mut s = Script::load(&file).unwrap();
+    let apply = s.quick::<i64, i64>("apply").unwrap();
+    assert_eq!(apply.call(1).unwrap(), 42);
+    let steps = s.taken();
+    let overflow = apply.call(i64::MAX).unwrap_err();
+    assert!(overflow.contains(":7:"), "{overflow}");
+    let budget = s.limit;
+    s.limit = 2;
+    let limited = s.call("apply", [1.into()]).unwrap_err();
+    s.limit = budget;
+    let Code::Jit(code) = s.version.code() else { unreachable!() };
+    for _ in 0..32 { assert_eq!(apply.call(1).unwrap(), 42); }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while code.promoted().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let entry = code.promoted().expect("handler should compile with its caller");
+    assert_eq!(apply.call(1).unwrap(), 42);
+    assert_eq!(s.taken(), steps);
+    assert_eq!(apply.call(i64::MAX).unwrap_err(), overflow);
+    s.limit = 2;
+    assert_eq!(s.call("apply", [1.into()]).unwrap_err(), limited);
+    std::fs::write(&file, format!("function earlier(): int {{ return 1 }}\n{source}")).unwrap();
+    assert!(s.reload().unwrap());
+    let Code::Jit(code) = s.version.code() else { unreachable!() };
+    assert_eq!(code.promoted(), Some(entry));
+    assert!(s.call("apply", [i64::MAX.into()]).unwrap_err().contains("too long"));
+    s.limit = steps;
+    assert!(s.call("apply", [i64::MAX.into()]).unwrap_err().contains(":8:"));
+    std::fs::write(&file, source.replace("step == 4", "step == 3")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(s.call("apply", [1.into()]).unwrap().int(), 43);
+    assert_eq!(apply.call(1).unwrap(), 42);
+    std::fs::remove_file(file).unwrap();
+}

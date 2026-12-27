@@ -14,6 +14,12 @@ use std::time::Duration;
 
 const WARM: usize = 8;
 
+pub(super) struct Binding {
+    pub unit: Arc<Unit>,
+    // Current function locations for step checks, in local call order.
+    pub lines: Box<[i64]>,
+}
+
 pub(super) struct Unit {
     calls: AtomicUsize,
     entry: AtomicUsize,
@@ -41,7 +47,7 @@ impl Unit {
     /// compiled. A call already in progress finishes on the original path.
     /// Returns true when we can omit the entire fallback on reload. The
     /// entry stays valid as long as this version holds the unit.
-    pub(super) fn dispatch(&self, b: &mut FunctionBuilder, block: Block, run: *mut Run, line: Option<i64>) -> bool {
+    pub(super) fn dispatch(&self, b: &mut FunctionBuilder, block: Block, run: *mut Run, lines: *const i64) -> bool {
         let flags = MemFlagsData::trusted();
         let (entry, fallback) = if let Some(entry) = self.address() {
             (b.ins().iconst(I64, entry as i64), None)
@@ -65,7 +71,7 @@ impl Unit {
         let from = b.ins().stack_addr(I64, slot, 0);
         let to = b.ins().iadd_imm_s(from, args.len() as i64 * 8);
         let heap = b.ins().iconst(I64, run as i64);
-        let location = b.ins().iconst(I64, line.unwrap_or(-1));
+        let location = b.ins().iconst(I64, lines as i64);
         let mut signature = cranelift_codegen::ir::Signature::new(b.func.signature.call_conv);
         signature.params = vec![param(false); 4];
         let sig = b.import_signature(signature);
@@ -115,43 +121,67 @@ static WORK: LazyLock<Sender<Weak<Unit>>> = LazyLock::new(|| {
     send
 });
 
-pub(super) fn prepare(p: &Program, funcs: &[usize], bodies: &[Body], calls: Option<&Calls>) -> Vec<Option<Arc<Unit>>> {
+pub(super) fn prepare(p: &Program, funcs: &[usize], bodies: &[Body], calls: Option<&Calls>, lines: &[Option<i64>]) -> Vec<Option<Binding>> {
     let mut cache = CACHE.lock().unwrap();
     cache.retain(|_, unit| unit.strong_count() != 0);
-    bodies.iter().zip(funcs).map(|(body, &i)| {
+    drop(cache);
+    let indices: HashMap<_, _> = funcs.iter().enumerate().map(|(k, &f)| (f, k)).collect();
+    bodies.iter().zip(funcs).enumerate().map(|(k, (body, &i))| {
         // Parallel loop bodies use a different calling convention.
-        if i >= p.funcs.len() { return None; }
-        // After inlining, a leaf has no direct references to another
-        // version's code, callbacks or parallel workers.
-        let (mut loops, mut leaf) = (false, true);
+        if i >= p.funcs.len() || body.params + body.returns.len() > 128 {
+            return None;
+        }
+        let (mut loops, mut eligible) = (false, true);
+        let mut group = vec![k];
         opt::each(&body.code, &mut |inst| match inst {
             Inst::Loop(_) => loops = true,
             // The command reconstructs inlined frames from JIT instruction
             // addresses. Keep those sites in the JIT for an exact trace.
-            Inst::Runtime(_, _, _, site) if calls.is_some() && *site != NO_CALL => leaf = false,
+            Inst::Runtime(_, _, _, site) if calls.is_some() && *site != NO_CALL => eligible = false,
             Inst::Bin(_, _, _, _, site) | Inst::Item(_, _, _, _, site)
-                if matches!(calls.and_then(|c| c.sites.get(*site as usize)), Some(Site::Inside(..))) => leaf = false,
-            Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. } => leaf = false,
+                if matches!(calls.and_then(|c| c.sites.get(*site as usize)), Some(Site::Inside(..))) => eligible = false,
+            Inst::Call(_, f, ..) if calls.is_none() && *f != i => {
+                let next = indices[f];
+                if !group.contains(&next) {
+                    if group.len() < 9 { group.push(next); } else { eligible = false; }
+                }
+            }
+            Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. } => eligible = false,
             _ => {}
         });
-        if !loops || !leaf || body.params + body.returns.len() > 128 {
-            return None;
+        if !loops || !eligible { return None; }
+        // Compile small command handlers with their driver. Only one level,
+        // with no recursion, external callbacks or out-of-unit callees.
+        for &j in &group[1..] {
+            let b = &bodies[j];
+            if b.params + b.returns.len() > 128 || opt::size(&b.code) > 256 { return None; }
+            opt::each(&b.code, &mut |inst| {
+                if matches!(inst, Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. }) { eligible = false; }
+            });
+            if !eligible { return None; }
         }
-        let source = cgen::hot(p, body, calls.is_none());
-        // Includes inlined callees, ABI, layouts, literals and any embedded
-        // location numbers. Each version resolves them against its own map.
-        let key = blake3::hash(source.as_bytes());
-        if let Some(unit) = cache.get(&key).and_then(Weak::upgrade) {
-            return Some(unit);
-        }
-        let unit = Arc::new(Unit {
-            calls: AtomicUsize::new(0), entry: AtomicUsize::new(0),
-            library: OnceLock::new(), source,
-        });
-        WORK.send(Arc::downgrade(&unit)).ok()?;
-        cache.insert(key, Arc::downgrade(&unit));
-        Some(unit)
+        let functions: Vec<_> = group.iter().map(|&j| (funcs[j], &bodies[j])).collect();
+        let source = cgen::hot(p, &functions, calls.is_none());
+        let lines = group.iter().map(|&j| lines[j].unwrap_or(-1)).collect();
+        Some(Binding { unit: intern(source)?, lines })
     }).collect()
+}
+
+fn intern(source: String) -> Option<Arc<Unit>> {
+    // Includes callees, ABI, layouts, literals and any embedded location
+    // numbers. Each version resolves them against its own map.
+    let key = blake3::hash(source.as_bytes());
+    let mut cache = CACHE.lock().unwrap();
+    if let Some(unit) = cache.get(&key).and_then(Weak::upgrade) {
+        return Some(unit);
+    }
+    let unit = Arc::new(Unit {
+        calls: AtomicUsize::new(0), entry: AtomicUsize::new(0),
+        library: OnceLock::new(), source,
+    });
+    WORK.send(Arc::downgrade(&unit)).ok()?;
+    cache.insert(key, Arc::downgrade(&unit));
+    Some(unit)
 }
 
 /// Link to the already loaded runtime. A second runtime would have its

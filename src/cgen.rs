@@ -136,18 +136,22 @@ fn invoke(i: usize, b: &Body, first: &str) -> String {
 /// One loop from the same optimized body that the JIT saw. The enclosing
 /// version supplies its heap and step location, even after a reload.
 #[cfg(all(live, target_os = "linux"))]
-pub(crate) fn hot(p: &Program, b: &Body, count: bool) -> String {
+pub(crate) fn hot(p: &Program, group: &[(usize, &Body)], count: bool) -> String {
     let mut o = Out::new(p);
     o.hot = true;
     o.part = count;
-    o.line = "line".into();
-    o.func(0, b);
+    o.names = Rc::new(group.iter().enumerate().map(|(k, &(i, _))| (i, format!("f{k}"))).collect());
+    // Each helper is a leaf. Define them before the entry that calls them.
+    for (k, &(i, body)) in group.iter().enumerate().rev() {
+        o.line = format!("lines[{k}]");
+        o.func(i, body);
+    }
     let mut s = String::new();
-    o.shapes([b].into_iter(), &mut s);
+    o.shapes(group.iter().map(|&(_, b)| b), &mut s);
     o.data(p, &mut s);
     s.push_str(&o.code);
-    let body = invoke(0, b, "run, line");
-    writeln!(s, "void enter(const int64_t *a, int64_t *r, Run *run, int64_t line) {{{body} }}").unwrap();
+    let body = invoke(0, group[0].1, "run, lines");
+    writeln!(s, "void enter(const int64_t *a, int64_t *r, Run *run, const int64_t *lines) {{{body} }}").unwrap();
     s
 }
 
@@ -581,7 +585,7 @@ impl Out {
             let run = if self.part { "Run *restrict run, " } else { "" };
             return format!("static {} packed{i}({run}struct args{i} args)", ret_type(&b.returns));
         }
-        let run = if self.hot { Some("Run *restrict run, int64_t line") } else { self.part.then_some("Run *restrict run") };
+        let run = if self.hot { Some("Run *restrict run, const int64_t *lines") } else { self.part.then_some("Run *restrict run") };
         let params: Vec<String> = run.map(String::from).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
         let params = if params.is_empty() { "void".into() } else { params.join(", ") };
         format!("static {} {}({params})", ret_type(&b.returns), self.name(i))
@@ -666,7 +670,10 @@ impl Out {
     }
     fn inst(&mut self, i: &Inst, b: &Body) {
         let list = |v: &[R]| v.iter().map(|r| format!("r{r}")).collect::<Vec<_>>().join(", ");
-        let pass = |v: &[R]| if !self.part { list(v) } else if v.is_empty() { "run".into() } else { format!("run, {}", list(v)) };
+        let pass = |v: &[R]| {
+            let prefix = if self.hot { "run, lines" } else if self.part { "run" } else { return list(v) };
+            if v.is_empty() { prefix.into() } else { format!("{prefix}, {}", list(v)) }
+        };
         let line = match i {
             Inst::Int(r, n) if *n == i64::MIN => format!("r{r} = -INT64_C({}) - 1;", i64::MAX),
             Inst::Int(r, n) => format!("r{r} = INT64_C({n});"),

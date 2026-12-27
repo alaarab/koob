@@ -7,17 +7,17 @@ here = pathlib.Path(__file__).resolve().parent
 name = re.search(r'^name = "(.+)"', (here.parent / "Cargo.toml").read_text(), re.M)[1]
 compiler = here.parent / "target/release" / name
 source = here / "memory"
-cases = {"slice": 2048, "assign": 2048, "visible": 256, "dense": 2_000_000, "sparse": 2_000_000,
+cases = {"slice": 2048, "assign": 2048, "visible": 256, "direct": 256, "dense": 2_000_000, "sparse": 2_000_000,
          "wide": 2_000_000, "compact": 2_000_000}
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--straight", action="store_true", help="measure complete live runs of straight-line pushes")
+parser.add_argument("--setup", action="store_true", help="also show the zero-tick process, including live compilation")
 parser.add_argument("--time", action="store_true")
 parser.add_argument("--rust-arrays", action="store_true", help="use binary_search on sorted Rust keys in the map cases")
 parser.add_argument("--runs", type=int, default=3)
 parser.add_argument("--size", type=int, default=8192)
 parser.add_argument("--scale", type=int, default=1)
 parser.add_argument("--case", action="append", choices=cases)
-args = parser.parse_args()
-os.environ["MAX_CORES"] = "1"
 
 
 def instructions(cmd):
@@ -58,27 +58,52 @@ def milliseconds(cmd):
     return (time.perf_counter_ns() - start) / 1e6, output
 
 
-with tempfile.TemporaryDirectory() as folder:
-    built, rust = pathlib.Path(folder) / "built", pathlib.Path(folder) / "rust"
-    subprocess.run([compiler, "build", source, "-o", built], check=True)
-    cpu = ["-Ctarget-cpu=x86-64-v2"] if platform.machine() == "x86_64" else []
-    subprocess.run(["rustc", "--edition=2021", "-O", *cpu, source / "main.rs", "-o", rust], check=True)
-    rust_name = "Rust arrays" if args.rust_arrays else "Rust"
-    ways = {rust_name: [rust], "built": [built], "live": [compiler, "run", source]}
+def straight(folder, runs, measure):
+    for n in (1, 128, 512):
+        path = pathlib.Path(folder) / f"straight.{name}"
+        pushes = "".join(f"xs.push({i})\n" for i in range(n))
+        path.write_text("function main() uses Console { let xs: int[] = []\n" + pushes + "console.log(xs.length) }")
+        samples = []
+        for _ in range(runs):
+            cost, output = measure([compiler, "run", path])
+            assert int(output) == n, output
+            samples.append(cost)
+        print(n, "pushes", statistics.median(samples), measure.__name__)
+
+
+def main():
+    args = parser.parse_args()
+    os.environ["MAX_CORES"] = "1"
     measure = milliseconds if args.time else instructions
-    print("case,items,ticks,result,unit," + ",".join(ways))
-    for case in args.case or cases:
-        ticks = cases[case] * args.scale
-        results = {}
-        samples = {way: [] for way in ways}
-        for _ in range(args.runs):
-            for way, cmd in ways.items():
-                pair = []
-                for n in (0, ticks):
-                    flags = ["sorted"] if args.rust_arrays and way == rust_name and case in ("dense", "sparse") else []
-                    value, output = measure([*cmd, case, str(args.size), str(n), *flags])
-                    assert output == results.setdefault(n, output), (case, n, way, output, results[n])
-                    pair.append(value)
-                samples[way].append(pair[1] - pair[0])
-        print(case, args.size, ticks, int(results[ticks]), "ms" if args.time else "instructions",
-              *(round(statistics.median(s), 3) for s in samples.values()), sep=",", flush=True)
+    with tempfile.TemporaryDirectory() as folder:
+        if args.straight:
+            return straight(folder, args.runs, measure)
+        built, rust = pathlib.Path(folder) / "built", pathlib.Path(folder) / "rust"
+        subprocess.run([compiler, "build", source, "-o", built], check=True)
+        cpu = ["-Ctarget-cpu=x86-64-v2"] if platform.machine() == "x86_64" else []
+        subprocess.run(["rustc", "--edition=2021", "-O", *cpu, source / "main.rs", "-o", rust], check=True)
+        rust_name = "Rust arrays" if args.rust_arrays else "Rust"
+        ways = {rust_name: [rust], "built": [built], "live": [compiler, "run", source]}
+        print("case,items,ticks,result,unit," + ",".join(ways))
+        for case in args.case or cases:
+            ticks = cases[case] * args.scale
+            results = {}
+            setup = {way: [] for way in ways}
+            samples = {way: [] for way in ways}
+            for _ in range(args.runs):
+                for way, cmd in ways.items():
+                    pair = []
+                    for n in (0, ticks):
+                        flags = ["sorted"] if args.rust_arrays and way == rust_name and case in ("dense", "sparse") else []
+                        value, output = measure([*cmd, case, str(args.size), str(n), *flags])
+                        assert output == results.setdefault(n, output), (case, n, way, output, results[n])
+                        pair.append(value)
+                    setup[way].append(pair[0])
+                    samples[way].append(pair[1] - pair[0])
+            for n, data in ([(0, setup)] if args.setup else []) + [(ticks, samples)]:
+                print(case, args.size, n, int(results[n]), "ms" if args.time else "instructions",
+                      *(round(statistics.median(s), 3) for s in data.values()), sep=",", flush=True)
+
+
+if __name__ == "__main__":
+    main()

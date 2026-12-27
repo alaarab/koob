@@ -109,3 +109,45 @@ printf '%s\n' '#!/bin/sh' 'exec clang -DSKIP_DENSE_KEYS "$@"' > target/clang-spa
 chmod +x target/clang-sparse
 CLANG="$PWD/target/clang-sparse" python3 bench/memory.py --case dense --case sparse --rust-arrays
 ```
+
+## Push into spare room in a live loop
+
+A conditional push cannot use the existing reservation for a loop that pushes once
+per round. The live compiler now emits the same two tests as `rt_push`. A count of one
+proves sole ownership, and length below capacity proves space for one initialized item.
+In that case it increments the length in place. Otherwise the original call handles
+growth, shared lists and the empty literal. `last` is length minus one, including
+the empty case where removal must still fail. Profiling retains the calls so samples
+keep their attribution. Built code already inlines these operations through C.
+
+These comparisons use the final queue program, including the new direct control.
+Use `--case visible --case direct --setup --runs 5`, once with `SKIP_INLINE_PUSH=1`
+and once without it. Compare on and off within this pair, since adding a function
+also changed code generation in the baseline.
+
+| 8,192 candidates per tick | Rust | Built | Live off | Live on |
+| --- | ---: | ---: | ---: | ---: |
+| Queue, 256 ticks, M instructions | 35.44 | 53.13 | 91.69 | 71.98 |
+| Score immediately, 256 ticks, M instructions | 15.73 | 37.85 | 39.31 | 39.26 |
+| Zero ticks including startup, M instructions | 0.37 | 0.27 | 35.70 | 36.06 |
+
+Both algorithms returned 31252788748. Materializing and consuming the queue adds
+29% of the built total and 57% of the original live total, including the second pass
+and differences in loop optimization. After inlining it accounts for 45% live.
+The queue still costs 50% more instructions built and 103% more live than Rust.
+Koob checks integer arithmetic and ownership, and live code still needs a branch
+and the fallback call to grow. When the consumer can run immediately, skipping
+the queue in the program is a larger win.
+
+With the measurement lock, `--time --scale 16 --case visible --runs 7 --setup` gave
+79.3 to 49.9 ms live for 4,096 ticks. Built took 27.8 ms and Rust 21.2 ms in the
+second run. Live startup went from 5.65 to 5.91 ms. Extra compilation work matters
+for short edit cycles. Inlining every push initially increased a complete run of
+512 straight-line pushes from 93.9M to 173.0M instructions. Limiting it to loops
+kept the runtime saving and brought `--straight` to 93.81M off and 93.83M on.
+
+At 131,072 units, eight million HP reads with the lock took 11.1 ms built and
+12.8 ms live for whole units, and 12.5 and 15.1 ms for the column. Rust took
+12.1 and 11.7 ms respectively. This run gave no consistent reason to split the
+fields of a list automatically, even before counting the cost of maintaining
+the column. Load on this machine limits the precision of the timings.

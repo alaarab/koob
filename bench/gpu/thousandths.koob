@@ -1,0 +1,23 @@
+// One raw step is 0.001. Round each product or quotient toward zero.
+export type Fixed = { raw: int }
+
+export function fixed(raw: int): Fixed {
+  const value: Fixed = { raw: raw }
+  return value
+}
+
+export function addFixed(a: Fixed, b: Fixed): Fixed {
+  return fixed(a.raw + b.raw)
+}
+
+export function subtractFixed(a: Fixed, b: Fixed): Fixed {
+  return fixed(a.raw - b.raw)
+}
+
+export function multiplyFixed(a: Fixed, b: Fixed): Fixed {
+  return fixed(Math.trunc(a.raw * b.raw / 1000))
+}
+
+export function divideFixed(a: Fixed, b: Fixed): Fixed {
+  return fixed(Math.trunc(a.raw * 1000 / b.raw))
+}

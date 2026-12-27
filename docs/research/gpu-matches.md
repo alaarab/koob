@@ -165,7 +165,7 @@ now waits up to four 100 ms intervals for a fresh zero before refusing.
 
 ## Which decimals can decide a match?
 
-[Fixed](../../bench/gpu/fixed.koob) is an ordinary Koob type with one signed
+[Fixed](../../bench/gpu/thousandths.koob) is an ordinary Koob type with one signed
 64-bit field. A raw 100 represents exactly 0.100. Add raw values, and multiply
 with `Math.trunc(a.raw * b.raw / 1000)`. For example, −3 raw times 1,125 raw
 gives −3 raw, rounding toward zero even for negative results. All operands,
@@ -175,6 +175,13 @@ with `shaderInt64`. An overflowing intermediate fails even when the final value
 would fit. This costs a checked multiply and integer division per product.
 It gives the same rounding decision on every tick. It cannot recover precision
 lost by first converting an input to floating point.
+
+Import the functions as in [the example](../../bench/gpu/fixed.koob).
+The constructor takes **raw thousandths**. For 9.000 / 8.000 use
+`divideFixed(fixed(9000), fixed(8000))`, which returns 1,125 raw.
+Division scales the numerator by 1,000 before dividing and rounds toward
+zero. The scaled numerator must fit and the divisor must be nonzero.
+This is a library type, with no changes to ordinary Koob arithmetic.
 
 The compute backend recognizes only the checker's integer form of
 `Math.trunc(a / b)`. It guards zero and the minimum integer divided by −1

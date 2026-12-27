@@ -1,0 +1,96 @@
+type Point = { x: int, y: int }
+type Course = { cup: Point, pond: Point }
+type Round = { ball: Point, score: int }
+
+function daily(day: int): Course {
+  return {
+    cup: { x: 9 + day % 4, y: 1 + day % 7 },
+    pond: { x: 4 + Math.floor(day / 4) % 4, y: Math.floor(day / 7) % 6 }
+  }
+}
+
+function wet(c: Course, p: Point): boolean {
+  return p.x == c.pond.x && p.y >= c.pond.y && p.y < c.pond.y + 4
+}
+
+function putt(c: Course, ref r: Round, shot: string): boolean {
+  if (shot.length != 2 || !isDigit(shot[1]) || shot[1] == "0") return false
+  const dir = shot[0]
+  if (!"UDLR".includes(dir)) return false
+  if (r.ball == c.cup) return true
+  let dx = dir == "L" ? -1 : dir == "R" ? 1 : 0
+  let dy = dir == "U" ? -1 : dir == "D" ? 1 : 0
+  const power = parseInt(shot[1])
+  const from = r.ball
+  r.score++
+  for (let i = 0; i < power; i++) {
+    if (r.ball.x + dx < 0 || r.ball.x + dx > 12) dx = -dx
+    if (r.ball.y + dy < 0 || r.ball.y + dy > 8) dy = -dy
+    r.ball.x += dx
+    r.ball.y += dy
+    if (r.ball == c.cup) break
+    if (wet(c, r.ball)) {
+      r.score++
+      r.ball = from
+      break
+    }
+  }
+  return true
+}
+
+function play(words: string[]): string {
+  if (!isInt(words[0]) || !isDigit(words[0][0])) return "invalid"
+  const day = parseInt(words[0])
+  if (day > 99999999) return "invalid"
+  const c = daily(day)
+  let r: Round = { ball: { x: 0, y: 4 }, score: 0 }
+  for (const shot of words.slice(1)) if (!putt(c, r, shot)) return "invalid"
+  const won = r.ball == c.cup
+  const status = won ? "won" : "playing"
+  let rows = [`${day} ${r.score} ${status}`]
+  for (let y = 0; y <= 8; y++) {
+    let row = ""
+    for (let x = 0; x <= 12; x++) {
+      const p: Point = { x, y }
+      if (p == r.ball) row += won ? "*" : "B"
+      else if (p == c.cup) row += "O"
+      else row += wet(c, p) ? "~" : "."
+    }
+    rows.push(row)
+  }
+  return rows.join("\n")
+}
+
+function main() uses Console {
+  for (const row of readInput().lines()) {
+    const words = row.words()
+    if (words.length > 0) console.log(play(words))
+  }
+}
+
+test("daily layout and preview", () => {
+  const c = daily(27)
+  expect(c.cup.x == 12 && c.cup.y == 7 && c.pond.x == 6 && c.pond.y == 3)
+  expect(play(["27"]).startsWith("27 0 playing"))
+})
+
+test("cup stops a long shot and ends the round", () => {
+  expect(play("0 R9 U8 D2".words()).startsWith("0 2 won"))
+})
+
+test("bounce and water", () => {
+  expect(play("1 D9".words()).lines()[4][0] == "B")
+  const rows = play("0 U2 R9".words()).lines()
+  expect(rows[0] == "0 3 playing" && rows[3][0] == "B")
+})
+
+test("invalid input even after a win", () => {
+  for (const s of ["-1", "+4", "100000000", "0 R9 U3 A5", "0 U0", "1 L10"]) {
+    expect(play(s.words())).toBe("invalid")
+  }
+})
+
+test("vertical tabs separate strokes", () => {
+  const row = "0 R9" + String.fromCodePoint(11) + "U3"
+  expect(play(row.words())).toBe(play("0 R9 U3".words()))
+})

@@ -1,0 +1,12 @@
+L 1 8 won
+LR 2 8 won
+LRL 3 8 won
+LRLL 4 7 won
+LRRLLRLR 8 3 won
+LRLLRRLR 8 3 won
+LRRLLRLR 8 3 won
+LRLRLRLR 8 3 won
+LRRLLRLR 8 3 won
+invalid
+invalid
+invalid

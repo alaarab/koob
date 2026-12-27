@@ -1,0 +1,39 @@
+import { fresh, advance, valid, result } from "./rules"
+
+function play(words: string[]): string {
+  if (words.length > 2 || !valid(words[0])) return "invalid"
+  const schedule = words[0]
+  let s = fresh()
+  if (words.length == 2) {
+    const moves = words[1]
+    if (!valid(moves) || moves.length > schedule.length) return "invalid"
+    for (const move of moves) {
+      s = advance(s, schedule[s.wave], move)
+      if (s.hp == 0) break
+    }
+  }
+  return result(s, schedule)
+}
+
+function main() uses Console {
+  for (const row of readInput().lines()) {
+    const words = row.words()
+    if (words.length > 0) console.log(play(words))
+  }
+}
+
+test("the plan can stop between waves", () => {
+  expect(play(["LR"])).toBe("0 8 next L")
+  expect(play(["LR", "L"])).toBe("1 8 next R")
+  expect(play(["L", "L"])).toBe("1 8 won")
+})
+
+test("validate the entire plan before playing", () => {
+  expect(play(["LLLLLLLL", "RRRRRRRX"])).toBe("invalid")
+  expect(play(["R", "RR"])).toBe("invalid")
+})
+
+test("the gate can fall during the final wave or earlier", () => {
+  expect(play(["LLRRLRRR", "LLRRLRRR"])).toBe("8 0 lost")
+  expect(play(["LLLLLLLL", "RRRRRRRR"])).toBe("3 0 lost")
+})

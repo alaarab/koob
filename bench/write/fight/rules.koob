@@ -1,0 +1,62 @@
+export type State = { wave: int, hp: int, left: int, right: int }
+type Enemy = { steps: int, hp: int, speed: int }
+
+export function fresh(): State { return { wave: 0, hp: 8, left: 1, right: 1 } }
+
+export function valid(s: string): boolean {
+  if (s.length == 0 || s.length > 8) return false
+  for (const c of s) if (c != "L" && c != "R") return false
+  return true
+}
+
+function fire(ref enemies: Enemy[], power: int) {
+  if (enemies.length == 0) return
+  let nearest = 0
+  for (let i = 1; i < enemies.length; i++) {
+    if (enemies[i].steps < enemies[nearest].steps) nearest = i
+  }
+  enemies[nearest].hp -= power
+}
+
+function breaches(wave: int, power: int, scouts: boolean): int {
+  let enemies: Enemy[] = []
+  let escaped = 0
+  for (let tick = 0; tick <= 6 || enemies.length > 0; tick++) {
+    if (tick <= 6 && tick % 2 == 0) enemies.push({ steps: 5, hp: wave + 1, speed: 1 })
+    if (scouts && (tick == 1 || tick == 5)) enemies.push({ steps: 5, hp: wave, speed: 2 })
+    fire(enemies, power)
+    for (const e of enemies) {
+      if (e.hp > 0) {
+        e.steps -= e.speed
+        if (e.steps <= 0) escaped++
+      }
+    }
+    enemies = enemies.filter(e => e.hp > 0 && e.steps > 0)
+  }
+  return escaped
+}
+
+export function advance(s: State, heavy: string, upgrade: string): State {
+  s.wave++
+  if (upgrade == "L") s.left++
+  else s.right++
+  s.hp -= breaches(s.wave, s.left, heavy == "L")
+  s.hp -= breaches(s.wave, s.right, heavy == "R")
+  if (s.hp < 0) s.hp = 0
+  return s
+}
+
+export function result(s: State, schedule: string): string {
+  const status = s.hp == 0 ? "lost" : s.wave == schedule.length ? "won" : "next " + schedule[s.wave]
+  return `${s.wave} ${s.hp} ${status}`
+}
+
+test("nearest first, earlier arrival on ties", () => {
+  let enemies: Enemy[] = [
+    { steps: 4, hp: 5, speed: 1 },
+    { steps: 2, hp: 5, speed: 1 },
+    { steps: 2, hp: 5, speed: 2 }
+  ]
+  fire(enemies, 3)
+  expect(enemies.map(e => e.hp)).toBe([5, 2, 5])
+})

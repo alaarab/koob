@@ -20,15 +20,19 @@ const ENOUGH: u64 = 8000;
 /// Sums must stay below this, which is far enough from overflow for rounding not to matter.
 const SAFE: f64 = (1u64 << 62) as f64;
 
-/// The functions that only compute something from their arguments, and roughly how long they take.
-pub type Plain = HashMap<usize, u64>;
+/// A function without side effects can still fail, for example on division by zero.
+pub struct Estimate {
+    cost: u64,
+    can_reserve: bool,
+}
+pub type Plain = HashMap<usize, Estimate>;
 
 pub fn plain<'b>(bodies: impl Iterator<Item = (usize, &'b Body)>) -> Plain {
     // Calls come after what they call in most programs, and one that doesn't isn't plain.
     let mut plain = Plain::new();
     for (i, b) in bodies {
         if is_plain(&b.code, &plain, false) {
-            plain.insert(i, cost(&b.code, &plain));
+            plain.insert(i, Estimate { cost: cost(&b.code, &plain), can_reserve: can_reserve(&b.code, &plain) });
         }
     }
     plain
@@ -48,7 +52,7 @@ fn cost(code: &[Inst], plain: &Plain) -> u64 {
     let one = |i: &Inst| match i {
         Inst::Loop(x, _) => 16 * cost(x, plain),
         Inst::If(_, x, y) => 1 + (cost(x, plain) + cost(y, plain)) / 2,
-        Inst::Call(_, f, ..) => 5 + plain.get(f).copied().unwrap_or(10),
+        Inst::Call(_, f, ..) => 5 + plain.get(f).map_or(10, |e| e.cost),
         Inst::Runtime(..) => 20,
         Inst::Bin(Bin::FDiv | Bin::Div | Bin::Rem | Bin::DivFast | Bin::RemFast, ..) | Inst::Un(Un::Sqrt, ..) => 8,
         Inst::Int(..) | Inst::Float(..) | Inst::Table(..) | Inst::Text(..) | Inst::Desc(..) | Inst::Copy(..) => 0,
@@ -296,7 +300,7 @@ fn can_reserve(code: &[Inst], plain: &Plain) -> bool {
     each(code, &mut |i| match i {
         Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..)
         | Inst::Item(..) | Inst::Given(..) => safe = false,
-        Inst::Call(_, f, ..) => safe &= plain.contains_key(f),
+        Inst::Call(_, f, ..) => safe &= plain.get(f).is_some_and(|e| e.can_reserve),
         Inst::Runtime(_, name, ..) => safe &= matches!(*name, "push" | "last" | "retain" | "release")
             || PLAIN.contains(name) && *name != "fail",
         _ => {}

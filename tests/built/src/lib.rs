@@ -241,6 +241,12 @@ pub fn run() -> Result<String, String> {
     assert!(number.contains("`facing` takes a value that is an enum where Rust has no names for the cases"), "{number}");
     let s = Script::built(built!("parts"), engine())?;
     assert_eq!(s.quick::<Side, Side>("around")?.call(Side::Left)?, Side::Right);
+    let mut other = engine();
+    other.give("facing", |_: Side| koob::UncheckedCase(200));
+    let bad = Script::built(built!("parts"), other)?;
+    let error = bad.quick::<Side, koob::UncheckedCase>("around")?.call(Side::Left).unwrap_err();
+    assert!(error.contains("enum case"), "{error}");
+    assert!(error.contains(&format!("parts.{}:78:", koob::NAME)), "{error}");
     // Two names that are one in C.
     for (built, n) in [(built!("names-1"), 1), (built!("names_1"), 2)] {
         assert_eq!(Script::built(built, Engine::default())?.call("which", [])?.int(), n);

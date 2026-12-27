@@ -207,19 +207,22 @@ impl Profile {
         for (k, &id) in code.tests.iter().enumerate() {
             functions.insert(id, self.functions.len() + k);
         }
+        // Both instructions and library calls can be copied into another function.
+        let source = |mut loc: u32| {
+            while let Some(&crate::ir::Site::Inside(inner, _)) = code.locs.1.as_ref().and_then(|c| c.sites.get(loc as usize)) {
+                loc = inner;
+            }
+            let k = self.starts.partition_point(|s| s.0 <= loc).checked_sub(1)?;
+            Some((k, code.locs.0.get(loc as usize)?.1))
+        };
         let mut spans = vec![];
         let check = cfg!(debug_assertions) || std::env::var_os("CHECK_PROFILE").is_some();
         for (id, size, sources) in &self.sources {
             let base = code.module.get_finalized_function(*id) as usize;
             let mut known = vec![];
             for &(start, end, loc) in sources {
-                let mut loc = loc.checked_sub(self.first_call).and_then(|i| self.operations.get(i as usize)).map_or(loc, |o| o.1);
-                // Copies point back to the function that originally contained the instruction.
-                while let Some(&crate::ir::Site::Inside(inner, _)) = code.locs.1.as_ref().and_then(|c| c.sites.get(loc as usize)) {
-                    loc = inner;
-                }
-                if let Some(&(_, line)) = code.locs.0.get(loc as usize).filter(|_| loc != 0) {
-                    let k = self.starts.partition_point(|s| s.0 <= loc) - 1;
+                let loc = loc.checked_sub(self.first_call).and_then(|i| self.operations.get(i as usize)).map_or(loc, |o| o.1);
+                if let Some((k, line)) = source(loc) {
                     known.push((start, end, Site::Line(k, line)));
                 }
             }
@@ -242,7 +245,7 @@ impl Profile {
             }
         }
         spans.sort_unstable_by_key(|s| s.0);
-        let calls = self.operations.iter().map(|&(name, loc, _)| (0, 0, Site::Call(name, code.locs.0[loc as usize])));
+        let calls = self.operations.iter().map(|&(name, loc, _)| (0, 0, Site::Call(name, source(loc))));
         let n = spans.len();
         let (ranges, sites) = spans.into_iter().chain(calls).map(|(start, end, site)| {
             (Range { start, end, hits: AtomicU64::new(0) }, site)
@@ -279,7 +282,7 @@ pub(super) fn call_place() -> i64 {
 #[derive(Clone, Copy)]
 enum Site {
     Line(usize, u32),
-    Call(&'static str, (usize, u32)),
+    Call(&'static str, Option<(usize, u32)>),
     Other,
 }
 
@@ -295,11 +298,24 @@ impl Drop for Timer {
         let seconds = self.start.elapsed().as_secs_f64();
         let files = FILES.get().unwrap();
         let mut rows = BTreeMap::<String, BTreeMap<u32, u64>>::new();
+        // Count a line together with its library calls for the suggestion. Keep
+        // the breakdown below exclusive so every sample appears just once.
+        let mut focus = BTreeMap::new();
         let mut total = 0;
         let hits = RANGES.get().unwrap().iter().map(|r| r.hits.load(Ordering::Relaxed));
         for (site, n) in self.sites.iter().copied().zip(hits).chain([(Site::Other, other)]) {
             if n == 0 { continue; }
             total += n;
+            let at = match site {
+                Site::Line(k, line) => Some((k, line)),
+                Site::Call(_, at) => at,
+                Site::Other => None,
+            };
+            if let Some((k, line)) = at.filter(|&(k, line)| self.profile.starts[k].2 != 0 && line != 0) {
+                let counts = focus.entry((k, line)).or_insert_with(BTreeMap::new);
+                let op = if let Site::Call(name, _) = site { name } else { "" };
+                *counts.entry(op).or_insert(0u64) += n;
+            }
             let (label, line) = match site {
                 Site::Line(k, line) => {
                     let (_, name, file, first) = &self.profile.starts[k];
@@ -313,7 +329,8 @@ impl Drop for Timer {
                         (format!("{name:<16} {}:{first}", files[*file]), line)
                     }
                 }
-                Site::Call(name, (f, l)) => {
+                Site::Call(name, at) => {
+                    let (f, l) = at.map_or((0, 0), |(k, l)| (self.profile.starts[k].2, l));
                     let name = match name {
                         "sort_by" => "sortBy",
                         "unique" => "copy list",
@@ -333,13 +350,29 @@ impl Drop for Timer {
         eprintln!("{seconds:.2} s, {digits} samples");
         let percent = |n: u64| n as f64 * 100.0 / total as f64;
         let mut rows: Vec<_> = rows.into_iter().map(|(label, lines)| (label, lines.values().sum::<u64>(), lines)).collect();
+        if total < 100 {
+            eprintln!("Try a longer run for a clearer CPU profile.");
+        } else if let Some(((k, line), counts)) = focus.into_iter().max_by_key(|(_, c)| c.values().sum::<u64>()) {
+            let (_, name, file, _) = &self.profile.starts[k];
+            let most = counts.iter().max_by_key(|(_, n)| **n).unwrap().0;
+            let action = match *most {
+                "sort" | "sort_by" => "sorting once and reusing the result",
+                "unique" | "slice_list" | "push" | "list" | "release" => "reusing a list instead of making a fresh one each time",
+                "concat" | "int_text" | "float_text" => "building text once and reusing it",
+                "find_int" | "find_text" => "saving the result of repeated lookups",
+                _ => "computing repeated values once",
+            };
+            eprintln!("Try {action} in {name} at {}:{line} ({:.1} % including library calls).", files[*file], percent(counts.values().sum()));
+        } else {
+            eprintln!("Try profiling a smaller part of the program to isolate the library work.");
+        }
         rows.sort_by_key(|r| std::cmp::Reverse(r.1));
         for (label, n, lines) in rows {
             let mut row = format!("{:5.1} %  {label}", percent(n));
             let mut lines: Vec<_> = lines.into_iter().collect();
             lines.sort_by_key(|l| std::cmp::Reverse(l.1));
-            for (line, hits) in lines.into_iter().take(3) {
-                if line != 0 { row += &format!("   line {line}: {:.1} %", percent(hits)); }
+            for (line, hits) in lines.into_iter().filter(|l| l.0 != 0).take(3) {
+                row += &format!("   line {line}: {:.1} %", percent(hits));
             }
             eprintln!("{row}");
         }

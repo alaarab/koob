@@ -2115,9 +2115,8 @@ static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
     if (code == 0) {
         in_rounds = 1;
         rounds(VAL(args), from, to);
-    }
+    } else no_call();
     in_rounds = 0;
-    no_call();
     if (code == STACK) after_overflow();
     return code;
 }
@@ -3398,9 +3397,8 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
         thread.active = 1;
         if (timeout_ms) set_timer(timeout_ms);
         value = f();
-    }
+    } else no_call();
     thread.active = 0;
-    no_call();
     if (timeout_ms) set_timer(0);
     if (code == STACK) after_overflow();
     run_frame = 0;

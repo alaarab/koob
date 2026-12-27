@@ -7,7 +7,7 @@ Programs run with the optimizer, without it, with every loop on several cores, a
 memory that is used after it was given back, or never given back. It counts the ways, and fails if one gets rare.
 Usage: python3 tests/fuzz_copies.py COMPILER SEED SECONDS"""
 import collections, copy, os, pathlib, random, re, subprocess, sys, tempfile, time
-from enough import Enough
+from enough import Enough, LONGER
 
 shapes = collections.Counter()
 FLAGS = "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-sanitize=alignment,shift,signed-integer-overflow,function -DCHECK_MEMORY -g -O0"
@@ -605,23 +605,30 @@ def checking(d):
     sys.exit("no clang here can check memory, which needs its address sanitizer")
 
 
-def coverage(seconds, clang):
+def coverage(seconds, clang, env=os.environ):
     if clang is None:
-        return Enough(seconds, programs=20)
-    return Enough(seconds, programs=20, with_checked_memory=5)
+        return Enough(seconds, env=env, programs=20)
+    return Enough(seconds, env=env, programs=20, with_checked_memory=5)
 
 
 def main():
     count, checked = 0, 0
+    def rare():
+        return [k for k in ALL if shapes[k] < count / 10]
+
     name = pathlib.Path(compiler).stem
     with tempfile.TemporaryDirectory() as d:
         clang = checking(pathlib.Path(d))
         # Looking for one can take longer than all the rest.
         enough = coverage(seconds, clang)
         path = pathlib.Path(d) / f"p.{name}"
-        while enough.more(programs=count, with_checked_memory=checked):
+        # A seed can need a few more programs to exercise every shape often enough.
+        while enough.more(programs=count, with_checked_memory=checked) or (count >= 50 and rare() and time.time() < enough.end + LONGER):
+            before = shapes.copy()
             code, want = program()
             if sum(map(len, want)) > 200_000:
+                shapes.clear()
+                shapes.update(before)
                 continue
             path.write_text(code)
             count += 1
@@ -642,8 +649,7 @@ def main():
     memory = "memory checks skipped on Windows" if clang is None else f"{checked} ran with checked memory"
     print(f"seed {seed}: in {count} programs, no copy changed with what it was made from. {memory} {enough}")
     print("  " + ", ".join(f"{v} {k}" for k, v in shapes.most_common()))
-    rare = [k for k in ALL if shapes[k] < count / 10]
-    assert count < 50 or not rare, f"these shapes got rare: {rare}"
+    assert count < 50 or not rare(), f"these shapes got rare: {rare()}"
 
 
 ALL = ["shared: " + s for s in ("assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "among a map's values", "looked up", "in a list and out", "from the end", "reduced",

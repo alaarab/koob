@@ -2,7 +2,7 @@
 a line or with the results of the tests, and never crash or hang.
 
 usage: fuzz_source.py COMPILER SEED SECONDS"""
-import concurrent.futures, pathlib, random, re, subprocess, sys, tempfile, threading, time
+import concurrent.futures, os, pathlib, random, re, subprocess, sys, tempfile, threading, time
 from enough import Enough
 
 compiler, seed, seconds = pathlib.Path(sys.argv[1]).resolve(), int(sys.argv[2]), float(sys.argv[3])
@@ -85,10 +85,10 @@ def make():
     return bytes(rnd.randrange(256) for _ in range(rnd.randrange(1, 60)))
 
 
-def wrong(source, path):
+def wrong(source, path, env):
     path.write_bytes(source)
     try:
-        r = subprocess.run([compiler, "test", path, "--no-cache"], capture_output=True, timeout=20)
+        r = subprocess.run([compiler, "test", path, "--no-cache"], capture_output=True, timeout=20, env=env)
     except subprocess.TimeoutExpired:
         return "it hangs"
     out = (r.stdout + r.stderr).decode(errors="replace")
@@ -108,19 +108,24 @@ lock, count = threading.Lock(), 0
 def work(k):
     global count
     path = pathlib.Path(d) / f"{k}.{name}"
-    while enough.more(programs=count):
+    while True:
         with lock:
+            # more() changes PIECE. Give each child its own settings without changing the
+            # process environment while the other thread is starting a child.
+            if not enough.more(programs=count):
+                break
+            env = enough.env.copy()
             source = make()
             count += 1
             n = count
-        why = wrong(source, path)
+        why = wrong(source, path, env)
         if why:
             keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_source_{seed}_{n}.{name}"
             keep.write_bytes(source)
             return f"{keep}: {why}"
 
 
-enough = Enough(seconds, programs=300)
+enough = Enough(seconds, env=os.environ.copy(), programs=300)
 with tempfile.TemporaryDirectory() as d, concurrent.futures.ThreadPoolExecutor(2) as pool:
     bad = [b for b in pool.map(work, range(2)) if b]
 if bad:

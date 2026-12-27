@@ -184,3 +184,17 @@ function start(): World { return { all: [{ kind: Kind.Remove, by: 2 }], kinds: [
     assert_eq!(why(w.read::<(UncheckedCase, String)>("all", "").err()), "Change is [Byte, Int], not [Byte, Text]");
     std::fs::remove_dir_all(folder("cases", "")).unwrap();
 }
+
+#[test]
+fn quick_with_two_grids() {
+    let code = "type Row = { a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int }
+type Grid = { a: Row, b: Row, c: Row, d: Row, e: Row, f: Row, g: Row, h: Row }
+function swap(ref a: Grid, ref b: Grid) { let tmp = a; a = b; b = tmp }
+";
+    let dir = folder("two-grids", code);
+    let s = Script::load(&dir).unwrap();
+    type Pair = ([i64; 64], [i64; 64]);
+    let swap = s.quick::<Pair, Pair>("swap").unwrap();
+    assert_eq!(swap.call(([1; 64], [2; 64])).unwrap(), ([2; 64], [1; 64]));
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -2,13 +2,13 @@
 use crate::check::{Cell, Global, Program, Slot, Ty};
 use crate::opt;
 use crate::ir::{given_body, kind, runtime_functions, Bin, Body, Inst, Locs, Lower, Un, R};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use crate::page::Page;
 use crate::web::Game;
 use std::rc::Rc;
 
-const RUNTIME: &str = include_str!("runtime.c");
+pub const RUNTIME: &str = include_str!("runtime.c");
 /// What a `Part` uses of the runtime that the program around it has. Its functions follow.
 const PART: &str = r#"
 typedef union { int64_t i; double f; } Slot;
@@ -43,8 +43,6 @@ static inline int64_t quick_unique(int64_t x, int64_t d) { return OBJ(x)->count 
 "#;
 
 pub enum Target {
-    /// Calls this function.
-    Native(usize),
     /// Exports what the page calls to run this game.
     Web(Game),
     /// The same for a page made of HTML.
@@ -57,7 +55,6 @@ impl Target {
     /// Whether this function is called from outside.
     fn needs(&self, i: usize) -> bool {
         match self {
-            Target::Native(main) => i == *main,
             Target::Web(g) => [Some(g.start), Some(g.update), Some(g.draw), g.sound].contains(&Some(i)),
             Target::Page(p) => [p.start, p.view, p.next].contains(&i) || p.memo.contains(&i),
             Target::Part(_) => true,
@@ -67,10 +64,15 @@ impl Target {
 
 struct Out {
     code: String,
+    /// The functions with more arguments than a browser can take individually.
+    packed: HashSet<usize>,
     /// The functions whose calls first look at what is known.
     memo: HashSet<usize>,
     texts: Vec<Rc<str>>,
-    lists: BTreeSet<u32>,
+    /// The kinds of lists that have a description here, whose number is the place in this.
+    lists: Vec<u32>,
+    /// What functions are called here, if not by their number.
+    names: Rc<HashMap<usize, String>>,
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
     /// Which registers of the function are pointers to an item.
@@ -97,13 +99,6 @@ fn ret_type(r: &[bool]) -> String {
         _ => format!("struct ret_{}", r.iter().map(|&f| if f { 'f' } else { 'i' }).collect::<String>()),
     }
 }
-/// The functions of a `Part` hand on a pointer to what they need of the heap.
-fn head(i: usize, b: &Body, part: bool) -> String {
-    let params: Vec<String> = part.then(|| "Run *restrict run".into()).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
-    let params = if params.is_empty() { "void".into() } else { params.join(", ") };
-    format!("static {} f{i}({params})", ret_type(&b.returns))
-}
-
 /// A callback that changes its copy of the state takes a count of its own.
 fn keep_state(p: &Program, f: usize) -> String {
     let (_, ty, owned) = p.signatures[f].params[0];
@@ -114,18 +109,22 @@ fn keep_state(p: &Program, f: usize) -> String {
 }
 
 /// Returns the C code, and the table that turns a location's number into a file and line.
-pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) -> (String, Locs) {
+pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) {
     let mut locs = Locs::default();
     let bodies: Vec<Body> = funcs.iter().map(|&i| match &target {
         Target::Part(given) if given.contains(&i) => given_body(p, i, given.iter().position(|&g| g == i).unwrap() as i64),
         _ => Lower::func(p, &mut locs, i),
     }).collect();
-    let (bodies, funcs) = opt::program(p, funcs, bodies, &mut [], |i| target.needs(i), matches!(target, Target::Native(_)));
+    let (bodies, funcs) = opt::program(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false);
     let funcs = &funcs;
-    let mut o = Out {
-        code: String::new(),
-        memo: if let Target::Page(p) = &target { p.memo.clone() } else { HashSet::new() },
-        texts: vec![], lists: BTreeSet::new(), part: matches!(target, Target::Part(_)), counted: false, places: vec![], apart: vec![], line: 0, single: p.single };
+    let mut o = Out::new(p);
+    if let Target::Page(p) = &target {
+        o.memo = p.memo.clone();
+    }
+    // A browser accepts up to 1000 parameters. Leave room for the return address
+    // of a struct and the runtime pointer. A Part can be built into a wasm program too.
+    o.packed.extend(funcs.iter().zip(&bodies).filter_map(|(&i, b)| (b.params > 998).then_some(i)));
+    o.part = matches!(target, Target::Part(_));
     if o.part {
         o.lists = (0..p.types.list_count()).collect();
     }
@@ -154,47 +153,17 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
         s.push_str(RUNTIME);
     }
     s.push_str("\n// ---- The program ----\n\n");
-    let shapes: BTreeSet<&Vec<bool>> = bodies.iter().map(|b| &b.returns).filter(|r| r.len() > 1).collect();
-    for r in shapes {
-        let fields: String = r.iter().enumerate().map(|(i, &f)| format!("{} v{i}; ", c_type(f))).collect();
-        writeln!(s, "{} {{ {fields}}};", ret_type(r)).unwrap();
-    }
-    // Every kind of list that these lists hold needs a description too.
-    let mut todo: Vec<u32> = o.lists.iter().copied().collect();
-    while let Some(l) = todo.pop() {
-        for k in p.types.slots(p.types.item(l)) {
-            if let Slot::List(k) = k {
-                if o.lists.insert(k) {
-                    todo.push(k);
-                }
-            }
-        }
-    }
-    for l in &o.lists {
-        writeln!(s, "static const Desc d{l};").unwrap();
-    }
-    for &l in &o.lists {
-        let (slots, layout) = (p.types.slots(p.types.item(l)), p.layout(l));
-        let kinds: Vec<String> = slots
-            .iter()
-            .zip(&layout.cells)
-            .map(|(&s, &(at, cell))| {
-                let inner = if let Slot::List(l) = s { format!("&d{l}") } else { "NULL".into() };
-                format!("{{{}, {at}, {{{inner}}}}}", kind(s, cell))
-            })
-            .collect();
-        let refs = slots.iter().filter(|s| s.is_ref()).count();
-        writeln!(s, "static const SlotKind k{l}[] = {{{}}};", kinds.join(", ")).unwrap();
-        writeln!(s, "static const Desc d{l} = {{{}, {refs}, {}, k{l}, {}}};", slots.len(), layout.size, p.floats(l) as u8).unwrap();
-    }
-    for (i, t) in o.texts.iter().enumerate() {
-        let n = t.len();
-        let bytes: Vec<String> = t.bytes().map(|b| b.to_string()).collect();
-        let body = if n == 0 { "0".into() } else { bytes.join(",") };
-        writeln!(s, "static struct {{ Obj o; uint8_t b[{}]; }} t{i} = {{{{FOREVER, {n}, {n}, {{NULL}}}}, {{{body}}}}};", n.max(1)).unwrap();
-    }
+    o.shapes(bodies.iter(), &mut s);
+    o.data(p, &mut s);
     for (&i, b) in funcs.iter().zip(&bodies) {
-        writeln!(s, "{};", head(i, b, o.part)).unwrap();
+        if o.packed.contains(&i) {
+            let fields: String = (0..b.params).map(|k| format!("{} r{k}; ", reg_type(b, k))).collect();
+            writeln!(s, "struct args{i} {{ {fields}}};").unwrap();
+            // This also packs calls from the entry points that pass the page's state.
+            let run = if o.part { "run, " } else { "" };
+            writeln!(s, "#define f{i}({run}...) packed{i}({run}(struct args{i}){{__VA_ARGS__}})").unwrap();
+        }
+        writeln!(s, "{};", o.head(i, b)).unwrap();
     }
     if let Target::Page(page) = &target {
         let memo = funcs.iter().zip(&bodies).filter(|(i, _)| page.memo.contains(i));
@@ -218,20 +187,8 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
                 writeln!(s, "static void c{i}(const int64_t *a, int64_t *r, Run *restrict run) {{{body} }}").unwrap();
             }
             let calls: Vec<String> = funcs.iter().map(|i| format!("c{i}")).collect();
-            let descs: String = o.lists.iter().map(|l| format!("&d{l}, ")).collect();
+            let descs: String = (0..o.lists.len()).map(|l| format!("&d{l}, ")).collect();
             writeln!(s, "static const Call calls[] = {{{}}};\nstatic const Desc *const descs[] = {{{descs}NULL}};", calls.join(", ")).unwrap();
-        }
-        Target::Native(main) => {
-            let rows: String = locs.0.iter().map(|l| format!("{{{},{}}},", l.0, l.1)).collect();
-            let files: String = files.iter().map(|f| format!("{f:?},")).collect();
-            writeln!(s, "static const int64_t locs[][2] = {{{rows}{{0,0}}}};\nstatic const char *const files[] = {{{files}}};").unwrap();
-            s.push_str("int main(int argc, char **argv) {\n    arg_count = argc - 1, arg_list = argv + 1;\n    rt_locs = locs, rt_files = files;\n    watch_stack();\n");
-            let left = "#ifdef CHECK_MEMORY\n    if (first.live) fprintf(stderr, \"%lld values were left in memory\\n\", (long long)first.live), exit(99);\n#endif\n";
-            if p.signatures[main].ret == Ty::Int {
-                writeln!(s, "    int64_t code = f{main}();\n{left}    return fflush(stdout) ? 1 : (int)code;\n}}").unwrap();
-            } else {
-                writeln!(s, "    f{main}();\n{left}    return fflush(stdout) ? 1 : 0;\n}}").unwrap();
-            }
         }
         Target::Page(Page { start, view, next, memo }) => {
             let find = |f: usize| &bodies[funcs.iter().position(|&i| i == f).unwrap()];
@@ -313,6 +270,188 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, files: &[String]) 
     (s, locs)
 }
 
+/// How many instructions a piece of an executable has at least, before the next can start, and at most, if its functions aren't larger.
+/// A program that isn't larger than one piece can be stays whole. The tests make pieces small with PIECE.
+const PIECE: (usize, usize) = (4_000, 16_000);
+/// A piece has a copy of its own of what its loops call in other pieces, so that clang can put it into the loop. That's for functions with up to
+/// so many instructions, and for so many instructions in all.
+const COPIED: (usize, usize) = (200, 2_000);
+/// How many places in the source a block of `Blocks` has.
+const BLOCK: usize = 1 << 12;
+
+/// Which places in the source each function has: blocks of numbers that depend on its name, so that they stay when others change.
+#[derive(Default)]
+struct Blocks {
+    taken: HashSet<usize>,
+    rows: Vec<(u32, usize, u32)>,
+}
+impl Blocks {
+    fn lower(&mut self, p: &Program, i: usize, name: u64) -> Body {
+        // The highest numbers mean that there is no place.
+        let all = (1 << 32) / BLOCK - 1;
+        let (mut at, mut blocks) = (name as usize % all, 1);
+        loop {
+            while at + blocks > all || (at..at + blocks).any(|k| self.taken.contains(&k)) {
+                at = if at + blocks >= all { 0 } else { at + 1 };
+            }
+            let first = (at * BLOCK) as u32;
+            let mut locs = Locs(vec![], None, first);
+            let body = Lower::func(p, &mut locs, i);
+            let need = locs.0.len().div_ceil(BLOCK).max(1);
+            if need <= blocks {
+                self.taken.extend(at..at + blocks);
+                self.rows.extend(locs.0.iter().enumerate().map(|(k, l)| (first + k as u32, l.0, l.1)));
+                return body;
+            }
+            blocks = need;
+        }
+    }
+}
+
+/// The C code of an executable that calls `main`: one file, or several for a large program. What clang makes of them belongs together.
+/// An edit changes only the files of the functions that it reaches, and the first one, which has the lines.
+pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Vec<String> {
+    let mut seen = HashMap::new();
+    let mut names = HashMap::new();
+    let hash = |s: &str| u64::from_le_bytes(blake3::hash(s.as_bytes()).as_bytes()[..8].try_into().unwrap());
+    for &i in funcs {
+        let (file, f) = &p.funcs[i];
+        let name = format!("{} {}", files.get(*file).map_or("", |f| f), p.named(f.name, Global::Func(i)));
+        // Functions without a name of their own count.
+        let n = seen.entry(name.clone()).and_modify(|n| *n += 1).or_insert(0);
+        names.insert(i, hash(&format!("{name} {n}")));
+    }
+    let mut blocks = Blocks::default();
+    let bodies = funcs.iter().map(|&i| blocks.lower(p, i, names[&i])).collect();
+    let (bodies, funcs) = opt::program(p, &mut Locs::default(), funcs, bodies, &mut [], |i| i == main, true);
+
+    // The rounds of a loop that cores share come after the function that has the loop.
+    let place: HashMap<usize, usize> = funcs.iter().enumerate().map(|(k, &f)| (f, k)).collect();
+    let mut order: Vec<Vec<usize>> = vec![];
+    for (k, _) in funcs.iter().enumerate().filter(|f| names.contains_key(f.1)) {
+        let mut group = vec![k];
+        let mut at = 0;
+        while let Some(&k) = group.get(at) {
+            opt::each(&bodies[k].code, &mut |i| if let Inst::Cores { f, .. } = i { group.push(place[f]) });
+            at += 1;
+        }
+        order.push(group);
+    }
+    let limits = std::env::var("PIECE").ok().and_then(|n| n.parse().ok()).map_or(PIECE, |n: usize| (n, 4 * n));
+    let several = bodies.iter().map(|b| opt::size(&b.code)).sum::<usize>() > limits.1;
+    let mut pieces: Vec<Vec<usize>> = vec![vec![]];
+    let mut size = 0;
+    for group in order {
+        let own: usize = group.iter().map(|&k| opt::size(&bodies[k].code)).sum();
+        // Where a piece ends depends on names, so after an edit most of them end where they did.
+        let ends = size >= limits.0 && names[&funcs[group[0]]] % 4 == 0;
+        if several && size > 0 && (ends || size + own > limits.1) {
+            pieces.push(vec![]);
+            size = 0;
+        }
+        size += own;
+        pieces.last_mut().unwrap().extend(group);
+    }
+
+    let mut home = vec![0; funcs.len()];
+    pieces.iter().enumerate().for_each(|(n, piece)| piece.iter().for_each(|&k| home[k] = n));
+    let called = |k: usize| {
+        let mut all = BTreeSet::new();
+        opt::each(&bodies[k].code, &mut |i| if let Inst::Call(_, f, ..) | Inst::Cores { f, .. } = i { all.insert(place[f]); });
+        all
+    };
+    fn in_loops(code: &[Inst], inside: bool, f: &mut impl FnMut(usize)) {
+        for i in code {
+            match i {
+                Inst::Loop(x) => in_loops(x, true, f),
+                Inst::If(_, x, y) => [x, y].into_iter().for_each(|x| in_loops(x, inside, f)),
+                Inst::Call(_, g, ..) if inside => f(*g),
+                _ => {}
+            }
+        }
+    }
+    let mut outside = HashSet::from([place[&main]]);
+    let mut copied = vec![];
+    for (n, piece) in pieces.iter().enumerate() {
+        let (mut copies, mut left) = (vec![], COPIED.1);
+        for &k in piece {
+            // All of what cores share are rounds of a loop.
+            in_loops(&bodies[k].code, !names.contains_key(&funcs[k]), &mut |f| {
+                let (to, size) = (place[&f], opt::size(&bodies[place[&f]].code));
+                if home[to] != n && size <= COPIED.0.min(left) && !copies.contains(&to) {
+                    left -= size;
+                    copies.push(to);
+                }
+            });
+        }
+        for &k in piece.iter().chain(&copies) {
+            outside.extend(called(k).into_iter().filter(|to| home[*to] != n && !copies.contains(to)));
+        }
+        copied.push(copies);
+    }
+    let mut written = HashMap::new();
+    for piece in &pieces {
+        let mut last = (0, 0);
+        for &k in piece {
+            last = if let Some(n) = names.get(&funcs[k]) { (*n, 0) } else { (last.0, last.1 + 1) };
+            written.insert(funcs[k], if last.1 == 0 { format!("f_{:x}", last.0) } else { format!("f_{:x}_{}", last.0, last.1) });
+        }
+    }
+    let written = Rc::new(written);
+    let code = |s: &mut String, n: usize| {
+        let mut o = Out::new(p);
+        o.names = written.clone();
+        let seen = |k: usize| several && outside.contains(&k) && !copied[n].contains(&k);
+        let mut heads = BTreeSet::new();
+        for &k in pieces[n].iter().chain(&copied[n]) {
+            heads.insert(k);
+            heads.extend(called(k));
+            let start = o.code.len();
+            o.func(funcs[k], &bodies[k]);
+            if seen(k) {
+                o.code.replace_range(start..start + "static ".len(), "");
+            }
+        }
+        o.shapes(heads.iter().map(|&k| &bodies[k]), s);
+        o.data(p, s);
+        // In the order of their names, because their numbers change with other functions.
+        let mut heads: Vec<(String, bool)> = heads.into_iter().map(|k| (o.head(funcs[k], &bodies[k]), seen(k))).collect();
+        heads.sort_unstable();
+        for (head, seen) in &heads {
+            writeln!(s, "{};", if *seen { &head["static ".len()..] } else { head }).unwrap();
+        }
+        s.push_str(&o.code);
+    };
+    const PROGRAM: &str = "\n// ---- The program ----\n\n";
+    let mut s = format!("{}{RUNTIME}{PROGRAM}", if several { "#define PIECES\n" } else { "" });
+    let first = place[&main];
+    if several {
+        writeln!(s, "{};", &{ let mut o = Out::new(p); o.names = written.clone(); o.head(main, &bodies[first]) }["static ".len()..]).unwrap();
+    } else {
+        code(&mut s, 0);
+    }
+    let rows: String = blocks.rows.iter().map(|l| format!("{{{},{},{}}},", l.0, l.1, l.2)).collect();
+    let files: String = files.iter().map(|f| format!("{f:?},")).collect();
+    writeln!(s, "static const int64_t locs[][3] = {{{rows}{{0,0,0}}}};\nstatic const char *const files[] = {{{files}}};").unwrap();
+    s.push_str("int main(int argc, char **argv) {\n    arg_count = argc - 1, arg_list = argv + 1;\n    rt_locs = locs, rt_files = files;\n    watch_stack();\n");
+    let left = "#ifdef CHECK_MEMORY\n    if (first.live) fprintf(stderr, \"%lld values were left in memory\\n\", (long long)first.live), exit(99);\n#endif\n";
+    let call = &written[&main];
+    if p.signatures[main].ret == Ty::Int {
+        writeln!(s, "    int64_t code = {call}();\n{left}    return fflush(stdout) ? 1 : (int)code;\n}}").unwrap();
+    } else {
+        writeln!(s, "    {call}();\n{left}    return fflush(stdout) ? 1 : 0;\n}}").unwrap();
+    }
+    let mut all = vec![s];
+    if several {
+        all.extend((0..pieces.len()).map(|n| {
+            let mut s = format!("#define PIECE\n{RUNTIME}{PROGRAM}");
+            code(&mut s, n);
+            s
+        }));
+    }
+    all
+}
+
 /// The registers that only ever hold the address of an item, to load from it or store to it. C
 /// compilers do several rounds of a loop at once only if they see such an address as a pointer.
 fn places(b: &Body) -> Vec<bool> {
@@ -368,8 +507,78 @@ fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
 }
 
 impl Out {
+    fn new(p: &Program) -> Out {
+        Out {
+            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
+            part: false, line: 0, single: p.single,
+        }
+    }
+    fn name(&self, i: usize) -> String {
+        self.names.get(&i).cloned().unwrap_or_else(|| format!("f{i}"))
+    }
+    /// The functions of a `Part` hand on a pointer to what they need of the heap.
+    fn head(&self, i: usize, b: &Body) -> String {
+        if self.packed.contains(&i) {
+            let run = if self.part { "Run *restrict run, " } else { "" };
+            return format!("static {} packed{i}({run}struct args{i} args)", ret_type(&b.returns));
+        }
+        let params: Vec<String> = self.part.then(|| "Run *restrict run".into()).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
+        let params = if params.is_empty() { "void".into() } else { params.join(", ") };
+        format!("static {} {}({params})", ret_type(&b.returns), self.name(i))
+    }
+    /// The structs that functions return which have several results.
+    fn shapes<'b>(&self, bodies: impl Iterator<Item = &'b Body>, s: &mut String) {
+        let shapes: BTreeSet<&Vec<bool>> = bodies.map(|b| &b.returns).filter(|r| r.len() > 1).collect();
+        for r in shapes {
+            let fields: String = r.iter().enumerate().map(|(i, &f)| format!("{} v{i}; ", c_type(f))).collect();
+            writeln!(s, "{} {{ {fields}}};", ret_type(r)).unwrap();
+        }
+    }
+    /// The number of the description of a kind of list.
+    fn list(&mut self, l: u32) -> usize {
+        self.lists.iter().position(|&x| x == l).unwrap_or_else(|| {
+            self.lists.push(l);
+            self.lists.len() - 1
+        })
+    }
+    /// The texts, and the descriptions of lists, that the code so far uses.
+    fn data(&mut self, p: &Program, s: &mut String) {
+        // Every kind of list that these lists hold needs a description too.
+        let mut rows = String::new();
+        let mut i = 0;
+        while let Some(&l) = self.lists.get(i) {
+            let (slots, layout) = (p.types.slots(p.types.item(l)), p.layout(l));
+            let kinds: Vec<String> = slots
+                .iter()
+                .zip(&layout.cells)
+                .map(|(&s, &(at, cell))| {
+                    let inner = if let Slot::List(l) = s { format!("&d{}", self.list(l)) } else { "NULL".into() };
+                    format!("{{{}, {at}, {{{inner}}}}}", kind(s, cell))
+                })
+                .collect();
+            let refs = slots.iter().filter(|s| s.is_ref()).count();
+            writeln!(rows, "static const SlotKind k{i}[] = {{{}}};", kinds.join(", ")).unwrap();
+            writeln!(rows, "static const Desc d{i} = {{{}, {refs}, {}, k{i}, {}}};", slots.len(), layout.size, p.floats(l) as u8).unwrap();
+            i += 1;
+        }
+        for i in 0..self.lists.len() {
+            writeln!(s, "static const Desc d{i};").unwrap();
+        }
+        s.push_str(&rows);
+        for (i, t) in self.texts.iter().enumerate() {
+            let n = t.len();
+            let bytes: Vec<String> = t.bytes().map(|b| b.to_string()).collect();
+            let body = if n == 0 { "0".into() } else { bytes.join(",") };
+            writeln!(s, "static struct {{ Obj o; uint8_t b[{}]; }} t{i} = {{{{FOREVER, {n}, {n}, {{NULL}}}}, {{{body}}}}};", n.max(1)).unwrap();
+        }
+    }
     fn func(&mut self, i: usize, b: &Body) {
-        writeln!(self.code, "{} {{", head(i, b, self.part)).unwrap();
+        writeln!(self.code, "{} {{", self.head(i, b)).unwrap();
+        if self.packed.contains(&i) {
+            for k in 0..b.params {
+                writeln!(self.code, "{} r{k} = args.r{k};", reg_type(b, k)).unwrap();
+            }
+        }
         self.places = places(b);
         for kind in ["int64_t", "double", "float", "char"] {
             let is = |&k: &usize| kind == if self.places[k] { "char" } else { reg_type(b, k) };
@@ -411,8 +620,8 @@ impl Out {
                 format!("r{r} = VAL(&t{k});")
             }
             Inst::Desc(r, l) => {
-                self.lists.insert(*l);
-                format!("r{r} = VAL(&d{l});")
+                let d = self.list(*l);
+                format!("r{r} = VAL(&d{d});")
             }
             Inst::Copy(r, a) => format!("r{r} = r{a};"),
             Inst::Bin(op, r, x, y, loc) => {
@@ -479,21 +688,21 @@ impl Out {
                 "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)OBJ(r{l})->len, 0)) rt_fail_index(r{i}, OBJ(r{l})->len, {loc}); r{r} = {}(BYTES(OBJ(r{l})) + r{i} * {n});", self.value(*r)
             ),
             Inst::KnownItem(r, l, i, n) => format!("r{r} = {}(BYTES(OBJ(r{l})) + r{i} * {n});", self.value(*r)),
-            Inst::Call(_, f, args) if self.memo.contains(f) => {
+            Inst::Call(_, f, args, _) if self.memo.contains(f) => {
                 let Inst::Call(outs, ..) = i else { unreachable!() };
                 let sets: String = outs.iter().enumerate().map(|(i, r)| format!(" r{r} = x.v{i};")).collect();
                 format!("{{ struct ret_iii x = m{f}({});{sets} }}", list(args))
             }
-            Inst::Call(outs, f, args) => match &outs[..] {
-                [] => format!("f{f}({});", pass(args)),
-                [r] => format!("r{r} = f{f}({});", pass(args)),
+            Inst::Call(outs, f, args, _) => match &outs[..] {
+                [] => format!("{}({});", self.name(*f), pass(args)),
+                [r] => format!("r{r} = {}({});", self.name(*f), pass(args)),
                 _ => {
                     let kinds: Vec<bool> = outs.iter().map(|&r| b.regs[r as usize]).collect();
                     let sets: String = outs.iter().enumerate().map(|(i, r)| format!(" r{r} = x.v{i};")).collect();
-                    format!("{{ {} x = f{f}({});{sets} }}", ret_type(&kinds), pass(args))
+                    format!("{{ {} x = {}({});{sets} }}", ret_type(&kinds), self.name(*f), pass(args))
                 }
             },
-            Inst::Runtime(out, name, args) => {
+            Inst::Runtime(out, name, args, _) => {
                 let set = out.map_or(String::new(), |r| format!("r{r} = "));
                 let how = if self.part && ["retain", "release", "unique"].contains(name) { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))
@@ -513,7 +722,7 @@ impl Out {
                 let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
                 let n = args.len();
                 let gets: String = outs.iter().enumerate().map(|(k, r)| format!(" r{r} = a[{}].{};", n + k, part(r))).collect();
-                format!("{{ Slot a[{}];{sets} rt_cores(VAL(f{f}), VAL(a), {n}, {}, r{from}, r{to});{gets} }}", n + outs.len() + 1, outs.len())
+                format!("{{ Slot a[{}];{sets} rt_cores(VAL({}), VAL(a), {n}, {}, r{from}, r{to});{gets} }}", n + outs.len() + 1, self.name(*f), outs.len())
             }
             Inst::If(c, x, y) => {
                 writeln!(self.code, "if (r{c}) {{").unwrap();

@@ -1,5 +1,24 @@
 # Changes
 
+## Unreleased
+
+- **Objects and enums can hold more than 64 values.** The new limit is 65,535 slots, counting nested fields and the tag of an enum.
+  The same limit applies separately to a call's arguments and to its results, including updated `ref` parameters.
+- **New: `koob run --profile PATH` and `koob test --profile PATH`** show which functions and lines take the CPU time, library work included. Some systems take
+  only about 100 samples a second, so let it run for a few seconds. On Linux and macOS, not on Windows.
+- **A program may use half of the computer's memory, and at most 64 GB.** Until 0.1.4 it was always 64 GB, so one that never stops asking for more could take
+  everything from the others. On Linux, a smaller memory limit on a container counts too. The message says how much the program may use. `MAX_MEMORY=16` in the environment allows 16 GB, for `koob run` and for executables. Only a plain number counts, and 0.1 is the least. A test may
+  still use 1 GB. Scripts in a program in Rust and pages in a browser are as before.
+- **`koob build` is faster for large programs.** It compiles them in pieces side by side, and keeps the pieces in the user's folder for caches, up to 500 MB and for two
+  weeks. A generated program of 36,000 lines takes 2.0 to 2.4 s instead of 4.7 on an Apple M4, and 0.4 s after a change to one line. Small programs are built as before.
+- When a program or a test fails, the message also shows the calls that led there, each with its file and line. This works with `run` and `test`, but not in executables. A program that runs out of time or stack never shows calls, also in a loop that cores share. On Windows only integer overflow and division by zero can show them, and not always.
+- Small functions that call themselves more than once, as for trees, are faster in `run`, `test` and executables.
+- `match` on a parameter that the function doesn't change is faster, because it no longer counts who holds the value.
+- Loops that call a function with a `match` on its parameter can now run on several cores.
+- Counting loops can omit integer overflow checks when the number of iterations and the changes on each iteration prove the result fits.
+- `koob impact PATH` compares recorded games after each save and reports the first tick that changed,
+  even if the final state agrees. Add `--against BASE` to compare two versions once.
+
 ## 0.1.4
 
 **Every version until 0.1.3 can compute a wrong result without an error, in one rare kind of program. Please update if you have it:** a `while` inside of

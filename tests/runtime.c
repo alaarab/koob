@@ -1,5 +1,7 @@
 // Check the amount of work directly, so the tests don't depend on machine speed.
 #define _GNU_SOURCE
+// Some compilers leave out `assert` when they optimize.
+#undef NDEBUG
 #include <assert.h>
 #include <string.h>
 static size_t compared;
@@ -88,7 +90,15 @@ static void short_loop(void) {
     assert(helper_count == 0);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+#ifdef __linux__
+    if (argc == 4) {
+        uint64_t want = strtoull(argv[3], NULL, 10);
+        assert(group_memory(argv[1], argv[2], (uint64_t)8 << 30) == want);
+        assert(group_memory(argv[1], argv[2], want / 2) == want / 2);
+        return 0;
+    }
+#endif
     short_loop();
     retained_sort();
     searches();

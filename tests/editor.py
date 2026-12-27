@@ -86,6 +86,11 @@ with tempfile.TemporaryDirectory(prefix="é ") as d:
     assert marks == [(2, 'the test "falls" failed: this expectation is false: the left side is 4, and the right is 2')], marks
     marks, _ = e.change(main, CODE.replace("+ 1 }", ""))
     assert len(marks) == 1 and "expected" in marks[0][1], marks
+    wide = "type Stats = { " + ", ".join(f"n{i}: int" for i in range(65)) + " }\n"
+    wide += "function last(s: Stats): int { return s.n64 }\n"
+    assert e.change(main, wide)[0] == []
+    marks, _ = e.change(main, wide.replace("s.n64", "s.n65"))
+    assert len(marks) == 1 and marks[0][0] == 1 and "n65" in marks[0][1], marks
     more = CODE + 'test("slow", () => { while (true) { } })\ntest("é", () => { const a = "é𝄞"; expect(twice(3) == 7) })\n'
     marks, _ = e.change(main, more)
     assert [m[0] for m in marks] == [4, 5], marks

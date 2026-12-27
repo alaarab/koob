@@ -89,7 +89,7 @@ fn source(path: &Path, id: &str) -> Result<String, String> {
     let inside = p.inside();
     p.checked(|program| {
         let all: Vec<usize> = (0..program.funcs.len()).collect();
-        let (c, locs) = cgen::generate(program, &all, cgen::Target::Part(ir::wanted(program, program.names).iter().map(|w| w.0).collect()), &[]);
+        let (c, locs) = cgen::generate(program, &all, cgen::Target::Part(ir::wanted(program, program.names).iter().map(|w| w.0).collect()));
         code = c;
         let about: Vec<String> = describe(program, program.names, &locs, &files, &inside).iter().map(|b| b.to_string()).collect();
         code += &format!("static const uint8_t about[] = {{{}}};\n", about.join(","));

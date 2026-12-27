@@ -1,6 +1,7 @@
 # Publishes a version to crates.io and npm, without a login or a stored token: both know this file and trust it.
-#   gh workflow run publish.yml --ref v0.1.4                    only tries it
-#   gh workflow run publish.yml --ref v0.1.4 -f publish=true    publishes, which can't be undone
+#   gh workflow run publish.yml --ref v0.1.5                    only tries it
+#   gh workflow run publish.yml --ref v0.1.5 -f publish=true    publishes to crates.io
+# Add -f npm=true to publish to npm too.
 # What is out already is skipped, so it can run again if only one of the two worked.
 name: Publish
 on:
@@ -8,6 +9,10 @@ on:
     inputs:
       publish:
         description: Really publish. Otherwise it is only tried
+        type: boolean
+        default: false
+      npm:
+        description: Also publish to npm
         type: boolean
         default: false
   # Tries itself when it changes.
@@ -57,7 +62,10 @@ jobs:
             case $(curl -s -o /dev/null -A koob-publish -w '%{http_code}' "$1") in 200) echo yes;; 404) echo no;; *) echo "::error::no clear answer from $1" >&2; return 1;; esac
           }
           crate=$(is_out "https://crates.io/api/v1/crates/koob/$version")
-          npm=$(is_out "https://registry.npmjs.org/koob/$version")
+          npm=disabled
+          if [ "${{ inputs.npm }}" = true ]; then
+            npm=$(is_out "https://registry.npmjs.org/koob/$version")
+          fi
           printf 'crate=%s\nnpm=%s\n' "$crate" "$npm" | tee -a "$GITHUB_OUTPUT"
 
   packages:
@@ -110,7 +118,7 @@ jobs:
     needs: [look, packages, crate]
     # `crate` is skipped if that is out already.
     if: >-
-      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && needs.look.outputs.npm == 'no'
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && inputs.npm && needs.look.outputs.npm == 'no'
       && needs.packages.result == 'success' && (needs.crate.result == 'success' || needs.crate.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 15

@@ -394,10 +394,11 @@ never("outside", (s: number) => s > 1)
 
 def copy_coverage():
     from fuzz_copies import coverage
-    windows = coverage(0, None)
+    # These checks run alongside other builds. Never change PIECE or the cache folder for those.
+    windows = coverage(0, None, env={})
     assert windows.more(programs=19, with_checked_memory=0)
     assert not windows.more(programs=20, with_checked_memory=0)
-    checked = coverage(0, "clang")
+    checked = coverage(0, "clang", env={})
     assert checked.more(programs=20, with_checked_memory=4)
     assert not checked.more(programs=20, with_checked_memory=5)
     return "require memory checks where supported"
@@ -586,6 +587,116 @@ def optimized(file):
     return f"{count} tests"
 
 
+def in_pieces():
+    """A large executable is compiled in pieces, and only what an edit changed is compiled again."""
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        env = {**os.environ, "XDG_CACHE_HOME": str(d / "kept"), "PIECE": "20"}
+        code, exe = d / "code", d / "native"
+        code.mkdir()
+        # Each of these needs more memory than there is so far, and most are in pieces of their own.
+        big = [f"function big{i}(n: int): int[] {{ let xs: int[] = []; for (let i = 0; i < n; i++) xs.push(i * {i + 1}); return xs }}\n" for i in range(8)]
+        funcs = [f"""function f{i}(xs: int[], n: int): int {{
+  let all = 0
+  for (const x of xs) {{ all = (all * {i + 3} + x) % 1000003 }}
+  return n > 0 ? all + f{(i + 7) % 40}(xs, n - 1) : all
+}}
+""" for i in range(40)]
+        def write():
+            (code / f"a.{name}").write_text("".join(funcs[:20] + big[::2]))
+            (code / f"b.{name}").write_text("".join(funcs[20:] + big[1::2]))
+            (code / f"main.{name}").write_text("function main() uses Console { const xs = args().map(a => parseInt(a)); console.log(f3(xs, 30)); "
+                "const all = [" + ", ".join(f"big{i}({200_000 * (i + 1)})" for i in range(8)) + "]; for (const b of all) console.log(b.length + b[b.length - 1]); console.log(xs[1]) }\n")
+        def build():
+            """How many pieces were compiled. The program has to do the same as with `run`, and fail on the same line."""
+            before = {f: f.stat().st_ino for f in d.glob("kept/*/objects/*.o")}
+            r = subprocess.run([compiler, "build", code, "-o", exe], env=env, capture_output=True, text=True, timeout=300)
+            assert r.returncode == 0, r.stdout + r.stderr
+            for given in (["5", "6", "7"], ["9"]):
+                live, built = (subprocess.run([*cmd, *given], capture_output=True, text=True, timeout=60) for cmd in ([compiler, "run", code], [exe]))
+                assert live.stdout == built.stdout != "" and live.returncode == built.returncode, (live, built)
+                assert live.stderr.split("\n")[0].split(name)[-1] == built.stderr.split("\n")[0].split(name)[-1], (live.stderr, built.stderr)
+            return sum(f not in before or before[f] != f.stat().st_ino for f in d.glob("kept/*/objects/*.o"))
+        write()
+        first = build()
+        assert first > 10, first
+        assert build() == 0
+        funcs[5] = funcs[5].replace("all = 0", "all = 1")
+        write()
+        assert (changed := build()) == 1, changed
+        # Only the piece with the lines changes, not those whose lines moved.
+        funcs[0] = "\n\n" + funcs[0]
+        write()
+        assert (changed := build()) == 1, changed
+        # A function more changes its own piece and perhaps where one ends.
+        funcs[10] = "function more(n: int): int { return n * 5 % 77 }\n" + funcs[10].replace("return n > 0", "return more(n) > 200")
+        write()
+        assert 1 <= (changed := build()) <= 4, changed
+        # A type changes in one file, and others use it: the order of its fields, what they are, and how many.
+        shape = "type Shape = { a: int, b: number, name: string }\n"
+        funcs[1] = shape + funcs[1]
+        funcs[30] = "function made(n: int): Shape { return { a: n, b: n / 4, name: `s${n}` } }\nfunction area(s: Shape): number { return s.a * s.b + s.name.length }\n" + funcs[30].replace("return n > 0", "let list = xs.map(x => made(x)); list.push(made(n))\n  for (const s of list) all += int(area(s))\n  return n > 0")
+        write()
+        build()
+        for new in ("{ name: string, b: number, a: int }", "{ name: string, b: number, a: number }", "{ a: int, b: number, name: string }"):
+            funcs[1] = funcs[1].replace(funcs[1].split("\n")[0], "type Shape = " + new)
+            write()
+            assert (changed := build()) > (0 if new not in shape else -1), (new, changed)
+        # What the disk damaged is made again, also if it could still be linked.
+        kept = list(d.glob("kept/*/objects/*.o"))
+        for k, f in enumerate(kept):
+            data = bytearray(f.read_bytes())
+            data[len(data) * (k % 7 + 1) // 9] ^= 1
+            f.write_bytes(bytes(data) if k % 3 else b"nothing" if k % 2 else data[:len(data) // 2])
+        assert build() >= first
+        assert build() == 0
+        # Another clang, one that adds flags of its own, or other settings: nothing of before is used.
+        if sys.platform != "win32":
+            env["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
+            assert build() >= first
+            clang = d / "clang"
+            for says, more in (("exec", ""), ("echo other; exec", ""), ("exec", "-DOTHER")):
+                clang.write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ {says} {os.environ.get("CLANG", "clang")} --version; exit; }}\nexec {os.environ.get("CLANG", "clang")} {more} "$@"\n')
+                clang.chmod(0o755)
+                env["CLANG"] = str(clang)
+                assert (changed := build()) >= first, (says, more, changed)
+                assert build() == 0
+            # The same script, found by its name.
+            del env["CLANG"]
+            env["PATH"] = f"{d}{os.pathsep}{os.environ['PATH']}"
+            real = shutil.which(os.environ.get("CLANG", "clang"))
+            for more in ("-DONE", "-DTWO"):
+                clang.write_text(f'#!/bin/sh\nexec {real} {more} "$@"\n')
+                assert (changed := build()) >= first, (more, changed)
+                assert build() == 0
+            # What clang itself takes from the environment, and a header that changes in its place.
+            env["CCC_OVERRIDE_OPTIONS"] = "# +-DTHREE"
+            assert (changed := build()) >= first, changed
+            env["CPATH"] = str(d / "headers")
+            (d / "headers").mkdir()
+            for more in ("", "#define FOUR 4\n"):
+                (d / "headers" / "stdio.h").write_text("#include_next <stdio.h>\n" + more)
+                assert (changed := build()) >= first or not more, changed
+                assert build() == 0
+        # Several builds at once, of two programs that differ in one function, with nothing kept at first.
+        shutil.rmtree(d / "kept")
+        shutil.copytree(code, d / "other")
+        path = d / "other" / f"a.{name}"
+        path.write_text(path.read_text().replace("let all = 1", "let all = 2"))
+        for _ in range(2):
+            at_once = [(folder, d / f"at-once-{k}", subprocess.Popen([compiler, "build", folder, "-o", d / f"at-once-{k}"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+                       for k, folder in enumerate([code, d / "other"] * 2)]
+            for folder, exe_, p in at_once:
+                said = p.communicate(timeout=300)[0]
+                assert p.returncode == 0, said
+                assert run(exe_, "5", "6", "7") == run(compiler, "run", folder, "5", "6", "7")
+        # What changes while it runs is there only once. Without `static`, everything that a piece has of its own shows.
+        code = run(os.environ.get("CLANG", "clang"), "-std=gnu11", "-w", "-DPIECE", "-Dstatic=", "-D_Thread_local=", "-S", "-emit-llvm", "src/runtime.c", "-o", "-")
+        own = {n for n, how in re.findall(r"^@(\w+) = (.*?)\bglobal ", code, re.M) if "external" not in how}
+        assert "rt_empty" in own and own <= {"rt_empty", "chars", "guesses"}, own
+    return f"{first} pieces"
+
+
 def out_of_stack():
     """Endless calls end with a reason, in a built program too. What was printed before is not lost, even if it runs out while printing."""
     with tempfile.TemporaryDirectory() as d:
@@ -603,6 +714,85 @@ function main() uses Console {
             assert r.returncode == 1 and r.stdout.startswith("before\n") and "ran out of stack" in r.stderr, (r.returncode, r.stdout[-200:], r.stderr[-500:])
             assert len(cmd) > 3 or cmd[-1] == "print" or r.stdout == "before\n", r.stdout[-200:]
     return "says so in 4 ways"
+
+
+def physical_memory():
+    if sys.platform == "win32":
+        import ctypes
+        # The size of what comes back, how full it is, and then how much there is in all.
+        found = (ctypes.c_uint64 * 8)(64)
+        assert ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(found))
+        return found[1]
+    total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGESIZE")
+    return group_memory(total, pathlib.Path("/proc/self/cgroup"), pathlib.Path("/sys/fs/cgroup")) if sys.platform == "linux" else total
+
+
+def group_memory(total, groups, root):
+    try:
+        lines = groups.read_text(errors="replace").splitlines()
+    except OSError:
+        return total
+    for line in lines:
+        _, controllers, path = line.split(":", 2)
+        if controllers and "memory" not in controllers.split(","):
+            continue
+        folder, limit = (root / "memory", "memory.limit_in_bytes") if controllers else (root, "memory.max")
+        for part in pathlib.PurePosixPath(path).parts[1:] if ".." not in path.split("/") else ():
+            folder /= part
+        while True:
+            try:
+                amount = int((folder / limit).read_text())
+                if amount > 0:
+                    total = min(total, amount)
+            except (ValueError, OSError):
+                pass
+            if folder == root or controllers and folder == root / "memory":
+                break
+            folder = folder.parent
+    return total
+
+
+def workers(total):
+    # Leave half for the system when possible. Even a small computer runs every check, one at a time.
+    return max(1, min(4, total // (2 << 30)))
+
+
+def memory():
+    """A program stops before it takes all memory from the others, and says how it can get more."""
+    assert [workers(n << 30) for n in (1, 2, 4, 6, 8, 16)] == [1, 1, 2, 3, 4, 4]
+
+    def says(limit):
+        gb = lambda b: f"{((b * 1000 + (1 << 29)) >> 30) / 1000:g} GB"
+        more = min(2 * limit, 64 << 30)
+        return f"ran out of memory. A program may use {gb(limit)}" + (f" here. MAX_MEMORY={gb(more)[:-3]} allows {gb(more)}" if limit < 64 << 30 else "")
+
+    usual = min(physical_memory() // 2 & ~0xffff, 64 << 30)
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / f"main.{name}").write_text("""
+function main() uses Console {
+  // The loop asks for all of its memory at once, so it fails before any of it is touched.
+  if (args().length > 0) { let xs: int[] = []; for (let i = 0; i < 20_000_000_000; i++) xs.push(i); console.log(xs.length) }
+  let s = "x"
+  console.log("before")
+  while (s.length < 1_000_000_000) s = s + s
+}
+test("t", () => { let s = "x"; while (s != "") { s = s + s } })
+""")
+        run(compiler, "build", d, "-o", f"{d}/native")
+        # Each process has its own limit. Both requests fail before touching the memory.
+        together = [start([*cmd, "much"], env={**os.environ, "MAX_MEMORY": limit})
+                    for cmd, limit in (([compiler, "run", d], "0.125"), ([f"{d}/native"], "1"))]
+        for p, limit in zip(together, (1 << 27, 1 << 30)):
+            out, error = finish(p, 20)
+            assert (p.returncode, out, error.splitlines()[0]) == (1, "", says(limit)), (out, error)
+        for cmd in ([compiler, "run", d], [f"{d}/native"]):
+            for set_, more, want in (("0.125", [], says(1 << 27)), ("0.25", [], "ran out of memory. A program may use 0.25 GB here. MAX_MEMORY=0.5 allows 0.5 GB"), ("0.5", [], says(1 << 29)), (None, ["much"], says(usual)), ("none", ["much"], says(usual)), ("512MB", ["much"], says(usual)), ("0.001", [], says(107374182)), ("0.3", [], says(322122547)), ("64", ["much"], says(64 << 30)), ("1000", ["much"], says(64 << 30))):
+                env = {k: v for k, v in os.environ.items() if k != "MAX_MEMORY"} | ({"MAX_MEMORY": set_} if set_ else {})
+                r = subprocess.run(cmd + more, capture_output=True, text=True, timeout=20, env=env)
+                assert (r.returncode, r.stdout, r.stderr.splitlines()[0]) == (1, "" if more else "before\n", want), (cmd, set_, want, r)
+        r = subprocess.run([compiler, "test", d], capture_output=True, text=True, timeout=60, env={**os.environ, "MAX_MEMORY": "0.125"})
+        assert "ran out of memory. A test may use 1 GB\n" in r.stdout, r
+    return f"stops at {usual / 2**30:g} GB unless told otherwise"
 
 
 def conditions():
@@ -656,10 +846,24 @@ def guide():
     return f"{len(blocks)} guide programs and {len(programs)} README examples"
 
 
-def runtime_work():
+def runtime_work(test="runtime"):
     with tempfile.TemporaryDirectory() as d:
-        program = pathlib.Path(d) / "runtime.exe"
-        subprocess.run(["clang", "-O2", "tests/runtime.c", *([] if sys.platform == "win32" else ["-pthread", "-lm"]), "-o", program], cwd=root, check=True, timeout=60)
+        program = pathlib.Path(d) / f"{test}.exe"
+        subprocess.run(["clang", "-O2", f"tests/{test}.c", *([] if sys.platform == "win32" else ["-pthread", "-lm"]), "-o", program], cwd=root, check=True, timeout=60)
+        if test == "runtime" and sys.platform == "linux":
+            fixture = pathlib.Path(d)
+            groups = fixture / "groups"
+            for version, controllers, folder, limit in ((2, "", fixture, "memory.max"), (1, "cpu,memory", fixture / "memory", "memory.limit_in_bytes")):
+                child = folder / "parent" / "child"
+                child.mkdir(parents=True)
+                groups.write_text(f"1:cpu:/unrelated\n{version}:{controllers}:/parent/child\n")
+                (child / limit).write_text("max" if version == 2 else str(2**63 - 4096))
+                (child.parent / limit).write_text(str(1 << 30))
+                for cap in (2 << 30, 1 << 29):
+                    (folder / limit).write_text(str(cap))
+                    want = min(cap, 1 << 30)
+                    assert group_memory(8 << 30, groups, fixture) == want
+                    subprocess.run([program, groups, fixture, str(want)], check=True, timeout=15)
         return subprocess.check_output([program], text=True, timeout=15).strip()
 
 
@@ -710,7 +914,14 @@ class Jobs(dict):
 
 jobs = Jobs({f"tests in {p}": (lambda p=p: tests(p)) for p in ["tests/language." + name, "tests/single." + name, "tests/lists." + name, "tests/trees." + name, "tests/change." + name, "tests/generics." + name, "tests/functions." + name, "tests/components." + name, "tests/texts." + name, "tests/control." + name, "tests/numbers." + name, "tests/modules", "tests/own/language", "tests/own/imports", "tests/own/names", "tests/own/compare", "tests/own/page", "tests/own/game", "tests/seen", *(f"examples/{e.name}" for e in sorted((root / "examples").iterdir()))]})
 jobs["failure messages"] = fails
+jobs["calls on failure"] = lambda: run(sys.executable, "tests/traces.py", compiler).strip()
+jobs["profiler"] = lambda: run(sys.executable, "tests/profiler.py", compiler).strip()
+jobs["samples at the end of the stack"] = lambda: runtime_work("profile")
+jobs[f"lines of a profile {seed}"] = lambda: run(sys.executable, "tests/fuzz_profile.py", compiler, seed, seconds).strip()
 jobs["zero bytes in file paths"] = file_paths
+jobs["tests in tests/wide"] = lambda: tests("tests/wide")
+jobs["wide state in the browser"] = lambda: browser("tests/wide", 12)
+jobs["wide recursive calls in the browser"] = lambda: browser("tests/wide-call", 12)
 jobs["draw and sound get copies in the browser"] = lambda: browser("tests/browser", 3)
 jobs["subnormal remainder in the browser"] = lambda: browser("tests/limits", 1)
 jobs["reading decimals"] = lambda: browser("tests/decimals", 1)
@@ -718,6 +929,7 @@ jobs["cached decimals"] = decimal_cache
 for e in sorted((root / "examples").iterdir()):
     if any("function draw(" in f.read_text() for f in e.glob(f"*.{name}")):
         jobs[f"{e.name} in the browser"] = lambda e=e: browser(f"examples/{e.name}", 12000)
+jobs[f"loops that count {seed}"] = lambda: run(sys.executable, "tests/fuzz_counts.py", compiler, seed, seconds).strip()
 jobs[f"order and names {seed}"] = lambda: run(sys.executable, "tests/fuzz_order.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
     jobs[f"random programs {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_values.py", compiler, s, seconds).strip()
@@ -754,6 +966,8 @@ jobs["rules that bots try to break"] = bots
 jobs["only text from outside"] = only_text
 jobs["programs with input"] = programs
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()
+jobs["late orders"] = lambda: run(sys.executable, "tests/late_orders.py", compiler).strip()
+jobs["replay impact"] = lambda: run(sys.executable, "tests/impact.py", compiler).strip()
 jobs["watching replays"] = watch_replays
 jobs["imports that change"] = imports
 
@@ -777,7 +991,9 @@ for f in ("trees", "change", "generics", "functions", "numbers"):
 jobs["the guide"] = guide
 jobs["what errors say"] = errors
 jobs["shared conditions"] = conditions
+jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
+jobs["a program that runs out of memory"] = memory
 def new():
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "new", f"{d}/app")
@@ -809,7 +1025,10 @@ def timed(name, job):
 
 
 failed = skips = 0
-with concurrent.futures.ThreadPoolExecutor(4) as pool:
+# Like each test, each program we start gets 1 GB. Four simultaneous programs can't each take half the
+# computer, and tests on small computers get the same allowance. memory() also checks the actual default.
+os.environ["MAX_MEMORY"] = "1"
+with concurrent.futures.ThreadPoolExecutor(workers(physical_memory())) as pool:
     todo = {pool.submit(timed, n, j): n for n, j in jobs.items() if word in n}
     for f in concurrent.futures.as_completed(todo):
         failed += f.exception() is not None

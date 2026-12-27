@@ -1,0 +1,106 @@
+"""A passing replay can still change, even when the last tick agrees."""
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+
+compiler = sys.argv[1]
+source = """function start(): int { return 0 }
+function step(w: int, input: int): int {
+  if (input == 0) return 0
+  return w + input * RATE
+}
+"""
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    code = root / ("main." + Path(compiler).stem)
+    replays = root / "replays"
+    replays.mkdir()
+    (replays / "idle.play").write_text("input 0\n1\n")
+    (replays / "reset.play").write_text("input 0\n0.5 input 1\n1 input 0\n2 expect world == 0\n")
+    (replays / "run.play").write_text("input 1\n1 expect world > 0\n")
+
+    def save(rate):
+        tmp = code.with_suffix(".new")
+        tmp.write_text(source.replace("RATE", rate))
+        tmp.replace(code)
+
+    save("1")
+    with subprocess.Popen([compiler, "impact", root], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as watcher:
+        lines = queue.Queue()
+        def listen():
+            for line in watcher.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        threading.Thread(target=listen, daemon=True).start()
+
+        def until(end):
+            out = ""
+            while True:
+                line = lines.get(timeout=15)
+                assert line is not None, out
+                out += line
+                if end in line:
+                    return out
+
+        try:
+            until("baseline: 3 replays")
+            save("2")
+            report = until("2 of 3 replays changed")
+            assert "reset.play: first difference at tick 31, same final state" in report, report
+            assert "run.play: first difference at tick 1, different final state" in report, report
+            assert "idle.play" not in report, report
+            save("missing")
+            until("missing")
+            save("1")
+            until("0 of 3 replays changed")
+        finally:
+            watcher.kill()
+            watcher.wait(timeout=5)
+
+    # Compare two trees once, without changing the baseline or writing pictures.
+    old = root / "old"
+    old.mkdir()
+    (old / code.name).write_text(source.replace("RATE", "1"))
+    (old / "replays").mkdir()
+    for path in replays.iterdir():
+        (old / "replays" / path.name).write_text(path.read_text())
+
+    def compare(status, expected):
+        r = subprocess.run([compiler, "impact", code, "--against", old], capture_output=True, text=True, timeout=20)
+        out = r.stdout + r.stderr
+        assert r.returncode == status and expected in out, out
+        return out
+
+    compare(0, "0 of 3 replays changed")
+    save("2")
+    out = compare(1, "2 of 3 replays changed")
+    assert f"{code}:2: edited function step" in out, out
+    save("0")
+    out = compare(2, "1 not compared")
+    assert "FAIL " in out
+    assert "run.play: first difference at tick 1, replay failed" in out, out
+    save("1")
+    (replays / "run.play").unlink()
+    (replays / "reset.play").write_text("input 1\n1\n")
+    (replays / "new.play").write_text("input 2\n1\n")
+    out = compare(2, "3 not compared")
+    assert "replay removed" in out and "new or edited replay" in out, out
+
+    draw = source.replace("RATE", "1") + "function draw(w: int) uses Canvas { clear(0) }\n"
+    code.write_text(draw)
+    (old / code.name).write_text(draw)
+    for directory in (replays, old / "replays"):
+        (directory / "idle.play").write_text("picture missing_extension\n")
+    compare(2, "has to end in .png")
+
+    for directory in (replays, old / "replays"):
+        (directory / "idle.play").write_text("input 1\n1092.25 picture frame.png\n")
+    compare(2, "3 not compared")
+    assert not Path("frame.png").exists() and not (root / "frame.png").exists()
+    (old / "replays" / "idle.play").write_text("input 1\n1092.27\n")
+    compare(2, "too many samples")

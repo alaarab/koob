@@ -17,7 +17,7 @@ FAIL h
 FAIL i
   tests/fails/fails.koob:22: this expectation is false: the left side is ab, and the right is abc
 FAIL j
-  tests/fails/fails.koob:23: ran out of memory
+  tests/fails/fails.koob:23: ran out of memory. A test may use 1 GB
 FAIL k
   tests/fails/fails.koob:29: this string isn't a whole number
 FAIL l
@@ -38,4 +38,5 @@ FAIL s
   tests/fails/fails.koob:38: this string isn't a number
 FAIL a loop around it is on the next line
   tests/fails/grow.koob:3: integer overflow, or division by zero
+  in grow, called from tests/fails/grow.koob:7
 20 failed, 0 passed, 0 cached

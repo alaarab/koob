@@ -1,0 +1,41 @@
+import { Address, Command, send, orders } from "./orders"
+
+enum Event { Replace, Deliver }
+type Parcel = { address: Address, label: string }
+type Client = { selected: Address }
+type World = { parcel: Parcel, pending: Command<string>, replaced: boolean, expected: string }
+
+function select(p: Parcel): Client { return { selected: p.address } }
+function labelParcel(c: Client): Command<string> { return send(c.selected, "Express") }
+
+function receive(ref p: Parcel, cmd: Command<string>) {
+  if (cmd.seen == p.address) p.label = cmd.action
+}
+
+function start(): World {
+  const parcel: Parcel = { address: { round: 4, target: 81 }, label: "" }
+  const client = select(parcel)
+  return { parcel, pending: labelParcel(client), replaced: false, expected: "" }
+}
+
+function step(w: World, event: Event): World {
+  match (event) {
+    Replace => {
+      w.parcel.address.target++
+      w.parcel.label = ""
+      w.replaced = true
+      w.expected = ""
+    }
+    Deliver => {
+      receive(w.parcel, w.pending)
+      if (!w.replaced) w.expected = "Express"
+    }
+  }
+  return w
+}
+
+function valid(w: World): boolean { return w.parcel.label == w.expected }
+
+test("a replacement parcel keeps its own label", { Files: real, Console: real }, () => {
+  orders("parcel", [Event.Replace, Event.Deliver], 2, start(), step, valid)
+})

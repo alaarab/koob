@@ -9,6 +9,15 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+// The live compiler numbers block parameters and call results with 16 bits. Check
+// while expanding fields too, since a few nested pairs can double in size at each level.
+fn check_width(line: u32, slots: usize, what: &str) -> Res<()> {
+    if slots > u16::MAX as usize {
+        return err(line, format!("{what} needs more than 65535 values including nested fields. Put some of them in a list"));
+    }
+    Ok(())
+}
+
 pub struct StructInfo {
     pub name: Sym,
     /// Name, type and first slot.
@@ -96,6 +105,15 @@ impl Types {
     }
     pub fn list_count(&self) -> u32 {
         self.lists.borrow().len() as u32
+    }
+    fn width(&self, t: Ty) -> usize {
+        match t {
+            Ty::Struct(s) => self.structs[s as usize].slots.len(),
+            Ty::Enum(e) => self.enums[e as usize].slots.len(),
+            Ty::Map(_) => 2,
+            Ty::Unit | Ty::Never | Ty::Empty => 0,
+            _ => 1,
+        }
     }
     pub fn slots(&self, t: Ty) -> Vec<Slot> {
         match t {
@@ -237,7 +255,7 @@ const F: Ty = Ty::Float;
 /// Builtins whose result is a list of what the table says.
 pub const LISTS: [&str; 2] = ["args", "list_files"];
 /// (name, parameters, result, effects, the runtime function's name after `rt_`)
-pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 37] = [
+pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 38] = [
     ("Date.now", &[], I, 1, "now"),
     ("sleep", &[I], Ty::Unit, 1, "sleep"),
     ("randomInt", &[I], I, 2, "random"),
@@ -259,6 +277,7 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 37] = [
     // What `drive` uses.
     ("Play.game", &[I], Ty::Unit, 0, "play_game"),
     ("Play.step", &[], Ty::Unit, 0, "play_step"),
+    ("Play.sample", &[I], Ty::Unit, 0, "play_sample"),
     ("Play.record", &[], Ty::Unit, 16, "play_record"),
     ("Play.picture", &[T], Ty::Unit, 16, "play_picture"),
     ("tone", &[F, F, F, F], Ty::Unit, 32, "tone"),
@@ -895,6 +914,7 @@ impl<'a> Program<'a> {
                 let free = |at: &usize| slots[*at..].starts_with(&own) && !used[*at..*at + own.len()].contains(&true);
                 let at = (1..slots.len()).find(free).unwrap_or(slots.len());
                 if at == slots.len() {
+                    check_width(e.line, slots.len() + own.len(), "this enum")?;
                     slots.extend(&own);
                     used.resize(slots.len(), false);
                 }
@@ -902,9 +922,6 @@ impl<'a> Program<'a> {
                 fields.push((t, at));
             }
             cases.push(Case { name: *name, fields, boxed });
-        }
-        if slots.len() > 64 {
-            return err(e.line, "an enum can hold at most 63 values. Put some of them in a list".into());
         }
         info.laid.set(Laid::Yes);
         info.cases.set(cases);
@@ -963,10 +980,8 @@ impl<'a> Program<'a> {
             let t = self.resolve(t, s.line)?;
             self.layout_inner(t)?;
             fields.push((*n, t, slots.len()));
+            check_width(s.line, slots.len() + self.types.width(t), "this struct")?;
             slots.extend(self.types.slots(t));
-        }
-        if slots.len() > 64 {
-            return err(s.line, "a struct can hold at most 64 values. Put some of them in a list".into());
         }
         info.laid.set(Laid::Yes);
         info.fields.set(fields);
@@ -1243,6 +1258,11 @@ enum Function {
 impl<'a> Program<'a> {
     /// Checks what a function does. `i` is its number, if there will be code for it.
     fn function(&self, file: usize, f: &Func, sig: &Signature, i: Option<usize>) -> Res<()> {
+        // Check the actual signature here, including each use of a generic function.
+        let width = |k: usize| self.types.width(sig.params[k].1);
+        check_width(f.line, (0..sig.params.len()).map(width).sum(), "this parameter list")?;
+        let results = self.types.width(sig.ret) + sig.refs.iter().copied().map(width).sum::<usize>();
+        check_width(f.line, results, "this result including `ref` parameters")?;
         let owner = match self.names.get(f.name) {
             n if n.starts_with(HANDLER) => "this handler".into(),
             n if n.starts_with(RULE) => "this rule".into(),

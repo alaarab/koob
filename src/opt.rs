@@ -8,7 +8,7 @@
 //! and which lists nothing else holds, which makes many checks unnecessary.
 use crate::check::{Cell, Program};
 use crate::{cores, single};
-use crate::ir::{Bin, Body, Inst, Spot, Un, R};
+use crate::ir::{Bin, Body, Inst, Locs, Site, Spot, Un, NO_CALL, R};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
@@ -44,7 +44,7 @@ const NO_EFFECT: [&str; 3] = ["list_eq", "hash_list", "last"];
 
 /// Optimizes all of a program's functions, and leaves out the ones that no code calls any
 /// more. `needed` says which have to stay.
-pub fn program(p: &Program, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body], needed: impl Fn(usize) -> bool, share: bool) -> (Vec<Body>, Vec<usize>) {
+pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body], needed: impl Fn(usize) -> bool, share: bool) -> (Vec<Body>, Vec<usize>) {
     // The tests compare each random program with what it does without this.
     if std::env::var_os("SKIP_OPTIMIZER").is_some() {
         return (bodies, funcs.to_vec());
@@ -60,7 +60,7 @@ pub fn program(p: &Program, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Bod
         while let Some((k, ready)) = todo.pop() {
             if ready {
                 let mut b = bodies[k].take().unwrap();
-                inline(&mut b, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
+                inline(&mut b, locs, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
                 body(p, &mut b);
                 done[k] = Some(b);
                 in_order.push(k);
@@ -73,7 +73,7 @@ pub fn program(p: &Program, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Bod
     let mut keep = HashSet::new();
     let mut todo: Vec<usize> = funcs.iter().copied().filter(|&i| needed(i)).collect();
     for t in tests.iter_mut() {
-        inline(t, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
+        inline(t, locs, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
         body(p, t);
         calls(&t.code, &mut |f| todo.push(f));
     }
@@ -87,8 +87,16 @@ pub fn program(p: &Program, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Bod
     let plain = if share { cores::plain(order.iter().map(|&k| (funcs[k], done[k].as_ref().unwrap()))) } else { Default::default() };
     let first = p.funcs.len();
     let mut chunks = vec![];
+    // How much code all copies of recursions may add. Clang makes more of each one, so a program with many would
+    // take long to build. The functions always come in the same order here, so the same ones get their share.
+    let all: usize = order.iter().map(|&k| size(&done[k].as_ref().unwrap().code)).sum();
+    let mut left = SMALL.max(all / 8);
     for &k in &order {
-        cores::body(done[k].as_mut().unwrap(), &plain, share.then_some(first), &mut chunks);
+        let b = done[k].as_mut().unwrap();
+        if share {
+            inline_self(b, funcs[k], locs, &mut left);
+        }
+        cores::body(b, &plain, share.then_some(first), &mut chunks);
     }
     for t in tests.iter_mut() {
         cores::body(t, &plain, share.then_some(first), &mut chunks);
@@ -110,6 +118,7 @@ fn body(p: &Program, b: &mut Body) {
     let mut o = Opt::new(p, std::mem::take(&mut b.regs), b.params);
     b.code = o.block(code);
     b.regs = o.regs;
+    b.new_origins();
     remove_unused(b);
 }
 
@@ -131,7 +140,7 @@ pub fn each(code: &[Inst], f: &mut impl FnMut(&Inst)) {
 }
 fn calls(code: &[Inst], f: &mut impl FnMut(usize)) {
     each(code, &mut |i| {
-        if let Inst::Call(_, g, _) = i {
+        if let Inst::Call(_, g, ..) = i {
             f(*g);
         }
     });
@@ -142,7 +151,7 @@ pub fn has_calls(code: &[Inst]) -> bool {
     calls(code, &mut |_| any = true);
     any
 }
-fn size(code: &[Inst]) -> usize {
+pub fn size(code: &[Inst]) -> usize {
     let mut n = 0;
     each(code, &mut |_| n += 1);
     n
@@ -165,11 +174,11 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             f(a, false);
             f(b, false);
         }
-        Inst::Call(outs, _, args) | Inst::Given(outs, _, args) => {
+        Inst::Call(outs, _, args, _) | Inst::Given(outs, _, args) => {
             args.iter_mut().for_each(|r| f(r, false));
             outs.iter_mut().for_each(|r| f(r, true));
         }
-        Inst::Runtime(out, _, args) => {
+        Inst::Runtime(out, _, args, _) => {
             args.iter_mut().for_each(|r| f(r, false));
             out.iter_mut().for_each(|r| f(r, true));
         }
@@ -197,36 +206,67 @@ fn leaves(code: &[Inst]) -> bool {
 
 // ---- Copying functions into their callers ----
 
-fn inline<'b>(b: &mut Body, find: &impl Fn(usize) -> Option<&'b Body>) {
+/// Copy one level of small branching recursions. Do this after inlining in callers so
+/// they don't grow with it, and never in scripts, where each call counts as a step.
+/// `left` is how many instructions the program may still grow by.
+fn inline_self(b: &mut Body, f: usize, locs: &mut Locs, left: &mut usize) {
+    let mut n = 0;
+    calls(&b.code, &mut |g| n += usize::from(g == f));
+    if n < 2 {
+        return;
+    }
+    let mut total = size(&b.code);
+    // Limit the added code to two small functions. Each copy uses its own registers.
+    if total > SMALL || n * total > (2 * SMALL).min(*left) {
+        return;
+    }
+    *left -= n * total;
+    let mut regs = b.regs.clone();
+    let mut origins = b.origins.clone();
+    let code = inline_block(b.code.clone(), &mut regs, &mut origins, &mut total, locs, &|g| (g == f).then_some(&*b));
+    b.regs = regs;
+    b.origins = origins;
+    b.code = code;
+}
+
+fn inline<'b>(b: &mut Body, locs: &mut Locs, find: &impl Fn(usize) -> Option<&'b Body>) {
     let mut has_calls = false;
     calls(&b.code, &mut |f| has_calls |= find(f).is_some());
     if has_calls {
         let mut total = size(&b.code);
         let code = std::mem::take(&mut b.code);
-        b.code = inline_block(code, &mut b.regs, &mut total, find);
+        b.code = inline_block(code, &mut b.regs, &mut b.origins, &mut total, locs, find);
     }
 }
-fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, total: &mut usize, find: &impl Fn(usize) -> Option<&'b Body>) -> Vec<Inst> {
+fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, origins: &mut Vec<u32>, total: &mut usize, locs: &mut Locs, find: &impl Fn(usize) -> Option<&'b Body>) -> Vec<Inst> {
     let mut out = Vec::with_capacity(code.len());
     for i in code {
         match i {
             Inst::If(c, x, y) => {
-                let x = inline_block(x, regs, total, find);
-                out.push(Inst::If(c, x, inline_block(y, regs, total, find)));
+                let x = inline_block(x, regs, origins, total, locs, find);
+                out.push(Inst::If(c, x, inline_block(y, regs, origins, total, locs, find)));
             }
-            Inst::Loop(x) => out.push(Inst::Loop(inline_block(x, regs, total, find))),
-            Inst::Call(outs, f, args) => {
+            Inst::Loop(x) => out.push(Inst::Loop(inline_block(x, regs, origins, total, locs, find))),
+            Inst::Call(outs, f, args, site) => {
                 let copy = find(f).filter(|g| {
                     let n = size(&g.code);
                     n <= SMALL && *total + n <= LARGE && regs.len() + g.regs.len() <= LARGE
                 });
                 let first = regs.len() as R;
-                let Some(code) = copy.and_then(|g| without_return(&g.code, &outs, first)) else {
-                    out.push(Inst::Call(outs, f, args));
+                let Some(mut code) = copy.and_then(|g| without_return(&g.code, &outs, first)) else {
+                    out.push(Inst::Call(outs, f, args, site));
                     continue;
                 };
+                for call in way(site, locs) {
+                    inside(&mut code, call, locs, &mut (NO_CALL, NO_CALL));
+                }
                 *total += size(&code);
-                regs.extend(&copy.unwrap().regs);
+                let g = copy.unwrap();
+                if !g.origins.is_empty() {
+                    origins.resize(regs.len(), 0);
+                    origins.extend(&g.origins);
+                }
+                regs.extend(&g.regs);
                 out.extend(args.iter().enumerate().map(|(k, &a)| Inst::Copy(first + k as R, a)));
                 out.extend(code);
             }
@@ -235,6 +275,47 @@ fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, total: &mut usize, fi
     }
     out
 }
+/// The calls that lead to a copy, from the innermost one. A call in a function that is copied into itself can already be
+/// a copy, from another function that it calls. Each call then goes around the copy by itself, so that the
+/// call of a `Site::Inside` is never a copy.
+fn way(site: u32, locs: &Locs) -> Vec<u32> {
+    let (mut calls, mut at) = (vec![], site);
+    if let Some(all) = &locs.1 {
+        while let Some(&Site::Inside(inner, call)) = all.sites.get(at as usize) {
+            calls.push(call);
+            at = inner;
+        }
+    }
+    if at != NO_CALL {
+        calls.push(at);
+    }
+    calls.reverse();
+    calls
+}
+/// Each copy gets its own locations. A runtime call still passes the original
+/// line as an integer, which the optimizer can share with other constants. `last` is a location and its
+/// copy, because much of what comes after each other is on one line.
+fn inside(code: &mut [Inst], site: u32, locs: &mut Locs, last: &mut (u32, u32)) {
+    for i in code {
+        match i {
+            Inst::If(_, x, y) => {
+                inside(x, site, locs, last);
+                inside(y, site, locs, last);
+            }
+            Inst::Loop(x) => inside(x, site, locs, last),
+            Inst::Runtime(_, _, _, at) if *at == NO_CALL => *at = site,
+            Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, _, _, _, at)
+            | Inst::Item(_, _, _, _, at) | Inst::Call(_, _, _, at) | Inst::Runtime(_, _, _, at) => {
+                if last.0 != *at {
+                    *last = (*at, locs.add(locs.0[*at as usize], Site::Inside(*at, site)));
+                }
+                *at = last.1;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The code with its registers moved up by `first`, and with the results in `outs` instead of
 /// returned. `None` if it returns from inside a loop.
 fn without_return(code: &[Inst], outs: &[R], first: R) -> Option<Vec<Inst>> {
@@ -293,6 +374,7 @@ fn remove_unused(b: &mut Body) {
     // Callers copy the whole register table. Keep the parameters in order and number the
     // rest as we see them, including unused results of calls that have to stay.
     let mut regs = b.regs[..b.params].to_vec();
+    let mut origins: Vec<u32> = b.origins.iter().take(b.params).copied().collect();
     let mut names = uses;
     names.fill(NOWHERE);
     cores::rename(&mut b.code, &mut |r, _| {
@@ -301,11 +383,13 @@ fn remove_unused(b: &mut Body) {
             if names[k] == NOWHERE {
                 names[k] = regs.len() as R;
                 regs.push(b.regs[k]);
+                origins.extend(b.origins.get(k));
             }
             *r = names[k];
         }
     });
     b.regs = regs;
+    b.origins = origins;
 }
 
 #[test]
@@ -313,13 +397,13 @@ fn inlining_keeps_only_live_registers() {
     let mut project = crate::project::Project::open("", false);
     project.add("identity", "function identity(x: int): int { return x }");
     project.checked(|p| {
-        let identity = || Body { params: 1, regs: vec![false], single: vec![], returns: vec![false], code: vec![Inst::Return(vec![0])] };
+        let identity = || Body { params: 1, regs: vec![false], origins: vec![], single: vec![], returns: vec![false], code: vec![Inst::Return(vec![0])] };
         let mut previous = identity();
         for _ in 0..25 {
             let mut next = identity();
             next.regs.extend([false, false]);
-            next.code = vec![Inst::Call(vec![1], 0, vec![0]), Inst::Call(vec![2], 0, vec![1]), Inst::Return(vec![2])];
-            inline(&mut next, &|_| Some(&previous));
+            next.code = vec![Inst::Call(vec![1], 0, vec![0], NO_CALL), Inst::Call(vec![2], 0, vec![1], NO_CALL), Inst::Return(vec![2])];
+            inline(&mut next, &mut Locs::default(), &|_| Some(&previous));
             body(p, &mut next);
             assert_eq!(next.regs.len(), 1);
             assert!(!has_calls(&next.code));
@@ -327,8 +411,8 @@ fn inlining_keeps_only_live_registers() {
         }
         let mut caller = identity();
         caller.regs.resize(LARGE, false);
-        caller.code.insert(0, Inst::Call(vec![1], 0, vec![0]));
-        inline(&mut caller, &|_| Some(&previous));
+        caller.code.insert(0, Inst::Call(vec![1], 0, vec![0], NO_CALL));
+        inline(&mut caller, &mut Locs::default(), &|_| Some(&previous));
         assert!(has_calls(&caller.code));
     }).unwrap();
 }
@@ -362,7 +446,7 @@ fn sweep(code: &mut Vec<Inst>, uses: &mut [u32]) -> bool {
             }
             Inst::Copy(a, b) if a == b => true,
             Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..) | Inst::Item(..) => false,
-            Inst::Runtime(Some(r), name, _) => uses[*r as usize] == 0 && (SAME_AGAIN.contains(name) || NO_EFFECT.contains(name)),
+            Inst::Runtime(Some(r), name, _, _) => uses[*r as usize] == 0 && (SAME_AGAIN.contains(name) || NO_EFFECT.contains(name)),
             Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _)
             | Inst::Load(r, ..) | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::KnownItem(r, ..) => uses[*r as usize] == 0,
             _ => false,
@@ -474,6 +558,9 @@ enum Def {
     Copy(R),
     Add(R, R),
     Sub(R, R),
+    /// Whether the first is less than the second, or less than or equal to it.
+    Less(R, R, bool),
+    Len,
     Unique(R),
     Load,
     Other,
@@ -750,7 +837,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                     self.unique.insert(v, self.shares);
                 }
             }
-            Inst::Call(outs, f, args) => {
+            Inst::Call(outs, f, args, site) => {
                 // What a function returns can be, or contain, what it was given.
                 if self.returns_refs(f) {
                     self.shares += 1;
@@ -763,9 +850,9 @@ impl<'p, 'a> Opt<'p, 'a> {
                     let v = self.value();
                     self.set(r, v);
                 }
-                out.push(Inst::Call(outs, f, args));
+                out.push(Inst::Call(outs, f, args, site));
             }
-            Inst::Runtime(r, name, args) => self.runtime(out, r, name, args),
+            Inst::Runtime(r, name, args, site) => self.runtime(out, r, name, args, site),
             Inst::If(c, x, y) => self.branch(out, c, x, y),
             Inst::Loop(code) => self.repeat(out, code),
             Inst::Break | Inst::Continue => out.push(i),
@@ -842,7 +929,7 @@ impl<'p, 'a> Opt<'p, 'a> {
             let (code, at) = (self.reg(false), self.reg(false));
             out.push(Inst::Int(code, ARITHMETIC));
             out.push(Inst::Int(at, loc as i64));
-            out.push(Inst::Runtime(None, "fail", vec![code, at]));
+            out.push(Inst::Runtime(None, "fail", vec![code, at], loc));
         }
         let small = |low: i128, high: i128| (low.max(i64::MIN as i128) as i64, high.min(i64::MAX as i128) as i64);
         let same = |s: &mut Self, out: &mut Vec<Inst>, a: R, v: V| s.give(out, r, v, Inst::Copy(r, a));
@@ -936,7 +1023,7 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
     }
 
-    fn runtime(&mut self, out: &mut Vec<Inst>, r: Option<R>, name: &'static str, args: Vec<R>) {
+    fn runtime(&mut self, out: &mut Vec<Inst>, r: Option<R>, name: &'static str, args: Vec<R>, site: u32) {
         let vals: Vec<V> = args.iter().map(|&a| self.get(a)).collect();
         let args: Vec<R> = args.iter().map(|&a| self.best(a)).collect();
         if name == "unique" && self.is_unique(vals[0]) {
@@ -948,9 +1035,9 @@ impl<'p, 'a> Opt<'p, 'a> {
             if matches!(name, "text_eq" | "slice_eq" | "is_int" | "is_float") {
                 self.narrow(v, 0, 1);
             }
-            return self.give(out, r, v, Inst::Runtime(Some(r), name, args));
+            return self.give(out, r, v, Inst::Runtime(Some(r), name, args, site));
         }
-        out.push(Inst::Runtime(r, name, args.clone()));
+        out.push(Inst::Runtime(r, name, args.clone(), site));
         match name {
             "retain" => {
                 self.shares += 1;
@@ -1107,8 +1194,11 @@ impl<'p, 'a> Opt<'p, 'a> {
                 Inst::Copy(r, a) => (r, Def::Copy(a)),
                 Inst::Bin(Bin::Add | Bin::AddFast, r, a, b, _) => (r, Def::Add(a, b)),
                 Inst::Bin(Bin::Sub | Bin::SubFast, r, a, b, _) => (r, Def::Sub(a, b)),
+                Inst::Bin(Bin::Lt, r, a, b, _) | Inst::Bin(Bin::Gt, r, b, a, _) => (r, Def::Less(a, b, false)),
+                Inst::Bin(Bin::Le, r, a, b, _) | Inst::Bin(Bin::Ge, r, b, a, _) => (r, Def::Less(a, b, true)),
+                Inst::Len(r, _) => (r, Def::Len),
                 Inst::Load(r, ..) => (r, Def::Load),
-                Inst::Runtime(Some(r), "unique", ref v) => (r, Def::Unique(v[0])),
+                Inst::Runtime(Some(r), "unique", ref v, _) => (r, Def::Unique(v[0])),
                 Inst::Store(_, s, _) => {
                     spots.insert(s);
                     return;
@@ -1149,7 +1239,7 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             let (d, u) = (self.reg(false), self.reg(false));
             self.inst(Inst::Desc(d, l), out);
-            let make = vec![Inst::Runtime(Some(u), "unique", vec![r, d]), Inst::Copy(r, u)];
+            let make = vec![Inst::Runtime(Some(u), "unique", vec![r, d], NO_CALL), Inst::Copy(r, u)];
             self.branch(out, c, make, vec![]);
             guarded.push(r);
             true
@@ -1159,7 +1249,12 @@ impl<'p, 'a> Opt<'p, 'a> {
             self.shares += 1;
         }
 
-        let ranges: Vec<Range> = watch.iter().map(|&r| if self.regs[r as usize] { ANY } else { self.bounds(r, &defs) }).collect();
+        let rounds = self.rounds(&code, &defs);
+        let mut nested = HashSet::new();
+        if rounds.is_some() { nested_writes(&code, &mut nested); }
+        let ranges: Vec<Range> = watch.iter().map(|&r| {
+            if self.regs[r as usize] { ANY } else { self.bounds(r, &defs, rounds.filter(|_| !nested.contains(&r))) }
+        }).collect();
         for again in [false, true] {
             for &s in &spots {
                 self.write_spot(s);
@@ -1197,15 +1292,15 @@ impl<'p, 'a> Opt<'p, 'a> {
         let mut shares = false;
         let mut held = vec![];
         each(code, &mut |i| match i {
-            Inst::Runtime(_, "retain", v) => {
+            Inst::Runtime(_, "retain", v, _) => {
                 shares = true;
                 held.push(v[0]);
             }
-            Inst::Runtime(_, "sort_by" | "sort", _) => shares = true,
-            Inst::Runtime(_, name, v) if COPIES.contains(name) => {
+            Inst::Runtime(_, "sort_by" | "sort", _, _) => shares = true,
+            Inst::Runtime(_, name, v, _) if COPIES.contains(name) => {
                 shares |= !stable.contains(&v[0]) && self.desc_of(v[1], defs).is_none_or(|l| self.holds_refs(l));
             }
-            Inst::Call(_, f, args) if self.returns_refs(*f) => {
+            Inst::Call(_, f, args, _) if self.returns_refs(*f) => {
                 shares = true;
                 held.extend(args);
             }
@@ -1227,41 +1322,115 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
         shares
     }
-    /// The range of an Int in a loop that only ever adds to it, or takes away from it.
-    fn bounds(&self, r: R, defs: &Map<R, Vec<Def>>) -> Range {
-        let (low, high) = if self.get(r) == 0 { return ANY } else { self.range[self.get(r) as usize] };
+    /// What is added to `r` to get `a`, in a loop.
+    fn added(&self, a: R, r: R, defs: &Map<R, Vec<Def>>, depth: u32) -> Option<(i128, i128)> {
         // The smallest and the largest number that a register can add.
-        fn step(o: &Opt, r: R, defs: &Map<R, Vec<Def>>, depth: u32) -> Range {
-            match defs.get(&r).map(|d| &d[..]) {
+        fn step(o: &Opt, r: R, defs: &Map<R, Vec<Def>>, depth: u32) -> (i128, i128) {
+            let (low, high) = match defs.get(&r).map(|d| &d[..]) {
                 None => o.range[o.get(r) as usize],
                 Some(&[Def::Int(n)]) => (n, n),
-                Some(&[Def::Copy(a)]) if depth < 8 => step(o, a, defs, depth + 1),
+                Some(&[Def::Copy(a)]) if depth < 8 => return step(o, a, defs, depth + 1),
                 _ => ANY,
-            }
-        }
-        /// Whether `a` is the value of `r` plus something that isn't negative, or the opposite.
-        fn moves(o: &Opt, a: R, r: R, up: bool, defs: &Map<R, Vec<Def>>, depth: u32) -> bool {
-            if a == r {
-                return true;
-            }
-            let fine = |by: R, up: bool| {
-                let (l, h) = step(o, by, defs, 0);
-                if up { l >= 0 } else { h <= 0 }
             };
-            match defs.get(&a).map(|d| &d[..]) {
-                Some(&[Def::Copy(b)]) if depth < 8 => moves(o, b, r, up, defs, depth + 1),
-                Some(&[Def::Add(x, y)]) if depth < 8 => {
-                    moves(o, x, r, up, defs, depth + 1) && fine(y, up) || moves(o, y, r, up, defs, depth + 1) && fine(x, up)
+            (low as i128, high as i128)
+        }
+        if a == r {
+            return Some((0, 0));
+        }
+        if depth == 8 {
+            return None;
+        }
+        let more = |x: R, by: (i128, i128)| self.added(x, r, defs, depth + 1).map(|(l, h)| (l + by.0, h + by.1));
+        match defs.get(&a).map(|d| &d[..]) {
+            Some(&[Def::Copy(b)]) => more(b, (0, 0)),
+            Some(&[Def::Add(x, y)]) => more(x, step(self, y, defs, 0)).or_else(|| more(y, step(self, x, defs, 0))),
+            Some(&[Def::Sub(x, y)]) => {
+                let (l, h) = step(self, y, defs, 0);
+                more(x, (-h, -l))
+            }
+            _ => None,
+        }
+    }
+    /// How many rounds a loop can start at most: each one begins with `if (i < end)`, and each one that ends adds to `i`.
+    fn rounds(&self, code: &[Inst], defs: &Map<R, Vec<Def>>) -> Option<i128> {
+        // The condition runs once more when it fails. A Copy here can write
+        // back a ref argument, so only allow computations of temporaries.
+        let start = code.iter().position(|i| !matches!(i, Inst::Int(..) | Inst::Len(..) | Inst::Bin(..)))?;
+        let Inst::If(c, yes, no) = &code[start] else { return None };
+        let Some(&[Def::Less(i, end, equal)]) = defs.get(c).map(|d| &d[..]) else { return None };
+        if !yes.is_empty() || !matches!(no[..], [Inst::Break]) {
+            return None;
+        }
+        let end = match defs.get(&end).map(|d| &d[..]) {
+            None => self.range[self.get(end) as usize].1,
+            Some(&[Def::Int(n)]) => n,
+            Some(&[Def::Len]) => LONGEST,
+            _ => return None,
+        };
+        // Only one place changes `i`, or a second one could take back what the first added. It has to run in each round that ends.
+        if self.get(i) == 0 || in_loop(defs.get(&i)?).count() != 1 {
+            return None;
+        }
+        for x in &code[start + 1..] {
+            match x {
+                Inst::Copy(r, a) if *r == i && self.added(*a, i, defs, 0).is_some_and(|a| a.0 >= 1) => {
+                    let first = self.range[self.get(i) as usize].0;
+                    return Some((end as i128 + equal as i128 - first as i128).max(0));
                 }
-                Some(&[Def::Sub(x, y)]) if depth < 8 => moves(o, x, r, up, defs, depth + 1) && fine(y, !up),
-                _ => false,
+                x if continues(x) => return None,
+                _ => {}
             }
         }
-        let all = |up: bool| in_loop(&defs[&r]).all(|d| match *d {
-            Def::Copy(a) => moves(self, a, r, up, defs, 0),
-            _ => false,
-        });
-        (if all(true) { low } else { i64::MIN }, if all(false) { high } else { i64::MAX })
+        None
+    }
+    /// Each write outside nested loops runs at most once per round. Include
+    /// zero for skipped writes and sum each direction separately, so even a
+    /// partial round (break, continue or an untaken branch) is covered.
+    fn bounds(&self, r: R, defs: &Map<R, Vec<Def>>, rounds: Option<i128>) -> Range {
+        let (low, high) = if self.get(r) == 0 { return ANY } else { self.range[self.get(r) as usize] };
+        let (mut down, mut up) = (0i128, 0i128);
+        for d in in_loop(&defs[&r]) {
+            let Def::Copy(a) = *d else { return ANY };
+            let Some((l, h)) = self.added(a, r, defs, 0) else { return ANY };
+            down += l.min(0);
+            up += h.max(0);
+        }
+        let mut range = (if down == 0 { low } else { i64::MIN }, if up == 0 { high } else { i64::MAX });
+        if let Some(rounds) = rounds {
+            let down = down.saturating_mul(rounds);
+            let up = up.saturating_mul(rounds);
+            // Several cores each start from 0, so what is added has to fit by itself too.
+            let most = i64::MAX as i128 / 2;
+            if down >= -most && low as i128 + down > i64::MIN as i128 {
+                range.0 = range.0.max((low as i128 + down) as i64);
+            }
+            if up <= most && high as i128 + up < i64::MAX as i128 {
+                range.1 = range.1.min((high as i128 + up) as i64);
+            }
+        }
+        range
+    }
+}
+
+/// Whether the code can go to the next round of the loop that it is in.
+fn continues(i: &Inst) -> bool {
+    match i {
+        Inst::Continue => true,
+        Inst::If(_, x, y) => x.iter().chain(y).any(continues),
+        _ => false,
+    }
+}
+/// These writes can happen more than once per round of the outer loop.
+fn nested_writes(code: &[Inst], nested: &mut HashSet<R>) {
+    for i in code {
+        match i {
+            Inst::Loop(x) => nested.extend(written(x)),
+            Inst::If(_, x, y) => {
+                nested_writes(x, nested);
+                nested_writes(y, nested);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1338,12 +1507,60 @@ pub fn written(code: &[Inst]) -> Vec<R> {
 fn first_unique(code: &[Inst], r: R) -> Option<R> {
     let mut found = None;
     each(code, &mut |i| match i {
-        Inst::Runtime(_, "unique", v) if v[0] == r && found.is_none() => found = Some(v[1]),
+        Inst::Runtime(_, "unique", v, _) if v[0] == r && found.is_none() => found = Some(v[1]),
         _ => {}
     });
     found
 }
 /// An inner loop might never start, even if the outer loop does.
 fn always_unique(code: &[Inst], r: R) -> bool {
-    code.iter().any(|i| matches!(i, Inst::Runtime(_, "unique", v) if v[0] == r))
+    code.iter().any(|i| matches!(i, Inst::Runtime(_, "unique", v, _) if v[0] == r))
+}
+
+#[test]
+fn recursion_borrows_the_input_of_a_match() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("tree", "enum Tree { Leaf(int), Fork(Tree, Tree) }
+        function totalTree(t: Tree): int { return match (t) { Leaf(n) => n, Fork(a, b) => totalTree(a) + totalTree(b) } }");
+    project.checked(|p| {
+        let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == "totalTree").unwrap();
+        let b = crate::ir::Lower::func(p, &mut Default::default(), i);
+        each(&b.code, &mut |i| assert!(!matches!(i, Inst::Runtime(_, "retain" | "release", ..))));
+    }).unwrap();
+}
+
+#[test]
+fn recursion_inlines_one_level_only_outside_a_script() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("count", "function countPaths(n: int): int { return n < 2 ? n : countPaths(n - 1) + countPaths(n - 2) }");
+    project.checked(|p| {
+        let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == "countPaths").unwrap();
+        for (share, expected) in [(false, 2), (true, 4)] {
+            let b = crate::ir::Lower::func(p, &mut Default::default(), i);
+            let (bodies, _) = program(p, &mut Default::default(), &[i], vec![b], &mut [], |_| true, share);
+            let mut n = 0;
+            calls(&bodies[0].code, &mut |_| n += 1);
+            assert_eq!(n, expected);
+        }
+    }).unwrap();
+}
+
+#[test]
+fn many_recursions_share_a_limit() {
+    let mut project = crate::project::Project::open("", false);
+    let code: String = (0..100).map(|i| format!("function count{i}(n: int): int {{ return n < 2 ? n : count{i}(n - 1) + count{i}(n - 2) }}\n")).collect();
+    project.add("count", &code);
+    project.checked(|p| {
+        let funcs: Vec<usize> = (0..p.funcs.len()).filter(|&i| p.names.get(p.funcs[i].1.name).starts_with("count")).collect();
+        let sizes = |share| {
+            let bodies = funcs.iter().map(|&i| crate::ir::Lower::func(p, &mut Default::default(), i)).collect();
+            program(p, &mut Default::default(), &funcs, bodies, &mut [], |_| true, share).0.iter().map(|b| size(&b.code)).collect::<Vec<_>>()
+        };
+        let (without, with) = (sizes(false), sizes(true));
+        assert_eq!(with.len(), 100);
+        let all = |v: &[usize]| v.iter().sum::<usize>();
+        assert!(all(&with) > all(&without) && all(&with) <= all(&without) * 5 / 4, "{} from {}", all(&with), all(&without));
+        // The same functions get their share each time.
+        assert_eq!(with, sizes(true));
+    }).unwrap();
 }

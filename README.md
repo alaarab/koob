@@ -55,6 +55,23 @@ cargo run --release --example engine
 - `examples/engine` is a program in Rust that runs Koob rules, takes snapshots, goes back in
   time, and takes over new rules while it runs.
 
+## Where the time goes
+
+On Linux and macOS, `koob run --profile PATH [ARGUMENTS]` and `koob test --profile PATH`
+print a profile to standard error. The test profile covers the `test` blocks, including
+those that passed last time. It leaves out games played by bots. The first
+line gives elapsed time and the number of CPU samples. Each percentage is a share of
+all samples, across cores. After 100 samples, the first suggestion points to the busiest
+known line in your code, counting its direct runtime calls too. Try the change and profile
+the same input again. The rows below count those calls separately.
+The busiest lines appear beside their function, even if it
+was copied into its caller. Work whose line isn't known shows only its function, and
+library work shows the calling line only if there is just one. `unknown` is time in
+neither, for example while cores wait for each other.
+Some systems take only about 100 samples for each second of CPU time, so let it run for
+a few seconds.
+Waiting for input uses little CPU, and a short run can finish before the first sample.
+
 ## If you know JavaScript
 
 [GUIDE.md](GUIDE.md) has the language and its whole library on one page. `koob guide` prints it, so an AI agent
@@ -128,7 +145,9 @@ These are different, and most of them on purpose:
 - **The same bits everywhere.** Decimals, `Math.sin` and the rest give identical results inside the
   compiler, in an executable and in WebAssembly, so replays and lockstep netcode agree.
 - **Mistakes stop the program.** Integer overflow and a wrong index are errors with a file and
-  a line, never a wrong number.
+  a line, never a wrong number. In `run` and `test`, the next lines show which calls led to the
+  mistake. For a long chain of calls, you see the first six and last six, and how many are in between.
+  Out of time or stack shows no calls. On Windows only integer overflow and division by zero can show them, and not always.
 - **An optimizer that knows more.** Values and declared effects tell it what can't change, so it
   takes out checks, copies and calls that a JavaScript engine has to keep.
 - **All cores without asking.** When the rounds of a loop, a `map` or a sum of ints don't depend on
@@ -214,6 +233,70 @@ FAIL never "more than 5 rocks"
 The file in `replays` is a script like the one above, so it can also show values and save pictures.
 `koob test` plays it again from then on, and it passes once the rule holds. Results are cached
 like those of tests.
+
+### What if a command arrives late?
+
+Run `koob test examples/orders`. The [test library](examples/orders/orders.koob) tries
+each named event once at most, in every nonempty order through the given length.
+
+```js
+orders("beacon", [Event.Queue, Event.Restart, Event.Deliver], 3, start(), step, valid)
+```
+
+The [beacon](examples/orders/beacon.koob) tries 15 orders (3 + 6 + 6).
+The client makes a command from the round and target it saw. The receiver compares both
+with the current address. Change its check to `cmd.seen.target == b.address.target`
+and a delayed command lights the beacon in a fresh round. The test prints the shortest
+failure and writes a replay in the working directory.
+
+```text
+beacon: tried 15 orders up to 3 events
+shortest failure: [Event.Queue, Event.Restart, Event.Deliver]
+saved beacon.play
+```
+
+Run `koob drive examples/orders/beacon.koob beacon.play` before and after the fix.
+The [parcel](examples/orders/parcel.koob) tries 4 orders. Comparing only the round
+lets a replacement parcel get the first one's label. Both tests also require timely
+delivery to work. These searches cover just the listed events and lengths.
+
+To use the library, import `orders`, give the test real Console and Files access,
+and supply a deterministic `start()`, `step(world, event)` and `valid(world)` under
+those names for the replay. Use two or three distinct, plain enum cases and a limit
+from one through the event count. Return false from `valid` for a bad state.
+A different recording with the same name gets a numbered suffix.
+
+### Which replays changed?
+
+Run `koob impact .` in a game with scripts in `replays/*.play`. It remembers the first run in which
+all the scripts passed. Edit a rule and save. Even when every expectation still holds, you can see
+a difference that lasted only one step.
+
+```text
+rules.koob:8: edited const GRAVITY
+replays/tap.play: first difference at tick 26, different final state
+1 of 1 replays changed, 0 not compared
+```
+
+The line points to an edited definition. The comparison can't tell which edit caused the
+difference or what would happen after a move that no replay tried.
+Tick 0 is the result of `start()`. The command compares `hash(world)` there, after each step
+(60 per second) and after each `set`. A tie can miss a hash collision. The final state is the last
+sample in the script, even if the game would continue. A script can choose its next input from the
+world, so the same script can make different moves. Pictures are drawn without writing files.
+This compares game state only. Keep running `koob test` for tests and bot searches.
+
+The baseline stays in memory until you stop the command. An added, removed or edited script
+is reported separately. A failure can still show the first difference up to that point.
+Each script has the replay test's two-second run limit and room for 65,536 samples.
+The baseline holds up to four million samples in all.
+
+For a single comparison, `koob impact . --against ../before` runs the earlier version first.
+Each version has its own `replays` folder beside the source file or inside the project folder.
+Use the same filenames and contents. The exit status is 0 for matching runs, 1 for differences
+and 2 for an incomplete comparison, including failures and missing scripts.
+
+### Playing with bots
 
 Bots press keys and touch the screen at random. If the game has `function bot(world: World): Input`,
 every second game is played by that one, with moments of random input in between. A `seed: int` as a second
@@ -375,6 +458,15 @@ tests). Time from saving a one-line edit to the test results:
 | A function that 545 tests reach | 60 ms | 6,829 ms | 1,399 ms |
 
 `python3 bench/generate.py OUT 100 koob`, then `python3 bench/edit_loop.py target/release/koob OUT 5`.
+
+An optimized executable of 2,000 generated functions (36,000 lines) on an Apple M4, in seconds:
+
+| | Koob `build` | `cargo build --release` |
+|---|---|---|
+| All of it | 2.0 to 2.4 | 5.9 to 6.2 |
+| After a change to one line | 0.4 | 4.8 to 6.1 |
+
+The Rust is one crate there. Split into several, a change would take less. Koob keeps the pieces that didn't change in the user's folder for caches.
 
 Running time in `bench/speed`, in milliseconds:
 

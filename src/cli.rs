@@ -2,16 +2,18 @@
 use crate::jit::{self, Outcome};
 use crate::project::{entry, reachable, Problem, Project};
 use crate::syntax::Test;
-use crate::{bots, cgen, check, drive, editor, hash, live, page, web, NAME};
+use crate::{bots, cgen, check, drive, editor, hash, live, objects, page, web, NAME};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = concat!(
     "usage: ", env!("CARGO_PKG_NAME"), " COMMAND PATH\n",
     "  new FOLDER                        start a program, with notes for AI agents\n",
-    "  test PATH [--no-cache] [--list]   run the tests that an edit could affect\n",
+    "  test [--profile] PATH [--no-cache] [--list]\n",
+    "                                    run the tests that an edit could affect\n",
     "  watch PATH                        run them again on every save\n",
-    "  run PATH [ARGUMENTS]              run main() right away\n",
+    "  run [--profile] PATH [ARGUMENTS]  run main() right away\n",
+    "  --profile                         show CPU time by function and line\n",
     "  build PATH -o FILE                make an optimized executable (needs clang)\n",
     "  play PATH                         play a game that changes on every save (needs clang and lld)\n",
     "  drive PATH SCRIPT                 play a game without a window, as a script says. SCRIPT is\n",
@@ -19,6 +21,8 @@ const USAGE: &str = concat!(
     "  drive PATH --random GAMES [--seconds N] [--always EXPRESSION]\n",
     "                                    play many games with random input, to find one that\n",
     "                                    fails or breaks a rule\n",
+    "  impact PATH                       compare saved replays to the first run on every save\n",
+    "  impact PATH --against BASE        compare two versions once\n",
     "  web PATH -o DIR                   make a page that plays the game (needs clang and lld)\n",
     "  guide                             the language and its library on one page, for people and AI agents\n",
     "  editor                            show mistakes and failed tests while you type (a language server)\n",
@@ -66,9 +70,9 @@ fn create(dir: &str) -> Result<(), String> {
 }
 
 pub const TIMEOUT_MS: i64 = 2000;
-/// How much memory a test may use, and a program.
+/// How much memory a test may use. For a program, the runtime finds out what the computer has.
 const TEST_MEMORY: i64 = 1 << 30;
-pub const MEMORY: i64 = 1 << 36;
+pub const MEMORY: i64 = 0;
 
 impl Project {
     /// Runs each test that has no cached pass, prints the results, and returns whether all is well.
@@ -127,6 +131,7 @@ impl Project {
     ) -> Result<Ran, String> {
         let mut new = vec![];
         let mut ran = Ran::default();
+        let names = self.file_names();
         self.checked(|p| {
             let front = start.elapsed();
             let h = hash::hash(p);
@@ -135,12 +140,12 @@ impl Project {
                 .collect();
             let funcs = reachable(&h.func_calls, pending.iter().flat_map(|&i| &h.test_calls[i]));
             let hashed = start.elapsed();
-            let code = (!pending.is_empty()).then(|| jit::compile(p, &funcs, &pending, false, None));
+            let code = jit::profile::tests(p, &funcs, &pending);
             let compiled = start.elapsed();
             for (k, &i) in pending.iter().enumerate() {
                 let (file, t) = p.tests[i];
-                let code = code.as_ref().unwrap();
-                match code.run(code.test(k), &t.fakes, timeout, TEST_MEMORY) {
+                let (code, _) = code.as_ref().unwrap();
+                match code.run_with_files(code.test(k), &t.fakes, timeout, TEST_MEMORY, &names) {
                     Outcome::Done(_, leaked) => {
                         // This can only be a mistake in the compiler.
                         assert_eq!(leaked, 0, "{} left {leaked} values in memory", t.name);
@@ -156,7 +161,8 @@ impl Project {
                     }
                 }
             }
-            if let Some(c) = code {
+            if let Some((c, timer)) = code {
+                drop(timer);
                 c.free();
             }
             ran.passed = pending.len() - ran.failed;
@@ -206,8 +212,8 @@ fn run(p: &mut Project) -> i32 {
     p.check(|prog| {
         let Some(i) = main_function(prog) else { return };
         let h = hash::hash(prog);
-        let jit = jit::compile(prog, &reachable(&h.func_calls, [i].iter()), &[], true, None);
-        code = match jit.run(jit.func(i), &[], 0, MEMORY) {
+        let (jit, _timer) = jit::profile::compile(prog, &reachable(&h.func_calls, [i].iter()), &[], true);
+        code = match jit.run_with_files(jit.func(i), &[], 0, MEMORY, &names) {
             Outcome::Done(n, leaked) => {
                 assert_eq!(leaked, 0, "main left {leaked} values in memory");
                 if prog.signatures[i].ret == check::Ty::Int { n as i32 } else { 0 }
@@ -225,14 +231,19 @@ fn run(p: &mut Project) -> i32 {
     code
 }
 
+const SHARED: [&str; 8] = ["-std=gnu11", "-w", "-fbracket-depth=100000", "-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing", "-x", "c"];
 /// CLANG can name another one than the system's.
+fn clang_name() -> String {
+    std::env::var("CLANG").unwrap_or("clang".into())
+}
 fn clang(args: &[&str], source: &Path) -> bool {
-    let program = std::env::var("CLANG").unwrap_or("clang".into());
-    let shared = ["-std=gnu11", "-w", "-fbracket-depth=100000", "-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing", "-x", "c"];
-    match std::process::Command::new(&program).args(shared).arg(source).args(args).status() {
+    start_clang(std::process::Command::new(clang_name()).args(SHARED).arg(source).args(args))
+}
+fn start_clang(c: &mut std::process::Command) -> bool {
+    match c.status() {
         Ok(s) => s.success(),
         Err(e) => {
-            println!("could not start {program}, which this command needs: {e}");
+            println!("could not start {}, which this command needs: {e}", clang_name());
             false
         }
     }
@@ -257,15 +268,25 @@ fn build(p: &mut Project, out: &str) -> bool {
         let Some(i) = main_function(prog) else { return };
         let h = hash::hash(prog);
         let funcs = reachable(&h.func_calls, [i].iter());
-        let (code, _) = cgen::generate(prog, &funcs, cgen::Target::Native(i), &names);
-        let mut flags = vec!["-O3", "-o", out];
+        let pieces = cgen::native(prog, &funcs, i, &names);
+        let mut flags = vec!["-O3"];
         if cfg!(target_arch = "x86_64") {
             flags.push("-march=x86-64-v2");
         }
+        let mut link = vec!["-o", out];
         if !cfg!(windows) {
-            flags.extend(["-pthread", "-lm"]);
+            link.extend(["-pthread", "-lm"]);
         }
-        ok = with_source(&code, |c| clang(&flags, c));
+        if let [code] = &pieces[..] {
+            ok = with_source(code, |c| clang(&[&flags[..], &link].concat(), c));
+            return;
+        }
+        if !cfg!(windows) {
+            flags.push("-pthread");
+        }
+        let program = clang_name();
+        let flags = [&SHARED[..], &flags, &["-c"]].concat();
+        ok = objects::build(&program, &flags, &pieces, |files| start_clang(std::process::Command::new(&program).args(files).args(&link)));
     });
     ok
 }
@@ -285,7 +306,7 @@ pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, we
         made = target.and_then(|(roots, target)| {
             let h = hash::hash(prog);
             let funcs = reachable(&h.func_calls, roots.iter());
-            let (code, locs) = cgen::generate(prog, &funcs, target, &names);
+            let (code, locs) = cgen::generate(prog, &funcs, target);
             let wasm = std::env::temp_dir().join(format!("{NAME}-{}.wasm", std::process::id()));
             let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib", "-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
             let ok = with_source(&code, |c| clang(&[&flags[..], &[wasm.to_str().unwrap()]].concat(), c));
@@ -359,10 +380,12 @@ pub fn main() {
         eprintln!("{msg}");
         std::process::exit(2)
     };
-    let args = std::env::args_os().skip(1).enumerate().map(|(i, a)| a.into_string().unwrap_or_else(|a| {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // The command and the program, which `--profile` can be between.
+    let named = 2 + args.get(1).is_some_and(|a| a == "--profile") as usize;
+    let args = args.into_iter().enumerate().map(|(i, a)| a.into_string().unwrap_or_else(|a| {
         let at = std::str::from_utf8(a.as_encoded_bytes()).map_or_else(|e| e.valid_up_to(), |s| s.len()) + 1;
-        // The first two are the command and the program.
-        let which = if i < 2 { format!("`{}`", a.to_string_lossy()) } else { format!("argument {}", i - 1) };
+        let which = if i < named { format!("`{}`", a.to_string_lossy()) } else { format!("argument {}", i + 1 - named) };
         fail(&format!("{which} isn't text: byte {at} isn't UTF-8"))
     }));
     let args: Vec<String> = args.collect();
@@ -377,18 +400,24 @@ pub fn main() {
             return create(dir).unwrap_or_else(|e| fail(&e));
         }
     }
-    let [cmd, path, rest @ ..] = &args[..] else { fail(USAGE) };
+    let [cmd, tail @ ..] = &args[..] else { fail(USAGE) };
+    let profile = matches!(cmd.as_str(), "run" | "test") && tail.first().is_some_and(|a| a == "--profile");
+    let [path, rest @ ..] = &tail[profile as usize..] else { fail(USAGE) };
+    if profile && !cfg!(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64"))) {
+        fail("--profile is not available on this system");
+    }
     if !Path::new(path).exists() {
         fail(&format!("there is no file or folder {path}"));
     }
     jit::init(rest);
     let flag = |f: &str| rest.iter().any(|a| a == f);
-    let cached = !flag("--no-cache");
+    let cached = !profile && !flag("--no-cache");
     let mut p = Project::open(path, cached);
     let refresh = |p: &mut Project| {
         if let Err(e) = p.refresh() {
             fail(&format!("{path}: {e}"));
         }
+        if profile { jit::profile::enable(p.file_names()); }
     };
     let code = match (cmd.as_str(), rest) {
         ("watch", []) => match on_save(&mut p, |_| (), |p, start| { p.test(start, true, false); }) {
@@ -415,6 +444,24 @@ pub fn main() {
             Ok(()) => 0,
             Err(e) => fail(&e),
         },
+        ("impact", [flag, base]) if flag == "--against" => {
+            let mut old = Project::open(base, false);
+            old.refresh().unwrap_or_else(|e| fail(&format!("{base}: {e}")));
+            refresh(&mut p);
+            let mut baseline = None;
+            if crate::impact::report(&mut old, &mut baseline) == 0 {
+                crate::impact::report(&mut p, &mut baseline)
+            } else {
+                2
+            }
+        }
+        ("impact", []) => {
+            let mut baseline = None;
+            match on_save(&mut p, |_| (), |p, _| { crate::impact::report(p, &mut baseline); }) {
+                Ok(()) => 0,
+                Err(e) => fail(&format!("{path}: {e}")),
+            }
+        }
         ("drive", []) => {
             println!("{}", drive::HELP);
             0

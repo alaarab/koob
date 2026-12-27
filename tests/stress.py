@@ -161,17 +161,26 @@ def large_source():
     n = rnd.choice([10, 100, 255, 256, 257, 1000, rnd.randrange(1, 3000)])
     xs = [rnd.randrange(-1000, 1000) for _ in range(n)]
     i = rnd.randrange(n)
-    kind = rnd.choice(["functions", "fields", "cases", "items", "statements", "texts", "parameters", "names", "arms"])
+    kind = rnd.choice(["functions", "fields", "nested fields", "cases", "items", "statements", "texts", "parameters", "names", "arms"])
     if kind == "functions":
         code = "".join(f"function f{k}(x: int): int {{ return {f'f{k - 1}(x)' if k else 'x'} + {x} }}\n" for k, x in enumerate(xs)) + say(f"console.log(f{n - 1}(5))")
         want = 5 + sum(xs)
     elif kind == "fields":
-        # A struct can hold 64 values.
-        n = min(n, 64)
-        i, xs = i % n, xs[:n]
         code = f"type T = {{ {', '.join(f'a{k}: int' for k in range(n))} }}\n" + say(f"let t: T = {{ {', '.join(f'a{k}: {x}' for k, x in enumerate(xs))} }}", "const old = t", f"t.a{i} += 3", "let all = [t, old, t]", f"all[1].a{i}--",
             f"console.log(t.a{i}, old.a{i}, all[1].a{i}, t == old, all[0] == all[2], {'+'.join(f'(t.a{k})' for k in range(min(n, 50)))})")
         want = f"{xs[i] + 3} {xs[i]} {xs[i] - 1} false true {sum(xs[:50]) + 3 * (i < 50)}"
+    elif kind == "nested fields":
+        # A few short declarations can double the width at each step.
+        depth = rnd.choice([5, 6, 7, 8, 9, 16, 17])
+        types = "type T0 = { value: int }\n" + "".join(f"type T{k} = {{ left: T{k-1}, right: T{k-1} }}\n" for k in range(1, depth + 1))
+        if depth >= 16:
+            return "too many nested fields", types, (17, "this struct needs more than 65535 values"), False
+        path = "".join(rnd.choice([".left", ".right"]) for _ in range(depth)) + ".value"
+        make = [f"let t0: T0 = {{ value: {xs[i]} }}"]
+        make += [f"let t{k}: T{k} = {{ left: t{k-1}, right: t{k-1} }}" for k in range(1, depth + 1)]
+        code = types + f"function edit(ref t: T{depth}) {{ t{path}++ }}\n" + say(*make, f"const old = t{depth}", f"edit(t{depth})",
+            f"console.log(t{depth}{path}, old{path}, old == t{depth})")
+        want = f"{xs[i] + 1} {xs[i]} false"
     elif kind == "cases":
         code = f"enum C {{ {', '.join(f'C{k}(int)' if k % 3 == 0 else f'C{k}' for k in range(n))} }}\nfunction f(c: C): int {{ return match (c) {{\n" + "".join(f"C{k}(v) => v + {x}\n" if k % 3 == 0 else f"C{k} => {x}\n" for k, x in enumerate(xs)) + "} }\n"
         code += say(f"console.log(f(C.C{i}{'(1)' if i % 3 == 0 else ''}), f(C.C0(9)))")

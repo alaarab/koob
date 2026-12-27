@@ -70,6 +70,21 @@ typedef unsigned long uintptr_t;
 #define RT static inline __attribute__((unused))
 #endif
 #define COLD __attribute__((cold, noinline))
+// A large executable is compiled in pieces, and each has a copy of this file. What changes while a program runs is there only once: STATE
+// says so, and START what it is at first. Anything `static` that isn't STATE has to work if each piece has its own.
+#if defined(PIECE)
+#define STATE extern
+#define START(...)
+#elif defined(PIECES)
+#define STATE
+#define START(...) = __VA_ARGS__
+#else
+#define STATE static
+#define START(...) = __VA_ARGS__
+#endif
+#if defined(PIECE) || defined(PIECES)
+#pragma GCC visibility push(hidden)
+#endif
 #ifdef __wasm__
 #define LOCAL
 #else
@@ -168,9 +183,9 @@ typedef struct Heap {
 } Heap;
 #if !defined(HOSTED) || defined(JIT)
 // The heap of a program. `jit_run` has it to itself, and starts over each time.
-static Heap first;
+STATE Heap first;
 #endif
-static LOCAL int64_t fail_a, fail_b;
+STATE LOCAL int64_t fail_a, fail_b;
 
 #if defined(__wasm__) && !defined(HOSTED)
 __attribute__((import_module("env"), import_name("fail"))) _Noreturn void host_fail(int code, int loc, double a, double b);
@@ -190,7 +205,23 @@ static char *put_int(char *to, int64_t n) {
     return put_text(to, c);
 }
 // What isn't text, and where. There is room for the longest path, and a shorter one if it isn't text itself.
-static LOCAL char not_text[4400];
+STATE LOCAL char not_text[4400];
+// How many bytes a program may use, or 0 before it is known, and whether it asked for more. A test has a limit of its own.
+STATE size_t region_limit START(0);
+STATE int over_limit START(0), limit_of_test START(0);
+#define MOST_MEMORY ((size_t)1 << 36)
+static char *put_gigabytes(char *to, size_t bytes) {
+    uint64_t units = ((uint64_t)bytes * 1000 + (1 << 29)) >> 30;
+    to = put_int(to, units / 1000);
+    int part = units % 1000;
+    if (part) *to++ = '.';
+    for (int by = 100; part; by /= 10) {
+        *to++ = '0' + part / by;
+        part %= by;
+    }
+    *to = 0;
+    return to;
+}
 static const char *rt_reason(int64_t code) {
     static LOCAL char b[128];
     switch (code) {
@@ -201,7 +232,16 @@ static const char *rt_reason(int64_t code) {
         return b;
     case STACK: return "ran out of stack, which often means that a function calls itself forever";
     case TIMEOUT: return "took too long";
-    case MEMORY: return "ran out of memory";
+    case MEMORY: {
+        char *to = put_text(b, "ran out of memory");
+        if (!over_limit) return b;
+        to = put_text(put_gigabytes(put_text(to, limit_of_test ? ". A test may use " : ". A program may use "), region_limit), " GB");
+        if (limit_of_test || region_limit >= MOST_MEMORY) return b;
+        size_t more = region_limit < MOST_MEMORY / 2 ? 2 * region_limit : MOST_MEMORY;
+        to = put_text(put_gigabytes(put_text(to, " here. MAX_MEMORY="), more), " allows ");
+        put_text(put_gigabytes(to, more), " GB");
+        return b;
+    }
     case NUMBER: return "this string isn't a whole number";
     case BAD_FLOAT: return "this string isn't a number";
     case IO: return "a file can't be read or written";
@@ -211,7 +251,7 @@ static const char *rt_reason(int64_t code) {
     }
     return "unknown failure";
 }
-static LOCAL int64_t fail_loc;
+STATE LOCAL int64_t fail_loc;
 #endif
 
 #ifndef __wasm__
@@ -221,6 +261,7 @@ static LOCAL int64_t fail_loc;
 typedef struct { _Alignas(16) char kept[240]; } Jump[1];
 __attribute__((returns_twice)) int rt_jump_here(void *at);
 _Noreturn void rt_jump(void *at, int code);
+#ifndef PIECE
 __asm__(
     ".att_syntax\n.text\n.globl rt_jump_here\n.p2align 4\nrt_jump_here:\n"
     "movq (%rsp), %rax\nmovq %rax, (%rcx)\nleaq 8(%rsp), %rax\nmovq %rax, 8(%rcx)\n"
@@ -235,6 +276,7 @@ __asm__(
     "movaps 80(%rcx), %xmm6\nmovaps 96(%rcx), %xmm7\nmovaps 112(%rcx), %xmm8\nmovaps 128(%rcx), %xmm9\n"
     "movaps 144(%rcx), %xmm10\nmovaps 160(%rcx), %xmm11\nmovaps 176(%rcx), %xmm12\nmovaps 192(%rcx), %xmm13\n"
     "movaps 208(%rcx), %xmm14\nmovaps 224(%rcx), %xmm15\nmovl %edx, %eax\nmovq 8(%rcx), %rsp\njmpq *(%rcx)\n");
+#endif
 #define JUMP_HERE(at) rt_jump_here(at)
 #define JUMP(at, code) rt_jump(at, (int)(code))
 #elif defined(_WIN32)
@@ -253,8 +295,8 @@ typedef sigjmp_buf Jump;
 static LOCAL volatile int away, late;
 #endif
 // While several cores share a loop, a failure only ends the rounds that a core is doing.
-static LOCAL volatile int in_rounds = 0;
-static LOCAL Jump rounds_env;
+STATE LOCAL volatile int in_rounds START(0);
+STATE LOCAL Jump rounds_env;
 #endif
 
 #ifdef HOSTED
@@ -271,12 +313,20 @@ static LOCAL struct {
     // Where its stack is.
     uintptr_t low, high;
 #endif
+#ifdef JIT
+    // Only for a profile: the number of the call to the runtime that runs here, or 0. Compiled code sets it before each one and takes it back
+    // after it. If a runtime function called compiled code, the rest of its time would have no name. Only `rt_cores` does, which has none.
+    volatile int64_t call;
+#endif
 } thread
 #ifdef JIT
     = {&first}
 #endif
 ;
 #define HEAP (thread.heap)
+#ifdef JIT
+#include "trace.h"
+#endif
 #else
 #define HEAP (&first)
 #endif
@@ -294,6 +344,14 @@ COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 #else
 COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
     fail_loc = loc;
+#ifdef JIT
+#ifdef _WIN32
+    // Compiled C has no chain of frames there, and no calls are better than wrong ones.
+    trace.count = 0;
+#else
+    callers((uintptr_t)__builtin_frame_address(0), 0);
+#endif
+#endif
 #if defined(JIT) && !defined(_WIN32)
     away = late = 0;
 #endif
@@ -303,13 +361,16 @@ COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 }
 #endif
 #elif !defined(__wasm__)
-static const char *const *rt_files;
-static const int64_t (*rt_locs)[2];
+STATE const char *const *rt_files;
+// The number of a place, its file and its line.
+STATE const int64_t (*rt_locs)[3];
 static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
     fail_loc = loc;
     if (in_rounds) JUMP(rounds_env, code);
     fflush(stdout);
-    if (loc >= 0) fprintf(stderr, "%s:%lld: ", rt_files[rt_locs[loc][0]], (long long)rt_locs[loc][1]);
+    const int64_t (*at)[3] = rt_locs;
+    while (loc >= 0 && (*at)[0] != loc) at++;
+    if (loc >= 0) fprintf(stderr, "%s:%lld: ", rt_files[(*at)[1]], (long long)(*at)[2]);
     fprintf(stderr, "%s\n", rt_reason(code));
     exit(1);
 }
@@ -445,19 +506,88 @@ static COLD void region_grow(size_t need) {
     first.region_end = (char *)(uintptr_t)(have > (size_t)-1 ? (size_t)-1 : have);
 }
 #else
-static size_t region_limit = (size_t)1 << 36;
+#ifdef __linux__
+// The smallest limit on the way from the program's group to the root applies, even if
+// the group itself says "max". A container often sees its group as the root.
+static COLD uint64_t group_memory(const char *groups, const char *root, uint64_t total) {
+    FILE *f = fopen(groups, "r");
+    if (!f) return total;
+    char line[4096], file[4096];
+    while (fgets(line, sizeof line, f)) {
+        char *controllers = strchr(line, ':');
+        if (!controllers) continue;
+        char *path = strchr(++controllers, ':');
+        if (!path || path[1] != '/') continue;
+        *path++ = 0;
+        int v2 = !*controllers;
+        if (!v2) {
+            char *save, *name = strtok_r(controllers, ",", &save);
+            while (name && strcmp(name, "memory")) name = strtok_r(NULL, ",", &save);
+            if (!name) continue;
+        }
+        path[strcspn(path, "\n")] = 0;
+        if (strstr(path, "/../") || !strcmp(strrchr(path, '/'), "/..") || !strcmp(path, "/")) path[0] = 0;
+        const char *mount = v2 ? "" : "/memory";
+        const char *leaf = v2 ? "memory.max" : "memory.limit_in_bytes";
+        for (;;) {
+            int n = snprintf(file, sizeof file, "%s%s%s/%s", root, mount, path, leaf);
+            FILE *limit = n > 0 && (size_t)n < sizeof file ? fopen(file, "r") : NULL;
+            if (limit) {
+                unsigned long long bytes;
+                if (fscanf(limit, "%llu", &bytes) == 1 && bytes && bytes < total) total = bytes;
+                fclose(limit);
+            }
+            char *last = strrchr(path, '/');
+            if (!last) break;
+            *last = 0;
+        }
+    }
+    fclose(f);
+    return total;
+}
+#endif
+// Half of what the computer has, or as many GB as MAX_MEMORY says. A program that never stops asking for more has to fail before the
+// computer has none left for the others.
+static COLD size_t most_memory(void) {
+    // Only a number counts, as 512MB would be 512 GB otherwise.
+    const char *own = getenv("MAX_MEMORY");
+    char *end = NULL;
+    double bytes = own ? strtod(own, &end) * (1 << 30) : 0;
+    if (bytes > 0 && !*end) {
+        if (bytes < 0.1 * (1 << 30)) bytes = 0.1 * (1 << 30);
+    } else {
 #ifdef _WIN32
-static char *region_ready;
+        MEMORYSTATUSEX all = {.dwLength = sizeof all};
+        bytes = GlobalMemoryStatusEx(&all) ? (double)all.ullTotalPhys / 2 : 0;
+#else
+        long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+        uint64_t total = pages > 0 && size > 0 ? (uint64_t)pages * size : 2 * MOST_MEMORY;
+#ifdef __linux__
+        total = group_memory("/proc/self/cgroup", "/sys/fs/cgroup", total);
+#endif
+        bytes = (double)total / 2;
+#endif
+    }
+    // It has to end where a page does.
+    return bytes > 0 && bytes < MOST_MEMORY ? (size_t)bytes & ~(size_t)0xffff : MOST_MEMORY;
+}
+static COLD _Noreturn void too_much(void) {
+    over_limit = 1;
+    rt_fail(MEMORY, -1);
+}
+#ifdef _WIN32
+STATE char *region_ready;
 static COLD void region_grow(size_t need) {
 #ifdef JIT
     if (HEAP != &first) return add_region(HEAP, need);
 #endif
+    if (!region_limit) region_limit = most_memory();
     if (!first.region) {
-        first.region = VirtualAlloc(NULL, (size_t)1 << 36, MEM_RESERVE, PAGE_READWRITE);
+        first.region = VirtualAlloc(NULL, MOST_MEMORY, MEM_RESERVE, PAGE_READWRITE);
         if (!first.region) rt_fail(MEMORY, -1);
         first.region_next = first.region_end = region_ready = first.region;
     }
-    if (need > (size_t)(first.region + region_limit - first.region_next)) rt_fail(MEMORY, -1);
+    if (need > (size_t)(first.region + region_limit - first.region_next)) too_much();
     size_t have = region_ready - first.region, want = first.region_next - first.region + need;
     if (want > have) {
         // At least half as much again, so that this doesn't happen often.
@@ -473,13 +603,14 @@ static COLD void region_grow(size_t need) {
 #ifdef JIT
     if (HEAP != &first) return add_region(HEAP, need);
 #endif
+    if (!region_limit) region_limit = most_memory();
     if (!first.region) {
-        first.region = mmap(NULL, (size_t)1 << 36, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        first.region = mmap(NULL, MOST_MEMORY, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (first.region == MAP_FAILED) { first.region = NULL; rt_fail(MEMORY, -1); }
         first.region_next = first.region;
     }
     first.region_end = first.region + region_limit;
-    if (need > (size_t)(first.region_end - first.region_next)) rt_fail(MEMORY, -1);
+    if (need > (size_t)(first.region_end - first.region_next)) too_much();
 }
 #endif
 #endif
@@ -1484,6 +1615,7 @@ static inline __attribute__((always_inline)) void radix_sort(uint64_t *a, uint64
 enum { FEW = 256 };
 // Puts the items in the order of their keys, a list of anything but lists. Items with equal
 // keys stay in the order that they had. Uses up `x`, which can be the list of keys itself.
+// Compiled code worked out the keys before. A runtime function that calls it, for a comparison say, has to put back `thread.call`.
 RT int64_t rt_sort_by(int64_t x, int64_t desc, int64_t keys) {
     int64_t n = OBJ(x)->len;
     if (n < 2) return x;
@@ -1852,7 +1984,7 @@ static void add_alt_stack(void) {
 #ifndef JIT
 // A program that was built says that it ran out of stack, as `run` does. Without this the system would end it without a word. Only the
 // first thread can run out: functions that call themselves never go to other cores.
-static volatile int printing;
+STATE volatile int printing;
 #define PRINTING(yes) (printing = (yes))
 static COLD void stack_is_over(void) {
     // It can't have been in the middle of printing if it gets here, so the lines before this one aren't lost.
@@ -1876,8 +2008,8 @@ static void watch_stack(void) {
 }
 #else
 // Where the stack begins, from where it grows down, and how far it can.
-static uintptr_t stack_top;
-static uint64_t stack_size = (uint64_t)8 << 20;
+STATE uintptr_t stack_top;
+STATE uint64_t stack_size START((uint64_t)8 << 20);
 static void on_fault(int sig, siginfo_t *info, void *context) {
     (void)context;
     uint64_t depth = stack_top - (uintptr_t)info->si_addr, near = 1 << 20;
@@ -1906,17 +2038,17 @@ static void watch_stack(void) {
 #endif
 #endif
 typedef union { int64_t i; double f; } Slot;
-static LOCAL volatile int sharing = 0;
+STATE LOCAL volatile int sharing START(0);
 typedef void (*Rounds)(int64_t args, int64_t from, int64_t to);
 enum { MAX_HELPERS = 63, SPIN = 4000 };
 
-static Lock job_lock = LOCK_OPEN;
-static Bell job_ready = BELL_QUIET, job_done = BELL_QUIET;
+STATE Lock job_lock START(LOCK_OPEN);
+STATE Bell job_ready START(BELL_QUIET), job_done START(BELL_QUIET);
 #ifndef _WIN32
-static pthread_t helpers[MAX_HELPERS];
+STATE pthread_t helpers[MAX_HELPERS];
 #endif
-static int helper_limit = -1, helper_count, share_all;
-static struct {
+STATE int helper_limit START(-1), helper_count, share_all;
+STATE struct {
     Rounds rounds;
     const Slot *args;
     Slot *sums;
@@ -1926,6 +2058,9 @@ static struct {
     int code;
     int64_t loc, a, b;
     uintptr_t trap;
+#ifdef JIT
+    Trace trace;
+#endif
     // Changes with each job. It is odd while helpers may still join.
     _Atomic(uint32_t) turn;
     _Atomic(int) busy;
@@ -1964,15 +2099,23 @@ static void after_overflow(void) {
     _resetstkoflw();
 #endif
 }
+// A failure jumps past the code that takes the number back.
+static inline void no_call(void) {
+#ifdef JIT
+    thread.call = 0;
+#endif
+}
 static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
 #ifdef JIT
     thread.trap_address = 0;
+    rounds_frame = (uintptr_t)__builtin_frame_address(0);
+    trace.count = 0;
 #endif
     int code = JUMP_HERE(rounds_env);
     if (code == 0) {
         in_rounds = 1;
         rounds(VAL(args), from, to);
-    }
+    } else no_call();
     in_rounds = 0;
     if (code == STACK) after_overflow();
     return code;
@@ -1981,6 +2124,7 @@ static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
 static void replay(Slot *out, int64_t m) {
 #ifdef JIT
     thread.trap_address = 0;
+    trace.count = 0;
 #endif
     for (int64_t k = 0; k < m; k += 2) out[k].i = 0, out[k + 1].f = HUGE_VAL;
 }
@@ -2018,6 +2162,7 @@ static void share_job(void) {
                 job.code = code, job.loc = fail_loc, job.a = fail_a, job.b = fail_b;
 #ifdef JIT
                 job.trap = thread.trap_address;
+                job.trace = trace;
 #endif
             }
             unlock(&job_lock);
@@ -2151,6 +2296,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
             fail_a = job.a, fail_b = job.b;
 #ifdef JIT
             thread.trap_address = job.trap;
+            trace = job.trace;
 #endif
             rt_fail(job.code, job.loc);
         }
@@ -2508,10 +2654,10 @@ RT void rt_print_error(int64_t s) { rt_print(s); }
 #ifndef PRINTING
 #define PRINTING(yes) ((void)0)
 #endif
-static int arg_count;
-static char **arg_list;
-static LOCAL uint64_t seed;
-static LOCAL int seeded;
+STATE int arg_count;
+STATE char **arg_list;
+STATE LOCAL uint64_t seed;
+STATE LOCAL int seeded;
 #ifdef JIT
 // One entry for each effect: whether it is faked, and the fake's state.
 static int fake[8];
@@ -2902,6 +3048,19 @@ RT void rt_play_step(void) {
     if (took > jit_played.slowest) jit_played.slowest = took;
     step_start = now;
 }
+// Only instrumented replays sample the state. Keep allocation out of the
+// timed step, which can be interrupted at any instruction.
+static int64_t samples[65536][2];
+int64_t jit_sample_count;
+RT void rt_play_sample(int64_t hash) {
+    if (jit_sample_count < 0 || jit_sample_count == (int64_t)(sizeof samples / sizeof *samples)) {
+        jit_sample_count = -1;
+        rt_fail(TIMEOUT, -1);
+    }
+    samples[jit_sample_count][0] = jit_played.step;
+    samples[jit_sample_count++][1] = hash;
+}
+const int64_t *jit_samples(void) { return samples[0]; }
 RT void rt_play_record(void) { recording = 1, draw_count = 0; }
 RT void rt_play_picture(int64_t path) {
     recording = 0;
@@ -2961,6 +3120,11 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *e) {
     case EXCEPTION_ILLEGAL_INSTRUCTION: case EXCEPTION_INT_DIVIDE_BY_ZERO: case EXCEPTION_INT_OVERFLOW:
         trap_code = ARITHMETIC;
         thread.trap_address = (uintptr_t)e->ExceptionRecord->ExceptionAddress;
+#ifdef __x86_64__
+        arithmetic(e->ContextRecord->Rbp);
+#else
+        arithmetic(e->ContextRecord->Fp);
+#endif
         break;
     case EXCEPTION_STACK_OVERFLOW: case EXCEPTION_ACCESS_VIOLATION: trap_code = STACK; break;
     default: return EXCEPTION_CONTINUE_SEARCH;
@@ -2990,11 +3154,24 @@ static void set_timer(int64_t ms) {
 }
 #else
 static struct sigaction before[32];
+// Whether these signals are ours. In a program in Rust they are not.
+static int own_timers;
+// A jump out of a handler leaves the signals blocked that this one, or one that it came in, had blocked. Without them, the time of the
+// next test never runs out, and a profile gets no more samples.
+static void unblock(void) {
+    if (!own_timers) return;
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGALRM);
+    sigaddset(&s, SIGPROF);
+    pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+}
 #ifdef __APPLE__
 // A jump out of a handler would leave macOS believing that the thread still runs on the handler's stack. The next time the stack runs
 // out, it would then have no other one. So the handler returns, and the thread goes on in here.
 static LOCAL int end_code;
 static _Noreturn void landed(void) {
+    unblock();
     if (in_rounds) JUMP(rounds_env, end_code);
     JUMP(*thread.env, end_code);
 }
@@ -3016,6 +3193,7 @@ static void end_with(int code, void *context) {
 #else
 static void end_with(int code, void *context) {
     (void)context;
+    unblock();
     if (in_rounds) JUMP(rounds_env, code);
     JUMP(*thread.env, code);
 }
@@ -3039,6 +3217,15 @@ static void on_signal(int sig, siginfo_t *info, void *context) {
         if (sig != SIGSEGV && sig != SIGBUS) {
             // For these two, the address is that of the instruction.
             thread.trap_address = (uintptr_t)info->si_addr;
+#if defined(__APPLE__) && defined(__aarch64__)
+            arithmetic(((ucontext_t *)context)->uc_mcontext->__ss.__fp);
+#elif defined(__APPLE__)
+            arithmetic(((ucontext_t *)context)->uc_mcontext->__ss.__rbp);
+#elif defined(__linux__) && defined(__x86_64__)
+            arithmetic(((ucontext_t *)context)->uc_mcontext.gregs[REG_RBP]);
+#elif defined(__linux__) && defined(__aarch64__)
+            arithmetic(((ucontext_t *)context)->uc_mcontext.regs[29]);
+#endif
             code = ARITHMETIC;
         }
         end_with(code, context);
@@ -3056,6 +3243,7 @@ void jit_init(int argc, char **argv, int timers) {
     sa.sa_sigaction = on_signal;
     sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_NODEFER;
     int sigs[] = {SIGILL, SIGFPE, SIGSEGV, SIGBUS};
+    own_timers = timers;
     if (timers) sigaction(SIGALRM, &sa, &before[SIGALRM]);
     for (unsigned i = 0; i < sizeof sigs / sizeof *sigs; i++) sigaction(sigs[i], &sa, &before[sigs[i]]);
 }
@@ -3196,13 +3384,20 @@ static void empty_heap(void) {
     first.live = 0;
 }
 Run *jit_first(void) { return &first.run; }
-// Runs f from a clean start. `fakes` holds a flag and a starting value for each effect.
-int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out) {
+// Where this thread keeps the number of the call that runs, for a profile.
+int64_t *rt_call_place(void) { return (int64_t *)&thread.call; }
+// Runs f from a clean start, with 0 for `memory` if it may use what a program may. `fakes` holds a flag and a starting value for each effect.
+int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_t memory, Report *out, const void *map, Record visit, Trace *calls) {
+    lines = map;
+    record = visit;
+    run_frame = (uintptr_t)__builtin_frame_address(0);
+    trace.count = 0;
     for (int i = 0; i < 8; i++) fake[i] = fakes[2 * i], fake_state[i] = fakes[2 * i + 1];
     fake_file_count = 0;
     seeded = fake[1];
     if (seeded) seed = (uint64_t)fake_state[1] ^ 0x5bd1e995;
-    region_limit = memory;
+    limit_of_test = memory != 0, over_limit = 0;
+    region_limit = memory ? (size_t)memory : most_memory();
     empty_heap();
     first.run.steps = INT64_MAX;
     HEAP = &first;
@@ -3215,10 +3410,14 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
         thread.active = 1;
         if (timeout_ms) set_timer(timeout_ms);
         value = f();
-    }
+    } else no_call();
     thread.active = 0;
     if (timeout_ms) set_timer(0);
     if (code == STACK) after_overflow();
+    run_frame = 0;
+    // Where time or stack runs out is chance, and only a loop that cores share knows its calls then.
+    if (code == TIMEOUT || code == STACK) trace.count = 0;
+    if (code) *calls = trace;
     report(code, out);
     if (code == 0) {
         for (int i = 0; i < 2 * fake_file_count; i++) rt_release(fake_files[i]);
@@ -3234,12 +3433,12 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(given), F(unique), F(push), F(remove), F(last),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),
-    F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_record), F(play_picture), F(expect), F(expect_values),
+    F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_sample), F(play_record), F(play_picture), F(expect), F(expect_values),
 };
 const char *jit_symbol(int64_t i, void **address) {
     if (i >= (int64_t)(sizeof table / sizeof *table)) return NULL;

@@ -23,3 +23,20 @@ whether the resulting program works. The all-branch build exposed a second
 dependency in `Version::check_cases`. Keeping the wide conversion helper
 and the enum error message still leaves a reference to the removed constant
 `MOST` at the allocation site.
+
+## A valid write that panicked
+
+Keeping `MOST = 64` to get the trial building makes a valid Rust call
+panic. A list item with 64 integers followed by a two-case enum needs
+65 slots. Writing case 1 through `Value::write` panicked before the first
+item was checked, with “range end index 65 out of range for slice of
+length 64”. The test is `raw_case_after_sixty_four_fields` in
+`tests/fields.rs`.
+
+In the local trial I removed `MOST` and wrapped the validation loop and
+its final `Ok(())` in `with_slots::<64, _>(kinds.len(), |slots| { … })`.
+That keeps the small buffer on the stack and allocates once per wide
+column. All 32 release tests in fields, border, reload and save passed,
+including rejection of invalid case numbers. The change belongs where
+the two branches meet. The regression test also works with the original
+wide-row API.

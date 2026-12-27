@@ -1840,11 +1840,16 @@ RT int64_t rt_find_int(int64_t keys, int64_t key) {
     if (b == 0 || k[b - 1] < key) return -1 - b;
     uint32_t *g = b >= GUESS_FROM ? guess(keys, key) : NULL;
     if (g && *g < b && k[*g] == key) return *g;
-    // The key isn't after the last one. This has no branches that could be predicted wrong.
+    // The key isn't after the last one. Clang otherwise turns the selection
+    // back into a branch on the key at each step of the binary search.
     const int64_t *at = k;
     for (int64_t n = b; n > 1;) {
         int64_t half = n >> 1;
+#ifdef __clang__
+        at = __builtin_unpredictable(at[half - 1] < key) ? at + half : at;
+#else
         at = at[half - 1] < key ? at + half : at;
+#endif
         n -= half;
     }
     a = at - k;

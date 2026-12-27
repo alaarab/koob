@@ -1,7 +1,9 @@
 //! Pages made of HTML. A page is two functions:
 //!
-//!     function start(): App
-//!     function view(app: App): Html
+//! ```js
+//! function start(): App
+//! function view(app: App): Html
+//! ```
 //!
 //! Handlers in the HTML, such as `onClick={() => app.count++}`, change the state. Each becomes a
 //! function of its own, and the HTML only holds which one it is and the values that it needs. So

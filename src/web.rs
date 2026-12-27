@@ -1,12 +1,16 @@
 //! Puts a game in a web page. A game is three functions:
 //!
-//!     function start(): World
-//!     function update(world: World, input: Input, seconds: number): World
-//!     function draw(world: World) uses Canvas
+//! ```js
+//! function start(): World
+//! function update(world: World, input: Input, seconds: number): World
+//! function draw(world: World) uses Canvas
+//! ```
 //!
 //! It can have a fourth, which runs after each update:
 //!
-//!     function sound(world: World) uses Sound
+//! ```js
+//! function sound(world: World) uses Sound
+//! ```
 use crate::check::{Program, Ty};
 use crate::project::entry;
 use crate::ir::Locs;

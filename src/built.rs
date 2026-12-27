@@ -49,7 +49,14 @@ impl Built {
 
 /// The code that `build::folder` made in the build script, by the name that it got there:
 ///
-///     let rules = Script::built(koob::built!("rules"), Engine::default())?;
+/// ```rust
+/// // Pass the result of `koob::built!("rules")` to load.
+/// use koob::{Built, Engine, Script};
+///
+/// fn load(code: Built) -> Result<Script, String> {
+///     Script::built(code, Engine::default())
+/// }
+/// ```
 #[macro_export]
 macro_rules! built {
     ($name:literal) => {

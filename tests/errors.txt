@@ -830,7 +830,7 @@ function f() { const p = { age: 3 } }
 => 1: no type has just these fields. Say which type this is, as in `const x: Name = { ... }`
 ---
 type Point = { x: int, y: int }; function f(): Point { return { x: 0 } }
-=> 1: `Point` also needs `y`
+=> 1: `Point` also needs `y: int`
 ---
 type Point = { x: int }; function f(p: Point): int { return p.y }
 => 1: Point has no field `y`. Its fields are `x`

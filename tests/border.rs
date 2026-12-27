@@ -677,3 +677,25 @@ fn raw_cases_after_sixty_four_values() {
     assert_eq!(rows.read::<([i64; 64], Case)>("", "").unwrap(), good);
     assert_eq!(rows.save().unwrap(), before);
 }
+
+#[test]
+fn boolean_sharing_a_slot_with_an_enum_must_be_a_boolean() {
+    use koob::UncheckedCase as Case;
+    let rules = Rules::new("mixed-argument", r#"
+        enum Color { Red, Green, Blue }
+        enum E { Flag(boolean), Paint(Color) }
+        function echo(e: E): E { return e }
+    "#);
+    let s = rules.load();
+    let echo = s.quick::<(Case, Case), Value>("echo").unwrap();
+    echo.call((Case(1), Case(2))).unwrap();
+    for n in [0, 1] {
+        let flag = echo.call((Case(0), Case(n))).unwrap();
+        assert_eq!(s.restore(&flag.save().unwrap()).unwrap(), flag);
+    }
+    assert!(echo.call((Case(0), Case(2))).is_err());
+    if let Ok(flag) = echo.call((Case(0), Case(2))) {
+        // Any value the call accepts and returns must survive a round trip.
+        assert_eq!(s.restore(&flag.save().unwrap()).unwrap(), flag);
+    }
+}

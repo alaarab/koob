@@ -359,11 +359,16 @@ tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 /// Makes structs whose fields go to and from the code by order, as with a tuple, but where the
 /// names have to be the same as well. So nothing can take the place of a field with the same type:
 ///
-///     koob::fields! {
-///         #[derive(Clone, Copy)]
-///         pub struct Taken { pub taken: i64, pub left: i64 }
-///     }
-///     let take = rules.quick::<i64, Taken>("take")?;
+/// ```rust
+/// # fn example(rules: &koob::Script) -> Result<(), String> {
+/// koob::fields! {
+///     #[derive(Clone, Copy)]
+///     pub struct Taken { pub taken: i64, pub left: i64 }
+/// }
+/// let take = rules.quick::<i64, Taken>("take")?;
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// A field can be another such struct. One in Rust can also be a part of one in the code.
 #[macro_export]
@@ -517,7 +522,9 @@ struct Given {
 /// Functions in Rust for the code to call. Each takes the place of one that the code has
 /// under the same name with `declare` in front, as in
 ///
-///     declare function raycast(from: Vec3, direction: Vec3): number { return -1 }
+/// ```js
+/// declare function raycast(from: Vec3, direction: Vec3): number { return -1 }
+/// ```
 ///
 /// Tests, and everything else that runs without the Rust program, use what is written there.
 #[derive(Clone, Default)]
@@ -732,6 +739,9 @@ impl Types {
     // enums, or no enum at all, depending on the enclosing case.
     fn cases_fit(&self, ty: Ty, at: usize, get: &dyn Fn(usize) -> i64) -> bool {
         match ty {
+            // A raw case number can occupy the same byte as a boolean
+            // in another variant. Check the active type before storing it.
+            Ty::Bool => matches!(get(at), 0 | 1),
             Ty::Struct(s) => self.structs[s as usize].fields.iter().all(|f| self.cases_fit(f.1, at + f.2, get)),
             Ty::Enum(e) => self.enums[e as usize].cases.get(get(at) as usize).is_some_and(|case|
                 case.1.iter().all(|f| self.cases_fit(f.0, at + f.1, get))),
@@ -1093,20 +1103,43 @@ pub struct Quick<A, R> {
 impl Script {
     /// Finds a function to call often. Parameters come as one value, or as a tuple.
     ///
-    ///     let step = rules.quick::<([f32; 3], f64), [f32; 3]>("step")?;
-    ///     at = step.call((at, 1.0 / 60.0))?;
+    /// ```rust
+    /// # fn example(rules: &koob::Script) -> Result<(), String> {
+    /// # let mut at = [0.0; 3];
+    /// let step = rules.quick::<([f32; 3], f64), [f32; 3]>("step")?;
+    /// at = step.call((at, 1.0 / 60.0))?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// A slice stands for a list. The types of its items are only compared here as well:
     ///
-    ///     let pick = rules.quick::<(&[Item], i64), i64>("pick")?;
-    ///     let best = pick.call((&near, had))?;
+    /// ```rust
+    /// # fn example(rules: &koob::Script) -> Result<(), String> {
+    /// # type Item = i64;
+    /// # let near = vec![1_i64, 3];
+    /// # let had = 0;
+    /// let pick = rules.quick::<(&[Item], i64), i64>("pick")?;
+    /// let best = pick.call((&near, had))?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// A `Value` stands for a whole struct, such as the state of a game with all of its lists, and a `Vec` for a list that
     /// comes back. What the function returns comes first, and then its `ref` parameters. With
     /// `function step(ref world: World, events: Event[]): Hit[]` in the code:
     ///
-    ///     let step = rules.quick::<(Value, &[Event]), (Vec<Hit>, Value)>("step")?;
-    ///     let (hits, world) = step.call((world, &events))?;
+    /// ```rust
+    /// # fn example(rules: &koob::Script, world: koob::Value) -> Result<(), String> {
+    /// # use koob::Value;
+    /// # type Event = i64;
+    /// # type Hit = i64;
+    /// # let events = vec![1_i64];
+    /// let step = rules.quick::<(Value, &[Event]), (Vec<Hit>, Value)>("step")?;
+    /// let (hits, world) = step.call((world, &events))?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// Pass `&Value` to keep the original even if a call fails. The rule shares lists until
     /// it changes them. For an in-place update, move the `Value` instead.

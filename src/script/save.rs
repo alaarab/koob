@@ -349,10 +349,12 @@ enum Plan {
     List(usize, Option<(u32, Ty, Vec<i64>)>),
     Map([usize; 2], Option<u32>),
     /// The plan for each field, and its first slot if it goes anywhere.
-    Struct(Vec<(usize, Option<usize>)>),
+    Struct(Vec<Field>),
     /// The same for the values of each case, after the number that the case has now. Then what the enum's slots are when they are empty.
-    Enum(Vec<(Option<usize>, Vec<(usize, Option<usize>)>)>, Option<(Vec<Slot>, Vec<i64>)>),
+    Enum(Vec<(Option<usize>, Vec<Field>)>, Option<(Vec<Slot>, Vec<i64>)>),
 }
+/// Plan index, destination slot and whether the slot boxes a recursive child.
+type Field = (usize, Option<usize>, bool);
 struct Plans<'a> {
     v: &'a Version,
     types: &'a [Saved<'a>],
@@ -385,7 +387,7 @@ impl Plans<'_> {
             match (&self.types[i], plan, t) {
                 (Saved::Struct(_, fields), Plan::Struct(parts), Ty::Struct(s)) => {
                     let now = &self.v.structs[s as usize];
-                    for ((name, _), (_, at)) in fields.iter().zip(parts) {
+                    for ((name, _), (_, at, _)) in fields.iter().zip(parts) {
                         if at.is_some() { continue; }
                         let why = if now.fields.iter().any(|f| f.0.as_bytes() == *name) { "changed type" } else { "was removed or renamed" };
                         out.push(format!("field `{}.{}` {why}. Its saved value was left out", now.name, label(name)));
@@ -422,31 +424,31 @@ impl Plans<'_> {
         if let Some(t) = to {
             room.plan(v, t)?;
         }
-        let mut part = |k: usize, to: Option<(Ty, usize)>| {
+        let mut part = |k: usize, to: Option<(Ty, usize, bool)>| {
             let to = to.filter(|t| self.same(k, t.0));
-            (self.find(k, to.map(|t| t.0)), to.map(|t| t.1))
+            (self.find(k, to.map(|t| t.0)), to.map(|t| t.1), to.is_some_and(|t| t.2))
         };
         let plan = match k.checked_sub(PLAIN.len()).map(|i| &types[i]) {
             None => [Plan::Int, Plan::Float, Plan::Bool, Plan::Text].into_iter().nth(k).unwrap(),
             Some(Saved::Struct(_, fields)) => {
                 let now = to.map(|t| if let Ty::Struct(s) = t { &v.structs[s as usize].fields[..] } else { unreachable!() }).unwrap_or(&[]);
-                Plan::Struct(fields.iter().map(|f| part(f.1, now.iter().find(|x| x.0.as_bytes() == f.0).map(|x| (x.1, x.2)))).collect())
+                Plan::Struct(fields.iter().map(|f| part(f.1, now.iter().find(|x| x.0.as_bytes() == f.0).map(|x| (x.1, x.2, false)))).collect())
             }
             Some(Saved::Enum(_, cases)) => {
                 let now = to.map(|t| if let Ty::Enum(e) = t { &v.enums[e as usize].cases[..] } else { unreachable!() }).unwrap_or(&[]);
                 let cases = cases.iter().map(|(name, fields)| {
                     let i = now.iter().position(|c| c.0.as_bytes() == *name);
-                    (i, fields.iter().enumerate().map(|(k, &f)| part(f.0, i.and_then(|i| now[i].1.get(k)).filter(|x| x.2 == f.1).map(|x| (x.0, x.1)))).collect())
+                    (i, fields.iter().enumerate().map(|(k, &f)| part(f.0, i.and_then(|i| now[i].1.get(k)).filter(|x| x.2 == f.1).copied())).collect())
                 });
                 Plan::Enum(cases.collect(), to.map(|t| (v.slots(t).into_owned(), v.empty(t))))
             }
             Some(Saved::List(item)) => {
                 let to = to.map(|t| if let Ty::List(l) = t { (l, v.lists[l as usize]) } else { unreachable!() });
-                Plan::List(part(*item, to.map(|t| (t.1, 0))).0, to.map(|(l, t)| (l, t, v.empty(t))))
+                Plan::List(part(*item, to.map(|t| (t.1, 0, false))).0, to.map(|(l, t)| (l, t, v.empty(t))))
             }
             Some(Saved::Map(parts)) => {
                 let to = to.map(|t| if let Ty::Map(m) = t { m } else { unreachable!() });
-                let mut half = |i: usize| part(parts[i], to.map(|m| (v.maps[m as usize].0[i], 0)));
+                let mut half = |i: usize| part(parts[i], to.map(|m| (v.maps[m as usize].0[i], 0, false)));
                 Plan::Map([half(0).0, half(1).0], to)
             }
         };
@@ -532,7 +534,7 @@ impl<'a> Pairs<'a> {
 /// None of these moves until all its children have been read.
 enum Read<'a> {
     One(usize, Option<Place>, usize),
-    Fields(&'a [(usize, Option<usize>)], Option<Place>, usize),
+    Fields(&'a [Field], Option<Place>, usize),
     Many(usize, usize, Option<Items>, Option<Ty>, usize),
     Check(Ty, Place),
     Sort(Pairs<'a>, Place),
@@ -543,7 +545,7 @@ impl Reader<'_> {
         let v = self.v;
         let mut work = vec![Check(ty, dest.clone()), One(plan, Some(dest), 0)];
         while let Some(next) = work.pop() {
-            let (p, to, depth) = match next {
+            let (p, to, depth, boxed) = match next {
                 Check(t, at) => {
                     if !v.complete(t, at) { return Err(INCOMPLETE.into()); }
                     continue;
@@ -553,10 +555,10 @@ impl Reader<'_> {
                     continue;
                 }
                 Fields(fields, to, depth) => {
-                    let Some((&(p, at), rest)) = fields.split_first() else { continue };
+                    let Some((&(p, at, boxed), rest)) = fields.split_first() else { continue };
                     let dest = to.as_ref().zip(at).map(|(t, i)| t.part(i));
                     if !rest.is_empty() { work.push(Fields(rest, to, depth)); }
-                    (p, dest, depth)
+                    (p, dest, depth, boxed)
                 }
                 Many(n, p, mut items, ty, depth) => {
                     if n == 0 { continue; }
@@ -569,9 +571,9 @@ impl Reader<'_> {
                     if let (Some(t), Some(at)) = (ty, &dest) {
                         work.push(Check(t, at.clone()));
                     }
-                    (p, dest, depth)
+                    (p, dest, depth, false)
                 }
-                One(p, to, depth) => (p, to, depth),
+                One(p, to, depth) => (p, to, depth, false),
             };
             if depth > DEEPEST { return Err(DAMAGED.into()); }
             let x = match &self.plans[p] {
@@ -623,6 +625,18 @@ impl Reader<'_> {
                     let len = self.from.len()?;
                     if let (Some(to), Some((l, t, empty))) = (to, now) {
                         self.from.1.list(len, empty.len())?;
+                        // A recursive argument is stored as a one-item list.
+                        // Preserve the matching child's defaults, detaching
+                        // any shared base before applying the saved fields.
+                        if boxed {
+                            if len != 1 { return Err(INCOMPLETE.into()); }
+                            if len_of(to.get(0)) == 1 {
+                                let new = unique(to.get(0), v.code().desc(*l))?;
+                                to.set(0, new);
+                                work.push(Many(1, *item, Some(Items::new(v, new, *t)), Some(*t), depth + 1));
+                                continue;
+                            }
+                        }
                         let new = jit_list(v.code().desc(*l), len as i64);
                         enough()?;
                         rt_release(to.get(0));

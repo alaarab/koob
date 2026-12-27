@@ -527,7 +527,7 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
         code.iter().all(|i| match i {
             Inst::Copy(s, t) if sums.contains(s) => !nested && next(f, *s, *t),
             Inst::If(_, x, y) => increments(f, x, sums, nested) && increments(f, y, sums, nested),
-            Inst::Loop(x) => increments(f, x, sums, true),
+            Inst::Loop(x, _) => increments(f, x, sums, true),
             _ => true,
         })
     }

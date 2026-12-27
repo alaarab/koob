@@ -4,9 +4,12 @@ use crate::Flat;
 /// The type declarations needed by a rule module. Add the Rust types made by
 /// `fields!` or `cases!` here. Their nested types come first, once each.
 ///
-///     let mut types = koob::Declarations::default();
-///     types.add::<Source>()?;
-///     std::fs::write("rules/types.koob", types.source())?;
+/// ```
+/// koob::fields! { struct Source { x: i64, y: i64 } }
+/// let mut types = koob::Declarations::default();
+/// types.add::<Source>().unwrap();
+/// assert_eq!(types.source(), "type Source = { x: int, y: int }\n");
+/// ```
 ///
 /// In a Cargo build script, generate the module in OUT_DIR. Both Rust float
 /// widths are `number`; the module still chooses its precision with FLOAT_BITS.

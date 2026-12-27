@@ -3,18 +3,31 @@
 //!
 //! In Cargo.toml, where `rules` can also be loaded live on a computer without the last line:
 //!
-//!     [build-dependencies]
-//!     koob = { git = "https://github.com/alaarab/koob", default-features = false, features = ["build"] }
-//!     [dependencies]
-//!     koob = { git = "https://github.com/alaarab/koob", default-features = false }
+//! ```toml
+//! [build-dependencies]
+//! koob = { git = "https://github.com/alaarab/koob", default-features = false, features = ["build"] }
+//! [dependencies]
+//! koob = { git = "https://github.com/alaarab/koob", default-features = false }
+//! ```
 //!
 //! In build.rs:
 //!
+//! ```rust
+//! fn compile_rules() {
 //!     koob::build::folder("rules", "rules").unwrap_or_else(|e| koob::build::stop(&e));
+//! }
+//! ```
 //!
 //! In the program:
 //!
-//!     let rules = Script::built(koob::built!("rules"), Engine::default())?;
+//! ```rust
+//! // Pass the result of `koob::built!("rules")` to load.
+//! use koob::{Built, Engine, Script};
+//!
+//! fn load(code: Built) -> Result<Script, String> {
+//!     Script::built(code, Engine::default())
+//! }
+//! ```
 use crate::built::{Writer, FORMAT};
 use crate::check::{Global, Program, Ty};
 use crate::ir::{self, Locs};

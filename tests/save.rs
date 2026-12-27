@@ -101,6 +101,7 @@ fn save() {
     expansion();
     compact();
     defaults();
+    recursive_defaults();
     messages();
     nesting();
     assert_eq!(Script::live(), 0, "something is left in memory");
@@ -401,4 +402,17 @@ fn compact() {
     let xs = s.call("f", []).unwrap();
     let bytes = xs.save().unwrap();
     assert_eq!(s.restore(&bytes).unwrap(), xs);
+}
+
+fn recursive_defaults() {
+    let old = rules("old-child", "enum E { A(int), Next(E) }
+function f(): E { return E.Next(E.A(7)) }");
+    let new = rules("new-child", "enum E { A(int, int), Next(E) }
+function f(): E { return E.Next(E.A(0, 42)) }");
+    let value = old.call("f", []).unwrap();
+    let fresh = new.call("f", []).unwrap();
+    let adopted = new.adopt_into(&value, Some(fresh.clone())).unwrap();
+    assert_eq!(adopted.get("0.1").unwrap().int(), 42);
+    let restored = new.restore_into(&value.save().unwrap(), Some(fresh)).unwrap();
+    assert_eq!(restored.get("0.1").unwrap().int(), 42);
 }

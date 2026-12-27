@@ -3,7 +3,9 @@
 //! Each piece becomes a value of type `Html`. It has a template, which is the part that is
 //! always the same, and a list of the parts that can change:
 //!
-//!     { template: "<button class=\"big\" {click}>Add {}</>", key: ..., parts: [On(...), Words(name)] }
+//! ```text
+//! { template: "<button class=\"big\" {click}>Add {}</>", key: ..., parts: [On(...), Words(name)] }
+//! ```
 //!
 //! So a page that changes only has to compare the parts.
 use super::*;

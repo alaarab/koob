@@ -1041,8 +1041,11 @@ jobs[f"results across builds {seed}"] = lambda: run(sys.executable, "tests/fuzz_
 jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/fuzz_numbers.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
 jobs["copy coverage limits"] = copy_coverage
-if shutil.which("node"):
-    jobs[f"nested values across builds {seed}"] = lambda: run(sys.executable, "tests/fuzz_torture.py", compiler, seed).strip()
+def needs_node(job):
+    return job if shutil.which("node") else lambda: "skipped, because it needs node"
+
+
+jobs[f"nested values across builds {seed}"] = needs_node(lambda: run(sys.executable, "tests/fuzz_torture.py", compiler, seed).strip())
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()
@@ -1112,9 +1115,9 @@ def windows_lines():
 jobs["line breaks of Windows"] = windows_lines
 jobs["speed of an executable"] = speed
 jobs["runtime work"] = runtime_work
-if shutil.which("node"):
-    jobs["saving in a web page"] = save_web
-    jobs["numbers as text"] = lambda: run("node", "tests/numbers.mjs", compiler, name).strip()
+jobs["saving in a web page"] = needs_node(save_web)
+jobs["numbers as text"] = needs_node(lambda: run("node", "tests/numbers.mjs", compiler, name).strip())
+jobs["Rust documentation examples"] = lambda: run("cargo", "test", "-q", "--release", "--doc").strip().splitlines()[-1]
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()

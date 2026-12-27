@@ -1,14 +1,19 @@
 //! Loads code into a program in Rust, such as a game engine, and runs it there.
 //!
-//!     let mut rules = Script::load("rules")?;
-//!     let mut world = rules.call("start", [])?;
-//!     loop {
-//!         world = rules.call("update", [world, (1.0 / 60.0).into()])?;
-//!         let x = world.get("players.0.x")?.float();
-//!         if rules.reload()? {
-//!             world = rules.adopt(&world)?;
-//!         }
+//! ```rust
+//! # fn play() -> Result<(), String> {
+//! use koob::Script;
+//! let mut rules = Script::load("rules")?;
+//! let mut world = rules.call("start", [])?;
+//! loop {
+//!     world = rules.call("update", [world, (1.0 / 60.0).into()])?;
+//!     let x = world.get("players.0.x")?.float();
+//!     if rules.reload()? {
+//!         world = rules.adopt(&world)?;
 //!     }
+//! }
+//! # }
+//! ```
 //!
 //! A state is a plain value, so `world.clone()` is a snapshot. It costs nothing until one of
 //! the two changes, and then only the lists that change are copied.
@@ -1215,7 +1220,14 @@ impl Script {
     /// Code that `build` made a part of this program. All functions with `declare` have to be in
     /// `engine`.
     ///
-    ///     let mut rules = Script::built(koob::built!("rules"), Engine::default())?;
+    /// ```rust
+    /// // Pass the result of `koob::built!("rules")` to load.
+    /// use koob::{Built, Engine, Script};
+    ///
+    /// fn load(code: Built) -> Result<Script, String> {
+    ///     Script::built(code, Engine::default())
+    /// }
+    /// ```
     pub fn built(code: Built, engine: Engine) -> Result<Script, String> {
         let (version, files) = Version::built(code, &engine)?;
         let stamps = files.into_iter().map(Stamp::fixed).collect();

@@ -358,3 +358,21 @@ with tempfile.TemporaryDirectory() as folder:
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+
+# The inlay belongs to a different document from the one that changes.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    code, tests = [root / f"{n}.{ext}" for n in ("code", "tests")]
+    code.write_text("function score(): int { return 1 }\n")
+    tests.write_text('test("score", () => { expect(score() == 1) })\n')
+    e = Editor(compiler, root, {"workspace": {"inlayHint": {"refreshSupport": True}}})
+    req = {"textDocument": {"uri": tests.as_uri()}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}}
+    assert e.ask("textDocument/inlayHint", req)[0]["label"] == "passed"
+    before = e.refreshes
+    e.tell("textDocument/didOpen", {"textDocument": {"uri": code.as_uri(), "text": code.read_text().replace("1", "2"), "version": 1}})
+    assert e.ask("textDocument/hover", at(code, 0, 11)) is not None
+    assert e.refreshes == before + 1
+    assert e.ask("textDocument/inlayHint", req)[0]["label"] == "failed"
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0

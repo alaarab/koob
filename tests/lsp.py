@@ -3,10 +3,10 @@ import json, subprocess, time
 
 
 class Editor:
-    def __init__(self, compiler, folder):
+    def __init__(self, compiler, folder, capabilities=None):
         self.p = subprocess.Popen([compiler, "editor"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=folder)
-        self.n, self.marks = 0, {}
-        self.capabilities = self.ask("initialize", {"rootUri": folder.as_uri(), "capabilities": {}})["capabilities"]
+        self.n, self.marks, self.refreshes = 0, {}, 0
+        self.capabilities = self.ask("initialize", {"rootUri": folder.as_uri(), "capabilities": capabilities or {}})["capabilities"]
         self.tell("initialized", {})
 
     def send(self, m):
@@ -21,6 +21,9 @@ class Editor:
         n = int(self.p.stdout.readline().split(b":")[1])
         self.p.stdout.readline()
         m = json.loads(self.p.stdout.read(n))
+        if m.get("method") == "workspace/inlayHint/refresh":
+            self.refreshes += 1
+            self.send({"id": m["id"], "result": None})
         if m.get("method") == "textDocument/publishDiagnostics":
             self.marks[m["params"]["uri"]] = [(d["range"]["start"]["line"], d["message"]) for d in m["params"]["diagnostics"]]
         return m

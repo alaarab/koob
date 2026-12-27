@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ struct Program {
     marked: HashSet<PathBuf>,
     /// Results belong only to the most recent check, including cached passes.
     hints: HashMap<PathBuf, Vec<Value>>,
+    can_refresh: bool,
     fixes: HashMap<PathBuf, Vec<Value>>,
     checked: bool,
     baseline: Option<changes::Checked>,
@@ -34,6 +36,7 @@ struct Program {
 #[derive(Default)]
 struct Server {
     top: Option<PathBuf>,
+    can_refresh: bool,
     programs: HashMap<PathBuf, Program>,
 }
 
@@ -190,14 +193,20 @@ impl Server {
             types: HashMap::new(),
             fields: HashMap::new(),
             hints: HashMap::new(),
+            can_refresh: self.can_refresh,
             fixes: HashMap::new(),
         }))
     }
     fn handle(&mut self, m: &Value) {
+        // The client acknowledges inlay refresh requests. A response needs no reply.
+        if m["method"].is_null() {
+            return;
+        }
         let q = &m["params"];
         let file = path_of(&q["textDocument"]["uri"]);
         let result = match (m["method"].as_str().unwrap_or(""), &file) {
             ("initialize", _) => {
+                self.can_refresh = q["capabilities"]["workspace"]["inlayHint"]["refreshSupport"] == true;
                 self.top = path_of(&q["workspaceFolders"][0]["uri"]).or_else(|| path_of(&q["rootUri"]));
                 json!({
                     "capabilities": {
@@ -300,7 +309,7 @@ impl Program {
     fn update(&mut self) {
         self.changed = false;
         self.checked = false;
-        self.hints.clear();
+        let previous = std::mem::take(&mut self.hints);
         self.fixes.clear();
         if self.project.refresh().is_err() {
             return;
@@ -402,6 +411,12 @@ impl Program {
             if !marks.is_empty() {
                 self.marked.insert(file);
             }
+        }
+        // A change here can alter a result in a different editor tab.
+        if self.can_refresh && previous != self.hints {
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            send(json!({ "id": format!("inlay-{id}"), "method": "workspace/inlayHint/refresh" }));
         }
     }
 }

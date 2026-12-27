@@ -1,0 +1,63 @@
+"""A passing replay can still change, even when the last tick agrees."""
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+
+compiler = sys.argv[1]
+source = """function start(): int { return 0 }
+function step(w: int, input: int): int {
+  if (input == 0) return 0
+  return w + input * RATE
+}
+"""
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    code = root / ("main." + Path(compiler).name)
+    replays = root / "replays"
+    replays.mkdir()
+    (replays / "idle.play").write_text("input 0\n1\n")
+    (replays / "reset.play").write_text("input 0\n0.5 input 1\n1 input 0\n2 expect world == 0\n")
+    (replays / "run.play").write_text("input 1\n1 expect world > 0\n")
+
+    def save(rate):
+        tmp = code.with_suffix(".new")
+        tmp.write_text(source.replace("RATE", rate))
+        tmp.replace(code)
+
+    save("1")
+    with subprocess.Popen([compiler, "impact", root], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as watcher:
+        lines = queue.Queue()
+        def listen():
+            for line in watcher.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        threading.Thread(target=listen, daemon=True).start()
+
+        def until(end):
+            out = ""
+            while True:
+                line = lines.get(timeout=15)
+                assert line is not None, out
+                out += line
+                if end in line:
+                    return out
+
+        try:
+            until("baseline: 3 replays")
+            save("2")
+            report = until("2 of 3 replays changed")
+            assert "reset.play: first difference at tick 31, same final state" in report, report
+            assert "run.play: first difference at tick 1, different final state" in report, report
+            assert "idle.play" not in report, report
+            save("missing")
+            until("missing")
+            save("1")
+            until("0 of 3 replays changed")
+        finally:
+            watcher.kill()
+            watcher.wait(timeout=5)

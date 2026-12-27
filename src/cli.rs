@@ -11,6 +11,7 @@ const USAGE: &str = concat!(
     "  new FOLDER                        start a program, with notes for AI agents\n",
     "  test PATH [--no-cache] [--list]   run the tests that an edit could affect\n",
     "  watch PATH                        run them again on every save\n",
+    "  impact PATH                       compare saved replays to the first run on every save\n",
     "  run PATH [ARGUMENTS]              run main() right away\n",
     "  build PATH -o FILE                make an optimized executable (needs clang)\n",
     "  play PATH                         play a game that changes on every save (needs clang and lld)\n",
@@ -407,6 +408,13 @@ pub fn main() {
         }
     };
     let code = match (cmd.as_str(), rest) {
+        ("impact", []) => {
+            let mut baseline = None;
+            match on_save(&mut p, |_| (), |p, _| crate::impact::report(p, &mut baseline)) {
+                Ok(()) => 0,
+                Err(e) => fail(&format!("{path}: {e}")),
+            }
+        }
         ("watch", []) => match on_save(&mut p, |_| (), |p, start| { p.test(start, true, false); }) {
             Ok(()) => 0,
             Err(e) => fail(&format!("{path}: {e}")),

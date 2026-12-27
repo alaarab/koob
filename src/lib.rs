@@ -13,7 +13,7 @@ macro_rules! modules {
 // What turns source files into C.
 modules!(feature = "build": cgen check cores grow hash ir modules opt page project single syntax web);
 // What compiles them into memory, and the command around it. Phones and browsers don't have it.
-modules!(live: bots drive editor jit live objects picture);
+modules!(live: bots drive editor impact jit live objects picture);
 #[cfg(live)]
 pub mod cli;
 

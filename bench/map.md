@@ -28,15 +28,15 @@ diagnostics or procedural macros.
 ## Measurements
 
 Five different queries per size on Linux, low priority and warm filesystem
-cache. One run used Koob at `d84b672` in release mode, ripgrep 16.0.0 and
+cache. One run used Koob at `173283b` in release mode, ripgrep 16.0.0 and
 rust-analyzer 1.100.0. Byte counts and query times are medians. Times in
 milliseconds include reading the results. Startup was measured once per size.
 
 | Lines | Map bytes | First map | Warm map | rg bytes | rg ms | rust-analyzer bytes | Warm analyzer | Analyzer startup |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 167 | 4.85 | 7.35 | 338 | 15.15 | 223 | 4.64 | 143 |
-| 20,000 | 159 | 39.33 | 5.40 | 308 | 16.54 | 215 | 2.42 | 582 |
-| 200,000 | 163 | 172.36 | 29.28 | 316 | 9.93 | 221 | 4.88 | 17,964 |
+| 1,000 | 167 | 2.79 | 3.80 | 338 | 6.76 | 223 | 1.14 | 65 |
+| 20,000 | 159 | 29.45 | 4.31 | 308 | 8.85 | 215 | 2.14 | 405 |
+| 200,000 | 163 | 99.84 | 22.72 | 316 | 7.31 | 221 | 2.97 | 15,105 |
 
 Each first map starts without an index. It includes checking the program and
 writing the index if large enough. Each warm map starts a new process and
@@ -45,12 +45,12 @@ On these inputs the map takes one query and shows fewer bytes at every size.
 The warm analyzer is faster at every size. At 200,000 lines rg also wins on
 time. The whole-program summaries took 3,212, 3,783 and 2,565 bytes respectively.
 
-The 100 ms target held for every warm map. At 200,000 lines the first
-queries missed it at 342.89, 172.36, 150.21, 170.19 and 181.03 ms. Warm
-queries took 31.43, 24.04, 29.28, 32.01 and 27.72 ms. Load varied. In an
-earlier run of `--tools map rg` on the same build the first maps took
-96.98, 89.15, 87.85, 81.16 and 83.57 ms and the warm ones took 18.55,
-20.38, 17.07, 17.70 and 17.56 ms. Median rg time there was 6.32 ms.
+The 100 ms target held for every warm map. At 200,000 lines two first
+queries missed it. The first queries took 99.44, 102.39, 99.84, 102.39
+and 99.77 ms. Warm queries took 17.38, 22.72, 25.57, 26.03 and 17.58 ms.
+Load varied. In another run of `--tools map` on the same build the median
+was 218.37 ms on first lookup and 38.96 ms warm. At `d84b672` two runs
+gave 87.85 and 172.36 ms on first lookup, 17.70 and 29.28 ms warm.
 
 Independent files are a favorable case for four workers. Imports or shared declarations can require a single
 check of the whole project after trying independent checks. On an earlier

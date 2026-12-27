@@ -3270,6 +3270,8 @@ int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, i
 #ifdef __wasm__
     void *stack;
     __asm__("global.get __stack_pointer\nlocal.set %0" : "=r"(stack));
+    // A function in Rust around this one may still fail after it dealt with our failure.
+    int64_t code_before = fail_code, loc_before = fail_loc;
     fail_code = 0, fail_loc = -1;
     int code = 0;
     if (host_guard(f, args, result, run)) {
@@ -3295,7 +3297,9 @@ int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, i
     thread.env = before;
 #endif
     if (code) report(code, out);
-#ifndef __wasm__
+#ifdef __wasm__
+    fail_code = code_before, fail_loc = loc_before;
+#else
     // The call around this one may fail for another reason.
     thread.trap_address = 0;
 #endif
@@ -3310,9 +3314,16 @@ int jit_short(void) {
 // Calls a function in Rust. The caller made sure that what it takes and returns fits.
 extern int64_t given_call(int64_t f, const int64_t *args, int64_t *result);
 RT void rt_given(int64_t f, int64_t args, int64_t result, int64_t loc) {
+#ifdef __wasm__
+    // A panic in Rust goes straight back to JavaScript there.
+    fail_code = GIVEN, fail_loc = loc;
+#endif
     int failed = given_call(f, (const int64_t *)(uintptr_t)args, (int64_t *)(uintptr_t)result), full = jit_short();
     if (failed) rt_fail(GIVEN, loc);
     if (full) rt_fail(MEMORY, loc);
+#ifdef __wasm__
+    fail_code = 0, fail_loc = -1;
+#endif
 }
 // What Rust makes in a heap. A failure must not jump from here, as it would leave out what the functions in Rust still have
 // to do, such as unlocking the heap. So these give an empty text or list if there is no memory, or the list itself, and

@@ -11,6 +11,16 @@
 - Small functions that call themselves more than once, as for trees, are faster in `run`, `test` and executables.
 - `match` on a parameter that the function doesn't change is faster, because it no longer counts who holds the value.
 - Loops that call a function with a `match` on its parameter can now run on several cores.
+- A comparison passed to `sort` now calls functions only when comparing two items. For a costly key that should run once per item, use `sortBy`.
+  Sorting from high to low with `(a, b) => b - a` works even for the smallest `int`.
+- A negative start in a list's `indexOf` counts from the end, as in `at` and `slice`.
+- `toFixed` keeps the last digits at high precision. With `FLOAT_BITS = 32`, `0.5.toFixed(18)` used to give `0.499999992153374720`.
+- In Rust, `make` names both files if a type name is ambiguous. `quick` and `write` reject out-of-range `UncheckedCase` numbers.
+  Deep lists can pass through `adopt` without exhausting the stack. A failed Rust callback points to the line that called it.
+- In Rust, a script that has no memory for an argument or a change now gives back an error, also inside of a callback. Until now that ended the program,
+  or left the script locked forever. `==` and `hash` on deep values panic instead.
+- Loops share only the processors that the process may use, on Linux and Windows.
+- More errors show a repair, including a missing starting value in `reduce`, `=` in a comparison and a misspelled field name.
 
 ## 0.1.4
 

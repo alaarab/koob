@@ -223,16 +223,37 @@ fn compare(what: &str, got: &str) -> Result<(), String> {
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn check() -> String {
-    run().unwrap_or_else(|e| format!("FAILED: {e}"))
+    run().and_then(|said| {
+        check_failed_call(false)?;
+        check_failed_call(true)?;
+        Ok(said)
+    }).unwrap_or_else(|e| format!("FAILED: {e}"))
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[test]
 fn host_failure_names_the_call_in_the_loop() {
+    check_failed_call(false).unwrap();
+    check_failed_call(true).unwrap();
+}
+
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+fn check_failed_call(nested: bool) -> Result<(), String> {
     let mut e = engine();
-    e.give("raycast", |_: (Vec3, [f32; 3], f64)| -> f64 { panic!("on purpose") });
-    let s = Script::built(built!("parts"), e).unwrap();
-    let w = s.call("start", []).unwrap();
+    let other = Script::built(built!("parts"), engine())?;
+    let pick = other.quick::<(&[i64], i64), i64>("pick")?;
+    e.give("raycast", move |_: (Vec3, [f32; 3], f64)| -> f64 {
+        if nested {
+            // Its error has already been handled before this callback fails.
+            assert!(pick.call((&[], 0)).is_err());
+        }
+        panic!("on purpose")
+    });
+    let s = Script::built(built!("parts"), e)?;
+    let w = s.call("start", [])?;
     let error = s.call("update", [w, 1.0.into()]).unwrap_err();
-    assert!(error.contains(&format!("parts.{}:23:", koob::NAME)), "{error}");
+    if !error.contains(&format!("parts.{}:23:", koob::NAME)) || !error.ends_with("a function of the program around this one failed") {
+        return Err(format!("wrong failure from a Rust callback (nested = {nested}): {error}"));
+    }
+    Ok(())
 }

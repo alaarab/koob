@@ -869,6 +869,7 @@ def built_in():
     try:
         out = run(*built, "--features", "live").strip()
         # The same build has the test of values that Rust holds.
+        run("cargo", "test", "-q", "--release", "--lib", "--manifest-path", "tests/built/Cargo.toml", "--features", "live")
         out += ". " + run(*built[:-1], "copies", "--features", "live", "--", str(seed), "3000").splitlines()[0].split(" moved")[0] + " moved"
     finally:
         text = "".join(finish(plain))

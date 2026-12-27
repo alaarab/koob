@@ -3,7 +3,7 @@
 use crate::check::{Global, Program, Ty};
 use crate::project::{roomy, Project};
 use crate::syntax::{Block, Cast, Expr, Kind, Op, StmtKind, Sym};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 type Output = Result<String, String>;
@@ -32,8 +32,9 @@ struct Shader<'p, 'a> {
     p: &'p Program<'a>,
     entry: usize,
     types: HashSet<u32>,
-    active: Vec<usize>,
-    done: HashSet<usize>,
+    // Function and longest path starting at it, including that function.
+    active: Vec<(usize, usize)>,
+    done: HashMap<usize, usize>,
     source: String,
     has_loop: bool,
 }
@@ -66,7 +67,7 @@ impl<'p, 'a> Shader<'p, 'a> {
             entry,
             types: HashSet::new(),
             active: vec![],
-            done: HashSet::new(),
+            done: HashMap::new(),
             source: include_str!("compute.glsl").into(),
             has_loop: false,
         }
@@ -126,15 +127,17 @@ void main() {{
     }
 
     fn function(&mut self, i: usize) -> Result<(), String> {
-        if self.done.contains(&i) {
-            return Ok(());
-        }
         let p = self.p;
         let (_, f) = &p.funcs[i];
         let sig = &p.signatures[i];
         let line = f.line;
-        if self.active.contains(&i) || self.active.len() >= 16 {
+        let depth = self.done.get(&i).copied();
+        if self.active.iter().any(|&(n, _)| n == i) || self.active.len() + depth.unwrap_or(1) > 16 {
             return Err(error(line, "recursion or calls more than 16 deep"));
+        }
+        if let Some(depth) = depth {
+            self.record_call(depth);
+            return Ok(());
         }
         if f.uses != 0 || f.declared || !sig.refs.is_empty() {
             return Err(error(
@@ -142,7 +145,7 @@ void main() {{
                 "only pure functions without ref or host calls can run here; pass a seed explicitly",
             ));
         }
-        self.active.push(i);
+        self.active.push((i, 1));
         let ret = self.ty(sig.ret, line)?;
         let mut scope = Scope::default();
         let mut params = Vec::new();
@@ -153,9 +156,16 @@ void main() {{
             .block(&f.body, &mut scope)
             .map_err(|e| format!("{e} (in {})", p.names.plain(f.name)))?;
         writeln!(self.source, "{ret} f{i}({}) {{\n{body}}}", params.join(", ")).unwrap();
-        self.active.pop();
-        self.done.insert(i);
+        let (_, depth) = self.active.pop().unwrap();
+        self.done.insert(i, depth);
+        self.record_call(depth);
         Ok(())
+    }
+
+    fn record_call(&mut self, depth: usize) {
+        if let Some((_, parent)) = self.active.last_mut() {
+            *parent = (*parent).max(1 + depth);
+        }
     }
 
     fn block(&mut self, b: &Block, scope: &mut Scope) -> Output {
@@ -399,6 +409,21 @@ mod tests {
         assert!(source.contains("(v0, int64_t(0x8UL))"));
         assert!(source.contains("v2[checkedIndex("));
         assert!(!source.contains("printScore"));
+    }
+
+    #[test]
+    fn previous_calls_cannot_hide_depth() {
+        // The shallow calls emit every helper before the longest call is seen.
+        let mut text = String::from("function f0(x: int): int { return x }\n");
+        let mut entry = String::from("function runMatch(x: int): int {\n");
+        for i in 1..=16 {
+            writeln!(text, "function f{i}(x: int): int {{ return f{}(x) }}", i - 1).unwrap();
+            writeln!(entry, "x = f{i}(x)").unwrap();
+        }
+        text += &entry;
+        text += "return x }";
+        let error = compile(&text).err().expect("a chain over 16 calls must be refused");
+        assert!(error.contains("16 deep"), "{error}");
     }
 
     #[test]

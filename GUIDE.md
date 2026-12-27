@@ -172,7 +172,7 @@ test("find", () => {
 Everything there is. A name from JavaScript that isn't here doesn't exist. Your own function can have the name of most of these, and then takes its place in your code. Taken are `String`, `Number`, `sort`, `hash`, `has`, `get`, `int`, `isInt`, `parseInt`, `isNumber`, `parseFloat`, `noise`, `toString`, and all that need an effect, such as `line`, `rect`, `label`, `clear`, `args` and `sleep`, also in a program that doesn't draw. In a program with imports, a file can have any name.
 
 - **Lists**: `length`, `push(x)`, `pop()`, `shift()`, `splice(i, count, ...items)` (a statement; `splice(i, 0, x)` inserts, and past the end nothing is left to remove), `slice(from, to)`, `at(-1)` (the last item), `map`, `filter`, `some`, `every`,
-  `findIndex(x => ...)` (or -1), `indexOf(x)`, `includes(x)` (only this one finds `NaN`), `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
+  `findIndex(x => ...)` (or -1), `minIndexBy(x => x.steps)` (the first least numeric key, or -1 for an empty list), `indexOf(x)`, `includes(x)` (only this one finds `NaN`), `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
   `join(",")`. The functions in them take one value, never the index.
 - **Sorting** gives a new list and keeps the order of equal items. `sortBy(x => key)`, where the key is a number or a string; `-key` for high to low.
   `sort()` for numbers and strings. For several keys: `ps.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))`. Any other comparison works too.

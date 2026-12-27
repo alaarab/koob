@@ -250,6 +250,52 @@ from one through the event count. Return false from `valid` for a bad state.
 A different recording with the same name gets a numbered suffix.
 See [what could belong in the test runner](examples/orders/README.md) for a design sketch.
 
+### Where is a rule used?
+
+`koob map .` shows the entry points, files and tests in at most 32 lines and
+4 KiB. Large projects get counts and a notice of what was left out. Look up
+one name to get its full set of direct callers.
+
+```text
+$ koob map . step --tests
+./rules.koob:12  function step(w: State, input: Move): State · no effects
+  used by simulate  ./round.koob:9 (use ./round.koob:14)
+  test "last move"  ./tests/round.koob:3
+  recording ./replays/close.play:5
+```
+
+Look up a function, type, constant, import alias or quoted rule title. If
+several files have their own `step`, each gets a separate answer. The first
+location on a caller line is its declaration. The second, when present, is
+the use. Effects are those in the declaration.
+
+`--tests` follows calls backwards, including through other functions. Put
+a test in any source file under the project directory. The compiler also
+follows imports outside it. Recordings come from `replays/*.play`. Map checks
+their script expressions and reports the first possible matching line, including
+implicit calls at startup, on a step or when drawing. It runs neither the tests
+nor the game. A bad script can prevent a complete answer.
+
+These are possible paths. A branch may never run. Some type uses come from
+names in a declaration and can include unrelated fields. Calls from Rust,
+data read from files and moves absent from the recordings can escape the map.
+Keep running the tests. For large directories the command can write
+`.koob-map-cache`. It checks all source paths and contents before reuse.
+Add `--no-cache` last for a single whole-program check without the index.
+See [the search comparison](bench/map.md) for reading sizes and timings.
+
+Before combining branches, run `koob map . --join LEFT RIGHT` with two local
+Git revisions. It compares each tip with their common ancestor, lists both
+locations of a possible collision and exits nonzero on a match or an error.
+It reads committed changes under the directory without changing the checkout.
+It checks top-level names, fields and enum cases within a type, test and rule
+titles, and literal integer or text values for tags, ids and names. For example,
+`const MOVE_TAG = 17` and `{ tag: 17 }` on different branches can collide.
+The key words are case insensitive and can be separated by underscores or dots.
+Independent modules or moved definitions can give false alarms. Computed
+values, outside imports and uncommitted changes can be missed. Check the
+combined program too.
+
 ### Which replays changed?
 
 Run `koob impact .` in a game with scripts in `replays/*.play`. It remembers the first run in which
@@ -257,7 +303,7 @@ all the scripts passed. Edit a rule and save. Even when every expectation still 
 a difference that lasted only one step.
 
 ```text
-rules.koob:8: edited const GRAVITY
+rules.koob:8: edited const GRAVITY  ·  koob map . GRAVITY --tests
 replays/tap.play: first difference at tick 26, different final state
 1 of 1 replays changed, 0 not compared
 ```
@@ -269,6 +315,8 @@ sample in the script, even if the game would continue. A script can choose its n
 world, so the same script can make different moves. Pictures are drawn without writing files.
 This compares game state only. Keep running `koob test` for tests and bot searches.
 
+Impact reports added, edited and removed declarations, including changes to imports.
+A removal points to its old location in the baseline.
 The baseline stays in memory until you stop the command. An added, removed or edited script
 is reported separately. A failure can still show the first difference up to that point.
 Each script has the replay test's two-second run limit and room for 65,536 samples.

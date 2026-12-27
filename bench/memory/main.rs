@@ -58,6 +58,18 @@ fn damage(n: i64, ticks: i64, stride: i64) -> i64 {
     score
 }
 
+// An alternative to the ordered map with the same layout as the runtime.
+fn sorted(n: i64, ticks: i64, stride: i64) -> i64 {
+    let keys: Vec<_> = (0..n).map(|i| i * stride + 100).collect();
+    let hp: Vec<_> = (0..n).map(|i| i & 255).collect();
+    let mut score = 0;
+    for t in 0..ticks {
+        let key = (t * 7919 % n) * stride + 100;
+        score += hp[keys.binary_search(&key).unwrap()];
+    }
+    score
+}
+
 fn scan(n: i64, ticks: i64, wide: bool) -> i64 {
     let all = units(n);
     let hp: Vec<_> = all.iter().map(|u| u.hp).collect();
@@ -80,8 +92,10 @@ fn main() {
     let ticks = args[3].parse().unwrap();
     let score = match args[1].as_str() {
         "visible" => visible(n, ticks),
-        "dense" => damage(n, ticks, 1),
-        "sparse" => damage(n, ticks, 97),
+        "dense" | "sparse" => {
+            let stride = if args[1] == "dense" { 1 } else { 97 };
+            if args.len() > 4 { sorted(n, ticks, stride) } else { damage(n, ticks, stride) }
+        }
         "wide" | "compact" => scan(n, ticks, args[1] == "wide"),
         "slice" | "assign" => predict(n, ticks),
         _ => panic!("unknown workload"),

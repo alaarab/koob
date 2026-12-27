@@ -61,3 +61,51 @@ instructions built and 411.78M live. With the switch unset it took 4.17M built a
 6.16M live. Rust took 5.63M. Built used 26% fewer instructions and live used 9% more.
 The remaining work includes the 32 actual forks and their nested reference counts.
 No new syntax or annotation is needed.
+
+## Consecutive integer IDs
+
+Map insertion maintains one strictly increasing key per value. Replacement leaves keys
+alone and deletion preserves their order. For more keys than the 4,096 cached guesses,
+the runtime checks whether last minus first equals count minus one. Each adjacent pair
+differs by at least one, so equality proves every gap is one. The span is unsigned to
+cover both signed extremes. After the end checks the index is in range and the signed
+difference fits. A hole sends the lookup through the ordinary search. Empty maps and
+packed enum keys keep their own paths. No extra index is allocated or invalidated.
+
+Here `--rust-arrays` also checks Rust's `binary_search` on separate sorted keys and
+values. Each row is two million lookups, in millions of instructions. All three programs
+returned the same scores. Off and on refer to the consecutive-ID check.
+
+| IDs | Rust arrays | Built off | Built on | Live off | Live on |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8 consecutive | 97.46 | 166.01 | 168.01 | 203.98 | 208.00 |
+| 32 consecutive | 133.46 | 94.01 | 100.01 | 172.08 | 180.01 |
+| 1,024 consecutive | 223.46 | 94.13 | 100.13 | 172.10 | 180.11 |
+| 8,192 consecutive | 277.46 | 358.52 | 92.01 | 380.79 | 148.02 |
+| 8,192 sparse | 277.46 | 351.78 | 360.45 | 374.19 | 382.58 |
+
+At 8,192 consecutive IDs the check saves 74% built and 61% live. The compact HP
+column is still cheaper when IDs are known to be dense. The extra guard costs up to
+6.4% on the smaller cases above. With gaps, Koob still pays for both a cache probe
+and a binary search on misses. That costs 30% more instructions built and 38% more
+live than Rust arrays, even though both beat the ordered tree by this measure. Probing
+density on every small map instead cost 17% extra built at 32 sparse keys. Checking
+after a cache miss and populating the cache took 135M built and 210M live on the
+large consecutive case. The size guard gave the better balance here.
+
+A separate five-pair wall-clock run (`--time --scale 2 --runs 5`) under a shared
+measurement lock gave 153 to 7 ms built and 51 to 12 ms live for consecutive keys.
+Sparse keys went from 150 to 181 ms built and 55 to 70 ms live. The machine was
+busy and even unchanged Rust tree runs moved from 131 to 149 ms on sparse keys.
+Treat the timings as directional, particularly for sparse keys.
+
+To compare without the guard, define `SKIP_DENSE_KEYS` for both copies of the C runtime.
+On Linux with clang the following builds the live compiler and selects the wrapper for
+the built comparison. Run a normal release build again afterwards.
+
+```sh
+CFLAGS=-DSKIP_DENSE_KEYS cargo build --release
+printf '%s\n' '#!/bin/sh' 'exec clang -DSKIP_DENSE_KEYS "$@"' > target/clang-sparse
+chmod +x target/clang-sparse
+CLANG="$PWD/target/clang-sparse" python3 bench/memory.py --case dense --case sparse --rust-arrays
+```

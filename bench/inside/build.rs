@@ -1,3 +1,14 @@
-fn main() {
-    koob::build::folder("rules", "rules").unwrap_or_else(|e| koob::build::stop(&e));
+#[path = "src/model.rs"]
+mod model;
+
+fn main() -> Result<(), String> {
+    println!("cargo:rerun-if-changed=src/model.rs");
+    println!("cargo:rerun-if-changed=rules/damage.koob");
+    let mut types = koob::Declarations::default();
+    types.add::<model::Source>()?;
+    let rules = types.source() + include_str!("rules/damage.koob");
+    let file = std::path::Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("damage.koob");
+    std::fs::write(&file, rules).map_err(|e| e.to_string())?;
+    koob::build::folder("rules", file).unwrap_or_else(|e| koob::build::stop(&e));
+    Ok(())
 }

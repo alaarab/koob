@@ -50,6 +50,10 @@ impl Sink<'_> {
 /// accept every bit pattern. Only the macros should write this.
 pub unsafe trait Flat: Sized {
     #[doc(hidden)]
+    fn declare(_: &mut crate::Declarations) -> Result<&'static str, String> {
+        Err(format!("{} has no named declaration. Use fields! or cases!", std::any::type_name::<Self>()))
+    }
+    #[doc(hidden)]
     fn parts(out: &mut Vec<Part>);
     /// What each part is called, or nothing where Rust has no name for it.
     #[doc(hidden)]
@@ -241,11 +245,14 @@ unsafe impl Gives for Value {
     }
 }
 macro_rules! number {
-    ($t:ty, $part:ident, $cell:expr, $take:expr, $give:expr $(, $names:expr)?) => {
+    ($t:ty $(=> $label:literal)?, $part:ident, $cell:expr, $take:expr, $give:expr $(, $names:expr)?) => {
         unsafe impl Flat for $t {
             fn parts(out: &mut Vec<Part>) {
                 out.push(Part::$part);
             }
+            $(fn declare(_: &mut crate::Declarations) -> Result<&'static str, String> {
+                Ok($label)
+            })?
             $(fn names(out: &mut Vec<Name>) {
                 $names(out)
             })?
@@ -262,12 +269,12 @@ macro_rules! number {
         args!($t);
     };
 }
-number!(i64, Int, Some(Cell::Int), |x| x, |x: &i64| *x);
-number!(f64, Float, Some(Cell::Float), |x| f64::from_bits(x as u64), |x: &f64| x.to_bits() as i64);
-number!(f32, Float, Some(Cell::Single), |x| f64::from_bits(x as u64) as f32, |x: &f32| (*x as f64).to_bits() as i64);
-number!(bool, Byte, Some(Cell::Byte), |x| x != 0, |x: &bool| *x as i64);
+number!(i64 => "int", Int, Some(Cell::Int), |x| x, |x: &i64| *x);
+number!(f64 => "number", Float, Some(Cell::Float), |x| f64::from_bits(x as u64), |x: &f64| x.to_bits() as i64);
+number!(f32 => "number", Float, Some(Cell::Single), |x| f64::from_bits(x as u64) as f32, |x: &f32| (*x as f64).to_bits() as i64);
+number!(bool => "boolean", Byte, Some(Cell::Byte), |x| x != 0, |x: &bool| *x as i64);
 // These run while the heap is locked.
-number!(String, Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
+number!(String => "string", Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
 
 /// The number of an enum's case, counted from 0, for a program that doesn't know the code's enums. **Nothing notices when two
 /// cases change places in the code**. `quick` and `write` check the range. `cases!` compares the names too.
@@ -367,6 +374,11 @@ macro_rules! fields {
             fn parts(out: &mut Vec<$crate::Part>) {
                 $(<$t as $crate::Flat>::parts(out);)+
             }
+            fn declare(types: &mut $crate::Declarations) -> ::std::result::Result<&'static str, ::std::string::String> {
+                let name = stringify!($name).trim_start_matches("r#");
+                let fields = [$(format!("{}: {}", stringify!($field).trim_start_matches("r#"), <$t as $crate::Flat>::declare(types)?)),+];
+                types.define(name, format!("type {name} = {{ {} }}\n", fields.join(", ")))
+            }
             fn names(out: &mut Vec<$crate::Name>) {
                 $($crate::names_within::<$t>(stringify!($field), out);)+
             }
@@ -401,6 +413,11 @@ macro_rules! cases {
         unsafe impl $crate::Flat for $name {
             fn parts(out: &mut Vec<$crate::Part>) {
                 <$crate::UncheckedCase as $crate::Flat>::parts(out);
+            }
+            fn declare(types: &mut $crate::Declarations) -> ::std::result::Result<&'static str, ::std::string::String> {
+                let name = stringify!($name).trim_start_matches("r#");
+                let cases = [$(stringify!($case).trim_start_matches("r#")),+];
+                types.define(name, format!("enum {name} {{ {} }}\n", cases.join(", ")))
             }
             fn names(out: &mut Vec<$crate::Name>) {
                 $crate::names_of_cases(&[$(stringify!($case)),+], out);

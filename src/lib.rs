@@ -4,6 +4,7 @@
 #[cfg(feature = "build")]
 pub mod build;
 mod built;
+mod declarations;
 mod layout;
 mod script;
 
@@ -19,6 +20,7 @@ modules!(live: bots drive editor impact live objects picture);
 pub mod cli;
 
 pub use built::Built;
+pub use declarations::Declarations;
 pub use script::{Args, Engine, Flat, Gives, Object, Quick, Script, UncheckedCase, Value};
 #[doc(hidden)]
 pub use layout::Cell;

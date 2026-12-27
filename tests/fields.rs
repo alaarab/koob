@@ -215,3 +215,31 @@ fn raw_case_after_sixty_four_fields() {
     assert_eq!(rows.read::<Row>("", "").unwrap(), items);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn declarations_from_rust() {
+    let mut types = koob::Declarations::default();
+    types.add::<Inside>().unwrap();
+    types.add::<Change>().unwrap();
+    types.add::<Unit>().unwrap();
+    assert_eq!(types.source(), "enum Kind { Add, Remove, Move }
+type Change = { kind: Kind, by: int }
+type Inside = { change: Change, on: boolean }
+type At = { x: number, y: number }
+type Unit = { at: At, type: int, name: string }
+");
+    let code = format!("{}function echo(v: Inside): Inside {{ return v }}", types.source());
+    let dir = folder("generated", &code);
+    let s = Script::load(&dir).unwrap();
+    let input = Inside { change: Change { kind: Kind::Remove, by: 7 }, on: true };
+    let out = s.quick::<Inside, Inside>("echo").unwrap().call(input).unwrap();
+    assert!(out.on && out.change.kind == Kind::Remove && out.change.by == 7);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    mod other {
+        koob::fields! { pub struct At { z: i64 } }
+    }
+    assert!(types.add::<other::At>().unwrap_err().contains("At"));
+    assert!(types.add::<[f32; 3]>().is_err());
+    assert!(types.add::<UncheckedCase>().is_err());
+}

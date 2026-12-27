@@ -1,0 +1,64 @@
+// One ticket per list position. Use distinct items for distinct results.
+// Save the bag (including its counter) to replay from the middle of a deal.
+export type Bag<T> = { state: int, items: T[] }
+export enum Draw<T> { Empty, Pick(T) }
+
+export function bag<T>(seed: int, items: T[]): Bag<T> {
+  return { state: seed & 0xffffffff, items }
+}
+
+// Walk a 32-bit counter by an odd step. The MurmurHash3 finalizer scrambles
+// those words without losing any of them.
+function nextWord(ref state: int): int {
+  state = (state + 0x9e3779b9) & 0xffffffff
+  let x = Math.imul(state ^ (state >> 16), 0x85ebca6b) & 0xffffffff
+  x = Math.imul(x ^ (x >> 13), 0xc2b2ae35) & 0xffffffff
+  return x ^ (x >> 16)
+}
+
+// Reject the incomplete block so each index has as many words as any other.
+function drawIndex(ref state: int, size: int): int {
+  expect(size > 0 && size <= 4294967296)
+  const limit = 4294967296 - 4294967296 % size
+  let word = nextWord(state)
+  while (word >= limit) word = nextWord(state)
+  return word % size
+}
+
+export function draw<T>(ref b: Bag<T>): Draw<T> {
+  if (b.items.length == 0) return Draw.Empty
+  const i = drawIndex(b.state, b.items.length)
+  const item = b.items[i]
+  const last = b.items.pop()
+  if (i < b.items.length) b.items[i] = last
+  return Draw.Pick(item)
+}
+
+test("deal five colors without replacement", () => {
+  let colors = bag(1, ["red", "blue", "gold", "green", "black"])
+  let dealt: string[] = []
+  for (let i = 0; i < 5; i++) {
+    match (draw(colors)) { Pick(c) => { dealt.push(c) }, Empty => { expect(false) } }
+  }
+  expect(dealt).toBe(["blue", "red", "gold", "black", "green"])
+  const end = colors
+  expect(match (draw(colors)) { Empty => true, Pick(_) => false })
+  expect(colors).toBe(end)
+})
+
+test("a saved bag resumes with the same tickets and counter", () => {
+  let cards = bag(0, [[1], [2], [3]])
+  draw(cards)
+  let saved = cards
+  const second = draw(cards)
+  expect(saved.items.length).toBe(2)
+  expect(draw(saved)).toBe(second)
+  expect(draw(saved)).toBe(draw(cards))
+  expect(cards).toBe(saved)
+})
+
+test("a rejected word advances the counter", () => {
+  let state = 1
+  // The first word is 2527132011, outside the last complete block.
+  expect(drawIndex(state, 2147483649)).toBe(314344336)
+})

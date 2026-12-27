@@ -1,0 +1,60 @@
+// Simulation ticks start at zero. Save the timer with the world and restore
+// both on rewind. Tick numbers and future deadlines must fit in an int.
+export type Timer = { at: int }
+
+export function cooldown(): Timer { return { at: 0 } }
+export function after(tick: int, delay: int): Timer { return { at: tick + Math.max(0, delay) } }
+export function ready(t: Timer, tick: int): boolean { return tick >= t.at }
+export function remaining(t: Timer, tick: int): int { return Math.max(0, t.at - tick) }
+
+// A late action starts a fresh cooldown. Require a positive delay so two
+// requests on the same tick cannot both succeed.
+export function tryUse(ref t: Timer, tick: int, delay: int): boolean {
+  if (delay <= 0 || tick < t.at) return false
+  t.at = tick + delay
+  return true
+}
+
+// A periodic effect keeps its original cadence, even after a jump in time.
+// A nonpositive period leaves the timer alone.
+export function takeDue(ref t: Timer, tick: int, period: int): int {
+  if (period <= 0 || tick < t.at) return 0
+  const count = 1 + Math.floor((tick - t.at) / period)
+  t.at += count * period
+  return count
+}
+
+test("a dash cannot fire twice on a tick or before it recharges", () => {
+  let dash = cooldown()
+  expect(tryUse(dash, 0, 5))
+  expect(!tryUse(dash, 0, 5))
+  expect(!tryUse(dash, 4, 5))
+  expect(remaining(dash, 4)).toBe(1)
+  expect(ready(dash, 5))
+  expect(tryUse(dash, 5, 5))
+  expect(remaining(dash, 12)).toBe(0)
+  expect(tryUse(dash, 12, 5))
+  expect(dash.at).toBe(17)
+})
+
+test("poison deals the same damage after fast forward", () => {
+  let poison = after(10, 3)
+  let saved = poison
+  let hits = 0
+  for (let tick = 10; tick <= 20; tick++) hits += takeDue(poison, tick, 3)
+  expect(hits).toBe(3)
+  expect(takeDue(saved, 20, 3)).toBe(hits)
+  expect(saved).toBe(poison)
+  expect(takeDue(saved, 20, 3)).toBe(0)
+  expect(remaining(saved, 20)).toBe(2)
+  expect(takeDue(saved, 22, 3)).toBe(1)
+})
+
+test("an immediate deadline does not start a zero length cycle", () => {
+  let timer = after(7, -1)
+  expect(ready(timer, 7))
+  expect(!tryUse(timer, 7, 0))
+  expect(takeDue(timer, 7, 0)).toBe(0)
+  expect(takeDue(timer, 7, -1)).toBe(0)
+  expect(timer.at).toBe(7)
+})

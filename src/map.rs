@@ -1,4 +1,5 @@
 //! Navigate a checked program without running it.
+mod cache;
 mod graph;
 mod join;
 mod recordings;
@@ -12,21 +13,32 @@ use std::fmt::Write;
 use std::path::Path;
 
 pub(crate) fn run(path: &str, args: &[String]) -> Result<(), String> {
-    let (query, tests) = match args {
+    let cached = !args.last().is_some_and(|a| a == "--no-cache");
+    let (query, tests) = match &args[..args.len() - usize::from(!cached)] {
         [flag, left, right] if flag == "--join" => return join::check(Path::new(path), left, right),
         [] => (None, false),
         [name] if !name.starts_with("--") => (Some(name), false),
         [name, flag] if !name.starts_with("--") && flag == "--tests" => (Some(name), true),
-        _ => return Err(format!("usage: {NAME} map PATH [NAME [--tests] | --join LEFT RIGHT]")),
+        _ => return Err(format!("usage: {NAME} map PATH [NAME [--tests]] [--no-cache] or {NAME} map PATH --join LEFT RIGHT")),
     };
     let mut p = Project::open(path, false);
-    p.references = query.is_some();
-    p.refresh().map_err(|e| format!("{path}: {e}"))?;
-    let mut graph = None;
-    p.checked(|prog| graph = query.map(|_| Graph::new(prog)))?;
-    let view = View::new(&p);
-    if let (Some(name), Some(graph)) = (query, graph) {
-        print!("{}", view.lookup(&mut p, &graph, name, tests)?);
+    // Recordings need the source trees to check the generated driver.
+    let scripts = tests && !p.replay_paths().is_empty();
+    let index = if cached && !scripts { cache::load(&p) } else { None };
+    let (view, graph) = if let Some(index) = index {
+        index
+    } else {
+        p.references = true;
+        p.refresh().map_err(|e| format!("{path}: {e}"))?;
+        let mut graph = None;
+        p.checked(|prog| graph = Some(Graph::new(prog)))?;
+        let graph = graph.unwrap();
+        let view = View::new(&p);
+        if cached { cache::save(&p, &view, &graph); }
+        (view, graph)
+    };
+    if let Some(name) = query {
+        print!("{}", view.lookup(scripts.then_some(&mut p), &graph, name, tests)?);
     } else {
         print!("{}", view.page());
     }
@@ -108,7 +120,8 @@ struct View {
 impl View {
     fn new(p: &Project) -> Self {
         let paths = p.file_names();
-        let by_path: HashMap<_, _> = p.parsed_files().map(|(i, _)| (modules::normal(Path::new(&paths[i])), i)).collect();
+        let sources: Vec<_> = p.source_hashes().map(|(path, _)| path).collect();
+        let by_path: HashMap<_, _> = sources.iter().enumerate().map(|(i, path)| (modules::normal(path), i + 1)).collect();
         let mut definitions = vec![];
         let mut imports = vec![];
         let mut tests = vec![];
@@ -116,7 +129,7 @@ impl View {
         for (file, source) in p.parsed_files() {
             tests.push(source.tests.len());
             for import in &source.imports {
-                let target = by_path[&modules::target(Path::new(&paths[file]), &import.from)];
+                let target = by_path[&modules::target(&sources[file - 1], &import.from)];
                 for &(name, alias) in &import.names {
                     imports.push(Import { file, line: import.line, target, name: names.plain(name), alias: names.plain(alias) });
                 }
@@ -166,10 +179,11 @@ impl View {
         out
     }
 
-    fn lookup(&self, p: &mut Project, graph: &Graph, query: &str, tests: bool) -> Result<String, String> {
+    fn lookup(&self, mut scripts: Option<&mut Project>, graph: &Graph, query: &str, tests: bool) -> Result<String, String> {
         let mut out = String::new();
+        let aliases: BTreeSet<_> = self.imports.iter().filter(|m| m.alias == query).map(|m| (m.target, &m.name)).collect();
         for d in &self.definitions {
-            if d.name != query && !self.imports.iter().any(|m| m.alias == query && m.target == d.file && m.name == d.name) {
+            if d.name != query && !aliases.contains(&(d.file, &d.name)) {
                 continue;
             }
             writeln!(out, "{}:{}  {}", self.paths[d.file], d.line, d.description).unwrap();
@@ -197,8 +211,10 @@ impl View {
                     let t = &graph.nodes[i];
                     writeln!(out, "  test {:?}  {}:{}", t.name, self.paths[t.file], t.line).unwrap();
                 }
-                for (path, line) in recordings::matching(p, d.file, &d.name)? {
-                    writeln!(out, "  recording {path}:{line}").unwrap();
+                if let Some(p) = scripts.as_deref_mut() {
+                    for (path, line) in recordings::matching(p, d.file, &d.name)? {
+                        writeln!(out, "  recording {path}:{line}").unwrap();
+                    }
                 }
             }
         }

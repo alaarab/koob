@@ -14,7 +14,7 @@ fn main() {
     if live {
         println!("cargo:rustc-cfg=live");
     }
-    let mut files: Vec<_> = ["src", "src/script", "src/syntax"].iter().flat_map(|d| std::fs::read_dir(d).unwrap()).map(|e| e.unwrap().path()).collect();
+    let mut files: Vec<_> = ["src", "src/script", "src/syntax", "src/map"].iter().flat_map(|d| std::fs::read_dir(d).unwrap()).map(|e| e.unwrap().path()).collect();
     files.push("Cargo.lock".into());
     files.sort();
     let mut h = blake3::Hasher::new();

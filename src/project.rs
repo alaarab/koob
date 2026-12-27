@@ -257,6 +257,11 @@ impl Project {
     pub fn outside_read(&self) -> Vec<(PathBuf, [u8; 32])> {
         self.files.iter().filter(|(p, s)| !s.added && self.imported.contains(p)).map(|f| (f.0.clone(), *f.1.content.as_bytes())).collect()
     }
+    /// The exact inputs to the last check, even if a save followed it.
+    #[cfg(live)]
+    pub(crate) fn source_hashes(&self) -> impl Iterator<Item = (PathBuf, blake3::Hash)> + '_ {
+        self.files.iter().map(|(path, s)| (path.clone(), s.content))
+    }
     /// User-written definitions, before linking and specialization.
     pub(crate) fn parsed_files(&self) -> impl Iterator<Item = (usize, &File)> {
         self.files.iter().enumerate().filter_map(|(i, (_, s))| Some((i + 1, s.parsed.as_ref().ok()?)))

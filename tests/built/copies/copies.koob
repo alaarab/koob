@@ -132,3 +132,6 @@ function wander(t: Tree, how: int, n: int): string[] {
   }
   return out
 }
+
+const TEMPLATE = start(42)
+function template(): World { return TEMPLATE }

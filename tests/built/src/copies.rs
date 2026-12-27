@@ -50,12 +50,14 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
     let mut r = Random(seed);
     let mut p = Pool { all: vec![], ways: BTreeMap::new() };
     (0..3).for_each(|n| p.add(s.call("start", [n.into()]).unwrap()));
+    p.add(s.call("template", []).unwrap());
     for round in 0..rounds {
         if round % 250 == 249 {
             // Without any value, the scripts have nothing in memory. A reload can take the old memory along, so this looks often.
             p.all.clear();
             assert_eq!(Script::live(), 0, "something is left in memory");
             (0..3).for_each(|n| p.add(s.call("start", [n.into()]).unwrap()));
+            p.add(s.call("template", []).unwrap());
         }
         let (i, j, n) = (r.below(p.all.len()), r.below(p.all.len()), r.below(90) as i64 + 10);
         // Sometimes the value itself moves into a call and is gone, so it can be changed in place.

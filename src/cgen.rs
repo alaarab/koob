@@ -634,7 +634,7 @@ impl<'a> Out<'a> {
         let line = match i {
             Inst::Int(r, n) if *n == i64::MIN => format!("r{r} = -INT64_C({}) - 1;", i64::MAX),
             Inst::Int(r, n) => format!("r{r} = INT64_C({n});"),
-            Inst::Float(r, n) if n.is_nan() => format!("r{r} = as_float(0x{:x}ULL);", n.to_bits()),
+            Inst::Float(r, n) if n.is_nan() => format!("r{r} = ((union {{ uint64_t bits; double value; }}){{0x{:x}ULL}}).value;", n.to_bits()),
             Inst::Float(r, n) if n.is_finite() => format!("r{r} = {n:e};"),
             Inst::Float(r, n) => format!("r{r} = {}__builtin_inf();", if *n < 0.0 { "-" } else { "" }),
             Inst::Table(r, i, k) => format!("r{r} = VAL(&table{});", self.tables.values[*i][*k]),

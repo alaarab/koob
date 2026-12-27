@@ -12,8 +12,10 @@ const koobState = (() => {
     for (const b of data) h = BigInt.asUintN(64, (h ^ BigInt(b)) * 0x100000001b3n);
     return h;
   }
+  const space = n => Math.min(max, (1 << 20) + n * 256);
+  const block = (n, row) => n ? 2 ** Math.ceil(Math.log2(32 + n * Math.max(1, row.cells.length * 8))) : 0;
   function reader(data, local) {
-    let pos = 0, room = Math.min(max, (1 << 20) + data.length * 256);
+    let pos = 0, room = local ? max : space(data.length + 8);
     const spend = cost => limit((room -= cost) >= 0);
     function take(n) {
       check(n <= data.length - pos);
@@ -62,6 +64,7 @@ const koobState = (() => {
       else check(false);
     }
     const header = data.subarray(0, pos);
+    const tableCost = max - room;
     if (local) {
       if (!size) throw Error("save a struct, enum, list or map");
       let id = 0;
@@ -73,7 +76,7 @@ const koobState = (() => {
         }));
       }
     }
-    return { header, single, types, take, word, flag, number, count, text, spend, done: () => pos === data.length };
+    return { header, single, types, tableCost, take, word, flag, number, count, text, spend, done: () => pos === data.length };
   }
   const schema = () => reader(bytes(wasm.state_info(), wasm.state_size()).slice(), true);
   // A root uses eight bytes per slot. List items have their own packed layout.
@@ -92,7 +95,8 @@ const koobState = (() => {
   }
   const pointer = (p, slot, layout) => Number(integer(p, slot, layout));
   function save() {
-    const { header, types, single } = schema();
+    const { header, types, single, tableCost } = schema();
+    let cost = tableCost;
     let out = new Uint8Array(1024), used = 0;
     function add(n) {
       limit(used + n <= max);
@@ -123,6 +127,7 @@ const koobState = (() => {
       } else if (id === 2) byte(Number(integer(p, slot, layout)));
       else if (id === 3) {
         const s = pointer(p, slot, layout), n = length(s);
+        cost += 64 + n * 2;
         word(n);
         append(bytes(s + 32, n));
       } else if (t.fields) {
@@ -135,8 +140,11 @@ const koobState = (() => {
       } else {
         const n = length(pointer(p, slot, layout));
         word(n);
+        if (t.kind === 7) cost += n * Math.max(64, 8 * (1 + t.layout[0].cells.length + t.layout[1].cells.length));
         t.items.forEach((item, k) => {
           const start = pointer(p, slot + k, layout) + 32, row = t.layout[k];
+          cost += block(n, row);
+          limit(cost <= max);
           for (let i = 0; i < n; i++) write(item, start + i * row.step, 0, row, depth + 1);
         });
       }
@@ -144,6 +152,7 @@ const koobState = (() => {
     append(header);
     write(4, wasm.state_begin(0), 0, null, 0);
     const end = add(8);
+    limit(cost <= space(used));
     new DataView(out.buffer).setBigUint64(end, sum(out.subarray(0, end)), true);
     return out.slice(0, used);
   }
@@ -205,7 +214,7 @@ const koobState = (() => {
       }
     }
     function list(row, n, p, slot, layout) {
-      src.spend(64 + 2 * n * Math.max(1, row.cells.length * 8));
+      src.spend(block(n, row));
       const at = wasm.state_list(row.id, n) >>> 0;
       integer(p, slot, layout, at);
       return at + 32;

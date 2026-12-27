@@ -15,6 +15,13 @@ const MAX_BYTES: usize = 64 << 20;
 const TOO_BIG: &str = "this saved value is damaged or would need too much memory";
 struct Budget(usize);
 impl Budget {
+    fn for_file(len: usize) -> Self {
+        Self(MAX_BYTES.min((1 << 20) + len.saturating_mul(256).min(MAX_BYTES)))
+    }
+    fn plan(&mut self, v: &Types, t: Ty) -> Result<(), String> {
+        let item = if let Ty::List(l) = t { v.lists[l as usize] } else { t };
+        self.spend(v.count(item), 16)
+    }
     fn spend(&mut self, n: usize, size: usize) -> Result<(), String> {
         let bytes = n.checked_mul(size).ok_or(TOO_BIG)?;
         self.0 = self.0.checked_sub(bytes).ok_or(TOO_BIG)?;
@@ -23,8 +30,8 @@ impl Budget {
     fn list(&mut self, n: usize, slots: usize) -> Result<(), String> {
         // Blocks include a header and round up to a power of two.
         if n > 0 {
-            self.spend(1, HEADER * 2)?;
-            self.spend(n, (slots * 8).max(1) * 2)?;
+            let bytes = n.checked_mul((slots * 8).max(1)).and_then(|n| n.checked_add(HEADER)).ok_or(TOO_BIG)?;
+            self.spend(1, bytes.checked_next_power_of_two().ok_or(TOO_BIG)?)?;
         }
         Ok(())
     }
@@ -74,6 +81,24 @@ impl<'a> Writer<'a> {
         w.find(ty);
         w.table();
         w
+    }
+    /// A compact case can take one byte in the file and hundreds of bytes
+    /// in memory. Never hand back a file that this program cannot reopen.
+    fn check_room(&self) -> Result<(), String> {
+        let mut room = Budget::for_file(self.out.len() + 8);
+        room.spend(1, MAX_BYTES - self.room.0)?;
+        room.spend(self.types.len(), 1024)?;
+        room.spend(PLAIN.len(), 16)?;
+        for &t in &self.types {
+            room.plan(self.v, t)?;
+            let count = match t {
+                Ty::Struct(s) => self.v.structs[s as usize].fields.len(),
+                Ty::Enum(e) => self.v.enums[e as usize].cases.iter().map(|c| 1 + c.1.len()).sum(),
+                _ => 0,
+            };
+            room.spend(count, 256)?;
+        }
+        Ok(())
     }
     /// Seven bits in each byte, and the highest says whether more follow.
     fn number(&mut self, mut x: u64) {
@@ -395,8 +420,7 @@ impl Plans<'_> {
     fn build(&mut self, k: usize, to: Option<Ty>, room: &mut Budget) -> Result<Plan, String> {
         let (v, types) = (self.v, self.types);
         if let Some(t) = to {
-            let item = if let Ty::List(l) = t { v.lists[l as usize] } else { t };
-            room.spend(v.count(item), 16)?;
+            room.plan(v, t)?;
         }
         let mut part = |k: usize, to: Option<(Ty, usize)>| {
             let to = to.filter(|t| self.same(k, t.0));
@@ -651,6 +675,7 @@ impl Value {
         if w.out.len() > MAX_BYTES - 8 {
             return Err(TOO_BIG.into());
         }
+        w.check_room().map_err(|_| "this state would need too much memory to restore")?;
         let end = sum(&w.out);
         w.out.extend(end);
         Ok(w.out)
@@ -687,8 +712,7 @@ impl Script {
         if sum(rest) != end || rest[start + 1] > 1 {
             return Err(DAMAGED.into());
         }
-        let space = MAX_BYTES.min((1 << 20) + bytes.len().saturating_mul(256).min(MAX_BYTES));
-        let mut from = Bytes(&rest[start + 2..], Budget(space));
+        let mut from = Bytes(&rest[start + 2..], Budget::for_file(bytes.len()));
         let types = table(&mut from)?;
         let mut plans = Plans { v, types: &types, all: vec![], made: HashMap::new(), todo: vec![] };
         let name = match types.first().ok_or(DAMAGED)? {

@@ -4,7 +4,7 @@
 //! cores can share the work. The runtime decides that while the loop runs, by how long it
 //! takes, and a program always does the same as if it ran on one core.
 use crate::check::Cell;
-use crate::ir::{Bin, Body, Inst, Spot, Un, R};
+use crate::ir::{Bin, Body, Inst, Packed, Spot, Un, R};
 use crate::opt::{each, registers, written};
 use std::collections::{HashMap, HashSet};
 
@@ -604,6 +604,58 @@ fn new_each_round(code: &[Inst], changed: &HashSet<R>, known: &mut HashSet<R>) -
     true
 }
 
+/// The independence check already ruled out loop-carried values and aliases
+/// between rounds. Require every address here to be a consecutive, checked
+/// number slot. Even when two lists coincide, lanes touch distinct items.
+/// Reject calls, branches and anything that could fail before the last lane.
+fn packed(code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<Vec<Packed>> {
+    let mut ops = vec![];
+    let mut lists = HashMap::new();
+    let mut values = HashMap::new();
+    let mut stores = 0;
+    let mut arithmetic = false;
+    let input = |r, values: &mut HashMap<R, usize>, ops: &mut Vec<Packed>| {
+        if let Some(&k) = values.get(&r) {
+            return Some(k);
+        }
+        if changed.contains(&r) {
+            return None;
+        }
+        let k = ops.len();
+        values.insert(r, k);
+        ops.push(Packed::Splat(r));
+        Some(k)
+    };
+    for inst in &code[l.at + 2..] {
+        let (r, op) = match *inst {
+            Inst::KnownItem(at, list, i, 8) if i == l.i && !changed.contains(&list) => {
+                lists.insert(at, list);
+                continue;
+            }
+            Inst::Load(r, at, Spot { cell: Cell::Float, from: 0, .. }) => (r, Packed::Load(*lists.get(&at)?)),
+            Inst::Float(r, n) if n.is_finite() => (r, Packed::Number(n)),
+            Inst::Bin(op @ (Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv), r, a, b, _) => {
+                let a = input(a, &mut values, &mut ops)?;
+                let b = input(b, &mut values, &mut ops)?;
+                arithmetic = true;
+                (r, Packed::Bin(op, a, b))
+            }
+            Inst::Store(at, Spot { cell: Cell::Float, from: 0, .. }, v) => {
+                let k = input(v, &mut values, &mut ops)?;
+                ops.push(Packed::Store(*lists.get(&at)?, k));
+                stores += 1;
+                continue;
+            }
+            Inst::Int(..) | Inst::Bin(Bin::AddFast, ..) => continue,
+            Inst::Copy(r, _) if r == l.i => continue,
+            _ => return None,
+        };
+        values.insert(r, ops.len());
+        ops.push(op);
+    }
+    (arithmetic && stores > 0).then_some(ops)
+}
+
 /// The tests share every loop that can be shared, however short it is.
 fn enough_rounds(cost: u64) -> i64 {
     if std::env::var_os("SHARE_ALL").is_some() { 0 } else { (ENOUGH / cost).max(1) as i64 }
@@ -662,6 +714,15 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, sums: &[R], id: usize, plain:
     if !sums.is_empty() {
         body = measure(body, &totals, &mut regs);
     }
+    let mut short = vec![];
+    if sums.is_empty() {
+        if let Some(ops) = packed(code, l, &changed) {
+            short.push(Inst::Wide { i: l.i, end, ops: ops.clone() });
+            let mut wide = Inst::Wide { i: l.i, end: R::MAX, ops };
+            registers(&mut wide, &mut |r, _| *r = names[r]);
+            inner.push(wide);
+        }
+    }
     inner.push(Inst::Loop(body));
     for (k, &(sum, total)) in totals.iter().enumerate() {
         inner.push(Inst::Store(args_at, slot(args.len() + 2 * k, false), sum));
@@ -704,7 +765,7 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, sums: &[R], id: usize, plain:
     }
     shared.push(Inst::If(fine, commit, vec![]));
     out.push(Inst::If(many, shared, vec![]));
-    out.push(Inst::If(done, vec![], vec![]));
+    out.push(Inst::If(done, vec![], short));
     let mut origins = vec![];
     if !f.origins.is_empty() {
         origins.resize(regs.len(), 0);

@@ -20,7 +20,7 @@ pub mod cli;
 
 pub use built::Built;
 pub use declarations::Declarations;
-pub use script::{Args, Engine, Flat, Gives, Object, Quick, Script, UncheckedCase, Value};
+pub use script::{Args, Engine, Flat, Gives, List, Object, Quick, Script, UncheckedCase, Value};
 #[doc(hidden)]
 pub use layout::Cell;
 #[doc(hidden)]

@@ -1,0 +1,33 @@
+// Draft seven plies ahead. Matching the previous suit doubles a card's points.
+type Card = { suit: int, points: int }
+
+function best(cards: Card[], taken: int, suit: int, depth: int, alpha: int, beta: int): int {
+  if (depth == 0) return 0
+  let score = -1000
+  let low = alpha
+  for (let i = 0; i < cards.length; i++) {
+    const bit = 1 << i
+    if ((taken & bit) != 0) continue
+    const card = cards[i]
+    const gain = card.suit == suit ? 2 * card.points : card.points
+    const reply = best(cards, taken | bit, card.suit, depth - 1, gain - beta, gain - low)
+    score = Math.max(score, gain - reply)
+    if (score >= beta) break
+    low = Math.max(low, score)
+  }
+  return score
+}
+
+function run(seed: int): int {
+  let total = 0
+  let draw = seed
+  for (let hand = 0; hand < 3; hand++) {
+    let cards: Card[] = []
+    for (let i = 0; i < 10; i++) {
+      draw = draw * 48271 % 2147483647
+      cards.push({ suit: draw % 4, points: 1 + draw % 13 })
+    }
+    total = total * 100 + best(cards, 0, -1, 7, -1000, 1000)
+  }
+  return total
+}

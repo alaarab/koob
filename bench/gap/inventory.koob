@@ -1,0 +1,32 @@
+// Queue recipes in priority order as ingredients arrive. Consume a whole recipe or nothing.
+type Ingredient = { item: int, amount: int }
+type Recipe = { needs: Ingredient[], price: int }
+
+function run(seed: int): int {
+  let book: Recipe[] = []
+  let stock: int[] = []
+  for (let i = 0; i < 64; i++) stock.push(0)
+  for (let i = 0; i < 128; i++) {
+    let needs: Ingredient[] = []
+    for (let j = 0; j < 2 + i % 4; j++) {
+      needs.push({ item: (i * 13 + j * 23 + seed) % 64, amount: 1 + (i + j) % 3 })
+    }
+    book.push({ needs: needs, price: 10 + i })
+  }
+  let sales = 0
+  let draw = seed
+  for (let batch = 0; batch < 256; batch++) {
+    for (let i = 0; i < 16; i++) {
+      draw = draw * 48271 % 2147483647
+      stock[draw % 64] += 1 + draw % 5
+    }
+    for (const recipe of book) {
+      if (recipe.needs.every(part => stock[part.item] >= part.amount)) {
+        for (const part of recipe.needs) stock[part.item] -= part.amount
+        sales += recipe.price
+      }
+    }
+  }
+  for (let i = 0; i < stock.length; i++) sales += stock[i] * (i + 1)
+  return sales
+}

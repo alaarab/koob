@@ -1,6 +1,7 @@
 // Each measurement produces all margins, in seed order.
 #[cfg(target_os = "linux")]
 mod count;
+mod contest;
 mod vulkan;
 use koob::{built, Engine, Script};
 use rayon::prelude::*;
@@ -134,9 +135,11 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let mut gpu = None;
     let mut rules = None;
+    let mut cases = Vec::new();
     let mut time = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--contest" => cases.push(contest::Case::parse(&mut args)?),
             "--emit-contest" => {
                 print!("{}", koob::compute::tournament(CONTEST).map_err(anyhow::Error::msg)?);
                 return Ok(());
@@ -165,9 +168,14 @@ fn main() -> anyhow::Result<()> {
             #[cfg(target_os = "linux")]
             "--count" => (),
             _ => anyhow::bail!(
-                "use --emit [PATH] or [--gpu CARD] [--count] [--time] or --gpu CARD --rules PATH"
+                "use --contest MATCHES TICKS UNITS BONUS, --emit-contest, --emit [PATH] or [--gpu CARD] [--count] [--time] or --gpu CARD --rules PATH"
             ),
         }
+    }
+    if !cases.is_empty() {
+        anyhow::ensure!(gpu.is_none() && rules.is_none() && !time && !std::env::args().any(|a| a == "--count"),
+            "use --contest MATCHES TICKS UNITS BONUS by itself");
+        return contest::run(&cases);
     }
     if let Some(path) = rules {
         let name = gpu

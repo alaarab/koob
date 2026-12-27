@@ -777,7 +777,7 @@ impl Value {
 impl Script {
     /// The names and types of a struct's fields.
     pub fn fields(&self, name: &str) -> Option<Vec<(String, String)>> {
-        let s = self.version.structs.iter().find(|s| s.name == name)?;
+        let s = &self.version.structs[self.struct_index(name).ok()?];
         Some(s.fields.iter().map(|f| (f.0.clone(), self.version.show(f.1))).collect())
     }
     /// Whether the code has `const FLOAT_BITS = 32`.
@@ -786,7 +786,8 @@ impl Script {
     }
     /// The names of an enum's cases.
     pub fn cases(&self, name: &str) -> Option<Vec<String>> {
-        let e = self.version.enums.iter().find(|e| e.name == name)?;
+        let i = Self::type_index(name, "enum", self.version.enums.iter().map(|e| (e.name.as_str(), e.home[0].as_str()))).ok()?;
+        let e = &self.version.enums[i];
         Some(e.cases.iter().map(|c| c.0.clone()).collect())
     }
     /// The types of a function's parameters, and what it returns. The new values of `ref` parameters come after that.

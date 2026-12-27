@@ -1309,10 +1309,35 @@ impl Script {
         })
     }
 
+    /// A file's own type takes precedence over the prelude. Never choose
+    /// between two program files by the order in which they were loaded.
+    fn type_index<'a>(name: &str, kind: &str, types: impl Iterator<Item = (&'a str, &'a str)>) -> Result<usize, String> {
+        let mut library = None;
+        let mut found = None;
+        for (i, (given, home)) in types.enumerate() {
+            if given != name {
+                continue;
+            }
+            let file = home.trim_end();
+            if file.is_empty() {
+                library = Some(i);
+            } else if let Some((_, first)) = found {
+                return Err(format!("`{name}` is in both {first} and {file}. Give one of them another name"));
+            } else {
+                found = Some((i, file));
+            }
+        }
+        found.map(|f| f.0).or(library).ok_or_else(|| format!("there is no {kind} `{name}`"))
+    }
+
+    fn struct_index(&self, name: &str) -> Result<usize, String> {
+        Self::type_index(name, "struct", self.version.structs.iter().map(|s| (s.name.as_str(), s.home[0].as_str())))
+    }
+
     /// A value of a struct type in which every number is 0, and every text and list empty.
+    /// Two program files that define this name are an error.
     pub fn make(&self, name: &str) -> Result<Value, String> {
-        let i = self.version.structs.iter().position(|s| s.name == name);
-        let ty = Ty::Struct(i.ok_or_else(|| format!("there is no struct `{name}`"))? as u32);
+        let ty = Ty::Struct(self.struct_index(name)? as u32);
         let _heap = self.version.heap.lock();
         Ok(Value::Object(unsafe { Object::with(&self.version, ty, self.version.default_slots(ty)?) }))
     }

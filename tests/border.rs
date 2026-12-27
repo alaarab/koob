@@ -587,3 +587,23 @@ fn what_goes_into_set_can_come_from_the_same_script() {
     });
     wait.recv_timeout(std::time::Duration::from_secs(60)).expect("it waits for itself");
 }
+
+#[test]
+fn looking_up_a_type_never_picks_the_first_of_two_files() {
+    let rules = Rules::new("two-types", r#"
+        import { one } from "./a"
+        type A = { x: int }
+        enum Color { Blue }
+        function f(a: A): int { return a.x + one() }
+    "#);
+    std::fs::write(rules.0.join(format!("a.{NAME}")), r#"
+        type A = { y: int }
+        enum Color { Red }
+        export function one(): int { return 1 }
+    "#).unwrap();
+    let s = rules.load();
+    let why = s.make("A").unwrap_err();
+    assert!(why.contains("a.") && why.contains("main."), "{why}");
+    assert!(s.fields("A").is_none());
+    assert!(s.cases("Color").is_none());
+}

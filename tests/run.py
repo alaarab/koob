@@ -106,7 +106,7 @@ def one_line():
     with tempfile.TemporaryDirectory() as d:
         code = pathlib.Path(d) / f"main.{name}"
         code.write_text("""function main() uses Console {
-  const first = console.readLine()
+  const first = args().length == 0 ? console.readLine() : readInput()
   console.log(first.length)
   const second = console.readLine()
   console.log(second.length)
@@ -130,6 +130,15 @@ def one_line():
             assert last.splitlines() == [b"10", b"0", b"0", b"0"], last
             bad = subprocess.run(program, input=b"ok\na\xff\n", capture_output=True, timeout=10)
             assert bad.returncode == 1 and f"main.{name}:4: the input isn't text: byte 2".encode() in bad.stderr, bad
+            if sys.platform == "linux":
+                # A directory opens for reading but a read fails, even though no bytes arrive.
+                fd = os.open(d, os.O_RDONLY)
+                try:
+                    for cmd in (program, [*program, "whole"]):
+                        failed = subprocess.run(cmd, stdin=fd, capture_output=True, timeout=10)
+                        assert failed.returncode == 1 and f"main.{name}:2: can't read standard input".encode() in failed.stderr, failed
+                finally:
+                    os.close(fd)
     return "open pipe, blank line, growth, UTF-8, final line and EOF"
 
 

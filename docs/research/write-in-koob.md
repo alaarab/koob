@@ -142,7 +142,10 @@ The original compiler reported no function `console.readLine` and suggested
 reading all the input. A bare `readLine()` now points to the
 single-line operation. Tests cover input that spans buffer growth, a zero
 byte, malformed UTF-8, blank lines, a final line without a newline, mixing
-the two read calls, and keeping a pipe open between turns.
+the two read calls, and keeping a pipe open between turns. A later Linux
+check attached a directory to stdin. Both operations silently returned EOF
+on a failed read. They now report `can't read standard input` at the call.
+The speed measurements below predate this last error check.
 
 ### Read a checked integer once
 

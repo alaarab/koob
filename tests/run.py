@@ -807,9 +807,9 @@ def conditions():
         return "60 shared conditions"
 
 
-def errors():
+def errors(file="tests/errors.txt"):
     """What the compiler says about programs with a mistake."""
-    all_of_it = (root / "tests/errors.txt").read_text().split("\n---\n")[1:]
+    all_of_it = (root / file).read_text().split("\n---\n")[1:]
     for case in all_of_it:
         code, want = case.rsplit("\n=> ", 1)
         with tempfile.TemporaryDirectory() as d:
@@ -974,6 +974,7 @@ for f in ("trees", "change", "generics", "functions", "numbers"):
     jobs[f"optimized {f}"] = lambda f=f: optimized(f)
 jobs["the guide"] = guide
 jobs["what errors say"] = errors
+jobs["array diagnostics"] = lambda: errors("tests/arrays-errors.txt")
 jobs["shared conditions"] = conditions
 jobs["a match with many arms"] = many_arms
 jobs["an executable in pieces"] = in_pieces

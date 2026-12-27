@@ -1,0 +1,76 @@
+An array's size, index and each item must agree.
+---
+function f(a: int[0]) {}
+=> 1: an array size must be between 1 and 65535
+---
+function f(a: int[65536]) {}
+=> 1: an array size must be between 1 and 65535
+---
+function f(a: int[1000][1000]) {}
+=> 1: this array needs more than 65535 values
+---
+function f(a: int[Length]) {}
+=> 1: `Length` is not a constant or an enum for an array size
+---
+const N = "5"
+function f(a: int[N]) {}
+=> 2: `N` needs to be a whole-number constant to size an array
+---
+enum Choice { Yes, No(int) }
+function f(a: int[Choice]) {}
+=> 2: `Choice` has cases with values. An array index needs cases without values
+---
+enum Axis { X, Y }
+const DIR: int[Axis] = { X: 4 }
+=> 2: int[Axis] also needs `Y`
+---
+enum Axis { X, Y }
+const DIR: int[Axis] = { X: 4, X: 2 }
+=> 2: `X` is given twice
+---
+enum Axis { X, Y }
+const DIR: int[Axis] = { X: 4, Z: 2 }
+=> 2: expected a case of Axis as an array index
+---
+enum Axis { X, Y }
+const DIR: int[Axis] = [1, 2]
+=> 2: give one value for each case of Axis in `{ }`
+---
+enum Axis { X, Y }
+function f(a: int[Axis]): int { return a[0] }
+=> 2: the array index should be Axis, but it is int
+---
+function f(): int[2] { return [1] }
+=> 1: int[2] needs 2 items, got 1
+---
+function f(): int[2] { return [1, 2, 3] }
+=> 1: int[2] needs 2 items, got 3
+---
+function f(): int[2] { return [1, false] }
+=> 1: the array item should be int, but it is boolean
+---
+function f(): int[2] { return { a: 1, b: 2 } }
+=> 1: write the items of int[2] in `[ ]`
+---
+function f(ref a: int[3]) { a.push(5) }
+=> 1: an array has a fixed length. Use `.toList()` for a copy that can grow or shrink
+---
+function f(): int { return fill(3) }
+=> 1: give `fill` an array type
+---
+function f(a: int[]): int[] { return a.toList() }
+=> 1: `toList` needs a fixed array
+---
+function f(a: int[2]): int { return a[-1] }
+=> 1: index -1 is outside int[2]. Its indexes go from 0 to 1
+---
+function f(ref a: int[2]) { a[2]++ }
+=> 1: index 2 is outside int[2]. Its indexes go from 0 to 1
+---
+function f(a: int[2]): int { const i = 1 + 1; return a[i] }
+=> 1: index 2 is outside int[2]. Its indexes go from 0 to 1
+---
+const I = size()
+function size(): int { return 2 }
+function f(a: int[2]): int { return a[I] }
+=> 3: index 2 is outside int[2]. Its indexes go from 0 to 1

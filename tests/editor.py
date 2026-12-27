@@ -90,6 +90,10 @@ with tempfile.TemporaryDirectory(prefix="é ") as d:
     assert e.change(main, table)[0] == []
     marks, _ = e.change(main, table + "function bad() { COLORS[0]++ }\n")
     assert any("COLORS` is a constant" in m[1] for m in marks), marks
+    array = "enum Axis { X, Y }\nconst UNIT: int[Axis] = { X: 1, Y: 0 }\n"
+    assert e.change(main, array)[0] == []
+    marks, _ = e.change(main, array.replace(", Y: 0", ""))
+    assert marks == [(1, "int[Axis] also needs `Y`")], marks
     wide = "type Stats = { " + ", ".join(f"n{i}: int" for i in range(65)) + " }\n"
     wide += "function last(s: Stats): int { return s.n64 }\n"
     assert e.change(main, wide)[0] == []

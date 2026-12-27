@@ -1,0 +1,43 @@
+// Even and odd units compete for the same objective. A hit costs one
+// cooldown tick. The team behind gets an accuracy bonus next tick.
+function runMatch(seed: int, ticks: int, units: int, bonus: int): int {
+  let margin = 0
+  let a = 0
+  let b = 0
+  let c = 0
+  let d = 0
+  for (let t = 0; t < ticks; t++) {
+    let red = 64
+    let blue = 64
+    if (margin < 0) red += bonus
+    if (margin > 0) blue += bonus
+    for (let u = 0; u < units; u++) {
+      seed = (seed ^ (seed << 13)) & 0xffffffff
+      seed = seed ^ (seed >> 17)
+      seed = (seed ^ (seed << 5)) & 0xffffffff
+
+      // Four words hold up to 200 cooldown bits. Shifts use the low six bits.
+      const bit = 1 << u
+      let word = a
+      if (u >= 64) word = b
+      if (u >= 128) word = c
+      if (u >= 192) word = d
+      if ((word & bit) != 0) {
+        word = word ^ bit
+      } else if ((u & 1) == 0) {
+        if ((seed & 255) < red) {
+          margin++
+          word = word | bit
+        }
+      } else if ((seed & 255) < blue) {
+        margin--
+        word = word | bit
+      }
+      if (u < 64) a = word
+      else if (u < 128) b = word
+      else if (u < 192) c = word
+      else d = word
+    }
+  }
+  return margin
+}

@@ -11,18 +11,28 @@ type Output = Result<String, String>;
 /// Emit a GLSL compute shader for the runMatch(seed: int): int entry point.
 /// The caller supplies one 16-byte output record per match. Seeds start at one.
 pub fn shader(path: &str) -> Output {
+    generate(path, false)
+}
+
+/// Emit runMatch(seed, ticks, units, bonus) for a series of bounded batches.
+/// Push five u32 words in order: seed offset, count, ticks, units and bonus.
+pub fn tournament(path: &str) -> Output {
+    generate(path, true)
+}
+
+fn generate(path: &str, tournament: bool) -> Output {
     roomy(|| {
         let mut p = Project::open(path, false);
         p.refresh().map_err(|e| format!("{path}: {e}"))?;
-        checked(&p)
+        checked(&p, tournament)
     })
 }
 
-fn checked(p: &Project) -> Output {
+fn checked(p: &Project, tournament: bool) -> Output {
     let mut result = Err("compute needs a runMatch(seed: int): int function".into());
     p.checked(|program| {
         if let Some(entry) = (0..program.funcs.len()).find(|&i| program.entry_name(i) == Some("runMatch")) {
-            result = Shader::new(program, entry).emit();
+            result = Shader::new(program, entry, tournament).emit();
         }
     })?;
     result
@@ -36,7 +46,9 @@ struct Shader<'p, 'a> {
     active: Vec<(usize, usize)>,
     done: HashMap<usize, usize>,
     source: String,
-    has_loop: bool,
+    tournament: bool,
+    loops: usize,
+    depth: usize,
 }
 
 // A list exists only as a local literal whose length never changes.
@@ -61,7 +73,7 @@ fn error(line: u32, why: &str) -> String {
 }
 
 impl<'p, 'a> Shader<'p, 'a> {
-    fn new(p: &'p Program<'a>, entry: usize) -> Self {
+    fn new(p: &'p Program<'a>, entry: usize, tournament: bool) -> Self {
         Self {
             p,
             entry,
@@ -69,13 +81,47 @@ impl<'p, 'a> Shader<'p, 'a> {
             active: vec![],
             done: HashMap::new(),
             source: include_str!("compute.glsl").into(),
-            has_loop: false,
+            tournament,
+            loops: 0,
+            depth: 0,
         }
     }
 
     fn emit(mut self) -> Output {
         let i = self.entry;
         let sig = &self.p.signatures[i];
+        if self.tournament {
+            if sig.ret != Ty::Int || sig.params.len() != 4 || sig.params.iter().any(|p| p.1 != Ty::Int) {
+                return Err(error(
+                    self.p.funcs[i].1.line,
+                    "expected runMatch(seed, ticks, units, bonus) with four ints and an int result",
+                ));
+            }
+            for &(name, _, _) in &sig.params[1..=2] {
+                if self.p.funcs[i].1.body.changes(name) {
+                    return Err(error(self.p.funcs[i].1.line, "cannot change a match bound"));
+                }
+            }
+            self.function(i)?;
+            writeln!(
+                self.source,
+                "
+layout(push_constant) uniform Batch {{ uint base, count, ticks, units, bonus; }} batch;
+void main() {{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= batch.count || i >= uint(scores.length())) return;
+    if (batch.ticks > 20000u || batch.units > 200u) {{
+        scores[i] = Outcome(0L, 5u, 0u);
+        return;
+    }}
+    int64_t seed = int64_t(batch.base) + int64_t(i) + 1L;
+    int64_t value = f{i}(seed, int64_t(batch.ticks), int64_t(batch.units), int64_t(batch.bonus));
+    scores[i] = Outcome(value, problem, where);
+}}"
+            )
+            .unwrap();
+            return Ok(self.source);
+        }
         if !matches!(&sig.params[..], [(_, Ty::Int, _)]) || sig.ret != Ty::Int {
             return Err(error(self.p.funcs[i].1.line, "expected runMatch(seed: int): int"));
         }
@@ -237,7 +283,12 @@ void main() {{
 
     // The parser lowers a for loop to a scoped initializer followed by a while.
     fn counted(&mut self, block: &Block, scope: &mut Scope, line: u32) -> Output {
-        let bad = || error(line, LOOP);
+        let why = if self.tournament {
+            "use one tick loop with one unit loop inside it, both starting at zero and increasing by one"
+        } else {
+            LOOP
+        };
+        let bad = || error(line, why);
         let [init, loop_] = &block.stmts[..] else {
             return Err(bad());
         };
@@ -250,14 +301,22 @@ void main() {{
         let Kind::Bin(Op::Lt, var, limit) = &test.kind else {
             return Err(bad());
         };
-        let Kind::Int(end @ 1..=4096) = limit.kind else {
-            return Err(bad());
+        let end = match limit.kind {
+            Kind::Int(end @ 1..=4096) if !self.tournament && self.loops == 0 => format!("{end}L"),
+            Kind::Var(n) if self.tournament && self.depth < 2 && self.depth == self.loops => {
+                // Only the original parameter slot is bounded by the dispatch guard.
+                let slot = scope.0.iter().rposition(|v| v.0 == n).ok_or_else(bad)?;
+                if n == *name || slot != self.depth + 1 {
+                    return Err(bad());
+                }
+                format!("v{slot}")
+            }
+            _ => return Err(bad()),
         };
         let StmtKind::Assign(place, Some(Op::Add), by) = &step.kind else {
             return Err(bad());
         };
         if self.active.len() != 1
-            || self.has_loop
             || block.tail.is_some()
             || body.changes(*name)
             || !matches!(value.kind, Kind::Int(0))
@@ -268,11 +327,13 @@ void main() {{
         {
             return Err(bad());
         }
-        self.has_loop = true;
+        self.loops += 1;
+        self.depth += 1;
         let v = scope.bind(*name, None);
         let body = self.block(body, scope)?;
+        self.depth -= 1;
         scope.0.pop();
-        Ok(format!("for (int64_t {v} = 0L; {v} < {end}L; ++{v}) {{\n{body}}}\n"))
+        Ok(format!("for (int64_t {v} = 0L; {v} < {end}; ++{v}) {{\n{body}}}\n"))
     }
 
     fn args(&mut self, args: &[Expr], scope: &Scope) -> Output {
@@ -397,10 +458,14 @@ mod tests {
     use super::*;
 
     fn compile(text: &str) -> Output {
+        compile_mode(text, false)
+    }
+
+    fn compile_mode(text: &str, tournament: bool) -> Output {
         roomy(|| {
             let mut p = Project::open(".", false);
             p.add("example.koob", text);
-            checked(&p)
+            checked(&p, tournament)
         })
     }
 
@@ -443,6 +508,31 @@ mod tests {
         let code = compile("function runMatch(x: int): int { return Math.trunc(x / 1000) }").unwrap();
         assert!(code.contains("return quotient("));
         assert!(compile("function runMatch(x: int): int { return Math.trunc(x / 1.5) }").is_err());
+    }
+
+    #[test]
+    fn bounded_match_parameters() {
+        let source = "function runMatch(seed: int, ticks: int, units: int, bonus: int): int {
+            for (let t = 0; t < ticks; t++) {
+                for (let u = 0; u < units; u++) seed += bonus
+            }
+            return seed
+        }";
+        assert!(compile(source).is_err());
+        let code = compile_mode(source, true).unwrap();
+        assert!(code.contains("push_constant"));
+        assert!(code.contains("20000u") && code.contains("200u"));
+        for bad in [
+            source.replace("t = 0; t < ticks; t++", "ticks = 0; ticks < ticks; ticks++"),
+            source.replace("u < units", "u < ticks"),
+            source.replace("seed += bonus", "t++"),
+            source.replace("seed += bonus", "units++"),
+            source.replace("t < ticks", "t < bonus"),
+            source.replace("for (let u", "const units = 99999; for (let u"),
+            source.replace("return seed", "for (let x = 0; x < units; x++) seed++; return seed"),
+        ] {
+            assert!(compile_mode(&bad, true).is_err(), "{bad}");
+        }
     }
 
     #[test]

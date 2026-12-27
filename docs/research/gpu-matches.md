@@ -220,3 +220,19 @@ and discard a batch on any error or disagreement.
 The runner now fills all records with an invalid error code **before every
 submission**, inside the timer, so a missing write cannot pass by reusing
 yesterday's answer. The earlier timings only included this fill at setup.
+
+## Longer contests
+
+[Contest rules](../../bench/gpu/contest.koob) model two teams trying to
+score on a shared objective. Each unit rolls on each tick. A hit forces
+one tick of rest. The trailing team gets an adjustable bonus on its hit
+threshold. Four words hold the individual cooldowns. This exercises
+persistent per-unit state and dependent decisions without positions,
+pathfinding, pairwise interactions or uploads of initial worlds.
+
+`--emit-contest` emits the separate four-int entry point. The five 32-bit
+push constants are the seed offset, number of matches, ticks, units and
+bonus. Only the original tick and unit parameter slots can bound the two
+loops. The compiler rejects changes to them or their counters. The shader
+rejects more than 20,000 ticks or 200 units before entering either loop.
+The original one-argument shader still has its single 4,096-iteration limit.

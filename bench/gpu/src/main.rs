@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 const MATCHES: usize = 10_000;
+const CONTEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/contest.koob");
 const RULES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/rules.koob");
 
 fn roll(mut x: i64) -> i64 {
@@ -136,6 +137,10 @@ fn main() -> anyhow::Result<()> {
     let mut time = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--emit-contest" => {
+                print!("{}", koob::compute::tournament(CONTEST).map_err(anyhow::Error::msg)?);
+                return Ok(());
+            }
             "--emit" => {
                 let path = args.next().unwrap_or_else(|| RULES.to_string());
                 print!(

@@ -24,7 +24,6 @@ pub(super) struct Unit {
 }
 
 impl Unit {
-    #[cfg(test)]
     pub(super) fn address(&self) -> Option<usize> {
         let address = self.entry.load(Ordering::Acquire);
         (address != 0).then_some(address)
@@ -40,13 +39,20 @@ impl Unit {
 
     /// The atomic load at function entry is the only synchronization once
     /// compiled. A call already in progress finishes on the original path.
-    pub(super) fn dispatch(&self, b: &mut FunctionBuilder, block: Block, run: *mut Run, line: Option<i64>) {
+    /// Returns true when we can omit the entire fallback on reload. The
+    /// entry stays valid as long as this version holds the unit.
+    pub(super) fn dispatch(&self, b: &mut FunctionBuilder, block: Block, run: *mut Run, line: Option<i64>) -> bool {
         let flags = MemFlagsData::trusted();
-        let address = b.ins().iconst(I64, self.entry.as_ptr() as i64);
-        let entry = b.ins().atomic_load(I64, flags, address);
-        let (ready, first) = (b.create_block(), b.create_block());
-        b.ins().brif(entry, ready, &[], first, &[]);
-        b.switch_to_block(ready);
+        let (entry, fallback) = if let Some(entry) = self.address() {
+            (b.ins().iconst(I64, entry as i64), None)
+        } else {
+            let address = b.ins().iconst(I64, self.entry.as_ptr() as i64);
+            let entry = b.ins().atomic_load(I64, flags, address);
+            let (ready, first) = (b.create_block(), b.create_block());
+            b.ins().brif(entry, ready, &[], first, &[]);
+            b.switch_to_block(ready);
+            (entry, Some(first))
+        };
         // Use the same slot convention as a built part, including several
         // results and floating-point parameters rounded by the callee.
         let args = b.block_params(block).to_vec();
@@ -69,10 +75,12 @@ impl Unit {
         }).collect();
         b.ins().return_(&values);
 
+        let Some(first) = fallback else { return true };
         b.switch_to_block(first);
         let counter = b.ins().iconst(I64, self.calls.as_ptr() as i64);
         let one = b.ins().iconst(I64, 1);
         b.ins().atomic_rmw(I64, flags, AtomicRmwOp::Add, counter, one);
+        false
     }
 }
 

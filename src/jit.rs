@@ -596,7 +596,12 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             b.switch_to_block(entry);
             #[cfg(target_os = "linux")]
             if let Some(Some(unit)) = _hot.get(k) {
-                unit.dispatch(&mut b, entry, run, line);
+                if unit.dispatch(&mut b, entry, run, line) {
+                    b.seal_all_blocks();
+                    b.finalize(config);
+                    submit(id, cx);
+                    continue;
+                }
             }
             let vars: Vec<Variable> = (0..body.regs.len()).map(|k| b.declare_var(if body.is_single(k as R) { F32 } else if body.regs[k] { F64 } else { I64 })).collect();
             for k in 0..body.params {

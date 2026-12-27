@@ -17,7 +17,7 @@ const PLAIN: [&str; 18] = [
     "is_int", "is_float", "fail", "slice_eq",
 ];
 /// Those that give back their first list, changed.
-const SAME_LIST: [&str; 11] = ["unique", "reuse", "cut", "push", "insert", "remove", "sort", "sort_by", "append", "reverse", "extend"];
+const SAME_LIST: [&str; 12] = ["unique", "reuse", "cut", "push", "insert", "remove", "shorten", "sort", "sort_by", "append", "reverse", "extend"];
 /// The work that a loop needs before it's worth asking the runtime, in simple instructions.
 const ENOUGH: u64 = 8000;
 /// Sums must stay below this, which is far enough from overflow for rounding not to matter.

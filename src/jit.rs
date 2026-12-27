@@ -848,6 +848,11 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Runtime(out, name, args, site) => {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
+                if *name == "shorten" {
+                    self.b.ins().store(flags, args[1], args[0], 8);
+                    self.set(out.unwrap(), args[0]);
+                    return;
+                }
                 if *name == "retain" {
                     let n = self.b.ins().load(I64, flags, args[0], 0);
                     // Threads share some literals, which have counts below 0.

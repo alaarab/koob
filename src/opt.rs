@@ -1148,6 +1148,10 @@ impl<'p, 'a> Opt<'p, 'a> {
                 self.made.insert(Key::Len(v), len);
                 self.make_unique(v);
             }
+            "shorten" => {
+                self.made.insert(Key::Len(v), vals[1]);
+                self.make_unique(v);
+            }
             "push" | "insert" | "remove" | "cut" => self.make_unique(v),
             "last" => self.narrow(v, -1, LONGEST),
             _ => {}
@@ -1285,7 +1289,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 Inst::Bin(Bin::Sub | Bin::SubFast, r, a, b, _) => (r, Def::Sub(a, b)),
                 Inst::Load(r, ..) => (r, Def::Load),
                 Inst::Runtime(Some(r), "unique", ref v, _) => (r, Def::Unique(v[0])),
-                Inst::Runtime(Some(r), "remove", ref v, _) => (r, Def::Remove(v[0])),
+                Inst::Runtime(Some(r), "remove" | "shorten", ref v, _) => (r, Def::Remove(v[0])),
                 Inst::Store(_, s, _) => {
                     spots.insert(s);
                     return;
@@ -1387,7 +1391,7 @@ impl<'p, 'a> Opt<'p, 'a> {
         each(code, &mut |i| match i {
             Inst::Break => exits += 1,
             Inst::Runtime(_, "unique", v, _) => plain &= self.desc_of(v[1], defs).is_some_and(|l| !self.holds_refs(l)),
-            Inst::Runtime(_, "remove" | "last", ..) => {}
+            Inst::Runtime(_, "remove" | "shorten" | "last", ..) => {}
             Inst::Store(_, s, _) => plain &= !self.holds_refs(s.list),
             Inst::Runtime(..) | Inst::Given(..) | Inst::Call(..) | Inst::Loop(_) | Inst::Continue | Inst::Return(_) => plain = false,
             _ => {}
@@ -1707,5 +1711,25 @@ fn updating_the_interior_checks_ownership_before_the_loop() {
         body(p, &mut b);
         let code = b.code.iter().find_map(|i| if let Inst::Loop(code) = i { Some(code) } else { None }).unwrap();
         each(code, &mut |i| assert!(!matches!(i, Inst::Runtime(_, "unique", ..)), "{i:?}"));
+    }).unwrap();
+}
+
+#[test]
+fn pop_without_references_needs_no_general_removal() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("pop", "
+        type Point = { x: int, y: number }
+        function take(ref xs: Point[]): Point { return xs.pop() }
+        function discard(ref xs: int[]) { xs.pop() }
+        function nested(ref xs: int[][]): int[] { return xs.pop() }");
+    project.checked(|p| {
+        for (name, plain) in [("take", true), ("discard", true), ("nested", false)] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            let mut b = crate::ir::Lower::func(p, &mut Default::default(), i);
+            body(p, &mut b);
+            let mut general = false;
+            each(&b.code, &mut |i| general |= matches!(i, Inst::Runtime(_, "last" | "remove", ..)));
+            assert_eq!(general, !plain, "{name}: {:?}", b.code);
+        }
     }).unwrap();
 }

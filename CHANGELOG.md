@@ -2,10 +2,17 @@
 
 ## Unreleased
 
+- **Results that can change after updating.** A negative start in a list's `indexOf` counts back from the end.
+  A comparison passed to `sort` runs only for pairs, and descending integer keys work at the smallest integer.
+  `toFixed` keeps the low digits when a large decimal scale would lose precision.
+- In Rust, `Script::make` reports ambiguous type names. Passing an invalid enum number to a quick call or
+  a list write gives an error. A failed callback points to the line that called it.
 - **Objects and enums can hold more than 64 values.** The new limit is 65,535 slots, counting nested fields and the tag of an enum.
   The same limit applies separately to a call's arguments and to its results, including updated `ref` parameters.
 - **New: `koob run --profile PATH` and `koob test --profile PATH`** show which functions and lines take the CPU time, library work included. Some systems take
   only about 100 samples a second, so let it run for a few seconds. On Linux and macOS, not on Windows.
+- A running state can be saved as bytes and restored after the code changes. Fields and enum cases match by name, and new fields get defaults.
+  See [Saving a running program](GUIDE.md#saving-a-running-program) for Rust and the browser.
 - **A program may use half of the computer's memory, and at most 64 GB.** Until 0.1.4 it was always 64 GB, so one that never stops asking for more could take
   everything from the others. On Linux, a smaller memory limit on a container counts too. The message says how much the program may use. `MAX_MEMORY=16` in the environment allows 16 GB, for `koob run` and for executables. Only a plain number counts, and 0.1 is the least. A test may
   still use 1 GB. Scripts in a program in Rust and pages in a browser are as before.

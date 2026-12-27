@@ -13,6 +13,7 @@ pub trait Rewrite {
 
     /// Comes before what else happens to an expression.
     fn whole(&mut self, _: &mut Expr) {}
+    fn statement_line(&mut self, _: &mut u32) {}
 
     fn func(&mut self, f: &mut Func) {
         self.name(&mut f.name);
@@ -40,6 +41,7 @@ pub trait Rewrite {
         b.tail.iter_mut().for_each(|e| self.expr(e));
     }
     fn stmt(&mut self, s: &mut Stmt) {
+        self.statement_line(&mut s.line);
         match &mut s.kind {
             StmtKind::Let { name, ty, value, .. } => {
                 self.name(name);
@@ -113,7 +115,7 @@ pub trait Rewrite {
                 names.iter_mut().for_each(|n| self.name(n));
                 self.expr(body);
             }
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) => self.expr(e),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::Descending(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) => self.expr(e),
             Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
                 self.expr(a);
                 self.expr(b);

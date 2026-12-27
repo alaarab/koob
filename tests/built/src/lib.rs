@@ -54,6 +54,10 @@ fn play(out: &mut String, name: &str, s: &mut Script) -> Result<(), String> {
         input.set("y", random(6400) as f64 / 10.0)?;
         if step == 3000 {
             middle = Some((world.clone(), world.hash()));
+            let bytes = world.save()?;
+            world = s.restore(&bytes)?;
+            assert_eq!(world.save()?, bytes);
+            assert_eq!(world.hash(), middle.as_ref().unwrap().1);
         }
         world = s.call("update", [world, input.clone(), (1.0 / 60.0).into()])?;
     }
@@ -76,7 +80,12 @@ fn wide(s: &Script) -> Result<(), String> {
     let mut book = s.make("Book")?;
     book.write("pages", "", vec![page.clone()])?;
     let old = book.clone();
+    let saved = book.save()?;
+    let restored = s.restore(&saved)?;
+    assert_eq!(restored, book);
     let book = s.call("annotate", [book])?;
+    assert_eq!(s.call("annotate", [restored])?, book);
+    assert_eq!(old.save()?, saved);
     assert_eq!(book.read::<Sheet>("pages", "")?, [edited]);
     assert_eq!(book.get("notes.0")?.text(), "first!");
     assert_eq!(old.read::<Sheet>("pages", "")?, [page]);
@@ -94,6 +103,11 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     wide(s)?;
     assert_eq!(s.quick::<f64, f64>("identity")?.call(16_777_217.0)?, 16_777_216.0);
     let mut expr = s.call("negative", [])?;
+    // A fixed file shared by live code, built code and WebAssembly. The payload
+    // of Neg is stored in a one-item list of Expr.
+    let saved = b"state\x01\x01\x02\x01\x04Expr\x03\x03Num\x01\0\0\x03Neg\x01\x05\x01\x04Many\x01\x05\0\x02\x04\x01\x01\0\x0e\x7c\x49\x8a\x3b\x9c\x6d\x69\x0d";
+    assert_eq!(expr.save()?, saved);
+    assert_eq!(s.restore(saved)?, expr);
     assert!(expr.arrange("0", &[]).is_err());
     assert_eq!(expr.get("0.0")?.int(), 7);
     #[cfg(target_arch = "wasm32")]
@@ -166,6 +180,16 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
 }
 
 fn all(load: impl Fn(&str, Built, &str) -> Result<Script, String>) -> Result<String, String> {
+    let old = load("old", built!("old"), "../save_web/old.koob")?;
+    let new = load("new", built!("new"), "../save_web/new.koob")?;
+    let bytes = old.call("start", [])?.save()?;
+    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(hex, include_str!("../../save_web/start.txt").trim());
+    let (state, changes) = new.restore_report(&bytes, None)?;
+    assert_eq!(state.get("hp")?.int(), -17);
+    assert_eq!(state.get("more")?.int(), 0);
+    assert_eq!(state.get("log.Busy.0")?.text(), "b");
+    assert_eq!(changes.len(), 2);
     decimals::check(load("decimals", built!("decimals"), "../decimals")?)?;
     let mut out = String::new();
     play(&mut out, "rocks", &mut load("rocks", built!("rocks"), "../../examples/rocks")?)?;
@@ -203,6 +227,12 @@ pub fn run() -> Result<String, String> {
         to.push(Script::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("homes"))?);
     }
     for s in to {
+        for (name, path, n) in [("start", "hp", 17), ("other", "coins", 3)] {
+            let bytes = from.call(name, [])?.save()?;
+            let back = s.restore(&bytes)?;
+            assert_eq!(back.get(path)?.int(), n);
+            assert_eq!(back.save()?, bytes);
+        }
         assert_eq!(s.adopt(&from.call("start", [])?)?.get("hp")?.int(), 17);
         assert_eq!(s.adopt(&from.call("other", [])?)?.get("coins")?.int(), 3);
         assert_eq!(from.adopt(&s.call("other", [])?)?.get("coins")?.int(), 3);
@@ -251,4 +281,15 @@ fn compare(what: &str, got: &str) -> Result<(), String> {
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn check() -> String {
     run().unwrap_or_else(|e| format!("FAILED: {e}"))
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn host_failure_names_the_call_in_the_loop() {
+    let mut e = engine();
+    e.give("raycast", |_: (Vec3, [f32; 3], f64)| -> f64 { panic!("on purpose") });
+    let s = Script::built(built!("parts"), e).unwrap();
+    let w = s.call("start", []).unwrap();
+    let error = s.call("update", [w, 1.0.into()]).unwrap_err();
+    assert!(error.contains(&format!("parts.{}:23:", koob::NAME)), "{error}");
 }

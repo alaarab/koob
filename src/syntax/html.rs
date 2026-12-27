@@ -501,7 +501,7 @@ fn free_expr(e: &mut Expr, bound: &mut Vec<Sym>, f: &mut impl FnMut(&mut Expr)) 
             bound.extend(names.iter());
             free_expr(body, bound, f);
         }
-        Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => free_expr(e, bound, f),
+        Kind::Field(e, _) | Kind::Neg(e) | Kind::Descending(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => free_expr(e, bound, f),
         Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
             free_expr(a, bound, f);
             free_expr(b, bound, f);

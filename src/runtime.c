@@ -50,6 +50,9 @@ typedef unsigned long uintptr_t;
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -2207,7 +2210,13 @@ static int64_t core_count(void) {
     return i.dwNumberOfProcessors;
 }
 #else
-static int64_t core_count(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
+static int64_t core_count(void) {
+#ifdef __linux__
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) == 0) return CPU_COUNT(&allowed);
+#endif
+    return sysconf(_SC_NPROCESSORS_ONLN);
+}
 #endif
 static COLD void configure_helpers(void) {
     const char *most = getenv("MAX_CORES");

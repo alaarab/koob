@@ -1,6 +1,6 @@
 //! Compiles functions straight into memory with Cranelift, so there is no linking step.
 use crate::check::{Cell, Program, Slot};
-use crate::ir::{self, given_body, kind, Body, Calls, Inst, Locs, Lower, Site, NO_CALL, R};
+use crate::ir::{self, kind, Body, Calls, Inst, Locs, Lower, Site, NO_CALL, R};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     types::{F32, F64, I64},
@@ -396,12 +396,10 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     if !callable {
         locs.1 = Some(Calls { profiling, ..Calls::default() });
     }
-    let bodies: Vec<Body> = funcs.iter().map(|&i| match given.get(&i) {
-        Some(&at) => given_body(p, i, at),
-        None => {
-            if let Some(pr) = &mut profile { pr.function(p, &mut locs, i); }
-            Lower::func(p, &mut locs, i)
-        }
+    let host = (!given.is_empty()).then_some(&given);
+    let bodies: Vec<Body> = funcs.iter().map(|&i| {
+        if let Some(pr) = &mut profile { pr.function(p, &mut locs, i); }
+        Lower::with_host(p, &mut locs, i, host)
     }).collect();
     let mut test_bodies: Vec<Body> = tests.iter().map(|&i| {
         if let Some(pr) = &mut profile { pr.test(p, &mut locs, i); }
@@ -787,7 +785,7 @@ impl Gen<'_, '_, '_> {
                     self.set(r, v);
                 }
             }
-            Inst::Given(outs, f, args) => {
+            Inst::Given(outs, f, args, site) => {
                 let size = 8 * (args.len() + outs.len()).max(1) as u32;
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
                 let from = self.b.ins().stack_addr(I64, slot, 0);
@@ -796,7 +794,8 @@ impl Gen<'_, '_, '_> {
                     self.b.ins().store(flags, v, from, 8 * k as i32);
                 }
                 let to = self.b.ins().iadd_imm_s(from, 8 * args.len() as i64);
-                let (f, line) = (self.b.ins().iconst(I64, *f), self.b.ins().iconst(I64, self.line.unwrap_or(0)));
+                let loc = if *site == NO_CALL { self.line.unwrap_or(0) } else { *site as i64 };
+                let (f, line) = (self.b.ins().iconst(I64, *f), self.b.ins().iconst(I64, loc));
                 self.call(self.ids.runtime["given"], &[f, from, to, line], &[]);
                 for (k, &r) in outs.iter().enumerate() {
                     let kind = if self.body.regs[r as usize] { F64 } else { I64 };

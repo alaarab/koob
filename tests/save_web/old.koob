@@ -1,0 +1,12 @@
+enum Mood { Calm, Busy, Gone }
+enum Step { Stop, Next(Step) }
+type World = { hp: int, name: string, path: Step, log: Record<Mood, string[]>, pos: number[], old: boolean }
+function start(): World {
+  let w: World = { hp: -17, name: "é", path: Step.Next(Step.Stop), log: {}, pos: [1.5, -0.0], old: true }
+  w.log[Mood.Calm] = ["a"]
+  w.log[Mood.Busy] = ["b"]
+  w.log[Mood.Gone] = ["c"]
+  return w
+}
+function update(ref w: World, input: Input, dt: number) { w.hp++ }
+function draw(w: World) {}

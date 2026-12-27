@@ -144,3 +144,14 @@ fn engine() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_failed_host_call_names_the_line_that_called_it() {
+    let dir = folder("host-line", "declare function host(): int { return 0 }\nfunction add(): int uses Engine {\n  return 1 + host()\n}");
+    let mut e = Engine::default();
+    e.give("host", |(): ()| -> i64 { panic!("on purpose") });
+    let s = Script::load_with(&dir, e).unwrap();
+    let error = s.call("add", []).unwrap_err();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(error.contains(&format!("rules.{NAME}:3:")), "{error}");
+}

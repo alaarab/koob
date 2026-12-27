@@ -33,10 +33,11 @@ use {
     crate::hash,
     crate::jit,
     crate::project::{find, moved, reachable, roomy, settled, Project},
-    crate::syntax::{Names, Sym},
+    crate::syntax::Names,
 };
 
 mod flat;
+pub(crate) mod save;
 pub use flat::{names_of_cases, names_within, Args, Big, Bigs, Engine, Gives, Flat, Part, Quick, Rows, Sink, Source, Takes, UncheckedCase};
 #[cfg(any(target_family = "wasm", windows))]
 mod host;
@@ -280,19 +281,72 @@ impl Code {
     }
 }
 
-/// One version of the code. Values keep the version that made them alive.
-struct Version {
-    /// Where the values of this version are, and nothing else.
-    heap: Arc<Heap>,
-    code: Option<Code>,
+/// The same type and layout information drives live scripts and web saves.
+struct Types {
     structs: Vec<Struct>,
     enums: Vec<Enum>,
     lists: Vec<Ty>,
     /// The types of each map's keys and values, and of the lists that hold them.
     maps: Vec<([Ty; 2], [u32; 2])>,
-    functions: HashMap<String, Function>,
-    /// Whether Floats have 32 bits.
     single: bool,
+}
+impl Types {
+    #[cfg(feature = "build")]
+    fn new(p: &crate::check::Program, names: &crate::syntax::Names, files: [&[String]; 2]) -> Self {
+        let name = |s| names.plain(s);
+        Self {
+            single: p.single,
+            structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
+                name: p.shown(s.name, crate::check::Global::Struct(i)),
+                home: files.map(|f| crate::build::home(p, f, Ty::Struct(i))),
+                fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
+                slots: s.slots.to_vec(),
+            }).collect(),
+            enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
+                name: p.shown(e.name, crate::check::Global::Enum(i)),
+                home: files.map(|f| crate::build::home(p, f, Ty::Enum(i))),
+                cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
+                slots: e.slots.to_vec(),
+            }).collect(),
+            maps: (0..p.types.map_count()).map(|m| (p.types.map(m).into(), p.types.map_lists(m))).collect(),
+            lists: (0..p.types.list_count()).map(|l| p.types.item(l)).collect(),
+        }
+    }
+    fn slots(&self, t: Ty) -> Cow<'_, [Slot]> {
+        Cow::Borrowed(match t {
+            Ty::Int => &[Slot::Int],
+            Ty::Bool => &[Slot::Byte],
+            Ty::Enum(e) => &self.enums[e as usize].slots,
+            Ty::Float => &[Slot::Float],
+            Ty::Text => &[Slot::Text],
+            Ty::List(l) => return vec![Slot::List(l)].into(),
+            Ty::Map(m) => return self.maps[m as usize].1.map(Slot::List).to_vec().into(),
+            Ty::Struct(s) => &self.structs[s as usize].slots,
+            Ty::Unit | Ty::Never | Ty::Empty => &[],
+        })
+    }
+    fn count(&self, t: Ty) -> usize {
+        match t {
+            Ty::Struct(s) => self.structs[s as usize].slots.len(),
+            Ty::Enum(e) => self.enums[e as usize].slots.len(),
+            Ty::Map(_) => 2,
+            Ty::Unit | Ty::Never | Ty::Empty => 0,
+            _ => 1,
+        }
+    }
+}
+impl std::ops::Deref for Version {
+    type Target = Types;
+    fn deref(&self) -> &Types { &self.types }
+}
+
+/// One version of the code. Values keep the version that made them alive.
+struct Version {
+    /// Where the values of this version are, and nothing else.
+    heap: Arc<Heap>,
+    code: Option<Code>,
+    types: Types,
+    functions: HashMap<String, Function>,
     /// The code refers to these by address.
     _engine: Engine,
     /// Code that is a part of this program finds them here.
@@ -321,12 +375,8 @@ impl Version {
         let v = Version {
             heap: Heap::new()?,
             code: Some(Code::Built(b, a.locs)),
-            structs: a.structs,
-            enums: a.enums,
-            lists: a.lists,
-            maps: a.maps,
+            types: Types { structs: a.structs, enums: a.enums, lists: a.lists, maps: a.maps, single: a.single },
             functions: a.functions,
-            single: a.single,
             _engine: engine.clone(),
             given,
         };
@@ -334,7 +384,6 @@ impl Version {
     }
     #[cfg(live)]
     fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: [&[String]; 2]) -> Result<Version, String> {
-        let name = |s: Sym| names.plain(s);
         let heap = Heap::new()?;
         let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
         let functions = all.iter().enumerate().filter_map(|(k, &i)| {
@@ -347,40 +396,13 @@ impl Version {
             heap,
             _engine: engine.clone(),
             functions: functions.collect(),
-            single: p.single,
+            types: Types::new(p, names, files),
             code: Some(Code::Jit(code)),
             given: vec![],
-            structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
-                name: p.shown(s.name, crate::check::Global::Struct(i)),
-                home: files.map(|f| crate::build::home(p, f, Ty::Struct(i))),
-                fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
-                slots: s.slots.to_vec(),
-            }).collect(),
-            enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
-                name: p.shown(e.name, crate::check::Global::Enum(i)),
-                home: files.map(|f| crate::build::home(p, f, Ty::Enum(i))),
-                cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
-                slots: e.slots.to_vec(),
-            }).collect(),
-            maps: (0..p.types.map_count()).map(|m| (p.types.map(m).into(), p.types.map_lists(m))).collect(),
-            lists: (0..p.types.list_count()).map(|l| p.types.item(l)).collect(),
         })
     }
     fn code(&self) -> &Code {
         self.code.as_ref().unwrap()
-    }
-    fn slots(&self, t: Ty) -> Cow<'_, [Slot]> {
-        Cow::Borrowed(match t {
-            Ty::Int => &[Slot::Int],
-            Ty::Bool => &[Slot::Byte],
-            Ty::Enum(e) => &self.enums[e as usize].slots,
-            Ty::Float => &[Slot::Float],
-            Ty::Text => &[Slot::Text],
-            Ty::List(l) => return vec![Slot::List(l)].into(),
-            Ty::Map(m) => return self.maps[m as usize].1.map(Slot::List).to_vec().into(),
-            Ty::Struct(s) => &self.structs[s as usize].slots,
-            Ty::Unit | Ty::Never | Ty::Empty => &[],
-        })
     }
     /// What each slot of a type is called.
     fn paths(&self, t: Ty) -> Vec<Name> {
@@ -398,15 +420,6 @@ impl Version {
         let l = layout(&self.slots(item), self.single);
         let cells: Arc<[_]> = l.cells.into();
         move |i| Place { at: ((x as usize + HEADER) as *mut u8).add(i * l.size as usize), cells: cells.clone(), first: 0 }
-    }
-    fn count(&self, t: Ty) -> usize {
-        match t {
-            Ty::Struct(s) => self.structs[s as usize].slots.len(),
-            Ty::Enum(e) => self.enums[e as usize].slots.len(),
-            Ty::Map(_) => 2,
-            Ty::Unit | Ty::Never | Ty::Empty => 0,
-            _ => 1,
-        }
     }
     fn show(&self, t: Ty) -> String {
         match t {
@@ -1309,10 +1322,35 @@ impl Script {
         })
     }
 
+    /// A file's own type takes precedence over the prelude. Never choose
+    /// between two program files by the order in which they were loaded.
+    fn type_index<'a>(name: &str, kind: &str, types: impl Iterator<Item = (&'a str, &'a str)>) -> Result<usize, String> {
+        let mut library = None;
+        let mut found = None;
+        for (i, (given, home)) in types.enumerate() {
+            if given != name {
+                continue;
+            }
+            let file = home.trim_end();
+            if file.is_empty() {
+                library = Some(i);
+            } else if let Some((_, first)) = found {
+                return Err(format!("`{name}` is in both {first} and {file}. Give one of them another name"));
+            } else {
+                found = Some((i, file));
+            }
+        }
+        found.map(|f| f.0).or(library).ok_or_else(|| format!("there is no {kind} `{name}`"))
+    }
+
+    fn struct_index(&self, name: &str) -> Result<usize, String> {
+        Self::type_index(name, "struct", self.version.structs.iter().map(|s| (s.name.as_str(), s.home[0].as_str())))
+    }
+
     /// A value of a struct type in which every number is 0, and every text and list empty.
+    /// Two program files that define this name are an error.
     pub fn make(&self, name: &str) -> Result<Value, String> {
-        let i = self.version.structs.iter().position(|s| s.name == name);
-        let ty = Ty::Struct(i.ok_or_else(|| format!("there is no struct `{name}`"))? as u32);
+        let ty = Ty::Struct(self.struct_index(name)? as u32);
         let _heap = self.version.heap.lock();
         Ok(Value::Object(unsafe { Object::with(&self.version, ty, self.version.default_slots(ty)?) }))
     }
@@ -1359,7 +1397,7 @@ impl Script {
         };
         unsafe {
             let dest = Place::new(slots.as_mut_ptr(), slots.len());
-            if !carry(&mut HashMap::new(), from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, dest.clone()) || !to.complete(ty, dest) {
+            if !carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, dest) {
                 release(&to.slots(ty), &slots);
                 return Err("a recursive case is missing its child after reload".into());
             }
@@ -1437,26 +1475,58 @@ impl Version {
     }
 }
 
+/// Only the fields stored side by side have bounded depth. Every recursive
+/// child is in a list, including a boxed case with its own defaults.
+enum Pending {
+    List(Ty, i64, Ty, i64),
+    Value(Ty, Place, Ty, Place),
+}
+
+unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
+    let mut copied = HashMap::new();
+    let mut pending = vec![Pending::Value(ta, from, tb, to)];
+    let mut complete = true;
+    // Finish even after a missing child. All lists must be initialized before
+    // the destination can be released. Check each item's inline fields once.
+    while let Some(next) = pending.pop() {
+        match next {
+            Pending::Value(x, old, item, new) => {
+                fill(&mut copied, &mut pending, a, x, old, b, item, new.clone());
+                complete &= b.complete(item, new);
+            }
+            Pending::List(x, old, item, new) => {
+                let (old_at, new_at) = (a.items(old, x), b.items(new, item));
+                for i in 0..len_of(old) {
+                    let at = new_at(i);
+                    at.set_all(&b.empty(item));
+                    fill(&mut copied, &mut pending, a, x, old_at(i), b, item, at.clone());
+                    complete &= b.complete(item, at);
+                }
+            }
+        }
+    }
+    complete
+}
+
 /// Fills in what it can at `to`. The first copy of a list or text stays owned by its
 /// destination for the rest of adoption. Later occurrences only need another reference.
-unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
+unsafe fn fill(copied: &mut HashMap<(i64, Ty, i64), i64>, pending: &mut Vec<Pending>, a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) {
     if !a.compatible(ta, b, tb) {
-        return true;
+        return;
     }
     if matches!(tb, Ty::List(_) | Ty::Text) {
         if let Some(&new) = copied.get(&(from.get(0), tb, 0)) {
             rt_retain(new);
             rt_release(to.get(0));
             to.set(0, new);
-            return true;
+            return;
         }
     }
-    let mut complete = true;
     match (ta, tb) {
         (Ty::Struct(x), Ty::Struct(y)) => {
             for (name, t, at) in &b.structs[y as usize].fields {
                 if let Some(f) = a.structs[x as usize].fields.iter().find(|f| f.0 == *name) {
-                    complete &= carry(copied, a, f.1, from.part(f.2), b, *t, to.part(*at));
+                    fill(copied, pending, a, f.1, from.part(f.2), b, *t, to.part(*at));
                 }
             }
         }
@@ -1464,11 +1534,8 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
             let (x, item) = (a.lists[x as usize], b.lists[y as usize]);
             let len = len_of(from.get(0));
             let new = rt_list(b.code().desc(y), len as i64);
-            let (old_at, new_at) = (a.items(from.get(0), x), b.items(new, item));
-            for i in 0..len {
-                new_at(i).set_all(&b.empty(item));
-                complete &= carry(copied, a, x, old_at(i), b, item, new_at(i));
-                complete &= b.complete(item, new_at(i));
+            if len > 0 {
+                pending.push(Pending::List(x, from.get(0), item, new));
             }
             rt_release(to.get(0));
             to.set(0, new);
@@ -1480,13 +1547,13 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
             let cases = |v: &Version, t: Ty| if let Ty::Enum(e) = t { v.enums[e as usize].cases.iter().map(|c| c.0.clone()).collect() } else { vec![] };
             if cases(b, to_key[0]).starts_with(&cases(a, from_key[0])) {
                 for k in 0..2 {
-                    complete &= carry(copied, a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
+                    fill(copied, pending, a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
                 }
             }
         }
         (Ty::Enum(x), Ty::Enum(y)) => {
             let (name, had) = &a.enums[x as usize].cases[from.get(0) as usize];
-            let Some(i) = b.enums[y as usize].find(name) else { return true };
+            let Some(i) = b.enums[y as usize].find(name) else { return };
             // With the same case, what is new in it starts as it already is.
             if to.get(0) != i as i64 {
                 let kinds = b.slots(tb);
@@ -1500,7 +1567,7 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
                     (Ty::List(x), _) if f.2 && !t.2 => {
                         let x = a.lists[x as usize];
                         if len_of(from.get(f.1)) == 1 {
-                            complete &= carry(copied, a, x, a.items(from.get(f.1), x)(0), b, t.0, to.part(t.1));
+                            fill(copied, pending, a, x, a.items(from.get(f.1), x)(0), b, t.0, to.part(t.1));
                         }
                     }
                     (_, Ty::List(y)) if t.2 && (!f.2 || len_of(from.get(f.1)) == 1 && len_of(to.get(t.1)) == 1) => {
@@ -1527,15 +1594,14 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
                         } else {
                             at.set_all(&b.empty(item));
                         }
-                        complete &= carry(copied, a, old, old_at, b, item, at.clone());
-                        complete &= b.complete(item, at);
+                        pending.push(Pending::Value(old, old_at, item, at));
                         if let Some(key) = key {
                             copied.insert(key, new);
                         }
                         rt_release(to.get(t.1));
                         to.set(t.1, new);
                     }
-                    _ => complete &= carry(copied, a, f.0, from.part(f.1), b, t.0, to.part(t.1)),
+                    _ => fill(copied, pending, a, f.0, from.part(f.1), b, t.0, to.part(t.1)),
                 }
             }
         }
@@ -1551,5 +1617,4 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
         (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Float, Ty::Float) => to.set(0, from.get(0)),
         _ => {}
     }
-    complete
 }

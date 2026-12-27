@@ -172,11 +172,11 @@ test("find", () => {
 Everything there is. A name from JavaScript that isn't here doesn't exist. Your own function can have the name of most of these, and then takes its place in your code. Taken are `String`, `Number`, `sort`, `hash`, `has`, `get`, `int`, `isInt`, `parseInt`, `isNumber`, `parseFloat`, `noise`, `toString`, and all that need an effect, such as `line`, `rect`, `label`, `clear`, `args` and `sleep`, also in a program that doesn't draw. In a program with imports, a file can have any name.
 
 - **Lists**: `length`, `push(x)`, `pop()`, `shift()`, `splice(i, count, ...items)` (a statement; `splice(i, 0, x)` inserts, and past the end nothing is left to remove), `slice(from, to)`, `at(-1)` (the last item), `map`, `filter`, `some`, `every`,
-  `findIndex(x => ...)` (or -1), `indexOf(x)`, `includes(x)` (only this one finds `NaN`), `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
+  `findIndex(x => ...)` (or -1), `indexOf(x)` or `indexOf(x, from)`, `includes(x)` (only this one finds `NaN`), `reduce((a, x) => ..., start)`, `sum(x => ...)`, `forEach`, `reverse()`,
   `join(",")`. The functions in them take one value, never the index.
 - **Sorting** gives a new list and keeps the order of equal items. `sortBy(x => key)`, where the key is a number or a string; `-key` for high to low.
   `sort()` for numbers and strings. For several keys: `ps.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))`. Any other comparison works too.
-  In `splice`, `slice` and `at`, a negative place counts from the end, as in TypeScript, also if it is in a variable.
+  In `splice`, `slice`, `at` and a list’s `indexOf`, a negative place counts from the end, as in TypeScript, also if it is in a variable.
 - **Maps**, `Record<string, T>` or `Record<int, T>`: `m[k]`, `m[k] = v`, `m[k] ?? other`, `k in m`, `delete m[k]`, `m.length`, `Object.keys(m)` and
   `Object.values(m)`, both ordered by key from low to high. Adding a key between others moves those after it, so filling a very large map in mixed
   order is slow: about 0.03 s for 25,000 keys and 0.6 s for 100,000. In order from low to high it is fast.
@@ -194,3 +194,26 @@ Everything there is. A name from JavaScript that isn't here doesn't exist. Your 
 - **Rules**: `never("a debt", (s: State) => s.money < 0)` beside `start(): State`, `step(ref s: State, input: Move)` and
   `bot(s: State, seed: int): Move`. `koob test .` plays many games to break it, and shows the shortest one that does.
 - **Tests**: `test("name", () => { ... })`, `expect(condition)`, `expect(a).toBe(b)`. `hash(x)` is a number for any value.
+
+## Saving a running program
+
+Keep the state in a struct, enum, list or map returned by the program. In Rust the calls are the same for a live script and one built into the application.
+
+```rust
+let bytes = world.save()?;
+// In the next version of the program, start supplies defaults for new fields.
+let fresh = rules.call("start", [])?;
+let (world, changes) = rules.restore_report(&bytes, Some(fresh))?;
+for change in changes { eprintln!("{change}"); }
+```
+
+- `rules.restore(&bytes)?` uses the type's defaults. Numbers start at zero, booleans at false, text, lists and maps empty, and enums at their first case. A required recursive child needs a value.
+  `restore_into(&bytes, Some(fresh))` keeps defaults from `fresh` in structs and matching enum cases. The saved items replace a list or map as a whole.
+- Fields and cases match by name, case arguments by position. Reordering fields or cases is safe. A rename looks like a removal and an addition.
+  Incompatible fields and removed cases leave the default in place. A map drops keys whose case is gone. `restore_report` also returns up to 64 messages about such changes.
+  To move data to a new name, keep the old field for one version and copy its value after restoring.
+- In a page made by `koob web`, after startup, `koobState.save()` gives a `Uint8Array`. `koobState.restore(bytes)` replaces the running state and returns the messages.
+  A bad file throws and leaves the state alone. In Rust a bad file gives `Err`.
+- The versioned bytes use UTF-8, variable-length signed integers and little-endian floating-point bits at the program's precision.
+  A checksum catches accidents. Check the values yourself before trusting another player's save.
+  The file and the allocation budget are each limited to 64 MiB, with a smaller budget for small inputs and a depth limit of 500. Shared lists are written once per occurrence.

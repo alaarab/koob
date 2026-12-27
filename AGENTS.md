@@ -41,7 +41,7 @@ Lists, maps and texts share their memory until one of them changes, and each has
 
 Values get shared by: `=` to a variable, a field, an item or a key; arguments, results and `ref`; objects and lists with values inside, `...`;
 `slice`, `filter`, `map`, `sort`, `sortBy`, `reverse`, `reduce`, `push`, `splice`, `Object.values`; enums and `match`; `for` over a list that changes;
-functions that get functions. In Rust: `clone`, `get`, `items`, `set`, `write`, `arrange`, `adopt`, and arguments that a call keeps, also a `Value` that `quick` takes or gives.
+functions that get functions. In Rust: `clone`, `get`, `items`, `set`, `write`, `arrange`, `adopt`, `restore_into`, and arguments that a call keeps, also a `Value` that `quick` takes or gives.
 
 `tests/fuzz_copies.py` tries all of the language's ways with every kind of change, three deep and more, and `tests/built/src/copies.rs` those in
 Rust. Both also run where memory that was given back can't be used any more. A new way to share or to change something goes into them.

@@ -261,6 +261,24 @@ function main() uses Console {
     got = run(compiler, "run", path, SHOW_CODE="1", **env)
     assert got.returncode == 0 and got.stdout.strip() == "512" and "Wide {" not in got.stderr, got
 
+    # A neighbour from the previous frame is safe after detaching.
+    path.write_text("""function evolve(ref a: int[]) {
+  const old = a
+  for (let i = 1; i < a.length; i++) a[i] = old[i-1] + old[i]
+}
+function main() uses Console {
+  let a = [1, 2, 4, 8, 16, 32]
+  evolve(a)
+  console.log(a[0], a[2], a[5])
+}
+""")
+    got = run(compiler, "run", path, SHOW_CODE="1", **env)
+    assert got.returncode == 0 and got.stdout.strip() == "1 6 48" and "Cores {" in got.stderr, got
+    log = run(compiler, "build", path, "-o", f"{d}/built", **env)
+    assert log.returncode == 0, log
+    built_frame = run(f"{d}/built", **env)
+    assert built_frame.returncode == 0 and built_frame.stdout == got.stdout, built_frame
+
     while enough.more(programs=count, built=built):
         out = []
         for _ in range(rnd.randrange(1, 7)):

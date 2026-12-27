@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A top-level `const` can hold a list, record, map or enum and call functions without effects.
+  The compiler evaluates it once. Edits to an inferred type invalidate cached tests that use the constant.
+- `koob map PATH NAME --tests` shows callers, tests and recordings that use a definition.
+  `koob map PATH --join LEFT RIGHT` compares changes in two branches.
+- `console.readLine()` reads a line of input, `Number.parseIntOr` takes a fallback and `minIndexBy` returns the first index with the lowest key.
+  The [simulation examples](examples/parts) cover timers, turn order, navigation and replay.
+- Rust programs can borrow numeric slices, call a rule on a batch of numeric rows and generate type declarations with `Declarations`.
+  Restoring a save keeps new defaults in a recursive case and drops values whose map keys no longer exist.
 - **Objects and enums can hold more than 64 values.** The new limit is 65,535 slots, counting nested fields and the tag of an enum.
   The same limit applies separately to a call's arguments and to its results, including updated `ref` parameters.
 - **New: `koob run --profile PATH` and `koob test --profile PATH`** show which functions and lines take the CPU time, library work included. Some systems take
@@ -22,6 +30,8 @@
   even if the final state agrees. Add `--against BASE` to compare two versions once.
 - A comparison passed to `sort` now calls functions only when comparing two items. For a costly key that should run once per item, use `sortBy`.
   Sorting from high to low with `(a, b) => b - a` works even for the smallest `int`.
+  Computed numeric keys put NaNs last, just like field keys.
+- Reserving space for a list no longer hides earlier output or arithmetic errors in a loop.
 - A negative start in a list's `indexOf` counts from the end, as in `at` and `slice`.
 - `toFixed` keeps the last digits at high precision. With `FLOAT_BITS = 32`, `0.5.toFixed(18)` used to give `0.499999992153374720`.
 - In Rust, `make` names both files if a type name is ambiguous. `quick` and `write` reject out-of-range `UncheckedCase` numbers.

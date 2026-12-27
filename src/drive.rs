@@ -443,18 +443,19 @@ pub fn shows(p: &mut Project, game: &Game, text: &str) -> bool {
 
 /// Pairs of tick and state hash. Like jit_played, the buffer belongs to the
 /// command line's one game at a time. Read it before the next game starts.
-pub(crate) fn samples(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<Vec<[i64; 2]>, String> {
+pub(crate) fn samples(p: &mut Project, game: &Game, name: &str, text: &str) -> (Vec<[i64; 2]>, Result<(), String>) {
     unsafe { jit_sample_count = 0 };
     let result = run(p, game, name, text, crate::cli::TIMEOUT_MS, true);
     let n = unsafe { jit_sample_count };
     if n < 0 {
-        return Err(format!("{name}: too many samples in one replay"));
+        return (vec![], Err(format!("{name}: too many samples in one replay")));
     }
-    result.map_err(|(at, e)| match at {
+    let result = result.map_err(|(at, e)| match at {
         Some((file, line)) => format!("{}:{line}: {e}", p.file_names()[file]),
         None => e,
-    })?;
-    Ok(unsafe { std::slice::from_raw_parts(jit_samples(), n as usize) }.to_vec())
+    });
+    // A later assertion can fail long after the states first diverged.
+    (unsafe { std::slice::from_raw_parts(jit_samples(), n as usize) }.to_vec(), result)
 }
 
 /// Plays a saved script again.

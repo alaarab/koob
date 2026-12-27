@@ -81,7 +81,9 @@ with tempfile.TemporaryDirectory() as folder:
     out = compare(1, "2 of 3 replays changed")
     assert f"{code}:2: edited function step" in out, out
     save("0")
-    assert "FAIL " in compare(2, "1 not compared")
+    out = compare(2, "1 not compared")
+    assert "FAIL " in out
+    assert "run.play: first difference at tick 1, replay failed" in out, out
     save("1")
     (replays / "run.play").unlink()
     (replays / "reset.play").write_text("input 1\n1\n")
@@ -95,3 +97,10 @@ with tempfile.TemporaryDirectory() as folder:
     for directory in (replays, old / "replays"):
         (directory / "idle.play").write_text("picture missing_extension\n")
     compare(2, "has to end in .png")
+
+    for directory in (replays, old / "replays"):
+        (directory / "idle.play").write_text("input 1\n1092.25 picture frame.png\n")
+    compare(2, "3 not compared")
+    assert not Path("frame.png").exists() and not (root / "frame.png").exists()
+    (old / "replays" / "idle.play").write_text("input 1\n1092.27\n")
+    compare(2, "too many samples")

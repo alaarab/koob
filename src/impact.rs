@@ -81,14 +81,19 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
             skipped += 1;
             continue;
         }
-        let now = match drive::samples(p, &game, &name, &text) {
-            Ok(samples) => samples,
-            Err(e) => {
-                println!("FAIL {name}\n  {e}");
-                skipped += 1;
-                continue;
+        let (now, result) = drive::samples(p, &game, &name, &text);
+        if let Err(e) = result {
+            if let Some((_, old)) = before {
+                // A truncated run says nothing about the missing steps.
+                let n = old.len().min(now.len());
+                if let Some(tick) = first(&old[..n], &now[..n]) {
+                    println!("{name}: first difference at tick {tick}, replay failed");
+                }
             }
-        };
+            println!("FAIL {name}\n  {e}");
+            skipped += 1;
+            continue;
+        }
         if let Some((_, old)) = before {
             compared += 1;
             if let Some(tick) = first(old, &now) {

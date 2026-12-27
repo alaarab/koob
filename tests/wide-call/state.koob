@@ -1,0 +1,20 @@
+// A recursive call with more arguments than a WebAssembly engine accepts individually.
+type Eight<T> = { a: T, b: T, c: T, d: T, e: T, f: T, g: T, h: T }
+type World = { first: Eight<Eight<Eight<int>>>, second: Eight<Eight<Eight<int>>> }
+
+function eight<T>(v: T): Eight<T> { return { a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v } }
+function start(): World {
+  const block = eight(eight(eight(1)))
+  return { first: block, second: block }
+}
+function flip(ref s: World, n: int) {
+  const x = s.first
+  s.first = s.second
+  s.second = x
+  s.first.a.a.a += n
+  if (n > 1) flip(s, n - 1)
+}
+function update(ref s: World, input: Input, seconds: number) {
+  flip(s, int(input.x) % 5)
+}
+function draw(s: World) uses Canvas {}

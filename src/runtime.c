@@ -300,6 +300,8 @@ STATE LOCAL Jump rounds_env;
 static LOCAL struct {
     // Each script in a program in Rust has a heap and a lock for it. Whoever holds the lock sets this.
     Heap *heap;
+    // Whether there was no memory for something that Rust asked for. See `jit_short`.
+    int short_of_memory;
 #ifndef __wasm__
     // Where a failure goes. A call can lead to another one, through a function in Rust.
     Jump *env;
@@ -438,13 +440,13 @@ void host_memory_back(void *at, size_t size);
 typedef struct Full Full;
 struct Full { Full *next; char *end; size_t size; };
 enum { NOTE = 64 };
-static COLD void add_region(Heap *h, size_t need) {
-    if (need > (size_t)-1 - NOTE) rt_fail(MEMORY, -1);
+static COLD int try_region(Heap *h, size_t need) {
+    if (need > (size_t)-1 - NOTE) return 0;
     need += NOTE;
     size_t size = h->next_region > need ? h->next_region : need;
     char *at = host_memory(size);
     if (!at && size > need) size = need, at = host_memory(size);
-    if (!at) rt_fail(MEMORY, -1);
+    if (!at) return 0;
     if (h->next_region < (size_t)1 << 24) h->next_region *= 2;
     // What is left of the old one becomes free blocks.
     for (int k = 40; k >= 6; k--)
@@ -463,6 +465,10 @@ static COLD void add_region(Heap *h, size_t need) {
     ((Full *)at)->size = size;
     h->region_next = at + NOTE;
     h->region_end = at + size;
+    return 1;
+}
+static COLD void add_region(Heap *h, size_t need) {
+    if (!try_region(h, need)) rt_fail(MEMORY, -1);
 }
 #endif
 #if defined(HOSTED) && !defined(JIT)
@@ -562,11 +568,13 @@ static COLD void region_grow(size_t need) {
 #endif
 #endif
 
+// Which power of two has room for so many bytes.
+static inline int block_size(uint64_t size) { return size <= 64 ? 6 : 64 - __builtin_clzll(size - 1); }
 // The entire block, rounded up to a power of two, must fit in size_t.
 static inline Obj *rt_alloc(uint64_t payload, const Desc *d, int64_t unit) {
     if (payload > (INT64_C(1) << 40) - sizeof(Obj)) rt_fail(MEMORY, -1);
     uint64_t size = payload + sizeof(Obj);
-    int k = size <= 64 ? 6 : 64 - __builtin_clzll(size - 1);
+    int k = block_size(size);
     if (k >= 8 * sizeof(size_t)) rt_fail(MEMORY, -1);
     Heap *h = HEAP;
     Free *f = h->free_lists[k];
@@ -590,7 +598,7 @@ static inline Obj *rt_alloc(uint64_t payload, const Desc *d, int64_t unit) {
 static inline int size_of(const Obj *o) {
     size_t size = sizeof(Obj) + o->cap * (o->desc ? o->desc->size : 1);
     // `cap` was rounded down, so this rounds back up to the block's size.
-    return size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
+    return block_size(size);
 }
 static inline void put(Heap *h, Obj *o) {
     int k = size_of(o);
@@ -1377,13 +1385,10 @@ RT int64_t rt_hash_text(int64_t h, int64_t x) {
 }
 // Rust can compare or hash snapshots on any thread without holding a heap lock. In a
 // running program use its own blocks, so a failure also reclaims the traversal stack.
+// Outside of one this is NULL if there is no memory.
 static void *walk_space(int outside, size_t size) {
 #ifdef HOSTED
-    if (outside) {
-        void *p = host_memory(size);
-        if (!p) rt_fail(MEMORY, -1);
-        return p;
-    }
+    if (outside) return host_memory(size);
 #endif
     return rt_alloc(size, NULL, 1) + 1;
 }
@@ -1446,6 +1451,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
             if (count * 2 == cap) {
                 size_t n = cap ? cap * 2 : 32;
                 Equal *more = walk_space(outside, n * sizeof(Equal));
+                if (!more) goto full;
                 memset(more, 0, n * sizeof(Equal));
                 for (size_t j = 0; j < cap; j++)
                     if (seen[j].a) *equal_slot(more, n, seen[j].a, seen[j].b) = seen[j];
@@ -1464,6 +1470,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
         if (kind == 3) {
             if (depth == room) {
                 Visit *more = walk_space(outside, 2 * room * sizeof(Visit));
+                if (!more) goto full;
                 memcpy(more, stack, room * sizeof(Visit));
                 if (stack != local) walk_free(outside, stack, room * sizeof(Visit));
                 stack = more, room *= 2;
@@ -1479,6 +1486,13 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
     if (0) {
 over:
         if (!outside) rt_fail(TIMEOUT, -1);
+    }
+    if (0) {
+full:
+#ifdef HOSTED
+        thread.short_of_memory = 1;
+#endif
+        h = 0;
     }
     if (stack != local) walk_free(outside, stack, room * sizeof(Visit));
     if (cap) walk_free(outside, seen, cap * sizeof(Equal));
@@ -3287,12 +3301,45 @@ int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, i
 #endif
     return code;
 }
+// Whether there was no memory for something since the last time that Rust asked.
+int jit_short(void) {
+    int was = thread.short_of_memory;
+    thread.short_of_memory = 0;
+    return was;
+}
 // Calls a function in Rust. The caller made sure that what it takes and returns fits.
 extern int64_t given_call(int64_t f, const int64_t *args, int64_t *result);
 RT void rt_given(int64_t f, int64_t args, int64_t result, int64_t loc) {
-    if (given_call(f, (const int64_t *)(uintptr_t)args, (int64_t *)(uintptr_t)result)) rt_fail(GIVEN, loc);
+    int failed = given_call(f, (const int64_t *)(uintptr_t)args, (int64_t *)(uintptr_t)result), full = jit_short();
+    if (failed) rt_fail(GIVEN, loc);
+    if (full) rt_fail(MEMORY, loc);
 }
-int64_t jit_text(const char *s, int64_t len) { return text_from(s, len); }
+// What Rust makes in a heap. A failure must not jump from here, as it would leave out what the functions in Rust still have
+// to do, such as unlocking the heap. So these give an empty text or list if there is no memory, or the list itself, and
+// `jit_short` says so. Whoever calls them has to ask for that before the heap is unlocked.
+static int has_room(uint64_t payload) {
+    if (payload > (INT64_C(1) << 40) - sizeof(Obj)) return 0;
+    int k = block_size(payload + sizeof(Obj));
+    if (k >= 8 * sizeof(size_t)) return 0;
+    Heap *h = HEAP;
+    size_t n = (size_t)1 << k;
+    return h->free_lists[k] || n <= (size_t)(h->region_end - h->region_next) || try_region(h, n);
+}
+int64_t jit_text(const char *s, int64_t len) {
+    if (len && !has_room(len)) return thread.short_of_memory = 1, VAL(&rt_empty);
+    return text_from(s, len);
+}
+int64_t jit_list(int64_t d, int64_t len) {
+    uint64_t bytes;
+    if (__builtin_mul_overflow((uint64_t)len, (uint64_t)((const Desc *)(uintptr_t)d)->size, &bytes) || (len && !has_room(bytes)))
+        return thread.short_of_memory = 1, VAL(&rt_empty);
+    return rt_list(d, len);
+}
+int64_t jit_unique(int64_t x, int64_t d) {
+    Obj *o = OBJ(x);
+    if (o->count != 1 && !has_room(o->len * ((const Desc *)(uintptr_t)d)->size)) return thread.short_of_memory = 1, x;
+    return rt_unique(x, d);
+}
 int64_t jit_live(void) { return HEAP->live; }
 #endif
 

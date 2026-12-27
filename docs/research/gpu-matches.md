@@ -258,3 +258,39 @@ synchronization and readback. Reference comparisons are outside both.
 The Rust reference uses an array of booleans and unsigned 32-bit random state.
 Each CPU case starts with an existing Rayon pool, loads independent scripts
 in parallel, then reuses them on its second run.
+
+## Shorter startup
+
+```sh
+cargo build --release --manifest-path bench/gpu/Cargo.toml --features prepare
+```
+
+With `prepare`, Cargo runs the same `glslc` and `spirv-val` commands on
+both bundled shaders and embeds the results. This adds work to a build
+and requires both tools there. At runtime Koob still loads, checks and
+emits the current source. Only an exact match on the **whole generated
+GLSL** can use embedded SPIR-V. This also covers changes to imports and
+the line numbers used for errors. A miss or a normal build compiles and
+validates while initializing the device. No writable shader cache is trusted.
+The runner reports which path it took, the two potentially overlapping
+durations and the cost of pipeline and buffer creation.
+
+Three consecutive release processes per mode, prepared first, on Mesa
+26.3.1 **software Vulkan** with four llvmpipe and four Rayon workers.
+These are the original tiny rules with per-submit output clearing.
+Times include setup through first readback, exclude the build and CPU
+verification and come from a shared machine.
+
+| ms | Run 1 | Run 2 | Run 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| Embedded, source to readback | 103.40 | 45.81 | 31.23 | 45.81 |
+| Compile at runtime, source to readback | 159.48 | 126.48 | 126.22 | 126.48 |
+| Of which compile and validate | 153.92 | 123.18 | 120.75 | 123.18 |
+| Live Koob serial, same three runtime-compile runs | 30.75 | 14.15 | 11.84 | 14.15 |
+
+This moves compilation off the first-answer path for unchanged rules.
+It does not measure a new R9700 first result. In particular **do not
+subtract 80.67 ms from 421 ms**. The old run included an unmetered
+hardware idle wait and used a different driver. For a single small edit,
+live Koob still looks preferable. To vary a balance value, send several
+`--contest` cases together so later ones need no new pipeline.

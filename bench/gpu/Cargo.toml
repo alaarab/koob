@@ -4,6 +4,10 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+[features]
+# Validate and embed the bundled shaders when the Vulkan tools are installed.
+prepare = []
+
 [dependencies]
 koob = { path = "../..", features = ["compute"] }
 rayon = "1"
@@ -13,6 +17,6 @@ anyhow = "1"
 scopeguard = "1"
 
 [build-dependencies]
-koob = { path = "../..", default-features = false, features = ["build"] }
+koob = { path = "../..", default-features = false, features = ["compute"] }
 
 [workspace]

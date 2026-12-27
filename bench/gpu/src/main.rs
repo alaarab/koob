@@ -2,6 +2,7 @@
 mod contest;
 #[cfg(target_os = "linux")]
 mod count;
+mod spirv;
 mod vulkan;
 use koob::{built, Engine, Script};
 use rayon::prelude::*;

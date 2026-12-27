@@ -5,9 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use ash::vk;
 use scopeguard::defer;
 use std::ffi::CStr;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::time::Instant;
 
 #[repr(C)]
@@ -20,28 +18,30 @@ struct Outcome {
 const BYTES: u64 = (MATCHES * std::mem::size_of::<Outcome>()) as u64;
 const _: () = assert!(std::mem::size_of::<Outcome>() == 16);
 
-fn pipe(tool: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
-    let mut child = Command::new(tool)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("cannot run {tool}"))?;
-    let written = child.stdin.take().unwrap().write_all(input);
-    let output = child.wait_with_output()?;
-    ensure!(output.status.success(), "{tool} failed, see diagnostics above");
-    written?;
-    Ok(output.stdout)
+// Match the complete output of the checker and emitter. A changed import,
+// source line in a diagnostic or compiler helper must miss this cache.
+#[cfg(feature = "prepare")]
+fn prepared(glsl: &str) -> Option<&'static [u8]> {
+    for (source, bytes) in [
+        (
+            include_str!(concat!(env!("OUT_DIR"), "/rules.glsl")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/rules.spv")).as_slice(),
+        ),
+        (
+            include_str!(concat!(env!("OUT_DIR"), "/contest.glsl")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/contest.spv")).as_slice(),
+        ),
+    ] {
+        if glsl == source {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
-fn compile(glsl: &str) -> Result<Vec<u32>> {
-    let bytes = pipe(
-        "glslc",
-        &["--target-env=vulkan1.1", "-fshader-stage=compute", "-o", "-", "-"],
-        glsl.as_bytes(),
-    )?;
-    pipe("spirv-val", &["--target-env", "vulkan1.1", "-"], &bytes)?;
-    Ok(ash::util::read_spv(&mut std::io::Cursor::new(bytes))?)
+#[cfg(not(feature = "prepare"))]
+fn prepared(_: &str) -> Option<&'static [u8]> {
+    None
 }
 
 struct Card(Option<PathBuf>);
@@ -200,80 +200,104 @@ fn with_pipeline(
     batches: impl FnOnce(&Card, &str, &mut Launch<'_>) -> Result<()>,
 ) -> Result<()> {
     let card = Card::open(name)?;
+    let check = Instant::now();
     let glsl = if tournament {
         koob::compute::tournament(path)
     } else {
         koob::compute::shader(path)
     }
     .map_err(anyhow::Error::msg)?;
-    let code = compile(&glsl)?;
+    let checked = check.elapsed();
+    let embedded = prepared(&glsl);
     card.idle()?;
-    // Only load the validated output of our compiler. The loader outlives
-    // every handle. Guards release each resource before its parent.
-    unsafe {
-        let entry = ash::Entry::load()?;
-        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
-        let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
-        defer! { instance.destroy_instance(None); }
-        let physical = card.choose(&instance)?;
-        let props = instance.get_physical_device_properties(physical);
-        let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
-        println!(
-            "Vulkan {name} {device_name}, API {}.{}.{}, driver version {:#x}, vendor:device {:04x}:{:04x}",
-            vk::api_version_major(props.api_version),
-            vk::api_version_minor(props.api_version),
-            vk::api_version_patch(props.api_version),
-            props.driver_version,
-            props.vendor_id,
-            props.device_id,
-        );
-        // This application requests Vulkan 1.1. Query the optional extension
-        // only if the driver advertises it, even with a newer device API.
-        if instance
-            .enumerate_device_extension_properties(physical)?
-            .iter()
-            .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::driver_properties::NAME)
-        {
-            let mut driver = vk::PhysicalDeviceDriverProperties::default();
-            instance.get_physical_device_properties2(
-                physical,
-                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver),
-            );
-            let v = driver.conformance_version;
+    std::thread::scope(|scope| {
+        let compile = embedded.is_none().then(|| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                let bytes = super::spirv::compile(&glsl)?;
+                Ok::<_, anyhow::Error>((bytes, start.elapsed()))
+            })
+        });
+        let setup = Instant::now();
+        // Only load the validated output of our compiler. The loader outlives
+        // every handle. Guards release each resource before its parent.
+        unsafe {
+            let entry = ash::Entry::load()?;
+            let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
+            let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
+            defer! { instance.destroy_instance(None); }
+            let physical = card.choose(&instance)?;
+            let props = instance.get_physical_device_properties(physical);
+            let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
             println!(
-                "Vulkan driver {} ({}), reported CTS {}.{}.{}.{}",
-                CStr::from_ptr(driver.driver_name.as_ptr()).to_string_lossy(),
-                CStr::from_ptr(driver.driver_info.as_ptr()).to_string_lossy(),
-                v.major,
-                v.minor,
-                v.subminor,
-                v.patch,
+                "Vulkan {name} {device_name}, API {}.{}.{}, driver version {:#x}, vendor:device {:04x}:{:04x}",
+                vk::api_version_major(props.api_version),
+                vk::api_version_minor(props.api_version),
+                vk::api_version_patch(props.api_version),
+                props.driver_version,
+                props.vendor_id,
+                props.device_id,
             );
+            // This application requests Vulkan 1.1. Query the optional extension
+            // only if the driver advertises it, even with a newer device API.
+            if instance
+                .enumerate_device_extension_properties(physical)?
+                .iter()
+                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::driver_properties::NAME)
+            {
+                let mut driver = vk::PhysicalDeviceDriverProperties::default();
+                instance.get_physical_device_properties2(
+                    physical,
+                    &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver),
+                );
+                let v = driver.conformance_version;
+                println!(
+                    "Vulkan driver {} ({}), reported CTS {}.{}.{}.{}",
+                    CStr::from_ptr(driver.driver_name.as_ptr()).to_string_lossy(),
+                    CStr::from_ptr(driver.driver_info.as_ptr()).to_string_lossy(),
+                    v.major,
+                    v.minor,
+                    v.subminor,
+                    v.patch,
+                );
+            }
+            ensure!(props.api_version >= vk::API_VERSION_1_1, "Vulkan 1.1 required");
+            ensure!(
+                instance.get_physical_device_features(physical).shader_int64 != 0,
+                "{device_name} lacks shaderInt64, cannot preserve Koob ints"
+            );
+            let family = instance
+                .get_physical_device_queue_family_properties(physical)
+                .iter()
+                .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                .context("no compute queue")? as u32;
+            let queues = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&[1.0])];
+            let features = vk::PhysicalDeviceFeatures::default().shader_int64(true);
+            let info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_features(&features);
+            let device = instance.create_device(physical, &info, None)?;
+            defer! { device.destroy_device(None); }
+            let memory = instance.get_physical_device_memory_properties(physical);
+            let device_time = setup.elapsed();
+            let (bytes, compile_time) = if let Some(worker) = compile {
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("shader compiler thread failed"))??
+            } else {
+                (embedded.unwrap().to_vec(), std::time::Duration::ZERO)
+            };
+            let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes))?;
+            let path = if embedded.is_some() { "embedded" } else { "compiled" };
+            let pipeline = Instant::now();
+            dispatch(&device, family, &memory, &code, tournament, |launch| {
+                println!("Shader {path}, check {checked:.3?}, compile and validate {compile_time:.3?} overlapping device {device_time:.3?}, pipeline and buffers {:.3?}", pipeline.elapsed());
+                batches(&card, &device_name, launch)
+            })
         }
-        ensure!(props.api_version >= vk::API_VERSION_1_1, "Vulkan 1.1 required");
-        ensure!(
-            instance.get_physical_device_features(physical).shader_int64 != 0,
-            "{device_name} lacks shaderInt64, cannot preserve Koob ints"
-        );
-        let family = instance
-            .get_physical_device_queue_family_properties(physical)
-            .iter()
-            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
-            .context("no compute queue")? as u32;
-        let queues = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&[1.0])];
-        let features = vk::PhysicalDeviceFeatures::default().shader_int64(true);
-        let info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queues)
-            .enabled_features(&features);
-        let device = instance.create_device(physical, &info, None)?;
-        defer! { device.destroy_device(None); }
-        let memory = instance.get_physical_device_memory_properties(physical);
-        dispatch(&device, family, &memory, &code, tournament, |launch| {
-            batches(&card, &device_name, launch)
-        })
-    }
+    })
 }
 
 type Launch<'a> = dyn FnMut(&mut [i64], Option<[u32; 5]>) -> Result<()> + 'a;
@@ -456,4 +480,18 @@ unsafe fn dispatch(
         }
         Ok(())
     })
+}
+
+#[cfg(all(test, feature = "prepare"))]
+#[test]
+fn prepared_code_requires_the_exact_shader() {
+    for glsl in [
+        koob::compute::shader(super::RULES).unwrap(),
+        koob::compute::tournament(super::CONTEST).unwrap(),
+    ] {
+        assert!(prepared(&glsl).is_some());
+        let edited = glsl.replace("1L", "2L");
+        assert_ne!(edited, glsl);
+        assert!(prepared(&edited).is_none());
+    }
 }

@@ -57,7 +57,9 @@ def bench(root, lines):
     start = time.perf_counter()
     e.tell("textDocument/didOpen", {"textDocument": {**doc["textDocument"], "text": text, "version": 1}})
     assert e.ask("textDocument/definition", where) and not any(e.marks.values()), e.marks
-    print(f"{lines:7} lines   open + first definition {(time.perf_counter() - start) * 1000:.1f} ms", flush=True)
+    first = (time.perf_counter() - start) * 1000
+    assert e.ask("textDocument/inlayHint", span)[0]["label"] == "passed" and not any(e.marks.values()), e.marks
+    print(f"{lines:7} lines   open + first definition {first:.1f} ms   full check + test {(time.perf_counter() - start) * 1000:.1f} ms", flush=True)
     for i in range(rounds):
         assert ask("definition", where)
         assert target in ask("hover", where)["contents"]["value"]

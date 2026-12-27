@@ -303,3 +303,25 @@ function view(app: App): Html {
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+
+# A jump at open can precede the first full check. A decoy inside a
+# comment or string is not a definition. Other files still get diagnostics.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    for i in range(12):
+        (root / f"p{i}.{ext}").write_text(f'const hint{i} = "move" // function move\n')
+    bad = root / f"error.{ext}"
+    bad.write_text("function bad(): int { return true }")
+    rules = root / f"rule.{ext}"
+    rules.write_text("function move(): int { return 5 }\n")
+    main = root / f"main.{ext}"
+    code = "function run(): int { return move() }"
+    e = Editor(compiler, root)
+    e.tell("textDocument/didOpen", {"textDocument": {"uri": main.as_uri(), "version": 1, "text": code}})
+    where = at(main, 0, code.index("move"))
+    assert e.ask("textDocument/definition", where)[0]["uri"] == rules.as_uri()
+    assert "function move()" in e.ask("textDocument/hover", where)["contents"]["value"]
+    assert e.marks[bad.as_uri()], e.marks
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0

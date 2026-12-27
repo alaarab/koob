@@ -231,6 +231,11 @@ impl Server {
             (method @ ("textDocument/definition" | "textDocument/hover" | "textDocument/references" |
                 "textDocument/prepareRename" | "textDocument/rename"), Some(f)) => {
                 let Some(p) = self.program(f) else { return send(json!({"id": m["id"], "result": null})) };
+                if p.changed && method == "textDocument/definition" {
+                    if let Some(result) = p.first_definition(f, &q["position"]) {
+                        return send(json!({ "id": m["id"], "result": result }));
+                    }
+                }
                 if p.changed {
                     p.update();
                 }

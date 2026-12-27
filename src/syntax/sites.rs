@@ -143,3 +143,18 @@ pub fn valid_name(name: &str) -> bool {
         && !name.contains(Names::TAG)
         && matches!(lex(name).as_deref(), Ok([(Tok::Ident(s), _), (Tok::End, _)]) if *s == name)
 }
+
+/// Before the first full check, a plain top-level definition can only be
+/// in a file with this identifier. Imports can change that, even in a third
+/// file, so defer those projects to the ordinary check.
+#[cfg(live)]
+pub fn mentions(src: &str, name: &str) -> Option<bool> {
+    let mut found = false;
+    for (tok, _) in lex(src).ok()? {
+        if let Tok::Ident(word) = tok {
+            if word == "import" { return None; }
+            found |= word == name;
+        }
+    }
+    Some(found)
+}

@@ -239,6 +239,53 @@ impl<'a> View<'a> {
 }
 
 impl Program {
+    /// A jump sent together with didOpen need not wait for unrelated bodies
+    /// and tests. Use the real lexer to narrow the candidates, then the same
+    /// parser, scopes and declaration lookup as later requests. Keep the full
+    /// update pending for diagnostics, even if this request succeeds.
+    pub(super) fn first_definition(&mut self, path: &Path, pos: &Value) -> Option<Value> {
+        if self.project.source_hashes().next().is_some() || self.project.open.len() != 1 || !self.project.open.contains_key(path) {
+            return None;
+        }
+        let mut paths = vec![];
+        crate::project::find(&self.project.dir, &mut paths).ok()?;
+        if paths.len() < 8 { return None; }
+        self.project.prime(path)?;
+        let view = View::new(self);
+        let place = view.at(path, pos)?;
+        let site = view.site(place);
+        if let Role::Local(index) = site.role {
+            return Some(json!([view.location(Place { index, ..place })]));
+        }
+        if !matches!(site.role, Role::Definition | Role::Global) { return None; }
+        let name = view.names.get(site.name);
+        let name_id = site.name;
+        paths.retain(|p| p != path);
+        let workers = std::thread::available_parallelism().ok()?.get().min(4);
+        let candidates = std::thread::scope(|scope| {
+            let jobs: Vec<_> = paths.chunks(paths.len().div_ceil(workers)).map(|chunk| {
+                scope.spawn(move || {
+                    let mut found = vec![];
+                    for path in chunk {
+                        let text = std::fs::read_to_string(path).ok()?;
+                        if syntax::sites::mentions(&text, name)? {
+                            found.push(path);
+                        }
+                    }
+                    Some(found)
+                })
+            }).collect();
+            jobs.into_iter().map(|j| j.join().ok()?).collect::<Option<Vec<_>>>()
+        })?;
+        for p in candidates.into_iter().flatten() {
+            self.project.prime(p)?;
+        }
+        let view = View::new(self);
+        let mut found = (0..view.docs.len()).filter_map(|doc| view.defined(doc, name_id));
+        let def = found.next()?;
+        found.next().is_none().then(|| json!([view.location(def)]))
+    }
+
     pub(super) fn navigate(&self, method: &str, path: &Path, q: &Value) -> Result<Value, String> {
         let view = View::new(self);
         let Some((place, symbol)) = view.at(path, &q["position"]).and_then(|p| Some((p, view.resolve(p)?))) else {

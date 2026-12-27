@@ -270,6 +270,19 @@ impl Project {
         self.files.iter().enumerate().filter_map(|(i, (_, s))| Some((i + 1, s.parsed.as_ref().ok()?)))
     }
 
+    /// Parse a candidate for the first definition request. The regular refresh
+    /// that follows verifies the snapshot and adds the rest of the program.
+    #[cfg(live)]
+    pub(crate) fn prime(&mut self, path: &Path) -> Option<()> {
+        let (source, _) = self.read(path, None).ok()?;
+        if source.parsed.as_ref().ok()?.imports.is_empty() {
+            self.files.push((path.into(), source));
+            Some(())
+        } else {
+            None
+        }
+    }
+
     /// Whether files can be checked apart without changing how they parse
     /// or which library functions they see.
     #[cfg(live)]

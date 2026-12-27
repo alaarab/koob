@@ -9,7 +9,8 @@ fn shortest_path(w: usize, walls: &[bool], from: usize, to: usize) -> Vec<usize>
     const UNSEEN: usize = usize::MAX;
     let mut parent: Vec<_> = walls.iter().map(|&wall| if wall { UNSEEN - 1 } else { UNSEEN }).collect();
     parent[from] = from;
-    let mut queue = vec![from];
+    let mut queue = Vec::with_capacity(n);
+    queue.push(from);
     let mut head = 0;
     while head < queue.len() && parent[to] == UNSEEN {
         let i = queue[head];

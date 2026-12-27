@@ -212,13 +212,25 @@ pub fn run(path: &str, name: &str, time: bool, reference: Option<&[i64]>) -> Res
     })
 }
 
-pub fn contests(name: &str, cases: &[Case], references: &[Vec<i64>], batches: usize) -> Result<()> {
+pub fn contests(
+    name: &str,
+    cases: &[Case],
+    references: &[Vec<i64>],
+    batches: usize,
+    slice: Option<usize>,
+) -> Result<()> {
     let start = Instant::now();
     let glsl = koob::compute::tournament(super::CONTEST).map_err(anyhow::Error::msg)?;
     with_pipeline(name, &glsl, start, 20, |card, _, launch| {
         for (index, (&case, expected)) in cases.iter().zip(references).enumerate() {
-            // Bound the work submitted at once and recheck the card between slices.
-            let size = MATCHES.min((400_000_000 / (case.ticks * case.units)) as usize);
+            // A fixed work budget can leave very few groups on wide cases.
+            // Allow a controlled comparison with a different number of seeds.
+            let default = MATCHES.min((400_000_000 / (case.ticks * case.units)) as usize);
+            let size = slice.unwrap_or(default).min(case.count);
+            println!(
+                "Vulkan {} submissions per batch, up to {size} seeds each",
+                case.count.div_ceil(size)
+            );
             let mut got = vec![0; case.count];
             for batch in 0..batches {
                 let cold = index == 0 && batch == 0;

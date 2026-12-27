@@ -133,14 +133,20 @@ fn main() -> anyhow::Result<()> {
     let mut cases = Vec::new();
     let mut first_only = false;
     let mut offset = None;
+    let mut slice = None;
     let mut time = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--edits" => {
-                anyhow::ensure!(rules.is_none() && cases.is_empty() && offset.is_none() && !time && !first_only,
+                anyhow::ensure!(rules.is_none() && cases.is_empty() && offset.is_none() && slice.is_none() && !time && !first_only,
                     "use --gpu CARD --edits PATH ...");
                 let card = gpu.as_deref().ok_or_else(|| anyhow::anyhow!("use --gpu CARD --edits PATH ..."))?;
                 return vulkan::edits(card, args);
+            }
+            "--slice" => {
+                let n = args.next().ok_or_else(|| anyhow::anyhow!("expected matches per submission"))?.parse()?;
+                anyhow::ensure!((1..=MATCHES).contains(&n), "expected 1 to {MATCHES} matches per submission");
+                slice = Some(n);
             }
             "--offset" => {
                 anyhow::ensure!(cases.is_empty() && offset.is_none(), "put one --offset before --contest");
@@ -176,16 +182,20 @@ fn main() -> anyhow::Result<()> {
             #[cfg(target_os = "linux")]
             "--count" => (),
             _ => anyhow::bail!(
-                "use [--offset N] [--first-only] --contest MATCHES TICKS UNITS BONUS [--gpu CARD], --emit-contest, --emit [PATH], [--gpu CARD] [--count] [--time], --gpu CARD --rules PATH or --gpu CARD --edits PATH ..."
+                "use [--offset N] [--first-only] --contest MATCHES TICKS UNITS BONUS [--gpu CARD [--slice N]], --emit-contest, --emit [PATH], [--gpu CARD] [--count] [--time], --gpu CARD --rules PATH or --gpu CARD --edits PATH ..."
             ),
         }
     }
+    anyhow::ensure!(
+        slice.is_none() || (gpu.is_some() && !cases.is_empty()),
+        "--slice needs --gpu and --contest"
+    );
     if !cases.is_empty() {
         anyhow::ensure!(
             rules.is_none() && !time && !std::env::args().any(|a| a == "--count"),
-            "use --contest MATCHES TICKS UNITS BONUS [--gpu CARD]"
+            "use --contest MATCHES TICKS UNITS BONUS [--gpu CARD [--slice N]]"
         );
-        return contest::run(&cases, gpu.as_deref(), first_only);
+        return contest::run(&cases, gpu.as_deref(), first_only, slice);
     }
     anyhow::ensure!(
         !first_only && offset.is_none(),

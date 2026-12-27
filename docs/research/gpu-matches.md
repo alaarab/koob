@@ -255,9 +255,14 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json "$bin" --gpu cpu \
 ```
 
 A series keeps one pipeline and one 160,000-byte buffer while changing
-parameters and recording commands. Each submission processes at most
+parameters and recording commands. By default each submission processes at most
 10,000 seeds and 400 million unit visits, then waits for its fence. A fresh
-idle check precedes each submission. By default each case starts at seed one and
+idle check precedes each submission. To study the cost of small submissions,
+`--slice N` overrides the work budget with a limit of N seeds (1 to 10,000).
+A wider slice can keep a device busy for much longer between idle checks.
+Start on the software driver. The runner reports the number of submissions.
+
+By default each case starts at seed one and
 runs twice. Put `--offset N` before the first `--contest` to start at seed
 N + 1 in each case. For example, two 5,000-match processes with offsets
 0 and 5,000 cover seeds 1 through 10,000. This repeats setup, so do not

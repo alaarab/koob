@@ -62,7 +62,7 @@ impl Case {
     }
 }
 
-pub fn run(cases: &[Case], gpu: Option<&str>, first_only: bool) -> Result<()> {
+pub fn run(cases: &[Case], gpu: Option<&str>, first_only: bool, slice: Option<usize>) -> Result<()> {
     let workers = rayon::current_num_threads();
     let batches = if first_only { 1 } else { 2 };
     println!("CPU workers {workers}, {batches} batch(es) per case");
@@ -123,7 +123,7 @@ pub fn run(cases: &[Case], gpu: Option<&str>, first_only: bool) -> Result<()> {
         }
     }
     if let Some(card) = gpu {
-        super::vulkan::contests(card, cases, &references, batches)?;
+        super::vulkan::contests(card, cases, &references, batches, slice)?;
     }
     Ok(())
 }
@@ -137,7 +137,7 @@ fn compare_cooldowns_across_word_boundaries() {
         units,
         bonus: 11,
     });
-    run(&cases, None, false).unwrap();
+    run(&cases, None, false, None).unwrap();
 }
 
 #[test]

@@ -60,7 +60,12 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
         while let Some((k, ready)) = todo.pop() {
             if ready {
                 let mut b = bodies[k].take().unwrap();
-                inline(&mut b, locs, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
+                // A long sequence of independent calls would put many rules into
+                // one large entry point. Changing any one would compile them all again.
+                // Keep inlining in loops and in scripts, where each call costs a step.
+                if !(share && needed(funcs[k]) && many_calls(&b.code)) {
+                    inline(&mut b, locs, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
+                }
                 body(p, &mut b);
                 done[k] = Some(b);
                 in_order.push(k);
@@ -204,6 +209,15 @@ fn leaves(code: &[Inst]) -> bool {
 }
 
 // ---- Copying functions into their callers ----
+
+fn many_calls(code: &[Inst]) -> bool {
+    const MANY: usize = 64;
+    if code.len() < MANY || code.iter().any(|i| matches!(i, Inst::Loop(_) | Inst::If(..))) {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    code.iter().any(|i| matches!(i, Inst::Call(_, f, ..) if seen.insert(*f) && seen.len() >= MANY))
+}
 
 /// Copy one level of small branching recursions. Do this after inlining in callers so
 /// they don't grow with it, and never in scripts, where each call counts as a step.

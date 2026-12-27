@@ -386,6 +386,7 @@ An optimized executable of 2,000 generated functions (36,000 lines) on an Apple 
 | After a change to one line | 0.4 | 4.8 to 6.1 |
 
 The Rust is one crate there. Split into several, a change would take less. Koob keeps the pieces that didn't change in the user's folder for caches.
+Run `python3 bench/rebuild.py target/release/koob` for a clean build, an edit and an unchanged build, or add `--perf` on Linux for instruction and cache counts.
 
 Running time in `bench/speed`, in milliseconds:
 

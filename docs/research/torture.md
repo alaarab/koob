@@ -103,3 +103,71 @@ also ran an update that checks the complete expected text inside
 WebAssembly. All passed. The generator now checks the full text before
 comparing hashes, so two different strings with the same hash would fail
 the check too.
+
+## Checking the later tips together
+
+The second pass kept the base at 41c3b27 and checked fast 4bda8dd,
+profile 3d4d952, late 171009e, wider 3a8c052, state cc76845 and results
+93e16a3. Ten of the 21 pairs had text conflicts. This table includes
+the overlaps from the first pass that were still present.
+
+| Pair | Conflicting files |
+| --- | --- |
+| Base and profile | src/cgen.rs |
+| Base and state | CHANGELOG.md |
+| Base and results | CHANGELOG.md, src/ir.rs, src/jit.rs, src/script/flat.rs, tests/errors.txt, tests/runtime.c |
+| Fast and results | src/script.rs, tests/lists.koob, tests/numbers.koob |
+| Profile and wider | src/cgen.rs |
+| Profile and state | CHANGELOG.md |
+| Profile and results | src/ir.rs, src/jit.rs, tests/runtime.c |
+| Late and results | CHANGELOG.md |
+| Wider and results | src/script/flat.rs, tests/errors.txt |
+| State and results | tests/run.py |
+
+The C generator needs both the packed loop and constant choice fields,
+with source locations in the loop patterns. The Rust argument conversion
+needs the borrowed values from the call changes and the allocation check
+after making a text. The test runner needs both save and no_memory.
+
+Two failures on an early join pointed to the same fault. In seed 412028,
+program 8 spent most of its time in a sort inside the loop on lines 8–14,
+but the profile charged some writes to unrelated lines. The fixed test
+`sort_writes_belong_to_the_call_line` caught it too. Commit db088e4
+attributes the generated statements to the comparison. The seed passed
+again. This was a source attribution error. I did not establish that it
+required a particular pair of branches.
+
+## An impossible case from a callback
+
+A Rust function returning `UncheckedCase(200)` could send a two-case
+enum down the last arm of this match.
+
+```ts
+enum Side { Left, Right }
+declare function side(n: int): Side { return Side.Left }
+function choose(n: int): int uses Engine {
+  return match (side(n)) { Left => 11, Right => 22 }
+}
+```
+
+Before the fix the live call returned 22. A built function returning
+the result directly passed 200 back to Rust. Binding had checked the
+shape of the Rust return value, but the actual case number only exists
+once the callback has run. The fix checks raw numbers there, before the
+caller can read them. The error points to the call on line 4.
+
+A record containing either a two-case or a three-case payload checks the
+same slot against different limits. A case without a payload ignores it.
+Reloading the code can also change the limit. Each function handle keeps
+the type information for its own version. A callback returning named
+cases needs no extra walk. This uses the return types already in the
+built program and adds no fields to its file format.
+
+All seven tips were in 79544c2. With the callback check in 21a5a52 the
+Linux run of `python3 tests/run.py 6` passed all 139 checks, including
+reload, threads, replay and profiles. The built Rust checks also passed in
+Node and headless Chromium. Seeds 340000–340055 passed the differential
+test. With `PLAYWRIGHT` set to the package folder, the generator now also
+opens the emitted HTML in Chromium, advances one frame and compares the
+printed text and hash with the live result. Seeds 350500–350523 passed
+that check with GPU rendering disabled.

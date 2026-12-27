@@ -129,3 +129,17 @@ test("shortening a list invalidates old lengths and items", () => {
   xs[0]++
   expect(saved == [7] && xs == [8])
 })
+
+test("queue growth and removal keep old items in snapshots", () => {
+  let q = [[1], [2], [3]]
+  const saved = q
+  for (let i = 0; i < 300; i++) {
+    if (i % 3 == 0) q.push([i])
+    q[1][0]++
+  }
+  const full = q
+  expect(q.pop() == [297])
+  q[0][0] = 8
+  expect(q.length == 102 && q[1][0] == 302 && q[101] == [294])
+  expect(full.length == 103 && full[0] == [1] && saved == [[1], [2], [3]])
+})

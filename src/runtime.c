@@ -784,12 +784,17 @@ RT int64_t rt_remove(int64_t x, int64_t i, int64_t loc) {
     Obj *o = OBJ(x);
     if ((uint64_t)i >= (uint64_t)o->len) rt_fail_index(i, o->len, loc);
     const Desc *d = o->desc;
-    char *at = ITEM(o, d, i);
-    if (d->refs)
+    // Popping a plain item changes only the length.
+    if (d->refs) {
+        char *at = ITEM(o, d, i);
         for (int64_t k = 0; k < d->slots; k++)
             if (IS_REF(d->kinds[k].kind)) rt_release(REF(at, d->kinds[k]));
+    }
     o->len--;
-    memmove(at, at + d->size, (o->len - i) * d->size);
+    if (i < o->len) {
+        char *at = ITEM(o, d, i);
+        memmove(at, at + d->size, (o->len - i) * d->size);
+    }
     return x;
 }
 static void copy_items(Obj *to, const Obj *from, const Desc *d, int64_t at, int64_t n) {

@@ -7,8 +7,15 @@ static int compare(const void *a, const void *b, size_t n) {
     compared += n;
     return memcmp(a, b, n);
 }
+static size_t moves;
+static void *move_items(void *to, const void *from, size_t n) {
+    moves++;
+    return memmove(to, from, n);
+}
 #define memcmp compare
+#define memmove move_items
 #include "../src/runtime.c"
+#undef memmove
 #undef memcmp
 
 static void searches(void) {
@@ -69,6 +76,26 @@ static void retained_sort(void) {
     rt_release(VAL(sorted));
 }
 
+static void taking_last(void) {
+    const SlotKind number[] = {{0, 0, {NULL}}};
+    const Desc ints = {1, 0, 8, number};
+    const SlotKind row[] = {{3, 0, {&ints}}};
+    const Desc rows = {1, 1, 8, row};
+    Obj *xs = OBJ(rt_list(VAL(&ints), 3)), *outer = OBJ(rt_list(VAL(&rows), 1));
+    for (int i = 0; i < 3; i++) SLOTS(xs)[i] = i;
+    rt_retain(VAL(xs));
+    SLOTS(outer)[0] = VAL(xs);
+    moves = 0;
+    rt_remove(VAL(outer), rt_last(VAL(outer)), 0);
+    assert(outer->len == 0 && xs->count == 1);
+    rt_remove(VAL(xs), rt_last(VAL(xs)), 0);
+    assert(xs->len == 2 && moves == 0);
+    rt_remove(VAL(xs), 0, 0);
+    assert(xs->len == 1 && SLOTS(xs)[0] == 1);
+    rt_release(VAL(outer));
+    rt_release(VAL(xs));
+}
+
 static void count_rounds(int64_t at, int64_t from, int64_t to) {
     Slot *args = (Slot *)(uintptr_t)at;
     args[0].i = to - from;
@@ -91,6 +118,7 @@ static void short_loop(void) {
 int main(void) {
     short_loop();
     retained_sort();
+    taking_last();
     searches();
     assert(first.live == 0);
     puts("runtime work stays bounded");

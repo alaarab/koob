@@ -798,6 +798,16 @@ function main() uses Console {
 test("t", () => { let s = "x"; while (s != "") { s = s + s } })
 """)
         run(compiler, "build", d, "-o", f"{d}/native")
+        # A built program with a small memory limit must also start in a small address space.
+        if sys.platform == "linux":
+            # Set the limit in a separate interpreter. The test runner already has threads.
+            limited = """import os, resource, sys
+resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+            r = subprocess.run([sys.executable, "-c", limited, f"{d}/native", "much"], capture_output=True,
+                               text=True, timeout=20, env={**os.environ, "MAX_MEMORY": "0.125"})
+            assert (r.returncode, r.stderr.splitlines()[0]) == (1, says(1 << 27)), r
         # Each process has its own limit. Both requests fail before touching the memory.
         together = [start([*cmd, "much"], env={**os.environ, "MAX_MEMORY": limit})
                     for cmd, limit in (([compiler, "run", d], "0.125"), ([f"{d}/native"], "1"))]

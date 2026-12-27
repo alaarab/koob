@@ -60,7 +60,12 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
         while let Some((k, ready)) = todo.pop() {
             if ready {
                 let mut b = bodies[k].take().unwrap();
-                inline(&mut b, locs, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
+                // A long sequence of independent calls would put many rules into
+                // one large entry point. Changing any one would compile them all again.
+                // Keep inlining in loops and in scripts, where each call costs a step.
+                if !(share && needed(funcs[k]) && many_calls(&b.code)) {
+                    inline(&mut b, locs, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
+                }
                 body(p, &mut b);
                 done[k] = Some(b);
                 in_order.push(k);
@@ -206,6 +211,15 @@ fn leaves(code: &[Inst]) -> bool {
 
 // ---- Copying functions into their callers ----
 
+fn many_calls(code: &[Inst]) -> bool {
+    const MANY: usize = 64;
+    if code.len() < MANY || code.iter().any(|i| matches!(i, Inst::Loop(_) | Inst::If(..))) {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    code.iter().any(|i| matches!(i, Inst::Call(_, f, ..) if seen.insert(*f) && seen.len() >= MANY))
+}
+
 /// Copy one level of small branching recursions. Do this after inlining in callers so
 /// they don't grow with it, and never in scripts, where each call counts as a step.
 /// `left` is how many instructions the program may still grow by.
@@ -220,6 +234,7 @@ fn inline_self(b: &mut Body, f: usize, locs: &mut Locs, left: &mut usize) {
     if total > SMALL || n * total > (2 * SMALL).min(*left) {
         return;
     }
+    let room = (2 * SMALL).min(*left) - n * total;
     *left -= n * total;
     let mut regs = b.regs.clone();
     let mut origins = b.origins.clone();
@@ -227,6 +242,48 @@ fn inline_self(b: &mut Body, f: usize, locs: &mut Locs, left: &mut usize) {
     b.regs = regs;
     b.origins = origins;
     b.code = code;
+    // Charge the comparison and branch at each remaining site to the same budget.
+    if let Some((op, bound)) = base_case(b) {
+        let mut cost = 0;
+        calls(&b.code, &mut |g| cost += 4 * usize::from(g == f));
+        if cost <= room {
+            *left -= cost;
+            guard_calls(&mut b.code, f, op, bound);
+        }
+    }
+}
+
+/// A comparison with a constant followed by returning the argument needs no call frame.
+fn base_case(b: &Body) -> Option<(Bin, i64)> {
+    let [Inst::Int(k, bound), Inst::Bin(op, c, 0, by, _), Inst::If(test, yes, _), Inst::Return(result)] = b.code.as_slice() else { return None };
+    if b.params != 1 || *k == 0 || *c == 0 || k != by || c != test || !matches!(op, Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge | Bin::Eq | Bin::Ne) {
+        return None;
+    }
+    matches!(yes.as_slice(), [Inst::Copy(r, 0)] if result.as_slice() == [*r]).then_some((*op, *bound))
+}
+
+fn guard_calls(code: &mut Vec<Inst>, f: usize, op: Bin, bound: i64) {
+    for mut i in std::mem::take(code) {
+        match &mut i {
+            Inst::If(_, x, y) => {
+                guard_calls(x, f, op, bound);
+                guard_calls(y, f, op, bound);
+            }
+            Inst::Loop(x) => guard_calls(x, f, op, bound),
+            Inst::Call(out, g, args, _) if *g == f && out.len() == 1 && args.len() == 1 => {
+                let (r, a) = (out[0], args[0]);
+                // The destination is free until the call writes its answer.
+                if r != a {
+                    code.push(Inst::Int(r, bound));
+                    code.push(Inst::Bin(op, r, a, r, NO_CALL));
+                    code.push(Inst::If(r, vec![Inst::Copy(r, a)], vec![i]));
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        code.push(i);
+    }
 }
 
 fn inline<'b>(b: &mut Body, locs: &mut Locs, find: &impl Fn(usize) -> Option<&'b Body>) {
@@ -433,7 +490,32 @@ fn count(code: &mut [Inst], uses: &mut [u32]) {
 fn sweep(code: &mut Vec<Inst>, uses: &mut [u32]) -> bool {
     let mut gone = vec![false; code.len()];
     let mut any = false;
+    let mut release = None;
     for (k, i) in code.iter_mut().enumerate().rev() {
+        // A temporary that only reads an item can borrow it. Match the
+        // same unchanged register in one straight run of reads. A store,
+        // call or branch might change who owns it or observe its count.
+        match i {
+            Inst::Runtime(None, "release", args, _) => release = Some((args[0], k)),
+            Inst::Runtime(None, "retain", args, _) => {
+                if let Some((r, at)) = release.take() {
+                    if r == args[0] {
+                        uses[r as usize] -= 2;
+                        gone[k] = true;
+                        gone[at] = true;
+                        any = true;
+                        continue;
+                    }
+                }
+            }
+            Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _)
+            | Inst::Load(r, ..) | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::KnownItem(r, ..) => {
+                if release.is_some_and(|(held, _)| held == *r) {
+                    release = None;
+                }
+            }
+            _ => release = None,
+        }
         let unused = match i {
             Inst::If(_, x, y) => {
                 any |= sweep(x, uses);
@@ -956,7 +1038,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 let safe = (bl > 0 || bh < 0) && (al > i64::MIN || bl > -1 || bh < -1);
                 let range = match op {
                     Bin::Div if bl > 0 => wide(|a, b| a / b.max(1)).map(|(l, h)| if al >= 0 { (l.max(0), h) } else { (l, h) }).unwrap_or(ANY),
-                    Bin::Rem if bl > 0 => (if al >= 0 { 0 } else { al.max(-(bh - 1)) }, if ah <= 0 { 0 } else { ah.min(bh - 1) }),
+                    Bin::Rem if bl >= 0 && bh > 0 => (if al >= 0 { 0 } else { al.max(-(bh - 1)) }, if ah <= 0 { 0 } else { ah.min(bh - 1) }),
                     _ => ANY,
                 };
                 let power = (bl == bh && bl > 1 && bl.count_ones() == 1 && al >= 0).then_some(bl);
@@ -1020,6 +1102,12 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
         if key == Bin::Sub && bl > 0 {
             self.add_less(v, x);
+        }
+        // A remainder by a length is below that length. If it was zero,
+        // the checked remainder above already failed. The lower bound
+        // still depends on the sign of the dividend.
+        if key == Bin::Rem && bl >= 0 && bh > 0 {
+            self.add_less(v, y);
         }
     }
 
@@ -1562,5 +1650,44 @@ fn many_recursions_share_a_limit() {
         assert!(all(&with) > all(&without) && all(&with) <= all(&without) * 5 / 4, "{} from {}", all(&with), all(&without));
         // The same functions get their share each time.
         assert_eq!(with, sizes(true));
+    }).unwrap();
+}
+
+#[test]
+fn only_nonnegative_wrapped_indices_are_in_bounds() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("wrap", "function atOffset(xs: int[], i: int): int { return xs[i % xs.length] }
+        function atTick(xs: int[], i: int): int { return xs[Math.max(i, 0) % xs.length] }");
+    project.checked(|p| {
+        for (name, checked) in [("atOffset", true), ("atTick", false)] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            let mut b = crate::ir::Lower::func(p, &mut Default::default(), i);
+            body(p, &mut b);
+            assert!(b.code.iter().any(|i| matches!(i, Inst::Bin(Bin::Rem, ..))));
+            assert_eq!(b.code.iter().any(|i| matches!(i, Inst::Item(..))), checked);
+            assert_eq!(b.code.iter().any(|i| matches!(i, Inst::KnownItem(..))), !checked);
+        }
+    }).unwrap();
+}
+
+#[test]
+fn reading_a_row_borrows_it_until_a_change() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("rows", "function readRow(rows: int[][]): int {
+        const row = rows[0]
+        return row.length + row[0]
+    }
+    function changeRow(ref rows: int[][]): int {
+        const row = rows[0]
+        rows[0][0] = 1
+        return row.length + row[0]
+    }");
+    project.checked(|p| {
+        for (name, keep) in [("readRow", false), ("changeRow", true)] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            let mut b = crate::ir::Lower::func(p, &mut Default::default(), i);
+            body(p, &mut b);
+            assert_eq!(b.code.iter().any(|i| matches!(i, Inst::Runtime(_, "retain", ..))), keep);
+        }
     }).unwrap();
 }

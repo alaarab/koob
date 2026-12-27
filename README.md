@@ -468,6 +468,7 @@ An optimized executable of 2,000 generated functions (36,000 lines) on an Apple 
 | After a change to one line | 0.4 | 4.8 to 6.1 |
 
 The Rust is one crate there. Split into several, a change would take less. Koob keeps the pieces that didn't change in the user's folder for caches.
+Run `python3 bench/rebuild.py target/release/koob` for a clean build, an edit and an unchanged build, or add `--perf` on Linux for instruction and cache counts.
 
 Running time in `bench/speed`, in milliseconds:
 
@@ -478,7 +479,11 @@ Running time in `bench/speed`, in milliseconds:
 | 1,000 enemies, 20,000 ticks | 279 | 270 | 190 | 288 |
 | The same with 8 ticks of rollback, 1,000 ticks | 120 | 117 | 88 | |
 
-`python3 bench/suite.py 15` compares 14 programs with the same in ordinary Rust, on an Apple M4 with 4 cores, in milliseconds.
+`python3 bench/suite.py 15` compares 19 programs with the same in ordinary Rust. The table below covers the original 14 on an Apple M4 with 4 cores, in milliseconds.
+The five additions run independent matches so Rust can use all cores. They cover 200 fighters with targets, stun and burning,
+collisions among 384 discs, finding a route around walls, looking up combat rules and replaying a tick after a correction.
+For instruction and cache counts, pass names to either executable, for example `perf stat -e instructions:u,cache-misses:u ./built fight replay`
+or `perf stat -e instructions:u,cache-misses:u ./suite cores fight replay`.
 Koob shares loops between cores by itself. The Rust runs once on one core and once with rayon wherever its loops or calls can be
 shared. Koob checks every integer for overflow, so there is also Rust that does. The last two columns are Koob `build` against Rust on one core
 and on all: under 0.95 is won, over 1.05 is lost.

@@ -59,18 +59,84 @@ fn tool(program: &str, flags: &[&str], own: &Path) -> Option<blake3::Hasher> {
     Some(start(parts.into_iter().map(|p| p.as_bytes()).chain([&headers?.stdout[..]]).chain(flags.iter().map(|f| f.as_bytes()))))
 }
 
+// A process that is killed leaves its pieces behind. The system drops its lock,
+// even on a computer where the next build sees different process numbers.
+const MARKER: &str = ".building-pieces";
+fn mark(dir: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::create_new(dir.join(MARKER))?;
+    file.try_lock()?;
+    // An empty marker can still belong to a process about to take the lock.
+    file.set_len(1)?;
+    Ok(file)
+}
+
+fn interrupted(temp: &Path) {
+    let Ok(entries) = std::fs::read_dir(temp) else { return };
+    let prefix = format!("{NAME}-");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, stamp)) = name.to_str().and_then(|s| s.strip_prefix(&prefix)).and_then(|s| s.split_once('-')) else { continue };
+        if pid.parse::<u32>().is_err() || stamp.parse::<u128>().is_err() || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        let marker = dir.join(MARKER);
+        if !marker.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 1) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::options().write(true).open(&marker) else { continue };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        // Only our own files. A temporary directory can be shared.
+        let Ok(files) = std::fs::read_dir(&dir) else { continue };
+        for part in files.flatten() {
+            let path = part.path();
+            let numbered = path.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.parse::<usize>().is_ok());
+            if part.file_name() == "runtime.c" || numbered && matches!(path.extension().and_then(|e| e.to_str()), Some("c" | "o")) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let _ = std::fs::remove_file(marker);
+        drop(file);
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+#[test]
+fn only_interrupted_builds_are_removed() {
+    let temp = std::env::temp_dir().join(format!("{NAME}-check-{}", std::process::id()));
+    std::fs::create_dir(&temp).unwrap();
+    let build = temp.join(format!("{NAME}-1-2"));
+    let other = temp.join(format!("{NAME}-1-3"));
+    std::fs::create_dir(&build).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(build.join("0.o"), b"piece").unwrap();
+    let owner = mark(&build).unwrap();
+    interrupted(&temp);
+    assert!(build.join("0.o").exists());
+    drop(owner);
+    interrupted(&temp);
+    assert!(!build.exists() && other.exists());
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
 /// Compiles each piece with `clang FLAGS FILE.c -o FILE.o`, and calls `link` with the results.
 pub fn build(program: &str, flags: &[&str], pieces: &[String], link: impl Fn(&[PathBuf]) -> bool) -> bool {
     // A folder that nobody else has, also if a temporary folder is shared by systems that count their processes on their own.
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
-    let own = std::env::temp_dir().join(format!("{NAME}-{}-{now}", std::process::id()));
+    let temp = std::env::temp_dir();
+    interrupted(&temp);
+    let own = temp.join(format!("{NAME}-{}-{now}", std::process::id()));
     if let Err(e) = std::fs::create_dir(&own) {
         println!("{}: {e}", own.display());
         return false;
     }
+    let owner = mark(&own).ok();
     let kept = folder().and_then(|dir| Some((dir, tool(program, flags, &own)?)));
     let ok = objects(program, flags, pieces, &own, kept.as_ref()).is_some_and(|files| link(&files));
     let _ = std::fs::remove_dir_all(&own);
+    drop(owner);
     if let Some((dir, _)) = kept {
         clean(&dir);
     }

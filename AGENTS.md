@@ -1,7 +1,8 @@
 # Working on the compiler
 
-`README.md` says what the language is, and `GUIDE.md` is the whole language on one page. `python3 tests/run.py 6`
-runs every check, and `python3 tests/run.py 6 WORD` those with WORD in their name.
+Start with the [cheat sheet](docs/cheatsheet.md) (`koob guide --short`). See the [full guide](GUIDE.md) for the library.
+
+`python3 tests/run.py 6` runs every check, and `python3 tests/run.py 6 WORD` those with WORD in their name.
 
 ## Reading source code
 

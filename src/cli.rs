@@ -28,6 +28,7 @@ const USAGE: &str = concat!(
     "  impact PATH --against BASE        compare two versions once\n",
     "  web PATH -o DIR                   make a page that plays the game (needs clang and lld)\n",
     "  guide                             the language and its library on one page, for people and AI agents\n",
+    "  guide --short                     examples and common mistakes from the project notes\n",
     "  editor                            show mistakes and failed tests while you type (a language server)\n",
     "PATH is a source file, or a folder of them. A program that greets each line of its input:\n\n",
     "  function greet(name: string): string { return `Hello, ${name}!` }\n",
@@ -48,13 +49,7 @@ test(\"greet\", () => {
   expect(greet(\"Ann\")).toBe(\"Hello, Ann!\")
 })
 ";
-const AGENTS: &str = concat!("\
-This program is written in a language that looks like TypeScript, and isn't. Run `", env!("CARGO_PKG_NAME"), " guide` before
-you write any of it: one page has the whole language and its library.
-
-- `", env!("CARGO_PKG_NAME"), " test .` checks everything and runs the tests. Do that after each change.
-- `", env!("CARGO_PKG_NAME"), " run .` runs `main`.
-");
+const AGENTS: &str = include_str!("../docs/cheatsheet.md");
 
 /// Starts a program in a new folder, or in one without any code in it.
 fn create(dir: &str) -> Result<(), String> {
@@ -395,6 +390,9 @@ pub fn main() {
     let args: Vec<String> = args.collect();
     if args == ["editor"] {
         return editor::serve();
+    }
+    if args == ["guide", "--short"] {
+        return print!("{AGENTS}");
     }
     if args == ["guide"] {
         return print!("{}", include_str!("../GUIDE.md"));

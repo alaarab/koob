@@ -1,0 +1,127 @@
+# Koob in one page
+
+```js
+type Unit = { hp: int, name: string }
+function hit(ref u: Unit, damage: int) {
+  u.hp = Math.max(0, u.hp - damage)
+}
+function main() uses Console {
+  let u: Unit = { hp: 5, name: "Red" }
+  hit(u, 2)
+  console.log(`${u.name} ${u.hp}`)
+}
+test("damage stops at zero", () => {
+  let team: Unit[] = [{ hp: 2, name: "Blue" }]
+  const before = team
+  hit(team[0], 3)
+  expect(team[0].hp).toBe(0)
+  expect(before[0].hp == 2)
+})
+```
+
+Save as `main.koob`. Each block here stands alone. A folder includes all its .koob files recursively.
+
+- `koob new app` creates a project. Inside it, replace main.koob. `koob run .` calls main (above prints `Red 3`).
+- `koob check .` checks types. `koob test .` runs affected tests, `koob test . --no-cache` runs all, `koob watch .` retests on save.
+- `koob map .` shows entry points. `koob map . hit --tests` finds affected tests. `koob guide` prints the longer reference.
+
+## Values and calls
+
+- `0` is signed 64-bit `int`, overflow stops. `0.0` and `a / b` are floating `number`. Use `Math.trunc(a / b)` for integer division, `%` for remainder. Keep IDs as ints.
+- `boolean` conditions, `true`, `false`, `!`, `&&`, `||`, `ok ? a : b`. `==` and `===` compare contents. Every assignment and ordinary argument copies, even nested lists. Shared memory lasts until a write.
+- `const` freezes deeply. Use `let` for changes. To edit the caller's variable or field, declare `ref` only on the parameter. `u.hit(2)` means `hit(u, 2)`. To edit a private copy, start with `let copy = u`.
+- Give parameters and results types. Omit the result for no value. Top-level constants are computed once. Effects follow the result type and propagate to callers, e.g. `function read(): string uses Console { return readInput() }`.
+
+## Choices and collections
+
+```js
+enum Move { Pass, Add(int) }
+function points(m: Move): int {
+  return match (m) { Pass => 0, Add(n) => n }
+}
+function first<T>(xs: T[]): T { return xs[0] }
+
+test("scores", () => {
+  const moves = [Move.Pass, Move.Add(3)]
+  let scores: Record<string, int> = {}
+  for (const m of moves) scores["a"] = (scores["a"] ?? 0) + points(m)
+  expect("a" in scores && scores["a"] == 3)
+  expect(first(Object.keys(scores))).toBe("a")
+  delete scores["a"]
+  expect(scores.length == 0)
+})
+```
+
+- Cover every case or finish with `_ => value`. Also match strings or ints. Use an enum for missing data. No null or exceptions.
+- Map keys are strings or ints. `Object.keys(m)` and `Object.values(m)` follow ascending keys. Missing keys and bad indices stop execution. Guard reads with `in` or use `??` for a missing key.
+- `for (const u of team) u.hp++` writes through to a mutable list. `xs.push(x)`, `xs.pop()`, `xs.splice(i, count)` change it. `slice(i, end)`, `filter`, `map`, `sort()`, `sortBy(x => -x.hp)` give new lists. `findIndex(x => x.id == id)` returns -1 on a miss. Also `some`, `every`, `includes`, `sum(x => x.hp)`, `join(",")`.
+- `string` length and indices count UTF-8 bytes. `for (const c of s)` reads characters. Use `s.lines()`, `words()`, `split(",")`, `trim()`, `startsWith`, `includes`, `slice`. Guard `parseInt(s)` with `isInt(s)` or supply a fallback below.
+
+## Seeds and saves
+
+```js
+function roll(seed: int): int { return 1 + Math.floor(noise(seed) * 6) }
+function save(n: int) uses Files { writeFile("score", String(n)) }
+function load(): int uses Files {
+  return fileExists("score") ? Number.parseIntOr(readFile("score"), 0) : 0
+}
+test("round trip", { Files: fake, Random: 7 }, () => {
+  expect(load() == 0)
+  save(roll(9))
+  expect(load()).toBe(roll(9))
+  expect(randomInt(6) < 6)
+})
+```
+
+`noise(seed)` is pure, from 0 up to but excluding 1. Use `noise(seed + i)` for successive draws. `randomInt(n)` uses Random. Tests can fake Files, Console, Clock and Random. For whole states in a Rust host use `state.save()?` then `script.restore(&bytes)?`.
+
+## Components and input
+
+```js
+type App = { draft: string, item: string }
+function start(): App { return { draft: "", item: "" } }
+function Button(text: string, onPress: Handler): Html {
+  return <button onClick={onPress}>{text}</button>
+}
+function view(app: App): Html {
+  return <main>
+    <input placeholder="Item" value={app.draft} onInput={e => app.draft = e.value} />
+    <Button text="Add" onPress={() => app.item = app.draft} />
+    <p>{app.item}</p>
+  </main>
+}
+test("add", () => {
+  let app = Page.type(start(), "Item", "Tea")
+  app = Page.click(app, "Add")
+  expect(Page.text(view(app)).includes("Tea"))
+})
+```
+
+Handlers update state. Page tests need no browser. For a canvas use `start`, `update` at 60 Hz and `draw` instead of `view`.
+
+## Imports
+
+All files share names until the first import. Then export and import across files, omitting the extension. These two files form one program.
+
+```js
+// score.koob
+export function double(n: int): int { return n * 2 }
+// main.koob
+import { double } from "./score"
+test("double", () => { expect(double(3)).toBe(6) })
+```
+
+## Not like TypeScript, not like Rust
+
+Wrong | Right | Compiler message
+--- | --- | ---
+`fn f() {}` | `function f() {}` | there is no `fn` here: use `function`
+`function f() { let mut x = 1 }` | `function f() { let x = 1 }` | what `let` names can already change, so leave out `mut`. Expected a name, found `mut`
+`function f() { let xs = [] }` | `function f() { let xs: int[] = [] }` | say what it holds, as in `xs: int[] = []` or `xs: Record<string, int> = {}`
+`function f() { const x = [1]; x.push(2) }` | `function f() { let x = [1]; x.push(2) }` | `x` can't change, and neither can anything in it. Declare it with `let`
+`function f(x: int) { x++ }` | `function f(ref x: int) { x++ }` | `f` changes its own copy of `x`, and then drops it. Write `ref x` in front of its type to change the caller's variable
+`function f(): int { return 5 / 2 }` | `function f(): int { return Math.floor(5 / 2) }` | the returned value should be int, and a division gives a number. Round it, as in `Math.floor(a / b)`
+`function f() { if (1) return }` | `function f() { if (1 != 0) return }` | the condition should be boolean, but it is int. Compare it with a number, as in `x != 0`
+`function f() { let x = [1].map((n, i) => i) }` | `function f() { let x = [1].map(n => n) }` | `map` gives its function one value, so it is `x => value`
+`function f() { console.log(1) }` | `function f() uses Console { console.log(1) }` | `console.log` uses Console, but `f` doesn't say so. Add `uses Console` after its parameters and return type
+`function f() { let x = new Map() }` | `function f() { let x: Record<int, int> = {} }` | there is no `new` here: write the value itself, such as `[]` or `{ x: 1 }`

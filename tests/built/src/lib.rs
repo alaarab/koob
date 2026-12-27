@@ -54,6 +54,10 @@ fn play(out: &mut String, name: &str, s: &mut Script) -> Result<(), String> {
         input.set("y", random(6400) as f64 / 10.0)?;
         if step == 3000 {
             middle = Some((world.clone(), world.hash()));
+            let bytes = world.save()?;
+            world = s.restore(&bytes)?;
+            assert_eq!(world.save()?, bytes);
+            assert_eq!(world.hash(), middle.as_ref().unwrap().1);
         }
         world = s.call("update", [world, input.clone(), (1.0 / 60.0).into()])?;
     }
@@ -67,6 +71,11 @@ fn play(out: &mut String, name: &str, s: &mut Script) -> Result<(), String> {
 fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     assert_eq!(s.quick::<f64, f64>("identity")?.call(16_777_217.0)?, 16_777_216.0);
     let mut expr = s.call("negative", [])?;
+    // A fixed file shared by live code, built code and WebAssembly. The payload
+    // of Neg is stored in a one-item list of Expr.
+    let saved = b"state\x01\x01\x02\x01\x04Expr\x03\x03Num\x01\0\0\x03Neg\x01\x05\x01\x04Many\x01\x05\0\x02\x04\x01\x01\0\x0e\x7c\x49\x8a\x3b\x9c\x6d\x69\x0d";
+    assert_eq!(expr.save()?, saved);
+    assert_eq!(s.restore(saved)?, expr);
     assert!(expr.arrange("0", &[]).is_err());
     assert_eq!(expr.get("0.0")?.int(), 7);
     #[cfg(target_arch = "wasm32")]
@@ -176,6 +185,12 @@ pub fn run() -> Result<String, String> {
         to.push(Script::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("homes"))?);
     }
     for s in to {
+        for (name, path, n) in [("start", "hp", 17), ("other", "coins", 3)] {
+            let bytes = from.call(name, [])?.save()?;
+            let back = s.restore(&bytes)?;
+            assert_eq!(back.get(path)?.int(), n);
+            assert_eq!(back.save()?, bytes);
+        }
         assert_eq!(s.adopt(&from.call("start", [])?)?.get("hp")?.int(), 17);
         assert_eq!(s.adopt(&from.call("other", [])?)?.get("coins")?.int(), 3);
         assert_eq!(from.adopt(&s.call("other", [])?)?.get("coins")?.int(), 3);

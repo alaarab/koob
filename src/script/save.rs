@@ -24,6 +24,23 @@ fn sum(bytes: &[u8]) -> [u8; 8] {
     bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)).to_le_bytes()
 }
 
+/// Only a collision needs the module path. The first home is relative to the program
+/// and uses forward slashes, including when a different computer builds the code.
+fn saved_name(v: &Version, t: Ty) -> Cow<'_, str> {
+    let (name, home, shared) = match t {
+        Ty::Struct(i) => {
+            let s = &v.structs[i as usize];
+            (&s.name, &s.home[0], v.structs.iter().any(|x| x.name == s.name && x.home[0] != s.home[0]))
+        }
+        Ty::Enum(i) => {
+            let e = &v.enums[i as usize];
+            (&e.name, &e.home[0], v.enums.iter().any(|x| x.name == e.name && x.home[0] != e.home[0]))
+        }
+        _ => unreachable!(),
+    };
+    if shared { format!("{name} in {home}").into() } else { name.as_str().into() }
+}
+
 struct Writer<'a> {
     v: &'a Version,
     out: Vec<u8>,
@@ -69,7 +86,7 @@ impl Writer<'_> {
                 Ty::Struct(s) => {
                     let s = &v.structs[s as usize];
                     self.number(STRUCT);
-                    self.bytes(s.name.as_bytes());
+                    self.bytes(saved_name(v, t).as_bytes());
                     self.number(s.fields.len() as u64);
                     for f in &s.fields {
                         self.bytes(f.0.as_bytes());
@@ -79,7 +96,7 @@ impl Writer<'_> {
                 Ty::Enum(e) => {
                     let e = &v.enums[e as usize];
                     self.number(ENUM);
-                    self.bytes(e.name.as_bytes());
+                    self.bytes(saved_name(v, t).as_bytes());
                     self.number(e.cases.len() as u64);
                     for c in &e.cases {
                         self.bytes(c.0.as_bytes());
@@ -263,8 +280,8 @@ impl Plans<'_> {
         let v = self.v;
         match (k.checked_sub(PLAIN.len()).map(|i| &self.types[i]), t) {
             (None, _) => PLAIN[k] == t,
-            (Some(Saved::Struct(name, _)), Ty::Struct(s)) => v.structs[s as usize].name.as_bytes() == *name,
-            (Some(Saved::Enum(name, _)), Ty::Enum(e)) => v.enums[e as usize].name.as_bytes() == *name,
+            (Some(Saved::Struct(name, _)), Ty::Struct(_)) => saved_name(v, t).as_bytes() == *name,
+            (Some(Saved::Enum(name, _)), Ty::Enum(_)) => saved_name(v, t).as_bytes() == *name,
             (Some(Saved::List(item)), Ty::List(l)) => self.same(*item, v.lists[l as usize]),
             (Some(Saved::Map(parts)), Ty::Map(m)) => (0..2).all(|i| self.same(parts[i], v.maps[m as usize].0[i])),
             _ => false,

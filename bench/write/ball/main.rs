@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Write};
 
 #[derive(Clone, Copy, PartialEq)]
 struct Point {
@@ -116,14 +116,15 @@ fn play(row: &str) -> Option<String> {
 }
 
 fn main() -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
     for row in input.lines() {
         if !row.trim_matches(space).is_empty() {
-            println!("{}", play(row).as_deref().unwrap_or("invalid"));
+            writeln!(out, "{}", play(row).as_deref().unwrap_or("invalid"))?;
         }
     }
-    Ok(())
+    out.flush()
 }
 
 #[test]

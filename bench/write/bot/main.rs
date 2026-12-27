@@ -1,7 +1,7 @@
 #[path = "../fight/rules.rs"]
 mod rules;
 use rules::{valid, State};
-use std::io;
+use std::io::{self, BufWriter, Write};
 
 struct Plan {
     moves: String,
@@ -35,13 +35,14 @@ fn plan(schedule: &str) -> String {
 }
 
 fn main() -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
     for row in io::read_to_string(io::stdin())?.lines() {
         let schedule = row.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
         if !schedule.is_empty() {
-            println!("{}", plan(schedule));
+            writeln!(out, "{}", plan(schedule))?;
         }
     }
-    Ok(())
+    out.flush()
 }
 
 #[test]

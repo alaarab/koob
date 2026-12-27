@@ -255,7 +255,7 @@ const F: Ty = Ty::Float;
 /// Builtins whose result is a list of what the table says.
 pub const LISTS: [&str; 2] = ["args", "list_files"];
 /// (name, parameters, result, effects, the runtime function's name after `rt_`)
-pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 38] = [
+pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 39] = [
     ("Date.now", &[], I, 1, "now"),
     ("sleep", &[I], Ty::Unit, 1, "sleep"),
     ("randomInt", &[I], I, 2, "random"),
@@ -292,6 +292,7 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 38] = [
     ("String.fromCodePoint", &[I], T, 0, "char"),
     ("isInt", &[T], Ty::Bool, 0, "is_int"),
     ("parseInt", &[T], I, 0, "parse_int"),
+    ("Number.parseIntOr", &[T, I], I, 0, "parse_int_or"),
     ("isNumber", &[T], Ty::Bool, 0, "is_float"),
     ("parseFloat", &[T], F, 0, "checked_float"),
     ("Number.parseFloat", &[T], F, 0, "checked_float"),

@@ -728,3 +728,13 @@ test("several sorts in a row change the list, whatever they compare with", () =>
   rows[i].sortBy(x => x).sort((a, b) => (a - b) * 3)
   expect(rows).toEqual([[2, 1], [3, 4]])
 })
+
+test("an integer with a fallback", () => {
+  for (const s of ["0", "+0001", "-9223372036854775808", "9223372036854775807", "9007199254740993"]) {
+    expect(Number.parseIntOr(s, 7)).toBe(parseInt(s))
+  }
+  for (const s of ["", "-", "+", " 1", "12a", "1.0", "9223372036854775808", "-9223372036854775809"]) {
+    expect(Number.parseIntOr(s, -1)).toBe(-1)
+    expect(Number.parseIntOr(s, 9)).toBe(9)
+  }
+})

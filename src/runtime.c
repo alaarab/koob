@@ -1050,6 +1050,10 @@ static int parse_int(const Obj *o, int64_t *out) {
     return 1;
 }
 RT int64_t rt_is_int(int64_t x) { int64_t n; return parse_int(OBJ(x), &n); }
+RT int64_t rt_parse_int_or(int64_t x, int64_t fallback) {
+    int64_t n;
+    return parse_int(OBJ(x), &n) ? n : fallback;
+}
 RT int64_t rt_parse_int(int64_t x, int64_t loc) {
     int64_t n;
     if (!parse_int(OBJ(x), &n)) rt_fail(NUMBER, loc);
@@ -3435,7 +3439,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
-    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
+    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),
     F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_sample), F(play_record), F(play_picture), F(expect), F(expect_values),

@@ -18,6 +18,8 @@ modules!(host_jit: jit);
 modules!(live: bots drive editor impact live objects picture);
 #[cfg(live)]
 pub mod cli;
+#[cfg(live)]
+mod map;
 
 pub use built::Built;
 pub use declarations::Declarations;

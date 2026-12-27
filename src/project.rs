@@ -49,6 +49,7 @@ pub struct Project {
     /// What an editor holds and may not have saved, which goes before the files on disk.
     pub open: HashMap<PathBuf, String>,
     pub passed: HashSet<Hash>,
+    pub references: bool,
 }
 
 /// Runs `f` with enough stack for code that is as deep as the parser allows, also in a compiler that
@@ -138,7 +139,7 @@ impl Project {
             let bytes = std::fs::read(cache_file(&dir)).unwrap_or_default();
             passed.extend(bytes.chunks_exact(32).map(|c| Hash::try_from(c).unwrap()));
         }
-        Project { dir, names, prelude, files: vec![], missed: false, imported: HashSet::new(), open: HashMap::new(), passed }
+        Project { dir, names, prelude, files: vec![], missed: false, imported: HashSet::new(), open: HashMap::new(), passed, references: false }
     }
 
     /// Reads the files that changed since the last call, and those that they import. Returns whether
@@ -147,6 +148,10 @@ impl Project {
         let mut paths = vec![];
         find(&self.dir, &mut paths)?;
         paths.sort();
+        self.refresh_files(paths)
+    }
+
+    pub(crate) fn refresh_files(&mut self, paths: Vec<PathBuf>) -> std::io::Result<bool> {
         let mut seen: HashSet<PathBuf> = paths.iter().map(|p| modules::normal(p)).collect();
         let mut old: HashMap<_, _> = self.files.drain(..).collect();
         let mut changed = false;
@@ -178,7 +183,7 @@ impl Project {
         Ok(std::mem::take(&mut self.missed) || changed || !old.is_empty())
     }
     /// The functions of lists that the program has its own of, and whether it has imports.
-    fn operations(&self) -> (Operations, bool) {
+    pub(crate) fn operations(&self) -> (Operations, bool) {
         let own = self.files.iter().filter(|f| !f.1.added).map(|f| &f.1.shared);
         (syntax::operations(own.clone().flat_map(|s| &s.functions)), own.clone().any(|s| !s.imports.is_empty()))
     }
@@ -274,6 +279,11 @@ impl Project {
     pub fn outside_read(&self) -> Vec<(PathBuf, [u8; 32])> {
         self.files.iter().filter(|(p, s)| !s.added && self.imported.contains(p)).map(|f| (f.0.clone(), *f.1.content.as_bytes())).collect()
     }
+    /// The exact inputs to the last check, even if a save followed it.
+    #[cfg(live)]
+    pub(crate) fn source_hashes(&self) -> impl Iterator<Item = (PathBuf, blake3::Hash)> + '_ {
+        self.files.iter().map(|(path, s)| (path.clone(), s.content))
+    }
     /// User-written definitions, before linking and specialization.
     pub(crate) fn parsed_files(&self) -> impl Iterator<Item = (usize, &File)> {
         self.files.iter().enumerate().filter_map(|(i, (_, s))| Some((i + 1, s.parsed.as_ref().ok()?)))
@@ -360,7 +370,7 @@ impl Project {
                 *f = new.as_ref().unwrap_or(f);
             }
             let names = &*names;
-            let done = if page::used(&files) { page::check(&files, names, then) } else { check::check(&files, names).map(|p| then(&p)) };
+            let done = if page::used(&files) { page::check(&files, names, self.references, then) } else { check::check(&files, names, None, self.references).map(|p| then(&p)) };
             match done {
                 Ok(()) => return Ok(()),
                 Err(es) => errors.extend(es.into_iter().map(|(i, e)| (i, e.line, if paths.is_empty() { Names::without_tags(&e.msg) } else { linked.homes.explain(i, &e.msg, &paths) }))),

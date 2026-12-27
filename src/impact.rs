@@ -1,6 +1,6 @@
 //! Replay the same scripts on each save. Compare against the first successful
 //! run so that a broken edit or an undo cannot silently move the baseline.
-use crate::{drive, project::Project};
+use crate::{drive, project::Project, syntax::RULE, NAME};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
@@ -8,7 +8,8 @@ type Trace = Vec<[i64; 2]>;
 #[derive(Default)]
 pub(crate) struct Baseline {
     replays: BTreeMap<OsString, (blake3::Hash, Trace)>,
-    definitions: BTreeMap<(String, String), [u8; 32]>,
+    // Relative file, title and occurrence (test names can repeat).
+    definitions: BTreeMap<(String, String, usize), ([u8; 32], String)>,
 }
 
 fn first(a: &[[i64; 2]], b: &[[i64; 2]]) -> Option<i64> {
@@ -16,25 +17,69 @@ fn first(a: &[[i64; 2]], b: &[[i64; 2]]) -> Option<i64> {
     a.get(same).or_else(|| b.get(same)).map(|x| x[0])
 }
 
+// A command to paste in the same directory. Declaration names are
+// identifiers, but the project's path may have spaces or quotes.
+fn map_command(p: &Project, name: &str) -> String {
+    let path = p.dir.display().to_string();
+    let path = if path.bytes().all(|b| b.is_ascii_alphanumeric() || b"./_-".contains(&b)) {
+        path
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    };
+    format!("{NAME} map {path} {name} --tests")
+}
+
 // Show edits as navigation hints. A changed definition need not have run.
 fn edits(p: &Project, old: Option<&Baseline>, next: &mut Baseline) {
     let paths = p.inside();
     let names = p.file_names();
     for (i, file) in p.parsed_files() {
-        let mut see = |kind, name, line, tokens| {
-            let key = (paths[i].clone(), format!("{kind} {}", p.names.plain(name)));
+        let mut occurrences = BTreeMap::new();
+        let mut see = |kind: &str, name: String, line, tokens| {
+            let label = format!("{kind} {name}");
+            let number = occurrences.entry(label.clone()).or_insert(0);
+            *number += 1;
+            let key = (paths[i].clone(), label, *number);
+            let place = format!("{}:{line}", names[i]);
             if let Some(old) = old {
-                if old.definitions.get(&key) != Some(&tokens) {
-                    println!("{}:{line}: edited {}", names[i], key.1);
+                let change = match old.definitions.get(&key) {
+                    None => "added",
+                    Some((before, _)) if *before != tokens => "edited",
+                    _ => "",
+                };
+                if !change.is_empty() {
+                    let hint = if matches!(kind, "test" | "rule") { String::new() } else { format!("  ·  {}", map_command(p, &name)) };
+                    println!("{place}: {change} {}{hint}", key.1);
+                }
+            }
+            next.definitions.insert(key, (tokens, place));
+        };
+        for m in &file.imports {
+            for &(name, alias) in &m.names {
+                let target = format!("{}:{}", m.from, p.names.get(name));
+                see("import", p.names.plain(alias), m.line, *blake3::hash(target.as_bytes()).as_bytes());
+            }
+        }
+        for f in &file.funcs {
+            if p.names.get(f.name).starts_with(RULE) {
+                if let Some(rule) = file.rules.iter().find(|r| r.func == f.name) {
+                    see("rule", format!("{:?}", rule.title), rule.line, f.print.tokens);
                 }
             } else {
-                next.definitions.insert(key, tokens);
+                see("function", p.names.plain(f.name), f.line, f.print.tokens);
             }
-        };
-        for f in &file.funcs { see("function", f.name, f.line, f.print.tokens); }
-        for c in &file.consts { see("const", c.name, c.line, c.print.tokens); }
-        for t in &file.structs { see("type", t.name, t.line, t.print.tokens); }
-        for e in &file.enums { see("enum", e.name, e.line, e.print.tokens); }
+        }
+        for c in &file.consts { see("const", p.names.plain(c.name), c.line, c.print.tokens); }
+        for t in &file.structs { see("type", p.names.plain(t.name), t.line, t.print.tokens); }
+        for e in &file.enums { see("enum", p.names.plain(e.name), e.line, e.print.tokens); }
+        for t in &file.tests { see("test", format!("{:?}", t.name), t.line, t.print.tokens); }
+    }
+    if let Some(old) = old {
+        for (key, (_, place)) in &old.definitions {
+            if !next.definitions.contains_key(key) {
+                println!("{place}: removed {} (baseline)", key.1);
+            }
+        }
     }
 }
 

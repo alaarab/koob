@@ -172,6 +172,13 @@ pub enum Global {
     Generic(usize),
 }
 
+pub enum Caller {
+    Test(usize),
+    Function(usize),
+    // The check with stand-in types, even before the first call.
+    Generic(usize),
+}
+
 pub enum Generic<'a> {
     Func(&'a Func),
     Struct(&'a Struct),
@@ -381,6 +388,9 @@ pub struct Program<'a> {
     /// The functions made out of generic ones that a definition calls: whether it is a test, its
     /// number, and the function.
     pub calls: RefCell<Vec<(bool, usize, usize)>>,
+    /// Only for map. Unlike token dependencies, excludes locals and fields
+    /// with the same name. (caller, use line, resolved declaration).
+    pub references: Option<RefCell<Vec<(Caller, u32, Global)>>>,
     /// What functions are when they are given to other functions, by the struct that stands for each.
     /// The struct holds what the function uses from around it.
     pub given: RefCell<HashMap<u32, Rc<Given>>>,
@@ -994,11 +1004,7 @@ impl<'a> Program<'a> {
 }
 
 /// Each error comes with the index of its file.
-pub fn check<'a>(files: &[&'a File], names: &'a Names) -> Result<Program<'a>, Vec<(usize, Error)>> {
-    check_with(files, names, None)
-}
-/// The same for a page, whose state has this name.
-pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) -> Result<Program<'a>, Vec<(usize, Error)>> {
+pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, references: bool) -> Result<Program<'a>, Vec<(usize, Error)>> {
     let mut errors = vec![];
     let mut p = Program {
         funcs: Grow::default(),
@@ -1023,6 +1029,7 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         len: names.find("length").unwrap(),
         inferred: RefCell::default(),
         calls: RefCell::default(),
+        references: references.then(RefCell::default),
         given: RefCell::default(),
         named: RefCell::default(),
         written: Grow::default(),
@@ -1256,6 +1263,7 @@ struct Checker<'p, 'a> {
     /// Whether this is a test, and its number or that of the function. `None` if this only looks
     /// for mistakes, because no code comes from it.
     of: Option<(bool, usize)>,
+    generic: Option<usize>,
     /// Whether this is inside `x => value`.
     each: bool,
     /// Whether the next expression will be rounded, so a division of two ints can stay exact.
@@ -1337,6 +1345,11 @@ impl<'a> Program<'a> {
         let mut c = Checker::new(self, file, sig.ret, f.uses, owner);
         c.vars = sig.params.clone();
         c.of = i.map(|i| (false, i));
+        if i.is_none() && self.references.is_some() {
+            if let Some(&Global::Generic(k)) = self.by_name.get(&f.name) {
+                c.generic = Some(k);
+            }
+        }
         for (q, s) in f.params.iter().zip(&sig.params) {
             if let Some(d) = &q.default {
                 c.value(d, s.1, "the default")?;
@@ -1353,7 +1366,17 @@ impl<'a> Program<'a> {
 
 impl<'p, 'a> Checker<'p, 'a> {
     fn new(p: &'p Program<'a>, file: usize, ret: Ty, allowed: Effects, owner: String) -> Self {
-        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, constant: 0, loops: 0, of: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
+        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, constant: 0, loops: 0, of: None, generic: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
+    }
+    fn reference(&self, line: u32, target: Global) {
+        let Some(uses) = &self.p.references else { return };
+        let caller = match (self.of, self.generic) {
+            (Some((true, i)), _) => Caller::Test(i),
+            (Some((false, i)), _) => Caller::Function(i),
+            (_, Some(k)) => Caller::Generic(k),
+            _ => return,
+        };
+        uses.borrow_mut().push((caller, line, target));
     }
     fn matches(&self, got: Ty, want: Ty) -> bool {
         got == want || got == Ty::Never || got == Ty::Empty && matches!(want, Ty::List(_) | Ty::Map(_))
@@ -2402,7 +2425,10 @@ impl<'p, 'a> Checker<'p, 'a> {
         if let Some((test, i)) = self.of {
             let made = p.func_for(k, types, e.line)?;
             e.made.set(made as u32);
+            self.reference(e.line, Global::Func(made));
             p.calls.borrow_mut().push((test, i, made));
+        } else {
+            self.reference(e.line, Global::Generic(k));
         }
         Ok(ret)
     }
@@ -2758,7 +2784,10 @@ impl<'p, 'a> Checker<'p, 'a> {
                     return err(e.line, format!("`{0}` is a function, so this can only call it, as in `{0}(...)`, or give it to another function", p.names.get(*n)));
                 }
                 (Some(v), _) => v.1,
-                (None, Some(&Global::Const(i))) => p.constant_type(i, self.constant)?,
+                (None, Some(&Global::Const(i))) => {
+                    self.reference(e.line, Global::Const(i));
+                    p.constant_type(i, self.constant)?
+                }
                 _ => {
                     let name = p.names.get(*n);
                     let hint = match (self.enum_with(*n), name) {
@@ -3012,6 +3041,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 let Some(&Global::Func(i)) = p.by_name.get(n) else {
                     return err(e.line, format!("there is no function `{name}`. `<{name}>` calls one that returns Html"));
                 };
+                self.reference(e.line, Global::Func(i));
                 let (sig, func) = (&p.signatures[i], &p.funcs[i].1);
                 if let Some(&k) = sig.refs.first() {
                     return err(e.line, format!("`{name}` changes `{}`, and a page can't change while it is shown", p.names.get(sig.params[k].0)));
@@ -3211,6 +3241,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         ret
                     }
                     Some(&Global::Func(i)) => {
+                        self.reference(e.line, Global::Func(i));
                         let sig = &p.signatures[i];
                         let func = &p.funcs[i].1;
                         let least = func.params.iter().take_while(|q| q.default.is_none()).count();

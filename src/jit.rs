@@ -1034,7 +1034,18 @@ impl Gen<'_, '_, '_> {
                 }
                 let previous = self.b.srcloc();
                 if self.profile.is_none() { self.b.set_srcloc(SourceLoc::new(*site)); }
-                if *name == "fail" {
+                if *name == "unique" && !self.loops.is_empty() && self.profile.is_none() {
+                    let count = self.b.ins().load(I64, flags, args[0], 0);
+                    let alone = self.b.ins().icmp_imm_s(IntCC::Equal, count, 1);
+                    let (copy, after) = (self.b.create_block(), self.b.create_block());
+                    self.b.set_cold_block(copy);
+                    self.set(out.unwrap(), args[0]);
+                    self.b.ins().brif(alone, after, &[], copy, &[]);
+                    self.b.switch_to_block(copy);
+                    self.call(self.ids.runtime["unique"], &args, out.as_slice());
+                    self.b.ins().jump(after, &[]);
+                    self.b.switch_to_block(after);
+                } else if *name == "fail" {
                     // Arithmetic that always fails. It stops here as any other does, so that Windows can show the calls, too.
                     // Not `trap`: Cranelift moves that to the branch before it, which has no location.
                     let yes = self.b.ins().iconst(I64, 1);

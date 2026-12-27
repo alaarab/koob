@@ -72,3 +72,19 @@ The checker has already ruled out unknown and duplicate fields, so counting
 the fields is enough to recognize a complete literal. It only looks up missing
 ones for an error, shows up to six and counts the rest. It substitutes actual
 types for generic parameters. A spread can still provide the other fields.
+
+## Measurements
+
+Each cell gives **milliseconds / millions of user instructions**. These are
+separate medians across the fifteen passing edits at each size. Each edit
+has one timing and one count per command. See [all twenty edits](edit-to-answer.csv)
+for the paired samples, including all five faults. On a shared Linux machine
+with a Ryzen 9 9950X, Rust 1.100.0 and LLD 23.1.5. Low priority, serialized
+timing runs. Other work continued. Small differences can easily reverse.
+The base compiler is `bad95a8`.
+
+| Source lines | Cargo check | Rust dev | Rust release | Koob test before | Koob watch before |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | 72.62 / 153.3 | 97.44 / 382.8 | 118.78 / 339.3 | 2.83 / 18.1 | 2.82 / 6.2 |
+| 20,000 | 112.48 / 737.8 | 203.37 / 982.1 | 223.37 / 940.8 | 28.14 / 243.1 | 17.07 / 89.1 |
+| 200,000 | 1,681.47 / 6,303.1 | 1,062.11 / 6,686.4 | 1,117.15 / 6,642.6 | 355.97 / 4,882.5 | 203.01 / 3,381.4 |

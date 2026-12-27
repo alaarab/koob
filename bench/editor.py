@@ -1,11 +1,14 @@
 """Time complete editor requests, including JSON and pipes. Run with COMPILER [ROUNDS]."""
-import pathlib, statistics, sys, tempfile, time
+import pathlib, statistics, subprocess, sys, tempfile, time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tests"))
 from lsp import Editor
 
 compiler = pathlib.Path(sys.argv[1]).resolve()
 rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 20
+if rounds < 2:
+    sys.exit("Pass at least two rounds to measure a percentile")
+
 # A thousand lines per file. A change to the first file reaches one test.
 RULE = """function damage{}(power: int, armor: int): int {{
   let hit = power - armor
@@ -79,10 +82,51 @@ def bench(root, lines):
     e.ask("shutdown", None)
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+    report(times)
+
+
+def report(times):
     for key, samples in times.items():
         print(f"{key:15} median {statistics.median(samples):7.2f}   p95 {statistics.quantiles(samples, n=20, method='inclusive')[18]:7.2f} ms", flush=True)
 
 
+def starter():
+    """Measure the whole first command, then change the actual game rule."""
+    times = {"new": [], "open + results": [], "failed test": [], "restored": []}
+    for i in range(rounds):
+        with tempfile.TemporaryDirectory() as folder:
+            start = time.perf_counter()
+            out = subprocess.run([compiler, "new"], cwd=folder, stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=15, check=True)
+            times["new"].append((time.perf_counter() - start) * 1000)
+            assert "0 failed, 2 passed" in out.stdout and "#####.." in out.stdout
+            root = pathlib.Path(folder).resolve() / "game"
+            main = root / f"main.{compiler.stem}"
+            source = main.read_text()
+            e = Editor(compiler, root)
+            doc = {"uri": main.as_uri()}
+            span = {"start": {"line": 0, "character": 0}, "end": {"line": len(source.splitlines()), "character": 0}}
+            start = time.perf_counter()
+            e.tell("textDocument/didOpen", {"textDocument": {**doc, "text": source, "version": 1}})
+            hints = e.ask("textDocument/inlayHint", {"textDocument": doc, "range": span})
+            times["open + results"].append((time.perf_counter() - start) * 1000)
+            assert [h["label"] for h in hints] == ["passed", "passed"]
+            changed = source.replace("w.moves++", f"w.moves += {i + 2}")
+            assert changed != source
+            marks, elapsed = e.change(main, changed)
+            assert len(marks) == 1 and "failed" in marks[0][1], marks
+            times["failed test"].append(elapsed)
+            marks, elapsed = e.change(main, source)
+            assert not marks
+            times["restored"].append(elapsed)
+            e.ask("shutdown", None)
+            e.tell("exit", None)
+            assert e.p.wait(5) == 0
+    print("Starter puzzle")
+    report(times)
+
+
+starter()
 for size in (1000, 20000, 200000):
     with tempfile.TemporaryDirectory() as folder:
         bench(pathlib.Path(folder).resolve(), size)

@@ -1,0 +1,15 @@
+function packed(x: number, y: number, team: int, near: Candidate[]): int {
+  let best = -1
+  let score = 1e30
+  for (const other of near) {
+    if (other.team == team) continue
+    const dx = x - other.x
+    const dy = y - other.y
+    const cost = dx * dx + dy * dy + other.health
+    if (cost < score) {
+      score = cost
+      best = other.id
+    }
+  }
+  return best
+}

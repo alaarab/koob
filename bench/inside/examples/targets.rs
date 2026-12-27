@@ -1,0 +1,151 @@
+//! cargo run --release --manifest-path bench/inside/Cargo.toml --features live --example targets
+#[path = "../src/count.rs"]
+mod count;
+#[path = "../src/model.rs"]
+mod model;
+use koob::{Engine, Script};
+use model::Candidate;
+use std::hint::black_box;
+use std::time::Instant;
+
+const N: usize = 200;
+const K: usize = 12;
+type Near = [[i64; K]; N];
+type Targets = [i64; N];
+
+struct Unit {
+    id: i64,
+    team: i64,
+    x: f64,
+    y: f64,
+    health: f64,
+    velocity: f64,
+}
+
+struct Wave {
+    units: Vec<Unit>,
+    order: [usize; N],
+    near: Near,
+}
+
+fn start(mut seed: u64) -> Wave {
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as f64 / 4294967296.
+    };
+    let units = (0..N).map(|i| Unit {
+        id: i as i64, team: i as i64 % 3, x: 500. * next(), y: 15. * next(),
+        health: 100., velocity: next() - 0.5,
+    }).collect();
+    Wave { units, order: std::array::from_fn(|i| i), near: [[0; K]; N] }
+}
+
+type Rule<'a> = dyn Fn(&[Unit], &Near, &mut Targets) -> Result<(), String> + 'a;
+
+impl Wave {
+    // Units in a lane see six on either side, extending the window at the ends.
+    fn tick(&mut self, rule: &Rule) -> Result<Targets, String> {
+        for u in &mut self.units {
+            u.x += u.velocity;
+            if u.x < 0. || u.x > 500. { u.velocity = -u.velocity; }
+        }
+        self.order.sort_unstable_by(|&a, &b| self.units[a].x.total_cmp(&self.units[b].x));
+        for (rank, &i) in self.order.iter().enumerate() {
+            let first = rank.saturating_sub(K / 2).min(N - K - 1);
+            self.near[i] = std::array::from_fn(|j| {
+                let pos = first + j;
+                self.order[pos + usize::from(pos >= rank)] as i64
+            });
+        }
+        let mut targets = [-1; N];
+        rule(&self.units, &self.near, &mut targets)?;
+        for &id in &targets {
+            if let Some(u) = self.units.get_mut(id as usize) {
+                u.health -= 1.;
+                if u.health <= 0. {
+                    u.health = 100.;
+                    u.team = (u.team + 1) % 3;
+                }
+            }
+        }
+        Ok(targets)
+    }
+}
+
+fn rust(units: &[Unit], near: &Near, out: &mut Targets) -> Result<(), String> {
+    for ((u, ids), target) in units.iter().zip(near).zip(out) {
+        let mut score = 1e30;
+        let mut best = -1;
+        for &id in ids {
+            let other = &units[id as usize];
+            if u.team == other.team { continue }
+            let dx = u.x - other.x;
+            let dy = u.y - other.y;
+            let cost = dx * dx + dy * dy + other.health;
+            if cost < score {
+                score = cost;
+                best = other.id;
+            }
+        }
+        *target = best;
+    }
+    Ok(())
+}
+
+fn packed(script: &Script) -> Result<Box<Rule<'static>>, String> {
+    let call = script.quick::<(f64, f64, i64, &[Candidate]), i64>("packed")?;
+    Ok(Box::new(move |units, near, out| {
+        for ((u, ids), target) in units.iter().zip(near).zip(out) {
+            let rows = ids.map(|id| {
+                let v = &units[id as usize];
+                Candidate { x: v.x, y: v.y, team: v.team, health: v.health, id: v.id }
+            });
+            *target = call.call((u.x, u.y, u.team, &rows))?;
+        }
+        Ok(())
+    }))
+}
+
+fn bench(rules: &[(&str, &Rule)]) -> Result<(), String> {
+    const TICKS: usize = 1000;
+    let mut reference = start(1);
+    let expected: Vec<_> = (0..TICKS).map(|_| reference.tick(&rust).unwrap()).collect();
+    let perf = count::open();
+    let mut results = vec![vec![]; rules.len()];
+    for round in 0..7 {
+        for j in 0..rules.len() {
+            let i = (round + j) % rules.len();
+            let (label, rule) = rules[i];
+            let mut wave = start(1);
+            if round == 0 {
+                for (tick, want) in expected.iter().enumerate() {
+                    assert_eq!(&wave.tick(rule)?, want, "{label} tick {tick}");
+                }
+                wave = start(1);
+            }
+            let before = count::read(&perf);
+            let clock = Instant::now();
+            for _ in 0..TICKS { black_box(wave.tick(rule)?); }
+            let ns = clock.elapsed().as_nanos() as f64 / TICKS as f64;
+            let ins = count::read(&perf).zip(before).map(|(a, b)| (a - b) / TICKS as u64);
+            results[i].push((ns, ins));
+        }
+    }
+    let mut base = 0.;
+    for ((label, _), times) in rules.iter().zip(&mut results) {
+        times.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (ns, ins) = times[3];
+        if base == 0. { base = ns; }
+        println!("{label:14} {ns:8.0} ns/tick  {:.3}x  {} instructions/tick", ns / base,
+                 ins.map_or_else(|| "n/a".into(), |n| n.to_string()));
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    let built = packed(&Script::built(koob::built!("rules"), Engine::default())?)?;
+    let live = Script::LIVE.then(|| packed(&Script::load(concat!(env!("OUT_DIR"), "/damage.koob"))?)).transpose()?;
+    let mut rules: Vec<(&str, &Rule)> = vec![("Rust", &rust), ("built packed", &*built)];
+    if let Some(live) = &live { rules.push(("live packed", &**live)); }
+    bench(&rules)
+}

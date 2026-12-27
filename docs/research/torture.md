@@ -40,3 +40,22 @@ column. All 32 release tests in fields, border, reload and save passed,
 including rejection of invalid case numbers. The change belongs where
 the two branches meet. The regression test also works with the original
 wide-row API.
+
+## Reproducing one program
+
+Run `python3 tests/fuzz_torture.py target/release/koob 271241 1` with Node
+installed. Each seed stands alone. The last argument counts consecutive
+seeds. A failing check prints its seed and source.
+
+The first 63 programs (271241 through 271303) and the two from the test
+runner (411772 and 411773) agreed. Each updates lists inside maps inside a
+list, changes one field of a deeply wrapped wide record while keeping the
+old record, and builds a recursive tree through map entries. Python
+computes the expected text. The unoptimized and optimized live program
+and the executable must print it. The WebAssembly check compares the
+initial state's hash in Node with the native hash. That last comparison
+is subject to hash collisions.
+
+The separate Chromium checks used a headless browser with GPU rendering
+disabled. All four passed, including reload, seeking to an earlier state
+and replaying the same input without a browser.

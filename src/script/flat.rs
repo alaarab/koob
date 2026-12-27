@@ -839,7 +839,7 @@ impl Value {
             }
             let at = o.change(|lookup| {
                 let (l, at) = lookup.list(path)?;
-                let x = rt_unique(at.get(0), version.code().desc(l));
+                let x = unique(at.get(0), version.code().desc(l))?;
                 at.set(0, x);
                 Ok::<_, String>((x as usize + HEADER) as *mut T)
             })?;

@@ -163,6 +163,8 @@ fn changes_leave_the_value_as_it_was() {
         // What others hold too is copied before it changes.
         short(refused(|| state.set("xs.0", 5)));
         assert!(state == before);
+        short(refused(|| state.slice_mut::<i64>("xs").map(|_| ())));
+        assert!(state == before);
         short(refused(|| state.write("xs", "", vec![3i64; 4 * MANY])));
         assert!(state == before);
         short(refused(|| state.set("title", Value::Text("a".repeat(32 * MANY)))));
@@ -188,7 +190,10 @@ fn values_from_an_earlier_version() {
     let old = Mutex::new(old);
     inside("adopt", CODE, move |s| {
         let old = old.lock().unwrap();
+        let saved = old.save().unwrap();
+        short(refused(|| s.restore(&saved)));
         short(refused(|| s.adopt(&old)));
+        assert_eq!(s.restore(&saved).unwrap().save().unwrap(), saved);
         let new = s.adopt(&old).unwrap();
         assert_eq!(new.len_at("xs").unwrap(), MANY);
         assert_eq!(new.get("title").unwrap(), old.get("title").unwrap());

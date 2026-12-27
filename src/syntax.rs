@@ -104,6 +104,10 @@ impl Names {
     pub fn find_builtin(&self, n: &str) -> Option<Sym> {
         self.find(&Self::written(n))
     }
+    #[cfg(live)]
+    pub(crate) fn spellings(&self) -> impl Iterator<Item = &str> {
+        self.list.iter().map(|s| &**s)
+    }
     pub fn find(&self, s: &str) -> Option<Sym> {
         self.map.get(s).copied()
     }

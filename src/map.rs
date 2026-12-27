@@ -2,6 +2,7 @@
 mod cache;
 mod graph;
 mod join;
+mod parts;
 mod recordings;
 
 use crate::project::Project;
@@ -24,7 +25,7 @@ pub(crate) fn run(path: &str, args: &[String]) -> Result<(), String> {
     let mut p = Project::open(path, false);
     // Recordings need the source trees to check the generated driver.
     let scripts = tests && !p.replay_paths().is_empty();
-    let index = if cached && !scripts { cache::load(&p) } else { None };
+    let index = if cached && !scripts { cache::load(&p).or_else(|| parts::independent(&p)) } else { None };
     let (view, graph) = if let Some(index) = index {
         index
     } else {
@@ -34,7 +35,7 @@ pub(crate) fn run(path: &str, args: &[String]) -> Result<(), String> {
         p.checked(|prog| graph = Some(Graph::new(prog)))?;
         let graph = graph.unwrap();
         let view = View::new(&p);
-        if cached { cache::save(&p, &view, &graph); }
+        if cached { cache::save(&p, &view, &graph, p.source_hashes()); }
         (view, graph)
     };
     if let Some(name) = query {

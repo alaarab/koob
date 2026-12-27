@@ -60,7 +60,7 @@ pub(super) fn load(p: &Project) -> Option<(View, Graph)> {
     Some((View { paths, definitions, imports, tests }, Graph { nodes, tests: start..end }))
 }
 
-pub(super) fn save(p: &Project, view: &View, graph: &Graph) {
+pub(super) fn save(p: &Project, view: &View, graph: &Graph, sources: impl Iterator<Item = (PathBuf, blake3::Hash)>) {
     // External imports are outside find's scan. Small projects are quick
     // enough without writing an index beside the sources.
     if !p.dir.is_dir() || !p.outside().is_empty() || view.definitions.len() < 1000 { return; }
@@ -70,7 +70,7 @@ pub(super) fn save(p: &Project, view: &View, graph: &Graph) {
     let tests = (graph.tests.start, graph.tests.end);
     let Ok(data) = serde_json::to_vec(&(&view.tests, definitions, imports, tests, nodes)) else { return };
     if data.len() as u64 + 32 > MAX { return; }
-    let checksum = key(p.source_hashes()).update(&data).finalize();
+    let checksum = key(sources).update(&data).finalize();
     let dest = path(p);
     let tmp = dest.with_extension(std::process::id().to_string());
     let Ok(mut f) = fs::File::create_new(&tmp) else { return };

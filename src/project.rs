@@ -130,6 +130,10 @@ impl Project {
         let mut paths = vec![];
         find(&self.dir, &mut paths)?;
         paths.sort();
+        self.refresh_files(paths)
+    }
+
+    pub(crate) fn refresh_files(&mut self, paths: Vec<PathBuf>) -> std::io::Result<bool> {
         let mut seen: HashSet<PathBuf> = paths.iter().map(|p| modules::normal(p)).collect();
         let mut old: HashMap<_, _> = self.files.drain(..).collect();
         let mut changed = false;
@@ -161,7 +165,7 @@ impl Project {
         Ok(std::mem::take(&mut self.missed) || changed || !old.is_empty())
     }
     /// The functions of lists that the program has its own of, and whether it has imports.
-    fn operations(&self) -> (Operations, bool) {
+    pub(crate) fn operations(&self) -> (Operations, bool) {
         let own = self.files.iter().filter(|f| !f.1.added).map(|f| &f.1.shared);
         (syntax::operations(own.clone().flat_map(|s| &s.functions)), own.clone().any(|s| !s.imports.is_empty()))
     }

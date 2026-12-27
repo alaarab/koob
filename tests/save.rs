@@ -99,6 +99,7 @@ fn save() {
     damaged();
     malformed();
     expansion();
+    compact();
     defaults();
     messages();
     nesting();
@@ -390,4 +391,14 @@ fn messages() {
     for name in ["W.hp", "W.old", "E.B"] {
         assert!(messages.iter().any(|m| m.contains(name) && m.contains("removed or renamed")), "{messages:?}");
     }
+}
+
+// The no-payload case takes one byte on disk even when another case needs
+// many slots. A successful save must be readable in the same code.
+fn compact() {
+    let fields = (0..48).map(|i| format!("x{i}: int")).collect::<Vec<_>>().join(", ");
+    let s = rules("compact", &format!("type Row = {{ {fields} }}\nenum E {{ A, B(Row) }}\nfunction f(): E[] {{ let xs: E[] = []; for (let i = 0; i < 4000; i++) xs.push(E.A); return xs }}"));
+    let xs = s.call("f", []).unwrap();
+    let bytes = xs.save().unwrap();
+    assert_eq!(s.restore(&bytes).unwrap(), xs);
 }

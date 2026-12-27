@@ -171,3 +171,80 @@ test. With `PLAYWRIGHT` set to the package folder, the generator now also
 opens the emitted HTML in Chromium, advances one frame and compares the
 printed text and hash with the live result. Seeds 350500–350523 passed
 that check with GPU rendering disabled.
+
+## Cost of checking a callback
+
+The safety check exposed a small but repeated cost. To measure it, start
+with `x = 17` and take one step per turn. The Rust function returns
+`Side::Left` if `x & 65536 == 0`, otherwise `Side::Right`. Each result
+determines the next input, so the turns have to run in order.
+
+```ts
+enum Side { Left, Right }
+declare function turn(x: int): Side { return (x & 65536) == 0 ? Side.Left : Side.Right }
+function walk(n: int): int uses Engine {
+  let x = 17
+  for (let i = 0; i < n; i++) {
+    const step = match (turn(x)) { Left => 3, Right => 97 }
+    x = (x * 48271 + step) % 2147483647
+  }
+  return x
+}
+```
+
+Rust registered either `turn` returning the named enum or
+`|x: i64| UncheckedCase(turn(x) as u8)`. Koob ran one
+`quick::<i64, i64>("walk")` call for the entire loop. The Rust comparison
+called the same `turn` directly in a `for` loop over signed 64-bit values.
+All five modes used a release build. Every result matched Python,
+1,204,341,820 after 10,000 turns and 999,306,282 after 1,010,000.
+
+| Mode | Original check, instructions per turn | Single-slot check, instructions per turn | Relative to Rust | Elapsed per extra million turns |
+| --- | ---: | ---: | ---: | ---: |
+| Rust | 15.0 | 15.0 | 1.00× | 3.22 ms |
+| Built, named | 118.0 | 117.0 | 7.80× | 7.56 ms |
+| Built, raw | 178.0 | 127.0 | 8.47× | 7.50 ms |
+| Live, named | 129.4 | 128.5 | 8.57× | 14.87 ms |
+| Live, raw | 189.4 | 138.5 | 9.23× | 14.49 ms |
+
+The measurements used the same local join with the loop pattern
+correction. Each column subtracts the short run's median from the long
+run's. Counts use five runs per size and elapsed times use ten per size,
+in rotating order under the capture lock. The times are for the final
+check. The spreads overlap for named and raw returns.
+
+The original check walked the enum description on every call. In one
+slot the only question is whether the number is below the case count.
+Binding the count once saved about 51 instructions per raw turn. An
+intermediate implementation added three instructions to the common
+named path. An explicit byte tag let the compiler branch directly on
+whether the callback needs a check. Returns with multiple slots still
+check the active case recursively.
+
+The tiny Rust rule can inline into the Rust loop. Koob still crosses
+the callback boundary every turn, passing slots to a dynamic Rust
+function and checking for failure on return. That makes a large
+difference for a rule this small. Keeping a whole loop on one side
+would reduce calls, but moving the rule to Rust would also take it out
+of live editing. These measurements cover execution only.
+
+## Further integration checks
+
+* Combining the conditional counter scan in 1f7cab8 with loop locations
+  from 28107b8 failed to compile in `src/cores.rs`. Matching
+  `Inst::Loop(x, _)` lets the scan visit the body while leaving the
+  source location alone. After this change 183 generated worker programs
+  agreed with serial execution and 130 generated profiles passed.
+* The typed missing-field message met a fixture expecting only the field
+  name. Requiring the complete message including `y: int` passed all
+  218 diagnostic programs.
+* The browser job selected tests containing `page` or `changing a game`.
+  Neither included the nested-value check. Including `web pages` in its
+  name took the page filter from seven to eight passing checks. The
+  output now says when Chromium actually ran.
+* AddressSanitizer found no error in 6,000 changes, with the same results
+  after 44 live reloads. The local ThreadSanitizer aborted in its own
+  `siglongjmp` handler with both the CI seed and seed 352000. The same
+  internal check failed with Clang 23.1.5 and glibc 2.44 in a C-only
+  program calling `sigsetjmp` and `siglongjmp` on one thread at depth
+  zero. That run cannot establish whether there is a data race.

@@ -16,6 +16,7 @@ def run(*args, failure=None):
 
 
 run()
+run("--rules", str(Path(__file__).with_name("fixed.koob")))
 with tempfile.TemporaryDirectory() as root:
     path = Path(root) / "rules.koob"
 
@@ -27,6 +28,9 @@ with tempfile.TemporaryDirectory() as root:
     check("return ((-x * 1000000007) % -97) + ((-x << 65) >> 1)")
     check("return ((1 << 63) % x) + (x >> -1)")
     check("return (1 << 62) * -2")
+    check("return Math.trunc((1 << 63) / x) + Math.trunc(x / -3)")
+    check("return Math.trunc(x / (x - 7))", "seed 7 line 2: division by zero")
+    check("return Math.trunc((1 << 63) / -x)", "seed 1 line 2: integer overflow")
     # The branch must not speculatively fail, even when glslc can see a bad index.
     check("""const table = [7, 13, 21]
 if (x < 3 && table[x] > 0) return table[x]

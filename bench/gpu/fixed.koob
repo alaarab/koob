@@ -1,0 +1,21 @@
+// One raw step is 0.001. Round each product toward zero.
+type Fixed = { raw: int }
+
+function fixed(raw: int): Fixed {
+  const value: Fixed = { raw: raw }
+  return value
+}
+
+function addFixed(a: Fixed, b: Fixed): Fixed {
+  return fixed(a.raw + b.raw)
+}
+
+function multiplyFixed(a: Fixed, b: Fixed): Fixed {
+  return fixed(Math.trunc(a.raw * b.raw / 1000))
+}
+
+// Signed damage adjustment with a 12.5% bonus and a flat 0.1 penalty.
+function runMatch(seed: int): int {
+  const base = fixed(seed - 5000)
+  return addFixed(multiplyFixed(base, fixed(1125)), fixed(-100)).raw
+}

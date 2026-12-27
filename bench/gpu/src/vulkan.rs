@@ -330,6 +330,7 @@ unsafe fn dispatch(
                     1 => "index outside fixed list",
                     2 => "integer overflow",
                     3 => "remainder by zero",
+                    4 => "division by zero",
                     _ => "missing or invalid output",
                 };
                 bail!("compute seed {} line {}: {why}", i + 1, record.line);

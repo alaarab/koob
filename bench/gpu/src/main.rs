@@ -197,3 +197,18 @@ fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn fixed_thousandths_match_wide_integer_reference() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixed.koob");
+    for script in [
+        Script::load(path).unwrap(),
+        Script::built(built!("fixed"), Engine::default()).unwrap(),
+    ] {
+        let play = script.quick::<i64, i64>("runMatch").unwrap();
+        for seed in 1..=10_000 {
+            let expected = (i128::from(seed) - 5000) * 1125 / 1000 - 100;
+            assert_eq!(i128::from(play.call(seed).unwrap()), expected, "seed {seed}");
+        }
+    }
+}

@@ -47,3 +47,13 @@ int64_t rem(int64_t a, int64_t b, uint line) {
     int64_t r = int64_t(magnitude(a) % magnitude(b));
     return a < 0L ? -r : r;
 }
+
+// Never execute OpSDiv with an undefined result.
+int64_t quotient(int64_t a, int64_t b, uint line) {
+    if (b == 0L) { fail(4u, line); return 0L; }
+    if (a == int64_t(0x8000000000000000UL) && b == -1L) {
+        fail(2u, line);
+        return 0L;
+    }
+    return a / b;
+}

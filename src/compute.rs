@@ -1,6 +1,6 @@
 //! Experimental Vulkan compute output for independent, bounded integer matches.
 //! Only walk the checked functions reachable from runMatch. Nothing here reads source text.
-use crate::check::{Global, Program, Ty};
+use crate::check::{Global, Program, Special, Ty};
 use crate::project::{roomy, Project};
 use crate::syntax::{Block, Cast, Expr, Kind, Op, StmtKind, Sym};
 use std::collections::{HashMap, HashSet};
@@ -328,6 +328,18 @@ void main() {{
             Kind::Not(x) => Ok(format!("(!{})", self.expr(x, scope)?)),
             Kind::Bin(op, a, b) => binary(*op, &self.expr(a, scope)?, &self.expr(b, scope)?, line),
             Kind::Call(name, args) => {
+                // Only this checked form divides two ints without going through number.
+                if let (Some(Global::Special(Special::Trunc)), [arg]) = (p.by_name.get(name), &args[..]) {
+                    if let (Ty::Int, Kind::Bin(Op::Div, a, b)) = (arg.ty.get(), &arg.kind) {
+                        return Ok(format!(
+                            "quotient({}, {}, {}u)",
+                            self.expr(a, scope)?,
+                            self.expr(b, scope)?,
+                            arg.line
+                        ));
+                    }
+                    return Err(error(line, "use Math.trunc(int / int) for integer division"));
+                }
                 let Some(&Global::Func(i)) = p.by_name.get(name) else {
                     return Err(error(
                         line,
@@ -424,6 +436,13 @@ mod tests {
         text += "return x }";
         let error = compile(&text).err().expect("a chain over 16 calls must be refused");
         assert!(error.contains("16 deep"), "{error}");
+    }
+
+    #[test]
+    fn fixed_point_uses_integer_division_only() {
+        let code = compile("function runMatch(x: int): int { return Math.trunc(x / 1000) }").unwrap();
+        assert!(code.contains("return quotient("));
+        assert!(compile("function runMatch(x: int): int { return Math.trunc(x / 1.5) }").is_err());
     }
 
     #[test]

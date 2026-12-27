@@ -162,3 +162,38 @@ was for testing and did not claim conformance. The software run also checked sig
 remainder, shifts, short-circuiting, overflow, division by zero in remainder and
 bad indices. A busy sample after setup stopped the first hardware attempt. The runner
 now waits up to four 100 ms intervals for a fresh zero before refusing.
+
+## Which decimals can decide a match?
+
+[Fixed](../../bench/gpu/fixed.koob) is an ordinary Koob type with one signed
+64-bit field. A raw 100 represents exactly 0.100. Add raw values, and multiply
+with `Math.trunc(a.raw * b.raw / 1000)`. For example, −3 raw times 1,125 raw
+gives −3 raw, rounding toward zero even for negative results. All operands,
+products **before rescaling** and sums must fit a signed 64-bit integer.
+If they do, the result bits are specified by integer arithmetic on both paths
+with `shaderInt64`. An overflowing intermediate fails even when the final value
+would fit. This costs a checked multiply and integer division per product.
+It gives the same rounding decision on every tick. It cannot recover precision
+lost by first converting an input to floating point.
+
+The compute backend recognizes only the checker's integer form of
+`Math.trunc(a / b)`. It guards zero and the minimum integer divided by −1
+before signed division. Ordinary `/` and `number` remain outside the subset.
+
+[Vulkan's precision rules](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#spirvenv-op-prec)
+give a possible narrower contract for binary32. Start with identical finite
+bits, keep intermediates finite and issue scalar adds, subtracts and multiplies
+in the same order, rounding once per operation. Require round-to-nearest-even,
+preservation of subnormals and signed zeros on both sides. Check
+[32-bit float controls](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html)
+and emit the corresponding execution modes, `NoContraction` on each operation
+and no relaxed precision or fast math. Under those conditions correctly rounded
+operations and ordered comparisons can agree. The expression
+`(16777216 + 1) - 16777216` gives zero at that precision, but regrouping can
+give one. This would need a separate CPU binary32 path.
+
+There is no general bit promise for Koob's binary64 `number` from those
+single-precision rules. Even for binary32, division allows 2.5 units in the
+last place for divisor magnitudes from 2⁻¹²⁶ to 2¹²⁶. Transcendentals have
+their own tolerances. Do not depend on NaN payloads. A tolerance on the
+final score cannot undo a different branch taken earlier.

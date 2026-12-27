@@ -154,6 +154,13 @@ pub enum Global {
     Generic(usize),
 }
 
+pub enum Caller {
+    Test(usize),
+    Function(usize),
+    // The check with stand-in types, even before the first call.
+    Generic(usize),
+}
+
 pub enum Generic<'a> {
     Func(&'a Func),
     Struct(&'a Struct),
@@ -361,8 +368,8 @@ pub struct Program<'a> {
     /// number, and the function.
     pub calls: RefCell<Vec<(bool, usize, usize)>>,
     /// Only for map. Unlike token dependencies, excludes locals and fields
-    /// with the same name. (test, caller, use line, resolved declaration).
-    pub references: Option<RefCell<Vec<(bool, usize, u32, Global)>>>,
+    /// with the same name. (caller, use line, resolved declaration).
+    pub references: Option<RefCell<Vec<(Caller, u32, Global)>>>,
     /// What functions are when they are given to other functions, by the struct that stands for each.
     /// The struct holds what the function uses from around it.
     pub given: RefCell<HashMap<u32, Rc<Given>>>,
@@ -1217,6 +1224,7 @@ struct Checker<'p, 'a> {
     /// Whether this is a test, and its number or that of the function. `None` if this only looks
     /// for mistakes, because no code comes from it.
     of: Option<(bool, usize)>,
+    generic: Option<usize>,
     /// Whether this is inside `x => value`.
     each: bool,
     /// Whether the next expression will be rounded, so a division of two ints can stay exact.
@@ -1253,6 +1261,11 @@ impl<'a> Program<'a> {
         let mut c = Checker::new(self, file, sig.ret, f.uses, owner);
         c.vars = sig.params.clone();
         c.of = i.map(|i| (false, i));
+        if i.is_none() && self.references.is_some() {
+            if let Some(&Global::Generic(k)) = self.by_name.get(&f.name) {
+                c.generic = Some(k);
+            }
+        }
         for (q, s) in f.params.iter().zip(&sig.params) {
             if let Some(d) = &q.default {
                 c.value(d, s.1, "the default")?;
@@ -1269,12 +1282,17 @@ impl<'a> Program<'a> {
 
 impl<'p, 'a> Checker<'p, 'a> {
     fn new(p: &'p Program<'a>, file: usize, ret: Ty, allowed: Effects, owner: String) -> Self {
-        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, loops: 0, of: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
+        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, loops: 0, of: None, generic: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
     }
     fn reference(&self, line: u32, target: Global) {
-        if let (Some(uses), Some((test, caller))) = (&self.p.references, self.of) {
-            uses.borrow_mut().push((test, caller, line, target));
-        }
+        let Some(uses) = &self.p.references else { return };
+        let caller = match (self.of, self.generic) {
+            (Some((true, i)), _) => Caller::Test(i),
+            (Some((false, i)), _) => Caller::Function(i),
+            (_, Some(k)) => Caller::Generic(k),
+            _ => return,
+        };
+        uses.borrow_mut().push((caller, line, target));
     }
     fn matches(&self, got: Ty, want: Ty) -> bool {
         got == want || got == Ty::Never || got == Ty::Empty && matches!(want, Ty::List(_) | Ty::Map(_))
@@ -2298,6 +2316,8 @@ impl<'p, 'a> Checker<'p, 'a> {
             e.made.set(made as u32);
             self.reference(e.line, Global::Func(made));
             p.calls.borrow_mut().push((test, i, made));
+        } else {
+            self.reference(e.line, Global::Generic(k));
         }
         Ok(ret)
     }

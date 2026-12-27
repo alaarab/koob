@@ -1,6 +1,6 @@
 //! The checker resolves calls, including aliases and methods. Keep each
 //! specialization separate when following the edges back to tests.
-use crate::check::{Generic, Global, Program};
+use crate::check::{Caller, Generic, Global, Program};
 use crate::syntax::Print;
 
 pub(super) struct Node {
@@ -48,13 +48,19 @@ impl Graph {
             add(*file, g.line(), p.names.plain(g.name()), g.print());
         }
         let caller = |test, i| if test { tests.start + i } else { i };
-        for &(test, i, line, target) in p.references.as_ref().unwrap().borrow().iter() {
+        for &(ref source, line, target) in p.references.as_ref().unwrap().borrow().iter() {
+            let from = match *source {
+                Caller::Test(i) => tests.start + i,
+                Caller::Function(i) => i,
+                Caller::Generic(g) => generics + g,
+            };
             let to = match target {
+                Global::Generic(g) => generics + g,
                 Global::Func(f) => f,
                 Global::Const(c) => constants + c,
                 _ => continue,
             };
-            nodes[to].users.push((caller(test, i), line));
+            nodes[to].users.push((from, line));
         }
         // Functions passed as arguments also have edges, including closures
         // with no name in the program. Generic calls have precise lines above.

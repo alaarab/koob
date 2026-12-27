@@ -459,9 +459,7 @@ fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: u
                 match l.and_then(|l| Some((independent(f, &x, &l, plain, groups, &just_made(&out, &x, groups))?, l))) {
                     Some((work, l)) => {
                         let id = first + chunks.len();
-                        chunks.push(chunk(f, &x, &l, &work, id, plain, &mut out));
-                        let Some(Inst::If(_, _, last)) = out.last_mut() else { unreachable!() };
-                        last.push(Inst::Loop(x));
+                        chunks.push(chunk(f, x, &l, &work, id, plain, &mut out));
                     }
                     None => out.push(Inst::Loop(share(f, x, plain, groups, first, chunks))),
                 }
@@ -734,9 +732,9 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
 fn enough_rounds(cost: u64) -> i64 {
     if std::env::var_os("SHARE_ALL").is_some() { 0 } else { (ENOUGH / cost).max(1) as i64 }
 }
-/// Writes a loop as a function that does some of its rounds, and calls that. What this adds to
-/// `out` ends with an `If` whose last part is for the loop itself.
-fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain: &Plain, out: &mut Vec<Inst>) -> Body {
+/// Writes a loop as a function that does some of its rounds, and calls that.
+fn chunk(f: &mut Func, original: Vec<Inst>, l: &Counted, work: &Work, id: usize, plain: &Plain, out: &mut Vec<Inst>) -> Body {
+    let code = &original[..];
     let sums = &work.sums;
     let end = limit(f, code, l, out);
     // The function gets the address of its arguments, and which rounds to do.
@@ -789,12 +787,10 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
     if !totals.is_empty() {
         body = measure(body, &totals, &mut regs);
     }
-    let mut short = vec![];
     let mut bounds = vec![];
     if sums.is_empty() && work.apart.is_empty() {
         if let Some(Vectors { cell, ops, check }) = packed(f, code, l, &changed) {
             bounds = check;
-            short.push(Inst::Wide { i: l.i, end, cell, ops: ops.clone() });
             let mut wide = Inst::Wide { i: l.i, end: R::MAX, cell, ops };
             registers(&mut wide, &mut |r, _| *r = names[r]);
             inner.push(wide);
@@ -812,18 +808,34 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
     }
     inner.push(Inst::Return(vec![]));
 
+    let mut origins = vec![];
+    if !f.origins.is_empty() {
+        origins.resize(regs.len(), 0);
+        for (old, new) in names {
+            origins[new as usize] = f.origins.get(old as usize).copied().unwrap_or(0);
+        }
+    }
+    let worker = Body { regs, origins, single: vec![], params: 3, returns: vec![], code: inner };
     let rounds = f.reg(false);
     let enough = f.reg(false);
     let mut many = f.reg(false);
-    let done = f.reg(false);
     out.extend([
-        Inst::Int(done, 0),
         // Counts above i64::MAX also take the serial path. The workers use signed counts.
         Inst::Bin(Bin::Distance, rounds, end, l.i, 0),
         Inst::Int(enough, enough_rounds(cost(code, plain))),
         Inst::Bin(Bin::Gt, many, rounds, enough, 0),
     ]);
-    if !bounds.is_empty() {
+    if sums.is_empty() && work.apart.is_empty() {
+        // No replay or alias fallback. A short loop can call the very same
+        // function on the current thread, including its packed arithmetic.
+        let runs = f.reg(false);
+        out.push(Inst::Bin(Bin::Lt, runs, l.i, end, 0));
+        let call = Inst::Cores { f: id, args, from: l.i, to: end, outs: vec![], counts: false, parallel: Some(many) };
+        let run = vec![call, Inst::Copy(l.i, end)];
+        if bounds.is_empty() {
+            out.push(Inst::If(runs, run, vec![]));
+            return worker;
+        }
         // For example, positions and velocities may have different lengths.
         // Guard both paths once. On failure leave the index untouched so the
         // original loop reports the first bad access on its original line.
@@ -834,11 +846,11 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
             out.extend([Inst::Len(len, list), Inst::Bin(Bin::Le, long, end, len, 0), Inst::Bin(Bin::And, both, fits, long, 0)]);
             fits = both;
         }
-        short = vec![Inst::If(fits, short, vec![])];
-        let both = f.reg(false);
-        out.push(Inst::Bin(Bin::And, both, many, fits, 0));
-        many = both;
+        out.push(Inst::If(runs, vec![Inst::If(fits, run, vec![Inst::Loop(original)])], vec![]));
+        return worker;
     }
+    let done = f.reg(false);
+    out.push(Inst::Int(done, 0));
     for &(a, b) in &work.apart {
         let (apart, both) = (f.reg(false), f.reg(false));
         out.extend([Inst::Bin(Bin::Ne, apart, a, b, 0), Inst::Bin(Bin::And, both, many, apart, 0)]);
@@ -862,7 +874,7 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
             outs.push(f.reg(true));
         }
     }
-    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: outs.clone(), counts: work.counts }];
+    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: outs.clone(), counts: work.counts, parallel: None }];
     // The sums only count if none of them could have overflowed on the way.
     let mut fine = f.reg(false);
     shared.push(Inst::Int(fine, 1));
@@ -889,15 +901,8 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
     }
     shared.push(Inst::If(fine, commit, vec![]));
     out.push(Inst::If(many, shared, vec![]));
-    out.push(Inst::If(done, vec![], short));
-    let mut origins = vec![];
-    if !f.origins.is_empty() {
-        origins.resize(regs.len(), 0);
-        for (old, new) in names {
-            origins[new as usize] = f.origins.get(old as usize).copied().unwrap_or(0);
-        }
-    }
-    Body { regs, origins, single: vec![], params: 3, returns: vec![], code: inner }
+    out.push(Inst::If(done, vec![], vec![Inst::Loop(original)]));
+    worker
 }
 pub(super) fn rename(code: &mut [Inst], f: &mut impl FnMut(&mut R, bool)) {
     for i in code {

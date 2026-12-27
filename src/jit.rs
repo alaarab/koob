@@ -838,7 +838,7 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().iconst(I64, at);
                 self.set(*r, v);
             }
-            Inst::Cores { f, args, from, to, outs, counts } => {
+            Inst::Cores { f, args, from, to, outs, counts, parallel } => {
                 let size = 8 * (args.len() + outs.len()).max(1) as u32;
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
                 let at = self.b.ins().stack_addr(I64, slot, 0);
@@ -849,11 +849,25 @@ impl Gen<'_, '_, '_> {
                 let f = self.module.declare_func_in_func(self.ids.funcs[f], self.b.func);
                 // The only compiled code that the runtime can call: nothing else gives it an address. `--profile` relies on that, see `call`
                 // in runtime.c. It never has an `Inst::Given`, which could run a script, because only `embed` makes those.
+                let (from, to) = (self.get(*from), self.get(*to));
+                let after = parallel.map(|r| {
+                    let condition = self.get(r);
+                    let (share, local, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(condition, share, &[], local, &[]);
+                    self.b.switch_to_block(local);
+                    self.b.ins().call(f, &[at, from, to]);
+                    self.b.ins().jump(after, &[]);
+                    self.b.switch_to_block(share);
+                    after
+                });
                 let f = self.b.ins().func_addr(I64, f);
                 let (n, m) = (self.b.ins().iconst(I64, args.len() as i64), self.b.ins().iconst(I64, outs.len() as i64));
-                let (from, to) = (self.get(*from), self.get(*to));
                 let counts = self.b.ins().iconst(I64, *counts as i64);
                 self.call(self.ids.runtime["cores"], &[f, at, n, m, from, to, counts], &[]);
+                if let Some(after) = after {
+                    self.b.ins().jump(after, &[]);
+                    self.b.switch_to_block(after);
+                }
                 for (k, &r) in outs.iter().enumerate() {
                     let kind = if self.body.regs[r as usize] { F64 } else { I64 };
                     let v = self.b.ins().load(kind, flags, at, 8 * (args.len() + k) as i32);

@@ -717,13 +717,15 @@ impl Out {
                 }).collect();
                 format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, self.line)
             }
-            Inst::Cores { f, args, from, to, outs, counts } => {
+            Inst::Cores { f, args, from, to, outs, counts, parallel } => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
                 let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
                 let n = args.len();
                 let gets: String = outs.iter().enumerate().map(|(k, r)| format!(" r{r} = a[{}].{};", n + k, part(r))).collect();
                 let counts = *counts as u8;
-                format!("{{ Slot a[{}];{sets} rt_cores(VAL({}), VAL(a), {n}, {}, r{from}, r{to}, {counts});{gets} }}", n + outs.len() + 1, self.name(*f), outs.len())
+                let name = self.name(*f);
+                let direct = parallel.map_or_else(String::new, |r| format!(" if (!r{r}) {name}(VAL(a), r{from}, r{to}); else"));
+                format!("{{ Slot a[{}];{sets}{direct} rt_cores(VAL({name}), VAL(a), {n}, {}, r{from}, r{to}, {counts});{gets} }}", n + outs.len() + 1, outs.len())
             }
             Inst::If(c, x, y) => {
                 writeln!(self.code, "if (r{c}) {{").unwrap();

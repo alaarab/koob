@@ -1,7 +1,7 @@
 """Runs random loops with their rounds shared between cores, and compares them with one core.
 
 usage: fuzz_cores.py COMPILER SEED SECONDS"""
-import os, pathlib, random, subprocess, sys, tempfile, time
+import os, pathlib, random, re, subprocess, sys, tempfile, time
 from enough import Enough
 from fuzz_output import same
 
@@ -279,6 +279,14 @@ function main() uses Console {
         for cores in ["1", "4"]:
             got = run(compiler, "run", path, MAX_CORES=cores, SHOW_CODE="1")
             assert got.returncode == 0 and got.stdout == want.stdout and "Wide {" in got.stderr, got
+            # Each call site (including inlined ones) keeps its one vector
+            # loop in the worker. Short ranges call that worker directly.
+            workers = set(re.findall(r"Cores \{\s+f: (\d+),", got.stderr))
+            code = re.split(r"(?m)^f(\d+) \[", got.stderr)
+            assert "parallel: Some" in got.stderr, got.stderr
+            for func, body in zip(code[1::2], code[2::2]):
+                if "Wide {" in body:
+                    assert func in workers and body.count("Wide {") == 1, got.stderr
             got = run(f"{d}/built", MAX_CORES=cores)
             assert got.returncode == 0 and got.stdout == want.stdout, got
 

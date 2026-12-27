@@ -6,6 +6,9 @@ use super::*;
 use ir::{Bin, Un};
 use cranelift_codegen::ir::{types::{F32X4, F64X2, I64X2}, Type};
 
+#[path = "paired.rs"]
+mod paired;
+
 struct Plan<'a> {
     head: &'a [Inst],
     index: R,
@@ -14,6 +17,7 @@ struct Plan<'a> {
     work: &'a [Inst],
     ty: Type,
     buffers: Option<(R, R)>,
+    record: Option<paired::Record>,
 }
 
 fn plan<'a>(b: &Body, code: &'a [Inst]) -> Option<Plan<'a>> {
@@ -59,10 +63,14 @@ fn plan<'a>(b: &Body, code: &'a [Inst]) -> Option<Plan<'a>> {
 
     if matches!(work.last(), Some(Inst::Store(_, s, _)) if s.cell == Cell::Int) {
         let buffers = window(work, *i, &fixed)?;
-        return Some(Plan { head, index: *i, limit: *end, step, work, ty: I64X2, buffers: Some(buffers) });
+        return Some(Plan { head, index: *i, limit: *end, step, work, ty: I64X2, buffers: Some(buffers), record: None });
     }
     let single = !b.single.is_empty();
     let (cell, ty) = if single { (Cell::Single, F32X4) } else { (Cell::Float, F64X2) };
+    if !single && matches!(work.first(), Some(Inst::KnownItem(_, _, _, n)) if *n >= 16) {
+        let record = paired::record(work, *i, &fixed)?;
+        return Some(Plan { head, index: *i, limit: *end, step, work, ty, buffers: None, record: Some(record) });
+    }
     let mut addresses = vec![];
     let mut values = vec![];
     for inst in work {
@@ -85,7 +93,7 @@ fn plan<'a>(b: &Body, code: &'a [Inst]) -> Option<Plan<'a>> {
         }
         values.push(*r);
     }
-    Some(Plan { head, index: *i, limit: *end, step, work, ty, buffers: None })
+    Some(Plan { head, index: *i, limit: *end, step, work, ty, buffers: None, record: None })
 }
 
 /// A column is the loop index plus an invariant offset. Each packed load
@@ -139,7 +147,7 @@ impl Gen<'_, '_, '_> {
         // Leave at least one iteration for the ordinary loop. It also sets all
         // variables that may still be read afterwards, just as the last round did.
         let groups = if p.work.len() <= 10 { 4 } else { 1 };
-        let width = i64::from(p.ty.lane_count()) * groups;
+        let width = if p.record.is_some() { 4 } else { i64::from(p.ty.lane_count()) * groups };
         let mut many = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, n, width);
         if let Some((input, output)) = p.buffers {
             let (a, b) = (self.get(input), self.get(output));
@@ -156,8 +164,12 @@ impl Gen<'_, '_, '_> {
         self.b.ins().brif(many, body, &[], after, &[]);
         self.b.switch_to_block(body);
         let index = self.get(p.index);
-        for group in 0..groups {
-            self.pack(&p, index, group as i32 * 16);
+        if let Some(record) = &p.record {
+            self.paired(record, index, width);
+        } else {
+            for group in 0..groups {
+                self.pack(&p, index, group as i32 * 16);
+            }
         }
         let next = self.b.ins().iadd_imm_s(index, width);
         self.set(p.index, next);

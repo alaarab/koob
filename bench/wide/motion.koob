@@ -1,0 +1,21 @@
+// Move a group of units together. Each tick uses the velocity just updated.
+type Unit = { x: number, y: number, vx: number, vy: number }
+
+function run(seed: int): int {
+  let units: Unit[] = []
+  for (let i = 0; i < 4096; i++) {
+    units.push({ x: i, y: seed, vx: (i + seed) % 7 / 8, vy: (i - seed) % 5 / 8 })
+  }
+  for (let tick = 0; tick < 96; tick++) {
+    const wind = (tick % 9 - 4) / 128
+    for (const u of units) {
+      u.vx += wind
+      u.vy += 0.015625
+      u.x += u.vx
+      u.y += u.vy
+    }
+  }
+  let total = 0
+  for (const u of units) total += int((u.x - u.y + u.vx + u.vy) * 128)
+  return total
+}

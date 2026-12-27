@@ -33,10 +33,44 @@ def trail(bits):
   console.log(before == {xs}, trail == {want})"""
 
 
+def motion():
+    """Two adjacent lanes can share work. A read of the previous result cannot."""
+    n, steps = rnd.randrange(1, 35), rnd.randrange(1, 14)
+    items = [[rnd.randrange(-40, 41) for _ in range(4)] for _ in range(n)]
+    start = ", ".join(f"{{ x: {x}.0, y: {y}.0, vx: {vx}.0, vy: {vy}.0 }}" for x, y, vx, vy in items)
+    wind = rnd.randrange(-8, 9) / 8
+    result = []
+    for x, y, vx, vy in items:
+        for _ in range(steps):
+            vx += wind
+            vy += 0.25
+            x += vx
+            y += vy
+            x -= vx
+            y -= x
+        result.append(f"{{ x: {x}, y: {y}, vx: {vx}, vy: {vy} }}")
+    return f"""  let units: Unit[] = [{start}]
+  const saved = units
+  for (let tick = 0; tick < {steps}; tick++) {{
+    for (const u of units) {{
+      u.vx += {wind}
+      u.vy += 0.25
+      u.x += u.vx
+      u.y += u.vy
+    }}
+    for (const u of units) {{
+      u.x -= u.vx
+      u.y -= u.x
+    }}
+  }}
+  console.log(saved == [{start}], units == [{", ".join(result)}])"""
+
+
 def program(bits):
     # x goes all the way from subnormal to near the largest finite number.
     first, last = (-149, 127) if bits == 32 else (-1074, 1023)
     source = [f"""const FLOAT_BITS = {bits}
+type Unit = {{ x: number, y: number, vx: number, vy: number }}
 function show(a: int, b: int, x: number) uses Console {{
   let v = [a, a]
   v[0] <<= b
@@ -66,6 +100,8 @@ function main() uses Console {{
         a, b, x = lines[n].split()
         source.append(f"  show({literal(int(a))}, {literal(int(b))}, {x})")
         want.extend(want[2 * n:2 * n + 2])
+    source.append(motion())
+    want.append("true true")
     source.append(trail(bits))
     want.append("true true")
     return "\n".join(source) + "\n}\n", "\n".join(lines), want

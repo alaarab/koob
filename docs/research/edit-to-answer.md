@@ -57,3 +57,18 @@ python3 -B bench/answer.py target/release/koob 20000 release --count
 This is a small headless code-edit benchmark. A data-only change that an
 existing engine can reload without compilation has a different cost. These
 runs say nothing about sustained simulation speed, rendering or packaging.
+
+## A state change that took two tries
+
+In edit 17, Rust named both missing fields. Koob reported only `mana`.
+Fixing that field alone would require another check to find `frozen`.
+The new diagnostic shows the types as well, in declaration order.
+
+```text
+play.koob:2: `State` also needs `mana: int`, `frozen: boolean`
+```
+
+The checker has already ruled out unknown and duplicate fields, so counting
+the fields is enough to recognize a complete literal. It only looks up missing
+ones for an error, shows up to six and counts the rest. It substitutes actual
+types for generic parameters. A spread can still provide the other fields.

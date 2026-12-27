@@ -1,5 +1,17 @@
 // Programs that don't compile, and what the compiler says about each.
 ---
+type State = { hp: int, mana: int, frozen: boolean }
+function start(): State { return { hp: 10 } }
+=> 2: `State` also needs `mana: int`, `frozen: boolean`
+---
+type Team<T> = { leader: T, others: T[] }
+function start(): Team<string> { return { leader: "A" } }
+=> 2: `Team<string>` also needs `others: string[]`
+---
+type Large = { a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int }
+function start(): Large { return { h: 0 } }
+=> 2: `Large` also needs `a: int`, `b: int`, `c: int`, `d: int`, `e: int`, `f: int` and 1 more
+---
 type P = { n: int, xs: int[] }
 function inc(ref p: P): int { p.n++; return p.n }
 function f() { const p: P = { n: 1, xs: [] }; inc(p) }

@@ -2800,9 +2800,14 @@ impl<'p, 'a> Checker<'p, 'a> {
                     }
                     self.value(&x.value, t, &format!("`{f_name}`"))?;
                 }
-                let missing = p.types.structs[s as usize].fields.iter().find(|f| !given.iter().any(|g| g.name == Some(f.0)));
-                if let (Some(f), None) = (missing, rest) {
-                    return err(e.line, format!("`{name}` also needs `{}`", p.names.get(f.0)));
+                // Every given field is known and occurs once. A spread supplies the rest.
+                let fields = &p.types.structs[s as usize].fields;
+                if rest.is_none() && given.len() < fields.len() {
+                    let missing = fields.iter().filter(|f| !given.iter().any(|g| g.name == Some(f.0)));
+                    let show: Vec<_> = missing.take(6).map(|f| format!("`{}: {}`", p.names.get(f.0), p.show(f.1))).collect();
+                    let left = fields.len() - given.len() - show.len();
+                    let more = if left == 0 { String::new() } else { format!(" and {left} more") };
+                    return err(e.line, format!("`{}` also needs {}{more}", p.show(Ty::Struct(s)), show.join(", ")));
                 }
                 Ty::Struct(s)
             }

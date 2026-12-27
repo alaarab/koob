@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, BufWriter, Write};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Player {
@@ -115,12 +115,13 @@ impl Table {
 }
 
 fn main() -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
     let mut table = Table::default();
     for command in io::read_to_string(io::stdin())?.lines() {
         let reply = table.play(command);
-        if !reply.is_empty() { println!("{reply}"); }
+        if !reply.is_empty() { writeln!(out, "{reply}")?; }
     }
-    Ok(())
+    out.flush()
 }
 
 #[test]

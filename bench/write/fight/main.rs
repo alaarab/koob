@@ -1,6 +1,6 @@
 mod rules;
 use rules::{valid, State};
-use std::io;
+use std::io::{self, BufWriter, Write};
 
 fn play(words: &[&str]) -> String {
     let (schedule, moves) = match words {
@@ -19,13 +19,14 @@ fn play(words: &[&str]) -> String {
 }
 
 fn main() -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
     for row in io::read_to_string(io::stdin())?.lines() {
         let words: Vec<_> = row.split('\x0b').flat_map(str::split_ascii_whitespace).collect();
         if !words.is_empty() {
-            println!("{}", play(&words));
+            writeln!(out, "{}", play(&words))?;
         }
     }
-    Ok(())
+    out.flush()
 }
 
 #[test]

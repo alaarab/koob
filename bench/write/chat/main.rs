@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::io;
+use std::io::{self, BufWriter, Write};
 
 struct Member {
     online: bool,
@@ -84,11 +84,13 @@ impl Room {
 }
 
 fn main() -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
     let mut room = Room::default();
     for command in io::stdin().lines() {
         for reply in room.handle(&command?) {
-            println!("{reply}");
+            writeln!(out, "{reply}")?;
         }
+        out.flush()?;
     }
     Ok(())
 }

@@ -82,7 +82,7 @@ pub enum Inst {
     /// work. `outs` are pairs of a sum and its size.
     Cores { f: usize, args: Vec<R>, from: R, to: R, outs: Vec<R> },
     /// Advance the index by full vectors. The original loop does the tail.
-    Wide { i: R, end: R, ops: Vec<Packed> },
+    Wide { i: R, end: R, cell: Cell, ops: Vec<Packed> },
     If(R, Vec<Inst>, Vec<Inst>),
     /// Counts all rounds of the loop right after it at once, from the first number up to the
     /// second. Only code that counts its steps needs it.

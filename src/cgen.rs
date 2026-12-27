@@ -733,24 +733,27 @@ impl Out {
                 }
                 "}".into()
             }
-            Inst::Wide { i, end, ops } => {
+            Inst::Wide { i, end, cell, ops } => {
                 use crate::ir::Packed::*;
-                let width = if ops.len() <= 12 { 8 } else { 2 };
+                let lanes = 16 / cell.size();
+                let width = lanes * if ops.len() <= 12 { 4 } else { 1 };
+                let kind = if *cell == Cell::Single { "float" } else { "double" };
+                let splat = |v: String| vec![v; lanes as usize].join(", ");
                 writeln!(self.code, "if (r{i} < r{end}) {{").unwrap();
                 writeln!(self.code, "int64_t stop = r{end} - (int64_t)(((uint64_t)r{end} - (uint64_t)r{i}) % {width});").unwrap();
-                writeln!(self.code, "for (; r{i} < stop; r{i} += {width}) for (int j = 0; j < {width}; j += 2) {{").unwrap();
-                self.code.push_str("typedef double Pair __attribute__((vector_size(16)));\n");
+                writeln!(self.code, "for (; r{i} < stop; r{i} += {width}) for (int j = 0; j < {width}; j += {lanes}) {{").unwrap();
+                writeln!(self.code, "typedef {kind} Vector __attribute__((vector_size(16)));").unwrap();
                 for (k, op) in ops.iter().enumerate() {
-                    let at = |r| format!("BYTES(OBJ(r{r})) + (r{i} + j) * 8");
+                    let at = |r| format!("BYTES(OBJ(r{r})) + (r{i} + j) * {}", cell.size());
                     let line = match *op {
-                        Load(r) => format!("Pair v{k}; __builtin_memcpy(&v{k}, {}, 16);", at(r)),
+                        Load(r) => format!("Vector v{k}; __builtin_memcpy(&v{k}, {}, 16);", at(r)),
                         Store(r, v) => format!("__builtin_memcpy({}, &v{v}, 16);", at(r)),
-                        Splat(r) => format!("Pair v{k} = {{r{r}, r{r}}};"),
-                        Number(n) => format!("Pair v{k} = {{{n:e}, {n:e}}};"),
+                        Splat(r) => format!("Vector v{k} = {{{}}};", splat(format!("r{r}"))),
+                        Number(n) => format!("Vector v{k} = {{{}}};", splat(format!("{n:e}"))),
                         Bin(op, a, b) => {
                             use crate::ir::Bin::*;
                             let sign = match op { FAdd => "+", FSub => "-", FMul => "*", FDiv => "/", _ => unreachable!() };
-                            format!("Pair v{k} = v{a} {sign} v{b};")
+                            format!("Vector v{k} = v{a} {sign} v{b};")
                         }
                     };
                     writeln!(self.code, "{line}").unwrap();

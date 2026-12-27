@@ -636,17 +636,29 @@ fn new_each_round(code: &[Inst], changed: &HashSet<R>, known: &mut HashSet<R>) -
 /// between rounds. Require every address here to be a consecutive, checked
 /// number slot. Even when two lists coincide, lanes touch distinct items.
 /// Reject calls, branches and anything that could fail before the last lane.
-fn packed(code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<Vec<Packed>> {
+fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<(Cell, Vec<Packed>)> {
+    let cell = code.iter().find_map(|i| if let Inst::Store(_, s, _) = i { Some(s.cell) } else { None })?;
+    if !matches!(cell, Cell::Float | Cell::Single) {
+        return None;
+    }
+    let single = cell == Cell::Single;
+    // As in single::body, narrow an operation only with already rounded
+    // inputs. A parameter with no other definition comes in rounded too.
+    let rounded = |r: R| match f.defs.get(&r) {
+        Some(Inst::Float(_, n)) => *n == *n as f32 as f64,
+        Some(Inst::Load(_, _, Spot { cell: Cell::Single, .. }) | Inst::Un(Un::Round | Un::ToSingle, ..)) => true,
+        None => f.writes[r as usize] == 1,
+        _ => false,
+    };
     let mut ops = vec![];
     let mut lists = HashMap::new();
     let mut values = HashMap::new();
-    let mut stores = 0;
     let mut arithmetic = false;
     let input = |r, values: &mut HashMap<R, usize>, ops: &mut Vec<Packed>| {
         if let Some(&k) = values.get(&r) {
             return Some(k);
         }
-        if changed.contains(&r) {
+        if changed.contains(&r) || single && !rounded(r) {
             return None;
         }
         let k = ops.len();
@@ -654,24 +666,31 @@ fn packed(code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<Vec<Packed
         ops.push(Packed::Splat(r));
         Some(k)
     };
-    for inst in &code[l.at + 2..] {
+    let mut body = code[l.at + 2..].iter();
+    while let Some(inst) = body.next() {
         let (r, op) = match *inst {
-            Inst::KnownItem(at, list, i, 8) if i == l.i && !changed.contains(&list) => {
+            Inst::KnownItem(at, list, i, size) if i == l.i && size == cell.size() && !changed.contains(&list) => {
                 lists.insert(at, list);
                 continue;
             }
-            Inst::Load(r, at, Spot { cell: Cell::Float, from: 0, .. }) => (r, Packed::Load(*lists.get(&at)?)),
-            Inst::Float(r, n) if n.is_finite() => (r, Packed::Number(n)),
+            Inst::Load(r, at, s) if s.cell == cell && s.from == 0 => (r, Packed::Load(*lists.get(&at)?)),
+            Inst::Float(r, n) if n.is_finite() && (!single || n == n as f32 as f64) => (r, Packed::Number(n)),
             Inst::Bin(op @ (Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv), r, a, b, _) => {
                 let a = input(a, &mut values, &mut ops)?;
                 let b = input(b, &mut values, &mut ops)?;
+                let r = if single {
+                    let &Inst::Un(Un::Round, out, raw) = body.next()? else { return None };
+                    if raw != r {
+                        return None;
+                    }
+                    out
+                } else { r };
                 arithmetic = true;
                 (r, Packed::Bin(op, a, b))
             }
-            Inst::Store(at, Spot { cell: Cell::Float, from: 0, .. }, v) => {
+            Inst::Store(at, s, v) if s.cell == cell && s.from == 0 => {
                 let k = input(v, &mut values, &mut ops)?;
                 ops.push(Packed::Store(*lists.get(&at)?, k));
-                stores += 1;
                 continue;
             }
             Inst::Int(..) | Inst::Bin(Bin::AddFast, ..) => continue,
@@ -681,7 +700,7 @@ fn packed(code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<Vec<Packed
         values.insert(r, ops.len());
         ops.push(op);
     }
-    (arithmetic && stores > 0).then_some(ops)
+    arithmetic.then_some((cell, ops))
 }
 
 /// The tests share every loop that can be shared, however short it is.
@@ -745,9 +764,9 @@ fn chunk(f: &mut Func, code: &[Inst], l: &Counted, work: &Work, id: usize, plain
     }
     let mut short = vec![];
     if sums.is_empty() && work.apart.is_empty() {
-        if let Some(ops) = packed(code, l, &changed) {
-            short.push(Inst::Wide { i: l.i, end, ops: ops.clone() });
-            let mut wide = Inst::Wide { i: l.i, end: R::MAX, ops };
+        if let Some((cell, ops)) = packed(f, code, l, &changed) {
+            short.push(Inst::Wide { i: l.i, end, cell, ops: ops.clone() });
+            let mut wide = Inst::Wide { i: l.i, end: R::MAX, cell, ops };
             registers(&mut wide, &mut |r, _| *r = names[r]);
             inner.push(wide);
         }

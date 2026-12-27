@@ -225,7 +225,7 @@ function main() uses Console {
     # Unaligned starts, complete vectors, every tail size and a saved copy.
     # MAX_CORES=1 takes the full chunk. SHARE_ALL with helpers forces
     # one-element pieces, which by themselves don't exercise packed loads.
-    path.write_text("""function update(ref a: number[], factor: number, bias: number) {
+    program = """function update(ref a: number[], factor: number, bias: number) {
   for (let i = 1; i < a.length; i++) a[i] = (a[i] * factor + bias - 0.125) / 3.0
 }
 function main() uses Console {
@@ -240,16 +240,18 @@ function main() uses Console {
   update(xs, 0.999, 0.25)
   console.log(hash(xs))
 }
-""")
-    want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
-    assert want.returncode == 0 and len(want.stdout.splitlines()) == 37, want
-    log = run(compiler, "build", path, "-o", f"{d}/built")
-    assert log.returncode == 0, log
-    for cores in ["1", "4"]:
-        got = run(compiler, "run", path, MAX_CORES=cores, SHOW_CODE="1")
-        assert got.returncode == 0 and got.stdout == want.stdout and "Wide {" in got.stderr, got
-        got = run(f"{d}/built", MAX_CORES=cores)
-        assert got.returncode == 0 and got.stdout == want.stdout, got
+"""
+    for prelude in ["", "const FLOAT_BITS = 32\n"]:
+        path.write_text(prelude + program)
+        want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
+        assert want.returncode == 0 and len(want.stdout.splitlines()) == 37, want
+        log = run(compiler, "build", path, "-o", f"{d}/built")
+        assert log.returncode == 0, log
+        for cores in ["1", "4"]:
+            got = run(compiler, "run", path, MAX_CORES=cores, SHOW_CODE="1")
+            assert got.returncode == 0 and got.stdout == want.stdout and "Wide {" in got.stderr, got
+            got = run(f"{d}/built", MAX_CORES=cores)
+            assert got.returncode == 0 and got.stdout == want.stdout, got
 
     # A neighbour can be the item just changed. Never pack across that edge.
     path.write_text("""function main() uses Console {

@@ -107,6 +107,31 @@ test("calls that change variables", () => {
   expect(false && grow(xs, 1) > 0 || xs.length == 9)
 })
 
+test("a conditional write can meet a shared list again in the same loop", () => {
+  let rows = [[1, 2], [3, 4]]
+  const start = rows
+  let saved = rows
+  for (let i = 0; i < 8; i++) {
+    if (i == 4) saved = rows
+    if ((i & 3) != 0) rows[i & 1][0] += i
+  }
+  expect(start == [[1, 2], [3, 4]])
+  expect(saved == [[3, 2], [7, 4]])
+  expect(rows == [[9, 2], [19, 4]])
+})
+
+test("the last index follows a list as it grows and is copied", () => {
+  let queue: int[] = []
+  for (let i = 0; i < 1024; i++) {
+    if (i % 3 != 0) queue.push(i)
+  }
+  const saved = queue
+  const tail = queue.pop()
+  queue.push(-1)
+  expect(tail == 1022 && saved[saved.length - 1] == tail)
+  expect(queue[queue.length - 1] == -1 && saved.length == 682)
+})
+
 type Enemy = { hp: int, tags: string[], kids: Kid[] }
 type Kid = { hp: int }
 type Camp = { es: Enemy[], n: int }

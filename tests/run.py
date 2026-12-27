@@ -308,6 +308,12 @@ def bots():
         replay.write_text("+0.1 show world\n")
         assert "begin with what the player does" in call("drive", d, replay, code=1)
         shutil.rmtree(d / "replays")
+        # A bot that fails itself has given no input to play again, but its seed.
+        with tempfile.TemporaryDirectory() as own:
+            bot = pathlib.Path(own) / f"main.{name}"
+            bot.write_text('function start(): int { return 0 }\nfunction bot(s: int, seed: int): int { return [1][s] }\nfunction step(s: int, by: int): int { return s + by }\nnever("negative", (s: int) => s < 0)\n')
+            out = call("test", own, code=1)
+            assert f"{bot}:2: there is no item 1 in a list or string of 1, on turn 2 of game 1, with the seed 1000067" in out and not (bot.parent / "replays").exists(), out
         # A bot that fails cannot supply a move for a replay.
         write("", far)
         code.write_text(code.read_text().replace("return { by:", "expect(false); return { by:"))

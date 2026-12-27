@@ -116,7 +116,7 @@ class Writer:
             elif r < 0.5 and (inside or back):
                 x, y = self.int(scope)
                 k = rnd.randrange(2, 4)
-                end = rnd.choice(["break", "continue"] * inside + ["return"] * (4 if inside else 2) * back)
+                end = rnd.choice(["break", "continue"] * inside + ["return"] * (7 if inside else 2) * back)
                 self.used["return in a loop" if end == "return" and inside else end] += 1
                 a.append(f"if ({x} % {k} == 0) {end}")
                 b.append(f"if {y} % {k} == 0: {end}")
@@ -301,7 +301,7 @@ def run(path, *how, **env):
 # How often each of these has to come up in a hundred programs, and never less than ten times in all. Which ones a short run has is
 # chance, so it goes on until all are there. If a thousand programs or the time that a busy computer gets don't bring them, that is a fault.
 KINDS = {k: 5 for k in ("hidden", "store", "index", "changed items", "grows", "forEach", "return", "fallback", "take", "splice", "sort", "at")}
-KINDS["return in a loop"] = 2.5
+KINDS["return in a loop"] = 5
 LEAST, MOST = 10, 1000
 
 

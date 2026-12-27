@@ -10,5 +10,4 @@ function damage(all: Source[], x: number, y: number): number {
 }
 
 function tick(n: int): int { return n + 1 }
-function keep(all: Source[]): Source[] { return all }
 function power(all: Source[], i: int): number { return all[i].power }

@@ -163,6 +163,7 @@ fn changes_leave_the_value_as_it_was() {
         // What others hold too is copied before it changes.
         short(refused(|| state.set("xs.0", 5)));
         assert!(state == before);
+        short(refused(|| s.list(&vec![3i64; 4 * MANY]).map(|_| ())));
         short(refused(|| state.slice_mut::<i64>("xs").map(|_| ())));
         assert!(state == before);
         short(refused(|| state.write("xs", "", vec![3i64; 4 * MANY])));

@@ -48,9 +48,25 @@ A handle from the old version cannot take the new version's state.
 
 ## Borrowing a resident state
 
-Pass a list from Rust once through a quick function that returns it as a
-`Value`, or start with the state a rule already returned. Bind the next
-call with `quick::<(&Value, i64), f64>("power")` and call it with
+For a Rust simulation that already has a flat numeric list, copy it into
+shared storage once and keep it there. The example uses 32-byte records.
+
+```rust
+let mut sources = script.list(&initial)?;
+let damage = script.quick::<(&koob::Value, f64, f64), f64>("damage")?;
+sources.as_mut_slice()?[0].power += 1.0;
+let hit = damage.call((sources.value(), 1.0, 2.0))?;
+let current = sources.as_slice();
+```
+
+`Script::list` checks for a single list type with the Rust item's name
+and matching layout. It needs no special rule for importing the list.
+Alternatively use `value.into_list::<Source>()?` on a rule's result.
+A read through `List::as_slice` needs no lock or type check. A write
+checks the reference count under the heap lock and detaches a shared list.
+Take one mutable slice per batch of changes.
+
+To index in Koob, bind the next call with `quick::<(&Value, i64), f64>("power")` and call it with
 `(&state, index)`. This borrows the Rust root and gives the rule a counted
 reference. The list has no per-item transfer. The original survives an error.
 A rule writing through `ref` gets a private copy and returns the changed
@@ -86,6 +102,23 @@ cloning removed 606 instructions per damage call in both modes. At 64
 sources live still took 26% longer than Rust. Batch work into one call
 when possible. The benchmark tests recovery from an out-of-range index
 while Rust holds a slice and verifies the next result.
+
+The typed interface avoids repeating the layout check on each read. At
+both sizes a fresh `as_slice` plus an index measured 28 instructions
+versus 22 for Rust's own slice, both about 1.1 ns. Taking a fresh mutable
+slice for each single update cost 139 instructions and 11.6–11.8 ns
+versus 20 and 1.1 ns for Rust. The lock and uniqueness check explain
+why batching writes matters. The host checked the entire updated state
+and the rule result again after 700,000 updates per size and mode.
+
+The example now calls the candidate rule *inside* `reload_with`, after
+adopting and checking the numeric list. A failing first tick rejects
+that version too. Median edit to answer was 7.86 ms at 2 KiB and
+9.46 ms at 200 KiB (72.6 and 89.2 million instructions). At 6,400
+sources the built rule used 77,451 instructions and 7.20 µs against
+92,820 and 14.21 µs for Rust. Live used 128,658 and 13.93 µs against
+92,820 and 14.00 µs for Rust in that run. There is no general speed
+guarantee for another rule, machine or compiler.
 
 ## What the host writes
 
@@ -142,3 +175,9 @@ all 59 lines. Node exercises the JavaScript guard, without a browser
 window. Standalone Wasm without JavaScript aborts on a trap. See the
 [platform workflow](../../.github/workflows/platforms.yml) for the Android
 NDK and Apple SDK target settings.
+
+Cargo's normal dependency trees for aarch64-linux-android and
+aarch64-apple-ios contained only the host and Koob. The Wasm tree
+additionally had js-sys and wasm-bindgen. The Android cross-build
+stopped before compiling because no NDK was installed. No Apple SDK
+was available. Phone execution remains unverified here.

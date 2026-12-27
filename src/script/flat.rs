@@ -769,6 +769,15 @@ impl Lookup<'_> {
         let (ty, at) = self.find(path)?;
         if let Ty::List(l) = ty { Ok((l, at)) } else { Err(format!("{} is {}, not a list", place(path), self.version.show(ty))) }
     }
+    /// A write needs the list itself to be unique as well as its ancestors.
+    unsafe fn items_for_access(&self, path: &str) -> Result<(Ty, i64), String> {
+        let (l, at) = self.list(path)?;
+        let v = self.version;
+        if self.access == Access::Write {
+            at.set(0, unique(at.get(0), v.code().desc(l))?);
+        }
+        Ok((v.lists[l as usize], at.get(0)))
+    }
     /// Only a complete, contiguous match can be borrowed. In particular, a
     /// bool or enum in Rust cannot represent every possible byte in a list.
     unsafe fn numeric<T: Flat + Copy>(&self, path: &str) -> Result<(*mut T, usize), String> {
@@ -786,13 +795,8 @@ impl Lookup<'_> {
     }
     /// Reaches a field of a list's items. `field` can be "" for whole items.
     unsafe fn column<T: Flat, R>(&self, list: &str, field: &str, f: impl FnOnce(Option<Ty>, Column) -> Result<R, String>) -> Result<R, String> {
-        let (l, at) = self.list(list)?;
         let v = self.version;
-        if self.access == Access::Write {
-            at.set(0, unique(at.get(0), v.code().desc(l))?);
-        }
-        let x = at.get(0);
-        let mut ty = v.lists[l as usize];
+        let (mut ty, x) = self.items_for_access(list)?;
         let step = layout(&v.slots(ty), v.single).size as usize;
         let mut at = v.items(x, ty)(0);
         for name in field.split('.').filter(|n| !n.is_empty()) {
@@ -804,6 +808,84 @@ impl Lookup<'_> {
         let kinds = v.slots(ty);
         let runs = runs::<T>(&at.cells[at.first..][..kinds.len()]);
         f(raw_cases.then_some(ty), Column { at, kinds: &kinds, len: len_of(x), step, runs: runs.as_deref() })
+    }
+}
+
+/// A resident numeric list. Its Rust layout was checked once. Borrow its
+/// items from Rust or pass `list.value()` to a quick function taking `&Value`.
+pub struct List<T> {
+    value: Value,
+    item: std::marker::PhantomData<T>,
+}
+
+impl<T: Flat + Copy> List<T> {
+    /// The underlying value, also for snapshots and adoption after reload.
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// The list cannot be replaced through the shared reference returned by
+    /// `value`. Its length and layout stay fixed for the life of this wrapper.
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        let Value::Object(o) = &self.value else { unreachable!() };
+        let x = o.slots[0];
+        // into_list checked every cell, stride, alignment and byte count.
+        unsafe { std::slice::from_raw_parts((x as usize + HEADER) as *const T, len_of(x)) }
+    }
+
+    /// Write in place unless a snapshot or another value shares these items.
+    pub fn as_mut_slice(&mut self) -> Result<&mut [T], String> {
+        let Value::Object(o) = &self.value else { unreachable!() };
+        {
+            let _heap = o.version.heap.lock();
+            let x = o.slots[0];
+            // One live reference, held by this wrapper alone. No other
+            // value can acquire a reference during this exclusive borrow.
+            unsafe {
+                if *(x as *const i64) == HELD + 1 {
+                    return Ok(std::slice::from_raw_parts_mut((x as usize + HEADER) as *mut T, len_of(x)));
+                }
+            }
+        }
+        self.value.slice_mut("")
+    }
+}
+
+impl Script {
+    /// Copy Rust numbers or named numeric records in once. Later calls borrow
+    /// the same storage. The module must use exactly one matching list type.
+    pub fn list<T: Flat + Copy>(&self, items: &[T]) -> Result<List<T>, String> {
+        let name = T::declare(&mut crate::Declarations::default())?;
+        let v = &self.version;
+        let mut lists = v.lists.iter().enumerate().filter(|(_, &ty)| matches!(ty, Ty::Int | Ty::Float | Ty::Struct(_)) && v.show(ty) == name);
+        let (l, _) = lists.next().ok_or_else(|| format!("there is no list of `{name}`"))?;
+        if lists.next().is_some() {
+            return Err(format!("more than one list type is named `{name}[]`"));
+        }
+        let l = l as u32;
+        let rows = Rows::new::<T>(v, l)?;
+        let value = {
+            let _heap = v.heap.lock();
+            unsafe {
+                let x = rows.list(items);
+                enough().inspect_err(|_| rt_release(x))?;
+                if len_of(x) != items.len() {
+                    rt_release(x);
+                    return Err("not enough memory for this list".into());
+                }
+                Value::Object(Object::with(v, Ty::List(l), vec![x]))
+            }
+        };
+        value.into_list()
+    }
+}
+
+impl Value {
+    /// Check a whole numeric list once for repeated use from Rust.
+    pub fn into_list<T: Flat + Copy>(self) -> Result<List<T>, String> {
+        self.slice::<T>("")?;
+        Ok(List { value: self, item: std::marker::PhantomData })
     }
 }
 
@@ -837,12 +919,8 @@ impl Value {
             if len == 0 {
                 return Ok(&mut []);
             }
-            let at = o.change(|lookup| {
-                let (l, at) = lookup.list(path)?;
-                let x = unique(at.get(0), version.code().desc(l))?;
-                at.set(0, x);
-                Ok::<_, String>((x as usize + HEADER) as *mut T)
-            })?;
+            let (_, x) = o.change(|lookup| lookup.items_for_access(path))?;
+            let at = (x as usize + HEADER) as *mut T;
             // change restored the outside count. The exclusive root borrow and
             // uniqueness along the whole path exclude all other item accesses.
             Ok(std::slice::from_raw_parts_mut(at, len))

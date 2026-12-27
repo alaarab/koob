@@ -99,6 +99,12 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
                     let old = w.clone();
                     let before = old.slice::<i64>(list).unwrap();
                     let was = before[0];
+                    let mut resident = s.list(before).unwrap();
+                    resident.as_mut_slice().unwrap()[0] = n + 2;
+                    let held = resident.value().clone().into_list::<i64>().unwrap();
+                    resident.as_mut_slice().unwrap()[0] = n + 3;
+                    assert_eq!(held.as_slice()[0], n + 2, "{after}");
+                    assert_eq!(resident.as_slice()[0], n + 3, "{after}");
                     w.slice_mut::<i64>(list).unwrap()[0] = n + 1;
                     assert_eq!(w.get(path).unwrap().int(), n + 1);
                     assert_eq!(before[0], was, "{after}");

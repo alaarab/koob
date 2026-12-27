@@ -177,6 +177,10 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     assert!(index.call((&items, 3)).is_err());
     assert_eq!(index.call((&items, 0))?, 42);
     assert_eq!(original, [0, 1, 2]);
+    let mut resident = s.list(original)?;
+    resident.as_mut_slice()?[1] = 17;
+    assert_eq!(index.call((resident.value(), 1))?, 17);
+    assert_eq!(resident.as_slice(), [0, 17, 2]);
     // Each of these fails, and nothing is lost by that.
     let pick = s.quick::<(&[i64], i64), i64>("pick")?;
     s.limit = 1_000_000_000;

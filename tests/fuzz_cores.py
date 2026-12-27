@@ -192,6 +192,36 @@ function main() uses Console {
     got = run(f"{d}/built", **env)
     assert got.returncode == 0 and list(map(int, got.stdout.split())) == want, got
 
+    # Both arms write, so even a previously shared list can be made
+    # unique once on entry. The saved list must keep both old units.
+    path.write_text("""type Unit = { x: number, y: number, vx: number, vy: number, life: int }
+function move(ref units: Unit[], dt: number) {
+  for (const u of units) {
+    if (u.life > 0) {
+      u.x += u.vx * dt
+      u.y += u.vy * dt
+      u.life--
+    } else {
+      u.x = 0
+      u.y = 0
+      u.life = 10
+    }
+  }
+}
+function main() uses Console {
+  let a: Unit[] = [{ x: 1, y: 2, vx: 3, vy: 4, life: 3 }, { x: 2, y: 3, vx: 4, vy: 5, life: 0 }]
+  const old = a
+  move(a, 0.5)
+  console.log(a[0].x, a[0].y, a[0].life, a[1].x, a[1].life, old[0].x, old[1].life)
+}
+""")
+    got = run(compiler, "run", path, SHOW_CODE="1", **env)
+    assert got.returncode == 0 and got.stdout.strip() == "2.5 4 2 0 10 1 0" and "Cores {" in got.stderr, got
+    log = run(compiler, "build", path, "-o", f"{d}/built", **env)
+    assert log.returncode == 0, log
+    built_units = run(f"{d}/built", **env)
+    assert built_units.returncode == 0 and built_units.stdout == got.stdout, built_units
+
     while enough.more(programs=count, built=built):
         out = []
         for _ in range(rnd.randrange(1, 7)):

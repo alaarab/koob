@@ -19,7 +19,11 @@ export function tryUse(ref t: Timer, tick: int, delay: int): boolean {
 // A nonpositive period leaves the timer alone.
 export function takeDue(ref t: Timer, tick: int, period: int): int {
   if (period <= 0 || tick < t.at) return 0
-  const count = 1 + Math.floor((tick - t.at) / period)
+  if (tick == t.at) {
+    t.at += period
+    return 1
+  }
+  const count = 1 + Math.trunc((tick - t.at) / period)
   t.at += count * period
   return count
 }

@@ -16,6 +16,10 @@ impl Timer {
         if period <= 0 || tick < self.at {
             return 0;
         }
+        if tick == self.at {
+            self.at += period;
+            return 1;
+        }
         let count = 1 + (tick - self.at) / period;
         self.at += count * period;
         count

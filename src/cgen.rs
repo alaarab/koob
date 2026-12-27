@@ -635,8 +635,31 @@ impl<'a> Out<'a> {
     fn value(&self, r: R) -> &'static str {
         if self.places[r as usize] { "" } else { "VAL" }
     }
-    fn block(&mut self, code: &[Inst], b: &Body) {
-        code.iter().for_each(|i| self.inst(i, b));
+    fn block(&mut self, mut code: &[Inst], b: &Body) {
+        // A flat match can become thousands of nested ifs. Keep the other
+        // branch and what comes after it off the compiler's call stack.
+        let mut pending = vec![];
+        loop {
+            while let Some((i, rest)) = code.split_first() {
+                code = rest;
+                if let Inst::If(c, yes, no) = i {
+                    writeln!(self.code, "if (r{c}) {{").unwrap();
+                    pending.push((no.as_slice(), rest));
+                    code = yes;
+                } else {
+                    self.inst(i, b);
+                }
+            }
+            let Some((other, rest)) = pending.pop() else { break };
+            if other.is_empty() {
+                self.code.push_str("}\n");
+                code = rest;
+            } else {
+                self.code.push_str("} else {\n");
+                pending.push((&[], rest));
+                code = other;
+            }
+        }
     }
     fn inst(&mut self, i: &Inst, b: &Body) {
         let list = |v: &[R]| v.iter().map(|r| format!("r{r}")).collect::<Vec<_>>().join(", ");
@@ -764,15 +787,7 @@ impl<'a> Out<'a> {
                 let gets: String = outs.iter().enumerate().map(|(k, r)| format!(" r{r} = a[{}].{};", n + k, part(r))).collect();
                 format!("{{ Slot a[{}];{sets} rt_cores(VAL({}), VAL(a), {n}, {}, r{from}, r{to});{gets} }}", n + outs.len() + 1, self.name(*f), outs.len())
             }
-            Inst::If(c, x, y) => {
-                writeln!(self.code, "if (r{c}) {{").unwrap();
-                self.block(x, b);
-                if !y.is_empty() {
-                    self.code.push_str("} else {\n");
-                    self.block(y, b);
-                }
-                "}".into()
-            }
+            Inst::If(..) => unreachable!("handled by block"),
             Inst::Rounds(..) if !self.part => return,
             Inst::Rounds(i, end) => {
                 self.counted = true;

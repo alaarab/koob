@@ -210,3 +210,42 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String], inside: &
     }
     w.0
 }
+
+/// Compile one rule for `built_rows!("pick", Unit)`. Include the same Rust
+/// struct in the build script and the program. The target compiler checks
+/// every offset, including after cross compilation.
+pub fn rows<T: crate::Row>(name: &str, file: impl AsRef<Path>) -> Result<(), String> {
+    rows_for::<T, 0>(name, file)
+}
+
+/// Like `rows`, with a hint about the usual number of indices in each
+/// window. Other widths still work and take the general path.
+pub fn rows_for<T: crate::Row, const K: usize>(name: &str, file: impl AsRef<Path>) -> Result<(), String> {
+    let file = file.as_ref();
+    println!("cargo:rerun-if-changed={}", file.display());
+    println!("cargo:rerun-if-env-changed=SKIP_OPTIMIZER");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("build::rows needs a Cargo build script")?);
+    let (mut code, entry, lines) = roomy(|| crate::kernel::compile::<T, _>(file, name, K, |p, kernel| {
+        let entry = kernel.funcs[0];
+        let (code, locs) = cgen::emit(p, cgen::Target::Part(vec![]), kernel, &[]);
+        (code, entry, locs.0.iter().map(|l| l.1).collect::<Vec<_>>())
+    }))?;
+    let stride = size_of::<T>();
+    let fields: Vec<_> = T::FIELDS.iter().map(|f| (f.name, f.offset, f.kind as u8)).collect();
+    let package = std::env::var("CARGO_PKG_NAME").map_err(|e| e.to_string())?;
+    let hash = blake3::hash(format!("{package}\n{name}\n{stride} {fields:?}\n{code}").as_bytes());
+    let id = format!("rows_{}", &hash.to_hex()[..24]);
+    code += &format!("\nextern const Call {id};\nconst Call {id} = c{entry};\n");
+    let c_file = out.join(format!("{id}.c"));
+    std::fs::write(&c_file, code).map_err(|e| e.to_string())?;
+    c::compiler().file(c_file).try_compile(&id).map_err(|e| e.to_string())?;
+    let ty = T::NAME;
+    let file = file.file_name().unwrap_or_default().to_string_lossy();
+    let binding = format!(r#"{{
+        const _: () = ::core::assert!(BoundRule::matches({ty:?}, {stride}, &{fields:?}), "Rust row layout differs from the rule build");
+        #[link(name = "{id}", kind = "static")]
+        unsafe extern "C" {{ static {id}: BoundEntry; }}
+        unsafe {{ BoundRule::built(&{id}, {file:?}, &{lines:?}) }}
+    }}"#);
+    std::fs::write(out.join(format!("{name}.rows.rs")), binding).map_err(|e| e.to_string())
+}

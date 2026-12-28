@@ -342,6 +342,7 @@ fn param(float: bool) -> AbiParam {
 
 /// What a program that runs the code from inside itself needs.
 pub struct Embed {
+    pub(crate) kernel: Option<crate::kernel::Kernel>,
     /// The heap that the code uses. It has to stay as long as the code.
     pub(crate) run: *mut Run,
     /// Functions of that program that take the place of some of these, by address.
@@ -453,6 +454,8 @@ pub(crate) fn script(p: &Program, funcs: &[usize], embed: Embed, hot: bool) -> C
 
 fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>, mut profile: Option<&mut Profile>, _hot: bool) -> Code {
     let callable = embed.is_some();
+    let mut embed = embed;
+    let kernel = embed.as_mut().and_then(|e| e.kernel.take());
     let (run, given) = embed.map_or_else(|| (unsafe { jit_first() }, HashMap::new()), |e| (e.run, e.given));
     let mut flags = settings::builder();
     let mut set = |k, v| flags.set(k, v).unwrap();
@@ -544,7 +547,13 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         }
     }
     let called = funcs;
-    let (bodies, kept) = opt::program(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable);
+    let rows = kernel.is_some();
+    let (bodies, kept) = if let Some(kernel) = kernel {
+        locs = kernel.locs;
+        (kernel.bodies, kernel.funcs)
+    } else {
+        opt::program(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable)
+    };
     if let Some(pr) = &mut profile { pr.first_call = locs.0.len() as u32; }
     let funcs = &kept[..];
     debug_assert!(!profiling || bodies.iter().chain(&test_bodies).all(|b| b.origins.is_empty() || b.origins.len() == b.regs.len()));
@@ -561,7 +570,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     }
     let signature = |m: &JITModule, b: &Body| sig(m, &b.regs[..b.params], &b.returns);
     for (&i, b) in funcs.iter().zip(&bodies) {
-        let s = signature(&module, b);
+        let s = if rows && i == funcs[0] { sig(&module, &[false; 3], &[]) } else { signature(&module, b) };
         ids.funcs.insert(i, module.declare_function(&format!("f{i}"), Linkage::Local, &s).unwrap());
     }
     let mut test_ids = vec![];
@@ -643,7 +652,10 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         };
         for (k, ((&id, body), &line)) in all.iter().zip(bodies.iter().chain(&test_bodies)).zip(&lines).enumerate() {
             let mut cx = context();
-            cx.func.signature = signature(&module, body);
+            // Only Rust can call a borrowed entry. Generate its final ABI
+            // directly, avoiding a second frame and call for every window.
+            let row = rows && k == 0;
+            cx.func.signature = if row { sig(&module, &[false; 3], &[]) } else { signature(&module, body) };
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
@@ -658,8 +670,12 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
                 }
             }
             let vars: Vec<Variable> = (0..body.regs.len()).map(|k| b.declare_var(if body.is_single(k as R) { F32 } else if body.regs[k] { F64 } else { I64 })).collect();
+            let output = row.then(|| b.block_params(entry)[1]);
             for k in 0..body.params {
-                let v = b.block_params(entry)[k];
+                let v = if row {
+                    let from = b.block_params(entry)[0];
+                    b.ins().load(I64, MemFlagsData::trusted(), from, k as i32 * 8)
+                } else { b.block_params(entry)[k] };
                 let v = if body.is_single(k as R) { b.ins().fdemote(F32, v) } else { v };
                 b.def_var(vars[k], v);
             }
@@ -667,7 +683,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
-            let mut g = Gen { b, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -680,7 +696,8 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             g.b.finalize(config);
             submit(id, cx);
         }
-        for (&i, body) in funcs.iter().zip(&bodies).filter(|_| callable) {
+        if rows { calls.push(ids.funcs[&funcs[0]]); }
+        for (&i, body) in funcs.iter().zip(&bodies).filter(|_| callable && !rows) {
             let mut cx = context();
             cx.func.signature = sig(&module, &[false; 3], &[]);
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
@@ -756,6 +773,7 @@ struct Ids {
 
 struct Gen<'x, 'p, 'a> {
     b: FunctionBuilder<'x>,
+    output: Option<Value>,
     module: &'x mut JITModule,
     p: &'p Program<'a>,
     ids: &'x Ids,
@@ -1164,9 +1182,10 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().load(I64, flags, a, 8);
                 self.set(*r, v);
             }
-            Inst::Item(r, list, i, slots, loc) => {
-                let (list, i) = (self.get(*list), self.get(*i));
-                let len = self.b.ins().load(I64, flags, list, 8);
+            Inst::Item(r, list, index, slots, loc) | Inst::Row(r, list, index, _, slots, loc) => {
+                let borrowed = if let Inst::Row(_, _, _, len, ..) = i { Some(self.get(*len)) } else { None };
+                let (list, i) = (self.get(*list), self.get(*index));
+                let len = borrowed.unwrap_or_else(|| self.b.ins().load(I64, flags, list, 8));
                 let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
                 let (bad, after) = (self.b.create_block(), self.b.create_block());
                 self.b.set_cold_block(bad);
@@ -1178,7 +1197,12 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(SourceLoc::default());
                 self.b.ins().trap(TrapCode::unwrap_user(1));
                 self.b.switch_to_block(after);
-                let v = self.item(list, i, *slots);
+                let v = if borrowed.is_some() {
+                    let offset = self.b.ins().imul_imm_s(i, *slots as i64);
+                    self.b.ins().iadd(list, offset)
+                } else {
+                    self.item(list, i, *slots)
+                };
                 self.set(*r, v);
             }
             Inst::KnownItem(r, list, i, slots) => {
@@ -1312,7 +1336,12 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Return(rs) => {
                 let v: Vec<Value> = rs.iter().map(|&r| self.get(r)).collect();
-                self.b.ins().return_(&v);
+                if let Some(out) = self.output {
+                    self.b.ins().store(flags, v[0], out, 0);
+                    self.b.ins().return_(&[]);
+                } else {
+                    self.b.ins().return_(&v);
+                }
                 self.dead();
             }
         }

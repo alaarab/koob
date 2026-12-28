@@ -1040,3 +1040,28 @@ fn measure(code: Vec<Inst>, totals: &[(R, R)], regs: &mut Vec<bool>) -> Vec<Inst
     }
     out
 }
+
+/// A single loop over a borrowed window, starting at zero. Its limit
+/// must be the window length, not a computed bound.
+pub(crate) fn window(b: &Body, code: &[Inst]) -> Option<(R, R, impl Fn(R) -> bool)> {
+    let f = Func::new(b.regs.clone(), b.params, &b.code);
+    let l = moves_early(&f, code)?;
+    if l.at != 0 || !matches!(f.defs.get(&l.limit), Some(Inst::Copy(_, 4))) { return None }
+    let mut zero = false;
+    for inst in &b.code {
+        if matches!(inst, Inst::Loop(..)) { break }
+        match inst {
+            Inst::Copy(r, from) if *r == l.i => zero = f.int(*from) == Some(0),
+            Inst::Int(r, n) if *r == l.i => zero = *n == 0,
+            _ => {}
+        }
+    }
+    if !zero || f.writes[l.i as usize] != 2 { return None }
+    // Only a field of an immutable, already checked row, with exactly
+    // one definition and one consumer in the entire rule, may move.
+    let movable = move |r: R| {
+        f.reads[r as usize] == 1 && matches!(f.defs.get(&r), Some(Inst::Load(_, addr, _))
+            if matches!(f.defs.get(addr), Some(Inst::Row(..))))
+    };
+    Some((l.i, l.limit, movable))
+}

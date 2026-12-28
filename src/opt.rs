@@ -192,6 +192,12 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             f(b, false);
             f(r, true);
         }
+        Inst::Row(r, data, index, len, ..) => {
+            f(data, false);
+            f(index, false);
+            f(len, false);
+            f(r, true);
+        }
         Inst::Store(a, _, b) => {
             f(a, false);
             f(b, false);
@@ -918,6 +924,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 let v = self.len(self.get(a));
                 self.give(out, r, v, Inst::Len(r, self.best(a)));
             }
+            Inst::Row(..) => unreachable!("borrowed addresses are introduced after optimization"),
             Inst::Item(r, l, i, n, loc) => {
                 let (list, index) = (self.get(l), self.get(i));
                 let v = self.number(Key::Item(list, index, n));
@@ -1664,7 +1671,7 @@ pub fn written(code: &[Inst]) -> Vec<R> {
     let mut v = vec![];
     each(code, &mut |i| match i {
         Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
-        | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
+        | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::Row(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
         Inst::Call(outs, ..) | Inst::Given(outs, ..) => v.extend(outs),
         Inst::Wide { i, .. } => v.push(*i),
         _ => {}

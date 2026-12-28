@@ -121,7 +121,7 @@ pub fn evaluate(p: &mut Program) -> Result<(), Problem> {
         Some(i) => vec![0; p.types.slots(p.signatures[*i].ret).len()],
         None => vec![],
     }).collect();
-    let code = jit::compile(p, &funcs, &[], false, Some(jit::Embed { run: heap.run, given: HashMap::new() }));
+    let code = jit::compile(p, &funcs, &[], false, Some(jit::Embed { run: heap.run, given: HashMap::new(), kernel: None }));
     let _lock = heap.lock();
     let result = (|| {
         for i in order {

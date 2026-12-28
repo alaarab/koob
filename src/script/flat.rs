@@ -588,7 +588,7 @@ impl Engine {
                 given.insert(i, at);
             }
         }
-        Ok(jit::Embed { run, given })
+        Ok(jit::Embed { run, given, kernel: None })
     }
 }
 

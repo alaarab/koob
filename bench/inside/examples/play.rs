@@ -1,9 +1,7 @@
 //! Edit rules/damage.koob and press Enter to run the next tick in the same process.
 //! cargo run --release --manifest-path bench/inside/Cargo.toml --example play --features live
-#[path = "../src/model.rs"]
-mod model;
 use koob::{Engine, Script, Value};
-use model::Source;
+use inside::model::Source;
 use std::path::Path;
 use std::time::Instant;
 

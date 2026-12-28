@@ -10,10 +10,12 @@ publish = false
 live = ["koob/compiler"]
 
 [dependencies]
+rows = { package = "koob-derive", path = "../../derive" }
 koob = { path = "../..", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 [build-dependencies]
+rows = { package = "koob-derive", path = "../../derive" }
 koob = { path = "../..", default-features = false, features = ["build"] }

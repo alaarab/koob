@@ -1,12 +1,11 @@
 //! A Rust host keeps the simulation and moves one damage rule into Koob.
 //! cargo run --release --manifest-path bench/inside/Cargo.toml --features live
-mod count;
+use inside::count;
 use koob::{Engine, Script, Value};
 use std::hint::black_box;
 use std::time::Instant;
 
-mod model;
-use model::Source;
+use inside::model::Source;
 
 fn damage(all: &[Source], x: f64, y: f64) -> f64 {
     all.iter().map(|s| {
@@ -173,15 +172,44 @@ fn edit(m: &Meter, kib: usize) -> Result<(), String> {
     std::fs::remove_dir_all(dir).map_err(|e| e.to_string())
 }
 
+// Use the very same Rust allocation, warm both heaps, then vary only
+// call order and the start of the input. "power" reads one number.
+fn transfer(m: &Meter, pair: [(&str, &Script); 2]) -> Result<(), String> {
+    let [a, b] = pair.map(|(_, s)| s.quick::<(&[Source], i64), f64>("power"));
+    let calls = [a?, b?];
+    let all = sources(201);
+    for n in [12, 64, 6400] {
+        for shift in [0, 1] {
+            let input = &all[shift..shift + n];
+            for call in &calls {
+                assert_eq!(call.call((input, 0))?, input[0].power);
+            }
+            for i in [0, 1, 1, 0] {
+                let name = pair[i].0;
+                m.run(&format!("{name} {n} rows +{shift}"), 8_000_000 / n, |k| {
+                    calls[i].call((input, (k % n) as i64)).unwrap()
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let m = Meter(count::open());
     let built = Script::built(koob::built!("rules"), Engine::default())?;
-    bench(&m, "built", &built)?;
+    // Reverse the order to distinguish a slow first measurement from a
+    // difference between backends. Always bind both before either timer.
     if Script::LIVE {
         let live = Script::load(concat!(env!("OUT_DIR"), "/damage.koob"))?;
-        bench(&m, "live", &live)?;
+        let mut pair = [("built", &built), ("live", &live)];
+        if std::env::args().any(|a| a == "--live-first") { pair.reverse(); }
+        if std::env::args().any(|a| a == "--transfer") { return transfer(&m, pair); }
+        for (label, script) in pair { bench(&m, label, script)?; }
         edit(&m, 2)?;
         edit(&m, 200)?;
+    } else {
+        bench(&m, "built", &built)?;
     }
     Ok(())
 }

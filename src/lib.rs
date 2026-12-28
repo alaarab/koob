@@ -6,13 +6,14 @@ pub mod build;
 mod built;
 mod declarations;
 mod layout;
+mod row;
 mod script;
 
 macro_rules! modules {
     ($when:meta: $($name:ident)*) => { $(#[cfg($when)] mod $name;)* };
 }
 // What turns source files into C.
-modules!(feature = "build": cgen check cores grow hash ir modules opt page project single syntax tables web);
+modules!(feature = "build": cgen check cores grow hash ir kernel modules opt page project single syntax tables web);
 // What compiles them into memory, and the command around it. Phones and browsers don't have it.
 modules!(host_jit: jit);
 modules!(live: bots drive editor impact live objects picture replay);
@@ -23,11 +24,12 @@ mod map;
 
 pub use built::Built;
 pub use declarations::Declarations;
-pub use script::{Args, Batch, Engine, Flat, Gives, List, Object, Quick, Script, UncheckedCase, Value};
+pub use row::{Row, RowField, RowScalar};
+pub use script::{Args, Batch, Engine, Flat, Gives, List, Object, Quick, RowRule, Script, UncheckedCase, Value};
 #[doc(hidden)]
 pub use layout::Cell;
 #[doc(hidden)]
-pub use script::{names_of_cases, names_within, Big, Bigs, Name, Part, Rows, Sink, Source, Takes};
+pub use script::{names_of_cases, names_within, Big, Bigs, Name, Part, RowEntry, Rows, Sink, Source, Takes};
 
 /// The language's name, which is also the extension of its files. It comes from Cargo.toml.
 pub const NAME: &str = env!("CARGO_PKG_NAME");

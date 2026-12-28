@@ -713,25 +713,45 @@ pub struct Tried {
     pub seconds: f64,
 }
 
+/// Reading a pipe as a recording could wait forever.
+pub(crate) fn read_recording(path: &std::path::Path) -> std::io::Result<String> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("expected a recording file"));
+    }
+    std::fs::read_to_string(path)
+}
+
 impl Project {
     fn replays(&self) -> PathBuf {
         let dir = if self.dir.is_dir() { &self.dir } else { self.dir.parent().unwrap() };
         dir.join(FOLDER)
     }
 
-    pub(crate) fn replay_paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<_> = std::fs::read_dir(self.replays()).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        paths.retain(|p| p.extension().is_some_and(|x| x == END));
+    pub(crate) fn replay_paths(&self) -> Result<Vec<PathBuf>, String> {
+        let dir = self.replays();
+        let error = |e| format!("{}: {e}", dir.display());
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.is_symlink() => return Ok(vec![]),
+            Err(e) => return Err(error(e)),
+        };
+        let mut paths = vec![];
+        for entry in entries {
+            let path = entry.map_err(error)?.path();
+            if path.extension().is_some_and(|x| x == END) {
+                paths.push(path);
+            }
+        }
         paths.sort();
-        paths
+        Ok(paths)
     }
 
     /// Watch the contents too, since a quick edit can keep both the size and timestamp.
-    pub fn replay_hashes(&self) -> Vec<(PathBuf, Result<blake3::Hash, std::io::ErrorKind>)> {
-        self.replay_paths().into_iter().map(|path| {
-            let hash = std::fs::read(&path).map(|bytes| blake3::hash(&bytes)).map_err(|e| e.kind());
+    pub fn replay_hashes(&self) -> Result<Vec<(PathBuf, Result<blake3::Hash, std::io::ErrorKind>)>, String> {
+        Ok(self.replay_paths()?.into_iter().map(|path| {
+            let hash = read_recording(&path).map(|text| blake3::hash(text.as_bytes())).map_err(|e| e.kind());
             (path, hash)
-        }).collect()
+        }).collect())
     }
 
     /// Plays the saved replays, and then lets the bots look for something new. A new replay
@@ -740,7 +760,13 @@ impl Project {
         let mut out = Tried::default();
         let mut game = None;
         let mut first = None;
-        let replays = self.replay_paths();
+        let replays = match self.replay_paths() {
+            Ok(paths) => paths,
+            Err(e) => {
+                out.failed.push((None, e, "could not list recordings".into()));
+                return Ok(out);
+            }
+        };
         // run_tests has already checked the program. A saved replay still runs after
         // the last rule is removed, even when no source file mentions a rule.
         if replays.is_empty() && !self.parsed_files().any(|(_, file)| !file.rules.is_empty()) {
@@ -770,7 +796,7 @@ impl Project {
         let mut new = vec![];
         for path in &replays {
             let name = path.display().to_string();
-            let text = match std::fs::read_to_string(path) {
+            let text = match read_recording(path) {
                 Ok(t) => t,
                 Err(e) => {
                     out.failed.push((None, name, e.to_string()));
@@ -822,7 +848,7 @@ impl Project {
                             }
                             if let Some(script) = script.as_ref().filter(|_| save) {
                                 let path = self.free_name(&f.title);
-                                let script = format!("# {}\n# `{NAME} test` found this, and plays it again each time.\n{}", f.title, script);
+                                let script = format!("# recording\n# Failure {:?}\n# `{NAME} test` found this, and plays it again each time.\n{}# end recording\n", f.title, script);
                                 let made = std::fs::create_dir_all(self.replays()).and_then(|_| std::fs::write(&path, script));
                                 text += &match made {
                                     Ok(()) => format!("\n  To see it again: {NAME} drive {} {}", self.dir.display(), path.display()),

@@ -1075,6 +1075,7 @@ jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/dri
 jobs["late orders"] = lambda: run(sys.executable, "tests/late_orders.py", compiler).strip()
 for case in sorted((root / "tests").glob("map*.py")):
     jobs[case.stem] = lambda case=case: run(sys.executable, case, compiler).strip()
+jobs["invalid replay recordings"] = lambda: run(sys.executable, "tests/replay_files.py", compiler).strip()
 jobs["replay impact"] = lambda: run(sys.executable, "tests/impact.py", compiler).strip()
 jobs["watching replays"] = watch_replays
 jobs["imports that change"] = imports

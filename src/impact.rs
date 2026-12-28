@@ -89,7 +89,13 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
     let mut next = Baseline::default();
     edits(p, baseline.as_ref(), &mut next);
     let (mut changed, mut compared, mut skipped) = (0, 0, 0);
-    let paths = p.replay_paths();
+    let paths = match p.replay_paths() {
+        Ok(paths) => paths,
+        Err(e) => {
+            println!("FAIL {e}");
+            return 2;
+        }
+    };
     if let Some(old) = baseline.as_ref() {
         for name in old.replays.keys() {
             if paths.binary_search_by(|path| path.file_name().unwrap().cmp(name)).is_err() {
@@ -112,10 +118,10 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
         for path in paths.by_ref().take(512) {
             let key = path.file_name().unwrap();
             let name = path.display().to_string();
-            let text = match std::fs::read_to_string(path) {
+            let text = match crate::bots::read_recording(path) {
                 Ok(t) => t,
                 Err(e) => {
-                    skip = Some(format!("{name}: {e}"));
+                    skip = Some(format!("FAIL {name}: {e}"));
                     break;
                 }
             };

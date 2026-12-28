@@ -5,7 +5,7 @@ use crate::syntax::MADE;
 use crate::{drive, page};
 
 pub(super) fn matching(p: &mut Project, file: usize, name: &str) -> Result<Vec<(String, u32)>, String> {
-    let paths = p.replay_paths();
+    let paths = p.replay_paths()?;
     if paths.is_empty() {
         return Ok(vec![]);
     }
@@ -18,7 +18,7 @@ pub(super) fn matching(p: &mut Project, file: usize, name: &str) -> Result<Vec<(
         let mut batch = Vec::new();
         let mut bytes = 0;
         for path in paths.by_ref().take(512) {
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let text = crate::bots::read_recording(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             bytes += text.len();
             batch.push((path.display().to_string(), text));
             if bytes >= 256 * 1024 {

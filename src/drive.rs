@@ -394,7 +394,12 @@ let step = 0
 {}return 0\n}}\n",
         w.sample, w.main
     );
-    w.entry.start = w.entry.start.max(1); // Even an empty script calls start.
+    if w.entry.start == 0 {
+        return Err(Error(1, "empty recording. Use `0` to test just the start".into()));
+    }
+    if script.lines().next() == Some("# recording") && !script.lines().any(|line| line == "# end recording") {
+        return Err(Error(1, "the recording was cut off before `# end recording`".into()));
+    }
     w.entry.name = format!("{MADE}.{prefix}main");
     Ok((w.lines[1..].join("\n") + "\n", main, w.entry))
 }

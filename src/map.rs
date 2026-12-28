@@ -24,7 +24,7 @@ pub(crate) fn run(path: &str, args: &[String]) -> Result<(), String> {
     };
     let mut p = Project::open(path, false);
     // Recordings need the source trees to check the generated driver.
-    let scripts = tests && !p.replay_paths().is_empty();
+    let scripts = tests && !p.replay_paths()?.is_empty();
     let index = if cached && !scripts { cache::load(&p).or_else(|| parts::independent(&p)) } else { None };
     let index = if let Some(index) = index {
         index

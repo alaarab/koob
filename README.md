@@ -231,6 +231,11 @@ FAIL never "more than 5 rocks"
 ```
 
 The file in `replays` is a script like the one above, so it can also show values and save pictures.
+A recording that can't be read or parsed fails the test with its path. Empty files and comments
+alone fail too. Write `0` to check just the initial state. Generated recordings have a
+`# recording` header and a `# end recording` line so a cut-off file fails even at a command
+boundary. You can add expectations after that line. A hand-written script can omit the markers.
+In that case a cut at a complete command is indistinguishable from a shorter script.
 `koob test` plays it again from then on, and it passes once the rule holds. Results are cached
 like those of tests.
 

@@ -2741,10 +2741,29 @@ __attribute__((export_name("room"))) void *web_room(int bytes) {
 }
 #endif
 #endif
+// A recorded start and its native replay draw the same integers, even above
+// the precision of a JavaScript number. A zero seed is valid too.
+static inline int64_t random_from(uint64_t *state, int64_t n) {
+    *state += 0x9e3779b97f4a7c15;
+    return n > 0 ? (uint64_t)rt_hash_int(0, *state) % n : 0;
+}
 #ifdef __wasm__
+#if !defined(HOSTED) && !defined(PAGE)
+static int starting;
+static uint64_t start_seed;
+__attribute__((export_name("starting"))) void web_starting(int on, uint32_t game) {
+    starting = on;
+    start_seed = game ^ 0x5bd1e995;
+}
+#endif
 RT int64_t rt_now(void) { return (int64_t)host_now(); }
 RT void rt_sleep(int64_t ms) { (void)ms; }
-RT int64_t rt_random(int64_t n) { return n > 0 ? (int64_t)(host_random() * n) : 0; }
+RT int64_t rt_random(int64_t n) {
+#if !defined(HOSTED) && !defined(PAGE)
+    if (starting) return random_from(&start_seed, n);
+#endif
+    return n > 0 ? (int64_t)(host_random() * n) : 0;
+}
 RT void rt_print(int64_t s) { host_print(BYTES(OBJ(s)), OBJ(s)->len); }
 #ifndef HOSTED
 RT void rt_tone(double from, double to, double seconds, double volume) { host_tone(from, to, seconds, volume); }
@@ -2831,8 +2850,7 @@ RT int64_t rt_random(int64_t n) {
         seed = real_now() * 1000003 ^ process_id() ^ (uint64_t)(uintptr_t)&seed << 20;
         seeded = 1;
     }
-    seed += 0x9e3779b97f4a7c15;
-    return n > 0 ? (uint64_t)rt_hash_int(0, seed) % n : 0;
+    return random_from(&seed, n);
 }
 // C on Windows turns each new line into two characters, also one inside of a text. A program prints the same everywhere.
 #ifdef _WIN32

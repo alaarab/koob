@@ -1071,6 +1071,7 @@ jobs["rules that bots try to break"] = bots
 jobs["one line of console input"] = one_line
 jobs["only text from outside"] = only_text
 jobs["programs with input"] = programs
+jobs["recording a random start"] = needs_node(lambda: run("node", "tests/random_start.mjs", compiler).strip())
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()
 jobs["late orders"] = lambda: run(sys.executable, "tests/late_orders.py", compiler).strip()
 for case in sorted((root / "tests").glob("map*.py")):

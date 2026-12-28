@@ -189,7 +189,9 @@ impl<'a> Value<'a> {
         let a = self.shape();
         let b = other.shape();
         match (&a.kind, &b.kind) {
-            (Kind::Struct(left), Kind::Struct(right)) if a.name == b.name => {
+            // A type rename is an edit to the code. Compare the fields and
+            // selected cases so the edit cannot mask a later change in play.
+            (Kind::Struct(left), Kind::Struct(right)) => {
                 for (name, t, at) in left {
                     let old = self.part(*t, *at);
                     let Some((_, u, to)) = right.iter().find(|f| f.0 == *name) else {
@@ -203,9 +205,12 @@ impl<'a> Value<'a> {
                     return Ok(Some(format!("{at}: <missing> -> {value}")));
                 }
             }
-            (Kind::Enum(left), Kind::Enum(right)) if self.show() == other.show() => {
+            (Kind::Enum(left), Kind::Enum(right)) => {
                 let (case, old) = &left[i64::from_ne_bytes(self.slots[0].try_into().unwrap()) as usize];
-                let (_, new) = &right[i64::from_ne_bytes(other.slots[0].try_into().unwrap()) as usize];
+                let (next, new) = &right[i64::from_ne_bytes(other.slots[0].try_into().unwrap()) as usize];
+                if case != next {
+                    return Ok(Some(format!("{path}: {} -> {}", self.show(), other.show())));
+                }
                 for (i, (x, y)) in old.iter().zip(new).enumerate() {
                     let (mut a, mut b) = (vec![], vec![]);
                     let x = self.argument(x, &mut a)?;
@@ -234,10 +239,8 @@ impl<'a> Value<'a> {
         let (mut a, mut b) = (self.slots[at], other.slots[at]);
         let (n, m) = (word(&mut a), word(&mut b));
         if n != m { return Ok(Some(format!("{path}.length: {n} -> {m}"))); }
-        if n == 0 || a.is_empty() && b.is_empty() {
-            let (old, new) = (&self.schema.types[&t].name, &other.schema.types[&u].name);
-            return Ok((old != new).then(|| format!("{path}: {old}[] -> {new}[]")));
-        }
+        // There are no item values to compare in an empty collection.
+        if n == 0 || a.is_empty() && b.is_empty() { return Ok(None); }
         for i in 0..n {
             let key = match &mut keys {
                 None => i.to_string(),

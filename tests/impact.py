@@ -31,6 +31,26 @@ def difference(before, after, command, tick, path, left, right):
     assert f"first difference at tick {tick}" in out and f"{path}: {left} -> {right}" in out, out
 
 
+# Type names alone are not part of play. The first changed tick can be
+# later than a rename, including in a payload or a list initially empty.
+counter = """type World = { n: int }
+function start(): World { return { n: 0 } }
+function step(w: World, input: int): World { w.n += input; return w }
+"""
+renamed = counter.replace("World", "State")
+code, out = compare_versions(counter, renamed, "input 1\n1\n")
+assert code == 0 and "0 of 1 replays changed" in out, out
+difference(counter, renamed.replace("+= input", "+= input * 2"), "input 1\n1\n", 1, "world.n", "1", "2")
+events = """enum Event { Add(int), End }
+type World = { events: Event[] }
+function start(): World { return { events: [] } }
+function step(w: World, input: int): World { w.events.push(Event.Add(input)); return w }
+"""
+renamed = events.replace("Event", "Change")
+code, out = compare_versions(events, renamed, "input 1\n1\n")
+assert code == 0 and "0 of 1 replays changed" in out, out
+difference(events, renamed.replace("Add(input)", "Add(input + 1)"), "input 1\n1\n", 1, "world.events[0].Add[0]", "1", "2")
+
 # An enum's first case can change its meaning while retaining the value 0.
 outcome = """enum Result { Win, Lose }
 type World = { result: Result }

@@ -147,7 +147,7 @@ typedef struct {
     uintptr_t stack_end;
     // The functions in Rust that the code calls, by number, if it was built into the program.
     const int64_t *given;
-    // The number of the call that runs. A text that it made has this at its end, see `concat`.
+    // The number of the call that runs. A text that it made has this at its end, see `rt_concat`.
     int64_t call;
 } Run;
 // A function that takes its arguments from an array, and leaves its result in another.
@@ -974,35 +974,70 @@ static int64_t text_from(const char *s, int64_t len) {
 // that is never asked: the first change in a call counts as a copy. What the call made itself
 // is held equally often each time, since a list is copied before something goes into it.
 //
-// The number of the call is in the last 8 bytes of the block, and `cap` leaves them out. A
-// block's size is a multiple of 16, so `cap` shows whether it is there. A failure gives `cap`
-// back all of the block, and then the text counts as one from before.
+// Such a text has the number of the call in the last 8 bytes of its block, and `cap` leaves them
+// out. A block's size is a multiple of 16, as is a header, so `cap` shows whether it is there. A
+// failure gives `cap` back all of the block, and then the text counts as one from before.
 #define MARK 8
-static inline int marked(const Obj *o) { return o->cap & MARK; }
+static inline int marked(const Obj *o) { return (o->cap & MARK) != 0; }
 static inline int64_t *mark_of(Obj *o) { return (int64_t *)(BYTES(o) + o->cap); }
+static inline void charge(Heap *h, int64_t n) {
+#ifdef JIT
+    // The command has a timer instead.
+    if (h == &first) return;
+#endif
+    if ((h->run.steps -= n) < 0) rt_fail(TIMEOUT, -1);
+}
+// Most pieces are short, and a call of memcpy takes longer than copying them.
+static inline void copy_piece(char *to, const char *from, int64_t n) {
+    if (n > 32) memcpy(to, from, n);
+    else if (n >= 16) memcpy(to, from, 16), memcpy(to + n - 16, from + n - 16, 16);
+    else if (n >= 8) memcpy(to, from, 8), memcpy(to + n - 8, from + n - 8, 8);
+    else if (n >= 4) memcpy(to, from, 4), memcpy(to + n - 4, from + n - 4, 4);
+    else if (n) to[0] = from[0], to[n / 2] = from[n / 2], to[n - 1] = from[n - 1];
+}
+static inline int64_t concat_new(int64_t x, int64_t y, int64_t len) {
+    Obj *a = OBJ(x), *b = OBJ(y), *o = text_new(len + (a->count == 1 ? a->len : 0));
+    o->len = len;
+    copy_piece(BYTES(o), BYTES(a), a->len);
+    copy_piece(BYTES(o) + a->len, BYTES(b), b->len);
+    rt_release(x);
+    return VAL(o);
+}
+#ifdef HOSTED
+// For one that has to be copied, or that was there before the call.
+static __attribute__((noinline)) int64_t concat_marked(int64_t x, int64_t y, int64_t len, Heap *h) {
+    Obj *a = OBJ(x), *b = OBJ(y), *o = a;
+    int64_t call = h->run.call, had = a->len, cap = marked(a) ? a->cap : a->cap - MARK;
+    int alone = a->count == 1;
+    charge(h, (uint64_t)len / 256 - (alone && marked(a) && *mark_of(a) == call ? (uint64_t)had / 256 : 0));
+    if (!alone || len > cap) {
+        o = text_new(len + (alone ? had : 0) + MARK);
+        cap = o->cap - MARK;
+        memcpy(BYTES(o), BYTES(a), had);
+    }
+    memcpy(BYTES(o) + had, BYTES(b), b->len);
+    o->len = len, o->cap = cap, *mark_of(o) = call;
+    if (o != a) rt_release(x);
+    return VAL(o);
+}
+#endif
 RT int64_t rt_concat(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
-    int64_t len = a->len + b->len, call = 0, cap = a->cap;
-    Run *run = len < 256 ? NULL : script_run();
-    if (run) {
-        call = run->call;
-        int64_t n = (uint64_t)len / 256;
-        if (a->count == 1 && marked(a) && *mark_of(a) == call) n -= (uint64_t)a->len / 256;
-        if (n && (run->steps -= n) < 0) rt_fail(TIMEOUT, -1);
-        if (!marked(a)) cap -= MARK;
+    int64_t len = a->len + b->len;
+#ifdef HOSTED
+    if (len >= 256) {
+        Heap *h = HEAP;
+        if (a->count != 1 || len > a->cap || !marked(a) || *mark_of(a) != h->run.call) return concat_marked(x, y, len, h);
+        int64_t n = (uint64_t)len / 256 - (uint64_t)a->len / 256;
+        if (n) charge(h, n);
+        copy_piece(BYTES(a) + a->len, BYTES(b), b->len);
+        a->len = len;
+        return x;
     }
-    if (a->count != 1 || len > cap) {
-        Obj *o = text_new(len + (a->count == 1 ? a->len : 0) + (call ? MARK : 0));
-        if (call) o->cap -= MARK, *mark_of(o) = call;
-        o->len = len;
-        memcpy(BYTES(o), BYTES(a), a->len);
-        memcpy(BYTES(o) + a->len, BYTES(b), b->len);
-        rt_release(x);
-        return VAL(o);
-    }
-    memcpy(BYTES(a) + a->len, BYTES(b), b->len);
+#endif
+    if (a->count != 1 || len > a->cap) return concat_new(x, y, len);
+    copy_piece(BYTES(a) + a->len, BYTES(b), b->len);
     a->len = len;
-    if (call) a->cap = cap, *mark_of(a) = call;
     return x;
 }
 RT int64_t jit_text_eq(int64_t x, int64_t y) {

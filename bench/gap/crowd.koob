@@ -16,13 +16,15 @@ function run(seed: int): int {
   }
   const gate = SIDE + 1
   steps[gate] = 0
+  const directions = [1, -1, SIDE, -SIDE]
   let queue = [gate]
   for (let head = 0; head < queue.length; head++) {
     const at = queue[head]
-    for (const by of [1, -1, SIDE, -SIDE]) {
-      if (steps[at + by] != -1) continue
-      steps[at + by] = steps[at] + 1
-      queue.push(at + by)
+    for (const by of directions) {
+      const next = at + by
+      if (steps[next] != -1) continue
+      steps[next] = steps[at] + 1
+      queue.push(next)
     }
   }
   let taken = steps.map(s => false)
@@ -38,7 +40,7 @@ function run(seed: int): int {
       if (w.home) continue
       const at = w.y * SIDE + w.x
       let best = at
-      for (const by of [1, -1, SIDE, -SIDE]) {
+      for (const by of directions) {
         const next = at + by
         if (steps[next] >= 0 && steps[next] < steps[best] && !taken[next]) best = next
       }

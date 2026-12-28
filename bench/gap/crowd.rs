@@ -12,17 +12,16 @@ fn around(at: usize) -> [usize; 4] {
 
 pub fn run(seed: i64) -> i64 {
     let mut rng = seed;
-    let mut steps: Vec<i32> = (0..SIDE * SIDE)
-        .map(|i| {
-            rng = (rng * 48271) % 2147483647;
-            let (x, y) = (i % SIDE, i / SIDE);
-            let edge = x == 0 || y == 0 || x == SIDE - 1 || y == SIDE - 1;
-            if edge || (rng >> 12) % 4 == 0 { -2 } else { -1 }
-        })
-        .collect();
+    let mut steps: [i32; SIDE * SIDE] = std::array::from_fn(|i| {
+        rng = (rng * 48271) % 2147483647;
+        let (x, y) = (i % SIDE, i / SIDE);
+        let edge = x == 0 || y == 0 || x == SIDE - 1 || y == SIDE - 1;
+        if edge || (rng >> 12) % 4 == 0 { -2 } else { -1 }
+    });
     let gate = SIDE + 1;
     steps[gate] = 0;
-    let mut queue = vec![gate];
+    let mut queue = Vec::with_capacity(steps.len());
+    queue.push(gate);
     let mut head = 0;
     while head < queue.len() {
         let at = queue[head];
@@ -34,7 +33,7 @@ pub fn run(seed: i64) -> i64 {
         }
         head += 1;
     }
-    let mut taken = vec![false; steps.len()];
+    let mut taken = [false; SIDE * SIDE];
     let mut crowd: Vec<Walker> = queue[1..]
         .iter()
         .rev()

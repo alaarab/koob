@@ -12,14 +12,15 @@ function put(ref bytes: int[], value: int) {
 function take(bytes: int[], ref at: int): int {
   let value = 0
   let shift = 0
-  while (bytes[at] > 127) {
-    value |= (bytes[at] & 127) << shift
+  let byte = bytes[at]
+  at++
+  while (byte > 127) {
+    value |= (byte & 127) << shift
     shift += 7
+    byte = bytes[at]
     at++
   }
-  value |= bytes[at] << shift
-  at++
-  return value
+  return value | byte << shift
 }
 function fold(v: int): int { return v << 1 ^ v >> 63 }
 function unfold(v: int): int { return v >> 1 ^ -(v & 1) }

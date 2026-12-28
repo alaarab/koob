@@ -120,16 +120,34 @@ def compare(name, args, counter):
     commands = build(name, args.checked_rust)
     answers = None
     samples = {k: [] for k in commands}
+    paired = {"built": [], "live": []}
+    noise = []
     for trial in range(args.trials):
         order = list(commands)
-        for way in order[trial % 3:] + order[:trial % 3]:
+        if args.time:
+            # Pair each Koob run with a fresh Rust process. Reverse the order
+            # on alternate trials to balance which program goes first.
+            order = ["Rust", "built", "Rust", "live"]
+            if trial % 2:
+                order.reverse()
+        else:
+            order = order[trial % 3:] + order[:trial % 3]
+        for way in order:
             result, count, peak, elapsed = sample(commands[way], args.seeds, counter, args.time)
             if answers is None:
                 answers = result
             for i, (a, b) in enumerate(zip(answers, result)):
                 if a != b:
                     raise ValueError(f"{name} seed {i or 10000}: Rust {a}, {way} {b}")
+            if name == "packing" and -1 in result:
+                raise ValueError(f"packing: {way} failed to round-trip a state")
             samples[way].append((count, peak, elapsed))
+        if args.time:
+            first, second = samples["Rust"][-2:]
+            noise.append(abs(second[2] / first[2] - 1))
+            ways = [way for way in order if way != "Rust"]
+            for way, rust in zip(ways, (first, second)):
+                paired[way].append(samples[way][-1][2] / rust[2])
 
     def ratios(values):
         rust, built, live = values
@@ -140,8 +158,11 @@ def compare(name, args, counter):
     sizes = "".join(f"{cmd[-1].stat().st_size:8}" for cmd in commands.values())
     row = f"{name:12} {ratios(counts)}  {rss}  {sizes}"
     if args.time:
-        times = [statistics.median(x[2] for x in runs) / args.seeds / 1000 for runs in samples.values()]
-        row += "  " + ratios(times)
+        rust = [x[2] for x in samples["Rust"]]
+        row += f"  {statistics.median(rust) / args.seeds / 1000:10.2f}"
+        for times in paired.values():
+            row += f" {statistics.median(times):7.2f}"
+        row += f" {statistics.median(noise):7.1%}"
     print(row, flush=True)
 
 
@@ -168,7 +189,7 @@ def run():
         print("Control run with Rust overflow checks enabled.")
     print(f"{args.trials} trials, {args.seeds} seeds. B = built, L = live. Live also needs {compiler.stat().st_size} bytes for the compiler.")
     print("workload        Rust MI     B/R     L/R    R KiB  B KiB  L KiB   R bytes B bytes L bytes"
-          + ("   R CPU us     B/R     L/R" if args.time else ""))
+          + ("   R CPU us     B/R     L/R   noise" if args.time else ""))
     for name in args.workloads or sorted(names):
         compare(name, args, counter)
 

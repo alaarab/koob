@@ -1,16 +1,11 @@
 type Piece = { x: int, y: int, hp: int, target: int }
 
-// The low 64 bits of h * 0x100000001b3. A plain product would overflow, which stops the program.
-function spread(h: int): int {
-  const low = (h & 0xffffffff) * 435
-  const high = (h >> 32 & 0xffffffff) * 435 + (low >> 32) + ((h & 0xffffff) << 8)
-  return (high & 0xffffffff) << 32 | low & 0xffffffff
-}
-
 // FNV-1a over every byte of a state, as a replay checks it.
 function add(h: int, value: int): int {
   let next = h
-  for (let shift = 0; shift < 64; shift += 8) next = spread(next ^ (value >> shift & 255))
+  for (let shift = 0; shift < 64; shift += 8) {
+    next = (next ^ (value >> shift & 255)) *% 0x100000001b3
+  }
   return next
 }
 

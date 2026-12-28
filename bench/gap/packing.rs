@@ -35,20 +35,19 @@ fn unfold(v: u64) -> i64 {
     (v >> 1) as i64 ^ -((v & 1) as i64)
 }
 
-fn pack(pieces: &[Piece]) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    put(&mut bytes, pieces.len() as u64);
+fn pack(pieces: &[Piece], bytes: &mut Vec<u8>) {
+    bytes.clear();
+    put(bytes, pieces.len() as u64);
     for p in pieces {
-        put(&mut bytes, p.kind.into());
-        put(&mut bytes, fold(p.x));
-        put(&mut bytes, fold(p.y));
-        put(&mut bytes, p.alive.into());
-        put(&mut bytes, p.tags.len() as u64);
+        put(bytes, p.kind.into());
+        put(bytes, fold(p.x));
+        put(bytes, fold(p.y));
+        put(bytes, p.alive.into());
+        put(bytes, p.tags.len() as u64);
         for &t in &p.tags {
-            put(&mut bytes, t);
+            put(bytes, t);
         }
     }
-    bytes
 }
 
 fn unpack(bytes: &[u8]) -> Vec<Piece> {
@@ -79,9 +78,10 @@ pub fn run(seed: i64) -> i64 {
             }
         })
         .collect();
+    let mut bytes = Vec::new();
     let mut result = 0;
     for _ in 0..6 {
-        let bytes = pack(&pieces);
+        pack(&pieces, &mut bytes);
         if unpack(&bytes) != pieces {
             return -1;
         }

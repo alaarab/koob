@@ -20,7 +20,11 @@ assert.notEqual(a.wasm.state_hash(), first);
 assert.deepEqual(a.state.restore(start), []);
 assert.equal(a.wasm.state_hash(), first);
 assert.deepEqual(a.state.save(), start);
-const messages = b.state.restore(next);
+const original = b.state.save();
+assert.throws(() => b.state.restore(next), /World\.log\.keys\[2\]\.Mood\.Gone/);
+assert.deepEqual(b.state.save(), original);
+const messages = b.state.restore(next, { allowLoss: true });
+assert.equal(messages.length, 2);
 for (const name of ["World.old", "Mood.Gone"]) assert(messages.some(m => m.includes(name)));
 const before = b.wasm.state_hash();
 for (let i = 0; i < next.length; i++) {

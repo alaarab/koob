@@ -1,0 +1,11 @@
+import { increment } from "./other"
+type Item = { id: int }
+type Box<T> = { rows: T[] }
+type Part = { n: int, lives: int }
+enum Expr { End, Wrap(Part) }
+type World = { item: Item, bag: Box<Item>, tree: Expr }
+function start(): World {
+  return { item: { id: 0 }, bag: { rows: [] }, tree: Expr.End }
+}
+function update(ref w: World, input: Input, dt: number) { w.item.id += increment() }
+function draw(w: World) {}

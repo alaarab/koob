@@ -211,6 +211,36 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
 }
 
 fn all(load: impl Fn(&str, Built, &str) -> Result<Script, String>) -> Result<String, String> {
+    let plain = load("plain", built!("plain"), "../save_web/plain")?;
+    let added = load("added", built!("added"), "../save_web/added")?;
+    let mut world = plain.call("update", [plain.call("start", [])?, plain.make("Input")?, (1.0 / 60.0).into()])?;
+    let tick = world.save()?;
+    for version in [&plain, &added, &plain] {
+        world = version.restore(&world.save()?)?;
+        assert_eq!(world.get("item.id")?.int(), 43);
+        assert_eq!(world.get("bag.rows.0.id")?.int(), 17);
+        assert_eq!(world.save()?, tick);
+    }
+    let deep = load("deep", built!("deep"), "../save_web/deep")?;
+    let (boxed, losses) = deep.restore_report(&tick, None)?;
+    assert_eq!(boxed, deep.call("start", [])?);
+    assert_eq!(losses, ["`World.tree.Expr.Wrap[0].lives` was removed or renamed (old int, new <removed>)"]);
+    assert_eq!(deep.restore(&tick).unwrap_err(), losses[0]);
+    let (flat, losses) = plain.restore_report(&boxed.save()?, None)?;
+    assert_eq!(flat.get("tree.0.n")?.int(), 7);
+    assert_eq!(flat.get("tree.0.lives")?.int(), 0);
+    assert_eq!(losses.len(), 1);
+    assert!(losses[0].contains("World.tree.Expr.Wrap[0].next"));
+    let moved = load("moved", built!("moved"), "../save_web/moved")?;
+    let from = "./main.koob::Item";
+    let to = "./items.koob::Entry";
+    let names = [(from, to), ("./main.koob::Box<./main.koob::Item>", "./main.koob::Box<./items.koob::Entry>")];
+    assert!(moved.restore(&tick).unwrap_err().contains("World.item"));
+    assert!(moved.restore_mapped(&tick, None, &[(from, to), (from, to)]).is_err());
+    assert!(moved.restore_mapped(&tick, None, &[(from, "./main.koob::Part")]).is_err());
+    let (back, losses) = moved.restore_mapped(&tick, None, &names)?;
+    assert!(losses.is_empty());
+    assert_eq!(back, moved.call("start", [])?);
     let old = load("old", built!("old"), "../save_web/old")?;
     let new = load("new", built!("new"), "../save_web/new")?;
     let bytes = old.call("start", [])?.save()?;

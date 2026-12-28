@@ -619,11 +619,12 @@ def save_web():
     with tempfile.TemporaryDirectory() as d:
         folder = root / "tests/save_web"
         pages = []
-        for version in ("old", "new"):
+        for version in ("old", "new", "plain", "added", "deep", "moved"):
             path = pathlib.Path(d) / version
             run(compiler, "web", folder / version, "-o", path)
             pages.append(path / "index.html")
-        got = run("node", folder / "test.mjs", *pages).strip()
+        run("node", folder / "names.mjs", *pages[2:])
+        got = run("node", folder / "test.mjs", *pages[:2]).strip()
         assert got == (folder / "start.txt").read_text().strip(), got
         return "the same bytes as Rust, and a changed program played on"
 

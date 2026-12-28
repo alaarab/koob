@@ -1,0 +1,10 @@
+import { Entry } from "./items"
+type Box<T> = { rows: T[] }
+type Part = { n: int, lives: int }
+enum Expr { End, Wrap(Part) }
+type World = { item: Entry, bag: Box<Entry>, tree: Expr }
+function start(): World {
+  return { item: { id: 43 }, bag: { rows: [{ id: 17 }] }, tree: Expr.Wrap({ n: 7, lives: 3 }) }
+}
+function update(ref w: World, input: Input, dt: number) { w.item.id++ }
+function draw(w: World) {}

@@ -210,17 +210,29 @@ Keep the state in a struct, enum, list or map returned by the program. In Rust t
 let bytes = world.save()?;
 // In the next version of the program, start supplies defaults for new fields.
 let fresh = rules.call("start", [])?;
-let (world, changes) = rules.restore_report(&bytes, Some(fresh))?;
-for change in changes { eprintln!("{change}"); }
+let (candidate, changes) = rules.restore_report(&bytes, Some(fresh))?;
+if !changes.is_empty() { return Err(changes.join("\n")); }
+world = candidate;
 ```
 
-- `rules.restore(&bytes)?` uses the type's defaults. Numbers start at zero, booleans at false, text, lists and maps empty, and enums at their first case. A required recursive child needs a value.
-  `restore_into(&bytes, Some(fresh))` keeps defaults from `fresh` in structs and matching enum cases. The saved items replace a list or map as a whole.
-- Fields and cases match by name, case arguments by position. Reordering fields or cases is safe. A rename looks like a removal and an addition.
-  Incompatible fields and removed cases leave the default in place. A map drops keys whose case is gone. `restore_report` also returns up to 64 messages about such changes.
-  To move data to a new name, keep the old field for one version and copy its value after restoring.
-- In a page made by `koob web`, after startup, `koobState.save()` gives a `Uint8Array`. `koobState.restore(bytes)` replaces the running state and returns the messages.
-  A bad file throws and leaves the state alone. In Rust a bad file gives `Err`.
-- The versioned bytes use UTF-8, variable-length signed integers and little-endian floating-point bits at the program's precision.
+- `rules.restore(&bytes)?` and `restore_into(&bytes, Some(fresh))?` refuse to discard a saved value.
+  To decide yourself, `restore_report` returns a candidate and the first 64 losses with a path and the old and new types.
+  For example, changing the type of a field can give `World.items[2].id` with `old int, new string`.
+- Fields and cases match by name, case arguments by position. Reordering fields or cases is safe.
+  New and incompatible fields keep their values from `fresh` in structs and matching cases. Without a base, numbers start at zero,
+  booleans at false, text and collections empty, and enums at their first case. A required recursive child needs a value.
+  Saved lists and maps replace the whole collection. A removed case leaves the default or drops the entry if it was a map key.
+- Structs and enums include their project-relative module path, even for private names and inside type arguments.
+  After moving or renaming a type, use `rules.restore_mapped(&bytes, None, &[("./old.koob::Item", "./items.koob::Entry")])?`.
+  This returns the same pair as `restore_report`. Name each moved type, including nested types and generic specializations.
+  The mapping must be one-to-one and match all fields, cases and payloads. Koob never guesses a rename.
+  To rename a field, keep the old field for one version and copy its value after restoring.
+- In a page made by `koob web`, `koobState.save()` gives a `Uint8Array`.
+  `koobState.restore(bytes)` throws on loss or a damaged file and leaves the running state alone.
+  Pass `{ moves: [["./old.koob::Item", "./items.koob::Entry"]] }` as the second argument to name a move.
+  To accept losses after reviewing the error, retry with `{ allowLoss: true }`. The call returns the loss messages.
+- Saves start with `state` and format byte 2. Earlier development saves are rejected.
+  The bytes use UTF-8, variable-length signed integers and little-endian floating-point bits at the program's precision.
+  Changing to 32-bit numbers rounds saved numbers to that precision.
   A checksum catches accidents. Check the values yourself before trusting another player's save.
   The file and the allocation budget are each limited to 64 MiB, with a smaller budget for small inputs and a depth limit of 500. Shared lists are written once per occurrence.

@@ -1129,6 +1129,7 @@ jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/
 jobs["comparing fuzz results"] = fuzz_output.check
 jobs["runner without Node"] = lambda: run(sys.executable, "tests/without_node.py").strip()
 if os.name == "posix":
+    jobs["runner prepares the build folder"] = lambda: run(sys.executable, "tests/check_build_dirs.py").strip()
     jobs["runner catches incomplete optimized output"] = lambda: run(sys.executable, "tests/check_fuzz_opt.py").strip()
 jobs["first failure before allocation"] = lambda: run(sys.executable, "tests/first_failure.py", compiler).strip()
 jobs["copy coverage limits"] = copy_coverage
@@ -1224,7 +1225,8 @@ jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", com
 jobs["shared rename"] = lambda: run(sys.executable, "tests/shared_rename.py", compiler).strip()
 jobs["member completion"] = lambda: run(sys.executable, "tests/completion.py", compiler).strip()
 jobs["borrowed rows"] = borrowed_rows
-jobs["code that is built into a program"] = built_in
+built_check = "code that is built into a program"
+jobs[built_check] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
 jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "steps", "--test", "no_memory").strip().splitlines()[-1]
 
@@ -1239,6 +1241,10 @@ failed = skips = 0
 # Like each test, each program we start gets 1 GB. Four simultaneous programs can't each take half the
 # computer, and tests on small computers get the same allowance. memory() also checks the actual default.
 os.environ["MAX_MEMORY"] = "1"
+# The live build can replace an empty target while the other build creates target/plain.
+# Make the parent before any of the builds start.
+if word in built_check:
+    (root / "tests/built/target").mkdir(exist_ok=True)
 with concurrent.futures.ThreadPoolExecutor(workers(physical_memory())) as pool:
     todo = {pool.submit(timed, n, j): n for n, j in jobs.items() if word in n}
     for f in concurrent.futures.as_completed(todo):

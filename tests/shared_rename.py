@@ -186,4 +186,45 @@ with tempfile.TemporaryDirectory() as folder:
     e.tell("exit", None)
     assert e.p.wait(5) == 0
 
+# A parameter of an exported function is local too, unless a tag in another file names it.
+with tempfile.TemporaryDirectory() as folder:
+    workspace = pathlib.Path(folder).resolve()
+    code = workspace / "one" / f"a.{ext}"
+    other = workspace / "two" / f"b.{ext}"
+    for path in (code, other):
+        path.parent.mkdir()
+    code.write_text("export function twice(n: int): int { return n * 2 }")
+    e = Editor(compiler, workspace)
+
+    def parameter(name="value"):
+        return e.request("textDocument/rename", {"textDocument": {"uri": code.as_uri()},
+                         "position": {"line": 0, "character": 22}, "newName": name})
+
+    def finished(reply):
+        assert {k: len(v) for k, v in reply.get("result", {}).get("changes", {}).items()} == {code.as_uri(): 2}, reply
+
+    # An unfinished program can't name it.
+    other.write_text("function z(n: int")
+    finished(parameter())
+    if sys.platform != "win32":
+        (other.parent / "up").symlink_to(workspace)
+        finished(parameter())
+        other.write_text("function z(): int { return 1 }")
+        finished(parameter())
+        (other.parent / "up").unlink()
+    # A page can, also under another name for the function and when it returns a number.
+    page = 'import { twice as Twice } from "../one/a"\nfunction shown(): Html { return <p><Twice n={3} /></p> }'
+    other.write_text(page)
+    refused(parameter(), "another program")
+    other.write_text(page + "\nfunction z(: int")
+    refused(parameter(), other.name)
+    # Nobody knows what a file without an end holds.
+    other.write_text(page + "\n/*")
+    refused(parameter(), other.name)
+    # The attributes of an ordinary element are something else.
+    other.write_text(page.replace("<Twice n={3} />", "<b title={3}>n</b>") + "\nfunction z(: int")
+    finished(parameter())
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0
+
 print("Shared rename checks passed")

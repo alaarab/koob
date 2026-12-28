@@ -177,7 +177,7 @@ fn attribute_name(name: &str) -> String {
     }
     RENAMED.iter().find(|r| r.0 == name).map_or(name, |r| r.1).into()
 }
-fn is_component(name: &str) -> bool {
+pub(super) fn is_component(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_uppercase())
 }
 

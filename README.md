@@ -445,7 +445,9 @@ its subfolders. Koob checks your changes while you type, using unsaved edits in 
   across files. Renaming an import alias keeps the exported name. Renaming an export keeps
   existing aliases. Open a folder that includes all callers. For a shared name, the editor
   checks each program that reads a changed file before and after the proposed edits. For a local
-  variable, it checks just that program. A local can have the same name as an unrelated field.
+  variable, it checks just that program. The same goes for a parameter, unless its function is
+  exported and a tag such as `<Card title="Koob" />` in some file could name it. Then it checks each program too.
+  A local can have the same name as an unrelated field.
   If a name would refer to a different definition, a caller would break or a link or unreadable
   file prevents a safe check, the editor stops and tells you where. Review callers outside the
   workspace separately.

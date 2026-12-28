@@ -1,0 +1,13 @@
+const SCALE = 1.0
+function damage(all: Source[], x: number, y: number): number {
+  let total = 0.0
+  for (const s of all) {
+    const dx = s.x - x
+    const dy = s.y - y
+    total += s.power / (s.radius + Math.sqrt(dx * dx + dy * dy))
+  }
+  return total * SCALE
+}
+
+function tick(n: int): int { return n + 1 }
+function power(all: Source[], i: int): number { return all[i].power }

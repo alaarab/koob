@@ -108,10 +108,50 @@ def run(*cmd):
     return r.stdout + (f"exit {r.returncode}: {r.stderr}" if r.returncode else "")
 
 
+def id_maps():
+    """Consecutive IDs, then gaps, then the same consecutive IDs again."""
+    low, high = -(1 << 63), (1 << 63) - 1
+    picks = random.Random(seed)
+    calls, want = [], []
+    for n in (1, 2, 31, 32, 33, 4096, 4097, 8192):
+        for base in (low, -n // 2, high - n + 1, picks.randint(low, high - n + 1)):
+            keys = [base, base + n - 1, low, high, 0, *[base + picks.randrange(n) for _ in range(12)]]
+            picks.shuffle(keys)
+            calls.append(f"play({base}, {n}, {keys})")
+            initial = {base + i: i for i in range(n)}
+            ids = initial.copy()
+            for key in keys * 2:
+                want.append(f"{ids.get(key, -1)} {initial.get(key, -1)}")
+                if key in ids:
+                    del ids[key]
+                else:
+                    ids[key] = n
+            want.append("true" if sorted(ids) == sorted(initial) else "false")
+    return """function play(base: int, n: int, keys: int[]) uses Console {
+  let ids: Record<int, int> = {}
+  for (let i = 0; i < n; i++) ids[base + i] = i
+  const initial = ids
+  for (let pass = 0; pass < 2; pass++) for (const key of keys) {
+    console.log(ids[key] ?? -1, initial[key] ?? -1)
+    if (key in ids) { delete ids[key] } else ids[key] = n
+  }
+  console.log(Object.keys(ids) == Object.keys(initial))
+}
+function main() uses Console {
+""" + "\n".join(calls) + "\n}\n", "\n".join(want) + "\n"
+
+
 count = 0
-enough = Enough(seconds, programs=20, built=1)
 with tempfile.TemporaryDirectory() as d:
     source, exe = pathlib.Path(d, "p." + pathlib.Path(compiler).name), pathlib.Path(d, "p.out")
+    code, want = id_maps()
+    source.write_text(code)
+    for how, text in [("run", run(compiler, "run", source)), ("build", run(compiler, "build", source, "-o", exe) or run(exe))]:
+        if text != want:
+            a, b = text.splitlines(), want.splitlines()
+            i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+            sys.exit(f"seed {seed}, {how} integer ID maps line {i + 1}: got {a[i:i+1]}, expected {b[i:i+1]}")
+    enough = Enough(seconds, programs=20, built=1)
     while enough.more(programs=count, built=(count + 19) // 20):
         code, want = program()
         source.write_text(code)

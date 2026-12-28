@@ -172,6 +172,13 @@ pub enum Global {
     Generic(usize),
 }
 
+pub enum Caller {
+    Test(usize),
+    Function(usize),
+    // The check with stand-in types, even before the first call.
+    Generic(usize),
+}
+
 pub enum Generic<'a> {
     Func(&'a Func),
     Struct(&'a Struct),
@@ -220,7 +227,7 @@ impl Special {
         matches!(self, Special::Map | Special::Filter | Special::Any | Special::All | Special::Position | Special::Sum | Special::SortBy)
     }
     /// Whether a program can have its own function with this name.
-    fn replaceable(self) -> bool {
+    pub(crate) fn replaceable(self) -> bool {
         self.each() || self as u8 >= Special::Reduce as u8
     }
     fn rounds(self) -> bool {
@@ -240,6 +247,10 @@ pub const SPECIALS: [(&str, Special); 29] = [
     ("reverse", Special::Reverse), ("charCodeAt", Special::CharCode), ("toString", Special::Text),
 ];
 
+pub fn builtin_type(name: &str) -> bool {
+    matches!(name, "int" | "number" | "boolean" | "string")
+}
+
 pub fn belongs(name: &str) -> String {
     format!("`{name}` belongs to the language, so this needs another name, such as `{name}_`")
 }
@@ -255,7 +266,7 @@ const F: Ty = Ty::Float;
 /// Builtins whose result is a list of what the table says.
 pub const LISTS: [&str; 2] = ["args", "list_files"];
 /// (name, parameters, result, effects, the runtime function's name after `rt_`)
-pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 38] = [
+pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 40] = [
     ("Date.now", &[], I, 1, "now"),
     ("sleep", &[I], Ty::Unit, 1, "sleep"),
     ("randomInt", &[I], I, 2, "random"),
@@ -263,6 +274,7 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 38] = [
     ("writeFile", &[T, T], Ty::Unit, 4, "write_file"),
     ("fileExists", &[T], Ty::Bool, 4, "file_exists"),
     ("isTextFile", &[T], Ty::Bool, 4, "text_file"),
+    ("console.readLine", &[], T, 8, "read_line"),
     ("readInput", &[], T, 8, "read_input"),
     ("listFiles", &[T], T, 4, "list_files"),
     ("args", &[], T, 8, "args"),
@@ -277,7 +289,7 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 38] = [
     // What `drive` uses.
     ("Play.game", &[I], Ty::Unit, 0, "play_game"),
     ("Play.step", &[], Ty::Unit, 0, "play_step"),
-    ("Play.sample", &[I], Ty::Unit, 0, "play_sample"),
+    ("Play\u{1}999999.sample", &[I, Ty::Empty], Ty::Unit, 0, "play_sample"),
     ("Play.record", &[], Ty::Unit, 16, "play_record"),
     ("Play.picture", &[T], Ty::Unit, 16, "play_picture"),
     ("tone", &[F, F, F, F], Ty::Unit, 32, "tone"),
@@ -292,6 +304,7 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 38] = [
     ("String.fromCodePoint", &[I], T, 0, "char"),
     ("isInt", &[T], Ty::Bool, 0, "is_int"),
     ("parseInt", &[T], I, 0, "parse_int"),
+    ("Number.parseIntOr", &[T, I], I, 0, "parse_int_or"),
     ("isNumber", &[T], Ty::Bool, 0, "is_float"),
     ("parseFloat", &[T], F, 0, "checked_float"),
     ("Number.parseFloat", &[T], F, 0, "checked_float"),
@@ -340,6 +353,13 @@ impl Given {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Local {
+    Binding(usize),
+    /// Loop variables, lambda arguments and names introduced by match arms.
+    Line(u32, Sym),
+}
+
 static PROGRAMS: AtomicU32 = AtomicU32::new(1);
 
 pub struct Program<'a> {
@@ -350,6 +370,7 @@ pub struct Program<'a> {
     pub tests: Vec<(usize, &'a Test)>,
     pub rules: Vec<(usize, &'a Rule)>,
     pub consts: Vec<(usize, &'a Const)>,
+    pub tables: crate::tables::Tables,
     pub structs: Grow<(usize, Of<'a, Struct>)>,
     pub enums: Grow<(usize, Of<'a, Enum>)>,
     /// What has type parameters.
@@ -369,6 +390,10 @@ pub struct Program<'a> {
     /// The names that each file sees. One that isn't in here sees all.
     sees: HashMap<usize, &'a HashMap<Sym, Sym>>,
     pub changing: Changing,
+    /// Inferred local types for editor hovers, before the checked program goes away.
+    pub locals: Option<RefCell<Vec<(usize, Local, Ty)>>>,
+    /// (file, occurrence, type file, type name) before specializations disappear.
+    pub fields: Option<RefCell<Vec<(usize, usize, usize, Sym)>>>,
     pub names: &'a Names,
     pub types: Types,
     pub len: Sym,
@@ -378,6 +403,9 @@ pub struct Program<'a> {
     /// The functions made out of generic ones that a definition calls: whether it is a test, its
     /// number, and the function.
     pub calls: RefCell<Vec<(bool, usize, usize)>>,
+    /// Only for map. Unlike token dependencies, excludes locals and fields
+    /// with the same name. (caller, use line, resolved declaration).
+    pub references: Option<RefCell<Vec<(Caller, u32, Global)>>>,
     /// What functions are when they are given to other functions, by the struct that stands for each.
     /// The struct holds what the function uses from around it.
     pub given: RefCell<HashMap<u32, Rc<Given>>>,
@@ -502,6 +530,12 @@ impl<'a> Program<'a> {
     pub fn is_made(&self, i: usize) -> bool {
         matches!(self.funcs[i].1, Of::Made(_))
     }
+    /// Initializers have already run. A script needs their values, never their code.
+    pub fn runtime_functions(&self) -> impl Iterator<Item = usize> + use<'_, 'a> {
+        (0..self.funcs.len()).filter(|&i| {
+            !self.is_made(i) || !matches!(self.by_name.get(&self.funcs[i].1.name), Some(Global::Const(_)))
+        })
+    }
     /// The linker leaves an untagged name only where a caller can pick one definition.
     pub fn entry_name(&self, i: usize) -> Option<&str> {
         let name = self.names.get(self.funcs[i].1.name);
@@ -556,7 +590,7 @@ impl<'a> Program<'a> {
                 ("boolean" | "bool", _) => Ok(Ty::Bool),
                 ("string", _) => Ok(Ty::Text),
                 (name, _) => {
-                    let same = [("str", "string"), ("String", "string"), ("float", "number"), ("double", "number"), ("f32", "number"), ("f64", "number"),
+                    let same = [("str", "string"), ("String", "string"), ("Boolean", "boolean"), ("Number", "number"), ("float", "number"), ("double", "number"), ("f32", "number"), ("f64", "number"),
                         ("integer", "int"), ("Int", "int"), ("i32", "int"), ("i64", "int"), ("u32", "int"), ("bigint", "int")];
                     let hint = same.iter().find(|s| s.0 == name).map_or(String::new(), |s| format!(". Write `{}`", s.1));
                     err(line, format!("there is no type `{name}`{hint}"))
@@ -608,6 +642,17 @@ impl<'a> Program<'a> {
         let ok = self.allowed(g, &types[..types.len().min(g.types().len())], line);
         self.asking.borrow_mut().pop();
         ok?;
+        // The constraint can require a field even when the body never reads it.
+        if let Some(fields) = &self.fields {
+            for (param, &ty) in g.types().iter().zip(types) {
+                if let (Limit::Fields(_), Ty::Struct(i)) = (&param.limit, ty) {
+                    if !self.is_open(ty) {
+                        let (file, record) = &self.structs[i as usize];
+                        fields.borrow_mut().push((self.generics[k].0, param.site as usize, *file, record.name));
+                    }
+                }
+            }
+        }
         Ok(None)
     }
     fn remember(&self, k: usize, types: Vec<Ty>, g: Global) {
@@ -991,11 +1036,7 @@ impl<'a> Program<'a> {
 }
 
 /// Each error comes with the index of its file.
-pub fn check<'a>(files: &[&'a File], names: &'a Names) -> Result<Program<'a>, Vec<(usize, Error)>> {
-    check_with(files, names, None)
-}
-/// The same for a page, whose state has this name.
-pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) -> Result<Program<'a>, Vec<(usize, Error)>> {
+pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, references: bool) -> Result<Program<'a>, Vec<(usize, Error)>> {
     let mut errors = vec![];
     let mut p = Program {
         funcs: Grow::default(),
@@ -1003,6 +1044,7 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         tests: vec![],
         rules: vec![],
         consts: vec![],
+        tables: Default::default(),
         structs: Grow::default(),
         enums: Grow::default(),
         generics: vec![],
@@ -1014,11 +1056,14 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         by_name: HashMap::new(),
         sees: files.iter().enumerate().filter_map(|(i, f)| Some((f.file.unwrap_or(i), f.sees.as_ref()?))).collect(),
         changing: Changing::new(files),
+        locals: names.locate.then(RefCell::default),
+        fields: names.locate.then(RefCell::default),
         names,
         types: Types::default(),
         len: names.find("length").unwrap(),
         inferred: RefCell::default(),
         calls: RefCell::default(),
+        references: references.then(RefCell::default),
         given: RefCell::default(),
         named: RefCell::default(),
         written: Grow::default(),
@@ -1044,10 +1089,9 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
         let added = fi == 0 || f.file.is_some();
         let fi = f.file.unwrap_or(fi);
         let mut define = |name: Sym, line: u32, g: Global| {
-            let builtin_type = matches!(names.get(name), "int" | "number" | "boolean" | "string");
             let (n, old) = (name, by_name.insert(name, g));
             // A program can have its own function with the name of a list function.
-            if old.is_some_and(|o| !matches!(o, Global::Special(s) if s.replaceable())) || builtin_type {
+            if old.is_some_and(|o| !matches!(o, Global::Special(s) if s.replaceable())) || builtin_type(names.get(name)) {
                 let name = names.get(name);
                 let msg = if name.starts_with(RULE) { "there are two rules with this name".into() } else if library.contains(&n) && !added { belongs(name) } else { format!("`{name}` is already defined") };
                 errors.push((fi, Error { line, msg }));
@@ -1105,7 +1149,7 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
     let mut stand_ins = vec![];
     for (fi, g) in &p.generics {
         let all = p.stand_ins(*fi, g).and_then(|all| {
-            let own = |g| matches!(p.names.get(g), "int" | "number" | "boolean" | "string");
+            let own = |g| builtin_type(p.names.get(g));
             if let Some(q) = g.types().iter().find(|q| own(q.name)) {
                 return err(g.line(), format!("`{}` is a type already, so a type parameter needs another name", names.get(q.name)));
             }
@@ -1137,14 +1181,28 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
     if let Err(e) = p.settle() {
         errors.push(e);
     }
-    for &(fi, c) in &p.consts {
-        if !literal(&c.value) {
-            let msg = "a constant outside of a function has to be a number, a string, `true` or `false`. For a list, write a function, as in `function colors(): string[] { return [\"red\"] }`".into();
-            errors.push((fi, Error { line: c.line, msg }));
-        }
-    }
     if !errors.is_empty() {
         return Err(errors);
+    }
+    p.tables.types.resize_with(p.consts.len(), Default::default);
+    for i in crate::tables::type_order(&p) {
+        p.constant_type(i, 0).map_err(|e| vec![(p.tables.file.get().unwrap_or(p.consts[i].0), e)])?;
+    }
+    for (i, &(file, c)) in p.consts.iter().enumerate() {
+        let ty = p.tables.types[i].get().unwrap();
+        // Literals already have an instruction of their own. Other initializers are
+        // ordinary, private, effect-free functions with no arguments.
+        let init = if literal(&c.value) && c.ty.is_none() {
+            None
+        } else {
+            let f = Func {
+                name: c.name, line: c.line, types: vec![], params: vec![], ret: Some(TypeExpr::Known(ty)), uses: 0,
+                body: value_block(c.value.clone()), export: false, declared: false, print: c.print.clone(),
+            };
+            p.signatures.push(Signature { params: vec![], refs: vec![], ret: ty });
+            Some(p.funcs.push((file, Of::Made(Box::new(f)))))
+        };
+        p.tables.init.push(init);
     }
     // With types that stand for all others first, which finds most mistakes where they are.
     for ((fi, g), all) in p.generics.iter().zip(&stand_ins) {
@@ -1213,7 +1271,13 @@ pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) 
             _ => errors.push((file, Error { line: c.line, msg: "FLOAT_BITS can be 32 or 64".into() })),
         }
     }
-    if errors.is_empty() { Ok(p) } else { Err(errors) }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    if p.tables.init.iter().any(Option::is_some) {
+        crate::tables::evaluate(&mut p).map_err(|e| vec![e])?;
+    }
+    Ok(p)
 }
 
 struct Checker<'p, 'a> {
@@ -1227,10 +1291,12 @@ struct Checker<'p, 'a> {
     ret: Ty,
     allowed: Effects,
     owner: String,
+    constant: usize,
     loops: u32,
     /// Whether this is a test, and its number or that of the function. `None` if this only looks
     /// for mistakes, because no code comes from it.
     of: Option<(bool, usize)>,
+    generic: Option<usize>,
     /// Whether this is inside `x => value`.
     each: bool,
     /// Whether the next expression will be rounded, so a division of two ints can stay exact.
@@ -1256,6 +1322,46 @@ enum Function {
 }
 
 impl<'a> Program<'a> {
+    /// Find the type in the scope of the declaration, even if the first use
+    /// comes earlier or has a local variable with the same name.
+    fn constant_type(&self, i: usize, depth: usize) -> Res<Ty> {
+        let (file, c) = self.consts[i];
+        let name = self.names.get(c.name);
+        let slot = &self.tables.types[i];
+        if let Some(t) = slot.get() {
+            if t == Ty::Never {
+                self.tables.file.set(Some(file));
+                return err(c.line, format!("the value of `{name}` depends on itself"));
+            }
+            return Ok(t);
+        }
+        if depth > 128 {
+            return err(c.line, "constants are nested too deeply".into());
+        }
+        slot.set(Some(Ty::Never));
+        let result = (|| {
+            let mut check = Checker::new(self, file, Ty::Unit, 0, format!("the constant `{name}`"));
+            check.constant = depth + 1;
+            let ty = if let Some(t) = &c.ty {
+                let t = self.resolve(t, c.line)?;
+                check.settle(c.line)?;
+                check.value(&c.value, t, "this constant")?;
+                t
+            } else {
+                check.expr(&c.value, Ty::Unit)?
+            };
+            match ty {
+                Ty::Unit | Ty::Never => err(c.line, "this has no value to name".into()),
+                Ty::Empty => err(c.line, format!("say what it holds, as in `{name}: int[] = []` or `{name}: Record<string, int> = {{}}`")),
+                _ => Ok(ty),
+            }
+        })();
+        if result.is_err() && self.tables.file.get().is_none() {
+            self.tables.file.set(Some(file));
+        }
+        slot.set(result.as_ref().ok().copied());
+        result
+    }
     /// Checks what a function does. `i` is its number, if there will be code for it.
     fn function(&self, file: usize, f: &Func, sig: &Signature, i: Option<usize>) -> Res<()> {
         // Check the actual signature here, including each use of a generic function.
@@ -1272,6 +1378,11 @@ impl<'a> Program<'a> {
         let mut c = Checker::new(self, file, sig.ret, f.uses, owner);
         c.vars = sig.params.clone();
         c.of = i.map(|i| (false, i));
+        if i.is_none() && self.references.is_some() {
+            if let Some(&Global::Generic(k)) = self.by_name.get(&f.name) {
+                c.generic = Some(k);
+            }
+        }
         for (q, s) in f.params.iter().zip(&sig.params) {
             if let Some(d) = &q.default {
                 c.value(d, s.1, "the default")?;
@@ -1288,7 +1399,17 @@ impl<'a> Program<'a> {
 
 impl<'p, 'a> Checker<'p, 'a> {
     fn new(p: &'p Program<'a>, file: usize, ret: Ty, allowed: Effects, owner: String) -> Self {
-        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, loops: 0, of: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
+        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, constant: 0, loops: 0, of: None, generic: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
+    }
+    fn reference(&self, line: u32, target: Global) {
+        let Some(uses) = &self.p.references else { return };
+        let caller = match (self.of, self.generic) {
+            (Some((true, i)), _) => Caller::Test(i),
+            (Some((false, i)), _) => Caller::Function(i),
+            (_, Some(k)) => Caller::Generic(k),
+            _ => return,
+        };
+        uses.borrow_mut().push((caller, line, target));
     }
     fn matches(&self, got: Ty, want: Ty) -> bool {
         got == want || got == Ty::Never || got == Ty::Empty && matches!(want, Ty::List(_) | Ty::Map(_))
@@ -1300,6 +1421,11 @@ impl<'p, 'a> Checker<'p, 'a> {
             let number = |t| matches!(t, Ty::Int | Ty::Float);
             let hint = match (got, want) {
                 (t, Ty::Text) if number(t) => ". Write `String(x)`",
+                (Ty::Text, Ty::Int) => ". Use `parseInt(s)` for a whole number",
+                (Ty::Text, Ty::Float) => ". Use `parseFloat(s)` for a number",
+                (Ty::Text, Ty::Bool) => ". To check for text, write `s != \"\"`",
+                (t, Ty::Bool) if number(t) => ". Compare it with a number, as in `x != 0`",
+                (Ty::Unit, _) if what == "the returned value" => ". Put a value after `return` on the same line",
                 (Ty::List(a), Ty::List(b)) if number(self.p.types.item(a)) && self.p.types.item(b) == Ty::Text => ". Write `list.map(x => String(x))`",
                 _ => "",
             };
@@ -1388,9 +1514,14 @@ impl<'p, 'a> Checker<'p, 'a> {
         self.vars.truncate(depth);
         Ok(if ends { Ty::Never } else { t })
     }
+    fn local_type(&self, local: Local, ty: Ty) {
+        if let Some(locals) = &self.p.locals {
+            locals.borrow_mut().push((self.file, local, ty));
+        }
+    }
     fn stmt(&mut self, s: &Stmt, ends: &mut bool) -> Res<()> {
         match &s.kind {
-            StmtKind::Let { name, mutable, ty, value } => {
+            StmtKind::Let { binding, name, mutable, ty, value } => {
                 let t = match ty {
                     Some(t) => {
                         let t = self.p.resolve(t, s.line)?;
@@ -1406,7 +1537,10 @@ impl<'p, 'a> Checker<'p, 'a> {
                         let n = self.p.names.get(*name);
                         return err(s.line, format!("say what it holds, as in `{n}: int[] = []` or `{n}: Record<string, int> = {{}}`"));
                     }
-                    _ => self.vars.push((*name, t, *mutable)),
+                    _ => {
+                        self.local_type(binding.map_or(Local::Line(s.line, *name), Local::Binding), t);
+                        self.vars.push((*name, t, *mutable));
+                    }
                 }
             }
             StmtKind::Assign(place, op, e) => {
@@ -1470,6 +1604,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         return err(s.line, format!("`for` needs a list or a string, not {t}"));
                     }
                 };
+                self.local_type(Local::Line(s.line, *name), t);
                 self.vars.push((*name, t, false));
                 self.items.push(*name);
                 self.body(body)?;
@@ -1502,7 +1637,8 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loops == 0 {
-                    return err(s.line, "this only works in a loop".into());
+                    let action = if matches!(s.kind, StmtKind::Break) { "break" } else { "continue" };
+                    return err(s.line, format!("`{action}` only works inside a loop. To leave a function, use `return`"));
                 }
                 *ends = true;
             }
@@ -1554,12 +1690,13 @@ impl<'p, 'a> Checker<'p, 'a> {
                     Some(_) if self.copies.contains(n) => err(e.line, format!("`{name}` is a copy here, so it can't change. To let this function change it, the one that gets it needs `ref` in its type, as in `f: (ref {name}: ...) => void`")),
                     Some(_) if self.items.contains(n) => err(e.line, format!("`{name}` is a copy of the list's item, so it can't change. Change the item in the list, as in `for (const x of list) x.count++`, which needs a list that has a name")),
                     Some(_) => err(e.line, format!("`{name}` can't change, and neither can anything in it. Declare it with `let`")),
+                    None if matches!(self.p.by_name.get(n), Some(Global::Const(_))) => err(e.line, format!("`{name}` is a constant. Make a copy with `let` to change it")),
                     None => err(e.line, format!("there is no variable `{name}`")),
                 }
             }
             Kind::Field(x, f) => {
                 let t = self.place(x)?;
-                self.field(t, *f, e.line)
+                self.field(t, *f, e.line, e.site)
             }
             Kind::Index(x, i, _) => {
                 let (key, what, item) = match self.place(x)? {
@@ -1573,10 +1710,16 @@ impl<'p, 'a> Checker<'p, 'a> {
             _ => err(e.line, "this can't be changed".into()),
         }
     }
-    fn field(&self, t: Ty, f: Sym, line: u32) -> Res<Ty> {
+    fn field(&self, t: Ty, f: Sym, line: u32, site: u32) -> Res<Ty> {
         let name = self.p.names.get(f);
         if let Ty::Struct(s) = t {
             if let Some((t, _)) = self.p.types.field(s, f) {
+                if let (Some(fields), Some(id)) = (&self.p.fields, site.checked_sub(1)) {
+                    if !self.p.is_open(Ty::Struct(s)) {
+                        let (file, record) = &self.p.structs[s as usize];
+                        fields.borrow_mut().push((self.file, id as usize, *file, record.name));
+                    }
+                }
                 return Ok(t);
             }
         }
@@ -1589,6 +1732,14 @@ impl<'p, 'a> Checker<'p, 'a> {
         if self.p.is_open(t) {
             let t = self.p.show(t);
             return err(line, format!("{t} can be any type here, so it has no field `{name}`. To allow only types that have it, write `<{t} extends {{ {name}: ... }}>`"));
+        }
+        if let Ty::Struct(s) = t {
+            let fields = &self.p.types.structs[s as usize].fields;
+            let choices = fields.iter().take(6).map(|f| format!("`{}`", self.p.names.get(f.0))).collect::<Vec<_>>();
+            if !choices.is_empty() {
+                let more = if fields.len() > choices.len() { ", ..." } else { "" };
+                return err(line, format!("{} has no field `{name}`. Its fields are {}{more}", self.p.show(t), choices.join(", ")));
+            }
         }
         err(line, format!("{} has no field `{name}`{hint}", self.p.show(t)))
     }
@@ -1648,6 +1799,10 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             (Pattern::Int(_), Ty::Int) | (Pattern::Bool(_), Ty::Bool) | (Pattern::Text(_), Ty::Text) => Ok(()),
             (Pattern::Case(n, names, of), Ty::Enum(i)) => {
+                if let Some(fields) = &p.fields {
+                    let (file, en) = &p.enums[i as usize];
+                    fields.borrow_mut().push((self.file, arm.first as usize, *file, en.name));
+                }
                 let e = &p.types.enums[i as usize];
                 let f = p.names.get(*n);
                 if let Some(of) = of.filter(|&of| of != e.name) {
@@ -1676,6 +1831,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         if names[..i].contains(&Some(*n)) {
                             return err(arm.line, format!("`{}` is used twice", p.names.get(*n)));
                         }
+                        self.local_type(Local::Line(arm.line, *n), p.types.held(&e.cases[c], i));
                         self.vars.push((*n, p.types.held(&e.cases[c], i), false));
                     }
                 }
@@ -1771,6 +1927,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             (Special::Map, Ty::List(w)) => self.p.types.item(w),
             _ => Ty::Unit,
         };
+        self.local_type(Local::Line(args[1].line, *x), self.p.types.item(l));
         self.vars.push((*x, self.p.types.item(l), false));
         self.items.push(*x);
         let (loops, each) = (std::mem::replace(&mut self.loops, 0), std::mem::replace(&mut self.each, true));
@@ -1792,7 +1949,12 @@ impl<'p, 'a> Checker<'p, 'a> {
                 Special::SortBy => "a number or a string",
                 _ => "a boolean",
             };
-            return err(body.line, format!("`{name}` needs {needs} for each item, not {}", self.p.show(v)));
+            let hint = match (needs, v) {
+                ("a boolean", Ty::Int | Ty::Float) => ". Return a comparison, as in `x => x != 0`",
+                ("a boolean", Ty::Text) => ". Return a comparison, as in `s => s != \"\"`",
+                _ => "",
+            };
+            return err(body.line, format!("`{name}` needs {needs} for each item, not {}{hint}", self.p.show(v)));
         }
         Ok(out)
     }
@@ -1843,6 +2005,7 @@ impl<'p, 'a> Checker<'p, 'a> {
         match (op, t) {
             (_, Ty::Int) | (Op::Add, Ty::Text) => Ok(t),
             (_, Ty::Float) if !op.bits() => Ok(t),
+            (_, Ty::Float) => err(line, format!("{} doesn't work on number. Use `int(x)` to drop the fractional part first", symbol(op))),
             (_, Ty::Bool) if op.bits() => err(line, format!("{} works on ints. For booleans there are `&&`, `||` and `!=`", symbol(op))),
             _ => err(line, format!("{} doesn't work on {}{}", symbol(op), self.p.show(t), self.open(t))),
         }
@@ -1862,6 +2025,9 @@ impl<'p, 'a> Checker<'p, 'a> {
             return Ok(());
         }
         let m = effect_names(missing);
+        if self.constant > 0 {
+            return err(line, format!("`{name}` uses {m}. A constant can only use functions without effects"));
+        }
         let fix = if let Some((true, _)) = self.of {
             format!("Fake it with `test(\"...\", {{ {m}: fake }}, () => ...)`, or allow it with `{m}: real`")
         } else {
@@ -1953,7 +2119,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             _ => true,
         });
         let hidden = ["Page.", "Play.", MADE];
-        let near = all.map(|g| self.p.names.get(*g.0)).filter(|n| !hidden.iter().any(|h| n.starts_with(h)) && !Names::is_builtin(n));
+        let near = all.map(|g| g.0).chain(&self.p.names.suggestions).map(|&n| self.p.names.get(n)).filter(|n| !hidden.iter().any(|h| n.starts_with(h)) && !Names::is_builtin(n));
         let low = last.to_lowercase();
         let of = name.split_once('.').map_or(String::new(), |n| n.0.to_lowercase());
         if low == "log" && of != "math" {
@@ -1961,6 +2127,9 @@ impl<'p, 'a> Checker<'p, 'a> {
         }
         if ["console", "output", "out", "stdout", "io", "process"].contains(&&*of) && !low.starts_with("read") && low != "input" && low != "error" {
             return ". Use `console.log(x)`".into();
+        }
+        if matches!(&*low, "readline" | "getline") {
+            return ". Use `console.readLine()` for one line or `readInput()` for all of the input".into();
         }
         if of == "input" || of == "stdin" {
             return ". Use `readInput()` for all of the input, and `readInput().lines()` for its lines".into();
@@ -2310,7 +2479,10 @@ impl<'p, 'a> Checker<'p, 'a> {
         if let Some((test, i)) = self.of {
             let made = p.func_for(k, types, e.line)?;
             e.made.set(made as u32);
+            self.reference(e.line, Global::Func(made));
             p.calls.borrow_mut().push((test, i, made));
+        } else {
+            self.reference(e.line, Global::Generic(k));
         }
         Ok(ret)
     }
@@ -2609,6 +2781,14 @@ impl<'p, 'a> Checker<'p, 'a> {
     /// `Option.Some(x)`.
     fn case_named(&mut self, e: &Expr, g: Global, case: Sym, args: &[Expr], want: Ty) -> Res<Ty> {
         let p = self.p;
+        if let (Some(fields), Some(id)) = (&p.fields, e.site.checked_sub(1)) {
+            let (file, name) = match g {
+                Global::Enum(i) => (p.enums[i as usize].0, p.enums[i as usize].1.name),
+                Global::Generic(k) => (p.generics[k].0, p.generics[k].1.name()),
+                _ => unreachable!(),
+            };
+            fields.borrow_mut().push((self.file, id as usize, file, name));
+        }
         let k = match g {
             Global::Enum(i) => return self.case(i, case, args, &[], e.line),
             Global::Generic(k) => k,
@@ -2666,11 +2846,16 @@ impl<'p, 'a> Checker<'p, 'a> {
                     return err(e.line, format!("`{0}` is a function, so this can only call it, as in `{0}(...)`, or give it to another function", p.names.get(*n)));
                 }
                 (Some(v), _) => v.1,
-                (None, Some(&Global::Const(i))) => self.expr(&p.consts[i].1.value, Ty::Unit)?,
+                (None, Some(&Global::Const(i))) => {
+                    self.reference(e.line, Global::Const(i));
+                    p.constant_type(i, self.constant)?
+                }
                 _ => {
                     let name = p.names.get(*n);
                     let hint = match (self.enum_with(*n), name) {
                         (Some(x), _) => format!(". Write `{x}.{name}`"),
+                        (_, "NaN") => ". Write `0 / 0` for NaN and `Number.isNaN(x)` to test for it".into(),
+                        (_, "Infinity") => ". Write `1 / 0` for infinity".into(),
                         (_, "stdin" | "Input") => ". The input is `readInput()`".into(),
                         (_, "stdout" | "Console" | "process") => ". `console.log(x)` prints".into(),
                         (_, "null" | "None" | "nil") => ". Use an `enum` with a case for nothing".into(),
@@ -2696,7 +2881,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         _ => {}
                     }
                 }
-                self.field(t, *f, e.line)?
+                self.field(t, *f, e.line, e.site)?
             }
             Kind::Index(x, i, _) => {
                 let t = self.expr(x, Ty::Unit)?;
@@ -2793,20 +2978,29 @@ impl<'p, 'a> Checker<'p, 'a> {
                 let name = p.names.get(p.types.structs[s as usize].name);
                 for (i, x) in given.iter().enumerate() {
                     let Some(f) = x.name else { return err(x.key.line, format!("`{name}` has fixed fields, so this can't be a key")) };
-                    let t = self.field(Ty::Struct(s), f, x.value.line)?;
+                    let t = self.field(Ty::Struct(s), f, x.value.line, x.key.site)?;
                     let f_name = p.names.get(f);
                     if given[..i].iter().any(|g| g.name == x.name) {
                         return err(x.value.line, format!("`{f_name}` is given twice"));
                     }
                     self.value(&x.value, t, &format!("`{f_name}`"))?;
                 }
-                let missing = p.types.structs[s as usize].fields.iter().find(|f| !given.iter().any(|g| g.name == Some(f.0)));
-                if let (Some(f), None) = (missing, rest) {
-                    return err(e.line, format!("`{name}` also needs `{}`", p.names.get(f.0)));
+                // Every given field is known and occurs once. A spread supplies the rest.
+                let fields = &p.types.structs[s as usize].fields;
+                if rest.is_none() && given.len() < fields.len() {
+                    let missing = fields.iter().filter(|f| !given.iter().any(|g| g.name == Some(f.0)));
+                    let show: Vec<_> = missing.take(6).map(|f| format!("`{}: {}`", p.names.get(f.0), p.show(f.1))).collect();
+                    let left = fields.len() - given.len() - show.len();
+                    let more = if left == 0 { String::new() } else { format!(" and {left} more") };
+                    return err(e.line, format!("`{}` also needs {}{more}", p.show(Ty::Struct(s)), show.join(", ")));
                 }
                 Ty::Struct(s)
             }
-            Kind::Neg(x) => match self.expr(x, Ty::Unit)? {
+            Kind::SortKey(SortKey::Text, x) => match self.expr(x, Ty::Unit)? {
+                Ty::Text => Ty::Text,
+                t => return err(e.line, format!("`localeCompare` needs a string, got {}", p.show(t))),
+            },
+            Kind::Neg(x) | Kind::SortKey(_, x) => match self.expr(x, Ty::Unit)? {
                 t @ (Ty::Int | Ty::Float) => t,
                 t => return err(e.line, format!("`-` doesn't work on {}", p.show(t))),
             },
@@ -2858,7 +3052,13 @@ impl<'p, 'a> Checker<'p, 'a> {
                     if let (true, Kind::Bin(o, ..)) = (op.bits() && tb == Ty::Bool, &b.kind) {
                         return err(e.line, format!("{0} comes first here, before {1}, as in JavaScript. Write `(a {2} b)` with parentheses", symbol(*o), symbol(*op), symbol(*op).trim_matches('`')));
                     }
-                    return err(e.line, format!("{} needs two values of one type, not {x} and {y}{}", symbol(*op), if self.p.is_open(ta) { self.open(ta) } else { self.open(tb) }));
+                    let hint = match (ta, tb) {
+                        (Ty::Text, Ty::Int) | (Ty::Int, Ty::Text) => ". Use `parseInt(s)` for a whole number".into(),
+                        (Ty::Text, Ty::Float) | (Ty::Float, Ty::Text) => ". Use `parseFloat(s)` for a number".into(),
+                        _ if p.is_open(ta) => self.open(ta),
+                        _ => self.open(tb),
+                    };
+                    return err(e.line, format!("{} needs two values of one type, not {x} and {y}{hint}", symbol(*op)));
                 }
                 match op {
                     Op::Eq | Op::Ne if !matches!(ta, Ty::Unit | Ty::Never | Ty::Empty) => Ty::Bool,
@@ -2907,6 +3107,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 let Some(&Global::Func(i)) = p.by_name.get(n) else {
                     return err(e.line, format!("there is no function `{name}`. `<{name}>` calls one that returns Html"));
                 };
+                self.reference(e.line, Global::Func(i));
                 let (sig, func) = (&p.signatures[i], &p.funcs[i].1);
                 if let Some(&k) = sig.refs.first() {
                     return err(e.line, format!("`{name}` changes `{}`, and a page can't change while it is shown", p.names.get(sig.params[k].0)));
@@ -2996,7 +3197,14 @@ impl<'p, 'a> Checker<'p, 'a> {
                         let (_, params, ret, uses, runtime) = BUILTINS[i];
                         count(params.len())?;
                         for (a, &t) in args.iter().zip(params) {
-                            self.value(a, t, "this argument")?;
+                            // The replay driver passes a one-item list of the world's or result's type.
+                            if t == Ty::Empty {
+                                if !matches!(self.expr(a, Ty::Unit)?, Ty::List(_)) {
+                                    return err(e.line, "expected a list".into());
+                                }
+                            } else {
+                                self.value(a, t, "this argument")?;
+                            }
                         }
                         self.uses(name, uses, e.line)?;
                         if LISTS.contains(&runtime) { p.types.list_of(Ty::Text) } else { ret }
@@ -3022,6 +3230,9 @@ impl<'p, 'a> Checker<'p, 'a> {
                         self.over_list(s, name, args, want)?
                     }
                     Some(&Global::Special(Special::Reduce)) => {
+                        if args.len() == 2 {
+                            return err(e.line, "`reduce` needs a starting value after the function, as in `list.reduce((sum, x) => sum + x, 0)`".into());
+                        }
                         count(3)?;
                         self.reduce(args, want)?
                     }
@@ -3103,6 +3314,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         ret
                     }
                     Some(&Global::Func(i)) => {
+                        self.reference(e.line, Global::Func(i));
                         let sig = &p.signatures[i];
                         let func = &p.funcs[i].1;
                         let least = func.params.iter().take_while(|q| q.default.is_none()).count();

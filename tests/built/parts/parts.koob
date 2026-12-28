@@ -85,3 +85,11 @@ function fill(from: int, to: int): int[] {
   for (let i = from; i < to; i++) xs.push(i)
   return xs
 }
+
+function hashRounds(n: int, rounds: int): int {
+  let xs: int[] = []
+  for (let i = 0; i < n; i++) xs.push(i)
+  let total = 0
+  for (let i = 0; i < rounds; i++) total ^= hash(xs)
+  return total
+}

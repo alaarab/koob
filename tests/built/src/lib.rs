@@ -54,6 +54,10 @@ fn play(out: &mut String, name: &str, s: &mut Script) -> Result<(), String> {
         input.set("y", random(6400) as f64 / 10.0)?;
         if step == 3000 {
             middle = Some((world.clone(), world.hash()));
+            let bytes = world.save()?;
+            world = s.restore(&bytes)?;
+            assert_eq!(world.save()?, bytes);
+            assert_eq!(world.hash(), middle.as_ref().unwrap().1);
         }
         world = s.call("update", [world, input.clone(), (1.0 / 60.0).into()])?;
     }
@@ -76,7 +80,12 @@ fn wide(s: &Script) -> Result<(), String> {
     let mut book = s.make("Book")?;
     book.write("pages", "", vec![page.clone()])?;
     let old = book.clone();
+    let saved = book.save()?;
+    let restored = s.restore(&saved)?;
+    assert_eq!(restored, book);
     let book = s.call("annotate", [book])?;
+    assert_eq!(s.call("annotate", [restored])?, book);
+    assert_eq!(old.save()?, saved);
     assert_eq!(book.read::<Sheet>("pages", "")?, [edited]);
     assert_eq!(book.get("notes.0")?.text(), "first!");
     assert_eq!(old.read::<Sheet>("pages", "")?, [page]);
@@ -91,9 +100,24 @@ fn wide(s: &Script) -> Result<(), String> {
 }
 
 fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
+    assert_eq!(steps(s, "hashRounds", || [100.into(), 20.into()]), 1 + 101 + 21 + 20 * 101);
     wide(s)?;
+    assert!(s.call("unknownNumber", [])?.float().is_nan());
+    let rows = s.call("samples", [])?;
+    let (name, changed) = s.quick::<Value, (String, Value)>("changed")?.call(rows.clone())?;
+    assert_eq!(name, "é");
+    assert_eq!(changed.get("0.points.0")?.float(), 1.25);
+    assert_eq!(rows.get("0.points.0")?.float(), 0.25);
+    assert_eq!(rows.get("0.points.1")?.float(), 16_777_216.0);
+    let other = Script::built(built!("parts"), engine())?;
+    assert_eq!(other.adopt(&rows)?.hash(), rows.hash());
     assert_eq!(s.quick::<f64, f64>("identity")?.call(16_777_217.0)?, 16_777_216.0);
     let mut expr = s.call("negative", [])?;
+    // A fixed file shared by live code, built code and WebAssembly. The payload
+    // of Neg is stored in a one-item list of Expr.
+    let saved = b"state\x02\x01\x02\x01\x12./parts.koob::Expr\x03\x03Num\x01\x00\x00\x03Neg\x01\x05\x01\x04Many\x01\x05\x00\x02\x04\x01\x01\x00\x0e\xb9\x94\x03;\xc5\x9d\xba\xc8";
+    assert_eq!(expr.save()?, saved);
+    assert_eq!(s.restore(saved)?, expr);
     assert!(expr.arrange("0", &[]).is_err());
     assert_eq!(expr.get("0.0")?.int(), 7);
     #[cfg(target_arch = "wasm32")]
@@ -125,6 +149,12 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     }
     writeln!(out, "{:?}", s.call("shuffle", [1.into()])).unwrap();
     writeln!(out, "{:?}", s.quick::<i64, (i64, i64)>("shuffle").unwrap().call(1)).unwrap();
+    let batch = s.batch::<[i64; 2], i64>("share")?;
+    let mut out_rows = [0; 2];
+    assert!(batch.call(&[[7, 2], [5, 0]], &mut out_rows).unwrap_err().contains("item 1"));
+    batch.call(&[[7, 2], [-7, 2]], &mut out_rows)?;
+    assert_eq!(out_rows, [3, -3]);
+    assert!(s.batch::<f64, f64>("identity").is_err()); // this module rounds to f32
     let quick = s.quick::<(i64, i64), i64>("share")?;
     writeln!(out, "{:?} {:?} {:?}", quick.call((-7, 2)), quick.call((7, 0)), quick.call((i64::MIN, -1))).unwrap();
     let places = w.get("places")?;
@@ -142,6 +172,22 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     }
     let pull = s.quick::<([f32; 3], &[[f32; 3]]), [f32; 3]>("pull")?;
     writeln!(out, "{:?}", pull.call(([0.3, 0.0, 0.0], &w.read("places", "")?))).unwrap();
+    // Borrow the same memory from Rust and from the rule, also on phones and the web.
+    let shared = s.quick::<([f32; 3], &Value), [f32; 3]>("pull")?;
+    let view = places.slice::<[f32; 3]>("")?;
+    assert_eq!(shared.call(([0.3, 0.0, 0.0], &places))?, pull.call(([0.3, 0.0, 0.0], view))?);
+    let mut items = s.call("fill", [0.into(), 3.into()])?;
+    let saved = items.clone();
+    let original = saved.slice::<i64>("")?;
+    items.slice_mut::<i64>("")?[0] = 42;
+    let index = s.quick::<(&Value, i64), i64>("pick")?;
+    assert!(index.call((&items, 3)).is_err());
+    assert_eq!(index.call((&items, 0))?, 42);
+    assert_eq!(original, [0, 1, 2]);
+    let mut resident = s.list(original)?;
+    resident.as_mut_slice()?[1] = 17;
+    assert_eq!(index.call((resident.value(), 1))?, 17);
+    assert_eq!(resident.as_slice(), [0, 17, 2]);
     // Each of these fails, and nothing is lost by that.
     let pick = s.quick::<(&[i64], i64), i64>("pick")?;
     s.limit = 1_000_000_000;
@@ -166,6 +212,46 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
 }
 
 fn all(load: impl Fn(&str, Built, &str) -> Result<Script, String>) -> Result<String, String> {
+    let plain = load("plain", built!("plain"), "../save_web/plain")?;
+    let added = load("added", built!("added"), "../save_web/added")?;
+    let mut world = plain.call("update", [plain.call("start", [])?, plain.make("Input")?, (1.0 / 60.0).into()])?;
+    let tick = world.save()?;
+    for version in [&plain, &added, &plain] {
+        world = version.restore(&world.save()?)?;
+        assert_eq!(world.get("item.id")?.int(), 43);
+        assert_eq!(world.get("bag.rows.0.id")?.int(), 17);
+        assert_eq!(world.save()?, tick);
+    }
+    let deep = load("deep", built!("deep"), "../save_web/deep")?;
+    let (boxed, losses) = deep.restore_report(&tick, None)?;
+    assert_eq!(boxed, deep.call("start", [])?);
+    assert_eq!(losses, ["`World.tree.Expr.Wrap[0].lives` was removed or renamed (old int, new <removed>)"]);
+    assert_eq!(deep.restore(&tick).unwrap_err(), losses[0]);
+    let (flat, losses) = plain.restore_report(&boxed.save()?, None)?;
+    assert_eq!(flat.get("tree.0.n")?.int(), 7);
+    assert_eq!(flat.get("tree.0.lives")?.int(), 0);
+    assert_eq!(losses.len(), 1);
+    assert!(losses[0].contains("World.tree.Expr.Wrap[0].next"));
+    let moved = load("moved", built!("moved"), "../save_web/moved")?;
+    let from = "./main.koob::Item";
+    let to = "./items.koob::Entry";
+    let names = [(from, to), ("./main.koob::Box<./main.koob::Item>", "./main.koob::Box<./items.koob::Entry>")];
+    assert!(moved.restore(&tick).unwrap_err().contains("World.item"));
+    assert!(moved.restore_mapped(&tick, None, &[(from, to), (from, to)]).is_err());
+    assert!(moved.restore_mapped(&tick, None, &[(from, "./main.koob::Part")]).is_err());
+    let (back, losses) = moved.restore_mapped(&tick, None, &names)?;
+    assert!(losses.is_empty());
+    assert_eq!(back, moved.call("start", [])?);
+    let old = load("old", built!("old"), "../save_web/old")?;
+    let new = load("new", built!("new"), "../save_web/new")?;
+    let bytes = old.call("start", [])?.save()?;
+    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(hex, include_str!("../../save_web/start.txt").trim());
+    let (state, changes) = new.restore_report(&bytes, None)?;
+    assert_eq!(state.get("hp")?.int(), -17);
+    assert_eq!(state.get("more")?.int(), 0);
+    assert_eq!(state.get("log.Busy.0")?.text(), "b");
+    assert_eq!(changes.len(), 2);
     decimals::check(load("decimals", built!("decimals"), "../decimals")?)?;
     let mut out = String::new();
     play(&mut out, "rocks", &mut load("rocks", built!("rocks"), "../../examples/rocks")?)?;
@@ -192,6 +278,12 @@ pub fn run() -> Result<String, String> {
     assert!(number.contains("`facing` takes a value that is an enum where Rust has no names for the cases"), "{number}");
     let s = Script::built(built!("parts"), engine())?;
     assert_eq!(s.quick::<Side, Side>("around")?.call(Side::Left)?, Side::Right);
+    let mut other = engine();
+    other.give("facing", |_: Side| koob::UncheckedCase(200));
+    let bad = Script::built(built!("parts"), other)?;
+    let error = bad.quick::<Side, koob::UncheckedCase>("around")?.call(Side::Left).unwrap_err();
+    assert!(error.contains("enum case"), "{error}");
+    assert!(error.contains(&format!("parts.{}:78:", koob::NAME)), "{error}");
     // Two names that are one in C.
     for (built, n) in [(built!("names-1"), 1), (built!("names_1"), 2)] {
         assert_eq!(Script::built(built, Engine::default())?.call("which", [])?.int(), n);
@@ -203,6 +295,12 @@ pub fn run() -> Result<String, String> {
         to.push(Script::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("homes"))?);
     }
     for s in to {
+        for (name, path, n) in [("start", "hp", 17), ("other", "coins", 3)] {
+            let bytes = from.call(name, [])?.save()?;
+            let back = s.restore(&bytes)?;
+            assert_eq!(back.get(path)?.int(), n);
+            assert_eq!(back.save()?, bytes);
+        }
         assert_eq!(s.adopt(&from.call("start", [])?)?.get("hp")?.int(), 17);
         assert_eq!(s.adopt(&from.call("other", [])?)?.get("coins")?.int(), 3);
         assert_eq!(from.adopt(&s.call("other", [])?)?.get("coins")?.int(), 3);
@@ -250,5 +348,37 @@ fn compare(what: &str, got: &str) -> Result<(), String> {
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn check() -> String {
-    run().unwrap_or_else(|e| format!("FAILED: {e}"))
+    run().and_then(|said| {
+        check_failed_call(false)?;
+        check_failed_call(true)?;
+        Ok(said)
+    }).unwrap_or_else(|e| format!("FAILED: {e}"))
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn host_failure_names_the_call_in_the_loop() {
+    check_failed_call(false).unwrap();
+    check_failed_call(true).unwrap();
+}
+
+#[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+fn check_failed_call(nested: bool) -> Result<(), String> {
+    let mut e = engine();
+    let other = Script::built(built!("parts"), engine())?;
+    let pick = other.quick::<(&[i64], i64), i64>("pick")?;
+    e.give("raycast", move |_: (Vec3, [f32; 3], f64)| -> f64 {
+        if nested {
+            // Its error has already been handled before this callback fails.
+            assert!(pick.call((&[], 0)).is_err());
+        }
+        panic!("on purpose")
+    });
+    let s = Script::built(built!("parts"), e)?;
+    let w = s.call("start", [])?;
+    let error = s.call("update", [w, 1.0.into()]).unwrap_err();
+    if !error.contains(&format!("parts.{}:23:", koob::NAME)) || !error.ends_with("a function of the program around this one failed") {
+        return Err(format!("wrong failure from a Rust callback (nested = {nested}): {error}"));
+    }
+    Ok(())
 }

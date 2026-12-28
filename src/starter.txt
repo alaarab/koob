@@ -1,0 +1,77 @@
+const WIDTH = 600
+const HEIGHT = 270
+const TITLE = "Light all seven"
+
+type World = { lights: boolean[], moves: int }
+
+function start(): World {
+  return { lights: [false, false, false, false, false, false, false], moves: 0 }
+}
+
+function won(w: World): boolean {
+  return w.lights.every(on => on)
+}
+
+// Pressing a light also flips its neighbours.
+function press(ref w: World, index: int) {
+  if (index < 0 || index >= w.lights.length || won(w)) return
+  for (let i = index - 1; i <= index + 1; i++) {
+    if (i >= 0 && i < w.lights.length) w.lights[i] = !w.lights[i]
+  }
+  w.moves++
+}
+
+function update(ref w: World, input: Input, seconds: number) {
+  if (input.fired || (input.tapped && won(w))) w = start()
+  else if (input.tapped && input.y >= 95 && input.y < 175) {
+    press(w, Math.floor((input.x - 20) / 80))
+  }
+}
+
+function draw(w: World) uses Canvas {
+  clear(0x111a30)
+  label(300, 45, 30, 0xffffff, won(w) ? `All on in ${w.moves} moves!` : TITLE)
+  for (let i = 0; i < w.lights.length; i++) {
+    const x = 60 + i * 80
+    const on = w.lights[i]
+    circle(x, 135, 36, on ? 0x625731 : 0x243452)
+    circle(x, 135, 29, on ? 0xffda61 : 0x32456a)
+    label(x, 135, 24, on ? 0x111a30 : 0xc9daff, String(i + 1))
+  }
+  label(300, 220, 18, 0xc9daff, won(w) ? "Tap to play again" : "Tap a light to flip it and its neighbours")
+}
+
+// The same puzzle in the terminal. Each digit is one press.
+function main() uses Console {
+  const keys = args().length == 0 ? "14" : args().join("")
+  let w = start()
+  console.log("Light all seven (#). Each press also flips the neighbours.")
+  console.log("    1234567")
+  for (const key of keys) {
+    const index = "1234567".indexOf(key)
+    if (index < 0) {
+      console.error("Use digits 1 to 7")
+      return
+    }
+    press(w, index)
+    console.log(`${key}   ${w.lights.map(on => on ? "#" : ".").join("")}`)
+    if (won(w)) {
+      console.log(`All on in ${w.moves} moves!`)
+      return
+    }
+  }
+}
+
+test("press twice to undo", () => {
+  let w = start()
+  press(w, 3)
+  press(w, 3)
+  expect(w.lights).toBe(start().lights)
+})
+
+test("three presses can light the whole row", () => {
+  let w = start()
+  for (const i of [0, 3, 6]) press(w, i)
+  expect(won(w))
+  expect(w.moves).toBe(3)
+})

@@ -103,3 +103,26 @@ fn same_name_different_kind() {
     assert_eq!(s.adopt_into(&old, Some(fresh)).unwrap().get("mode.cooldown").unwrap().int(), 50);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn edited_tables_leave_state_alone() {
+    let dir = std::env::temp_dir().join(format!("table-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join(format!("main.{NAME}"));
+    let save = |value: &str| std::fs::write(&main, format!(
+        "const ROWS = [[{value}]]\nfunction rows(): int[][] {{ return ROWS }}\n"
+    )).unwrap();
+    save("7");
+    let mut s = Script::load(&dir).unwrap();
+    let old = s.call("rows", []).unwrap();
+    save("8");
+    assert!(s.reload().unwrap());
+    let mut copy = s.adopt(&old).unwrap();
+    assert_eq!(copy.get("0.0").unwrap().int(), 7);
+    copy.set("0.0", 9_i64).unwrap();
+    assert_eq!(old.get("0.0").unwrap().int(), 7);
+    save("[1][2]");
+    assert!(s.reload().unwrap_err().contains("while computing `ROWS`"));
+    assert_eq!(s.call("rows", []).unwrap().get("0.0").unwrap().int(), 8);
+    std::fs::remove_dir_all(dir).unwrap();
+}

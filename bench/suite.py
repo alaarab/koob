@@ -28,11 +28,17 @@ with tempfile.TemporaryDirectory() as d:
     for _ in range(runs):
         for way, cmd in ways.items():
             lines = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env).stdout.split("\n")
+            assert len(lines) == 2 * 19 + 1 and lines[-1] == "", (way, lines)
+            seen = set()
             for what, ms in zip(lines[::2], lines[1::2]):
                 program, result = what.split()
                 # Float text differs a little between the two languages, so this compares numbers.
-                assert float(result) == results.setdefault(program, float(result)), (way, what)
+                assert program not in seen, (way, what)
+                seen.add(program)
+                value = int(result) if result.lstrip("-").isdigit() else float(result)
+                assert value == results.setdefault(program, value), (way, what)
                 times[way].setdefault(program, []).append(int(ms))
+            assert seen == results.keys(), (way, seen, results.keys())
 
 # The clock counts whole milliseconds. Over a few runs the rounding evens out, which the single fastest run wouldn't do.
 fast = lambda all: sum(sorted(all)[:(len(all) + 1) // 2]) / ((len(all) + 1) // 2)

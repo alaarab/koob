@@ -1,0 +1,17 @@
+import { Point, spatialGrid, forNeighbors } from "../../examples/parts/nearby"
+
+// Index 256 positions, then find each point's neighbors within 12 units.
+export function nearby(seed: int): int {
+  let state = seed & 0xffffffff
+  let points: Point[] = []
+  for (let i = 0; i < 256; i++) {
+    state = (state * 1664525 + 1013904223) & 0xffffffff
+    points.push({ x: state >> 24, y: (state >> 16) & 255 })
+  }
+  const grid = spatialGrid(points, 256, 256, 16)
+  let result = 0
+  for (let i = 0; i < points.length; i++) {
+    forNeighbors(grid, i, 12, j => { result = (result * 31 + i * 256 + j) & 0xffffffff })
+  }
+  return result
+}

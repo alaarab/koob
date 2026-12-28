@@ -1,0 +1,44 @@
+// Two runners take the same route. The first to get next to the flag wins.
+import { cooldown, tryUse } from "./ticks"
+import { deal } from "./draws"
+import { shortestPath } from "./path"
+import { spatialGrid, forNeighbors } from "./nearby"
+import { tickEvents, enqueueAt, nextEvents } from "./events"
+import { openLobby, seatCommand, SeatAction, receiveSeat, finishRound } from "./lobby"
+
+function race(seed: int): int[] {
+  let room = openLobby(1, 2)
+  for (let i = 0; i < 2; i++) expect(receiveSeat(room, 10 + i, seatCommand(room, i, SeatAction.Sit)))
+  for (let i = 0; i < 2; i++) expect(receiveSeat(room, 10 + i, seatCommand(room, i, SeatAction.Ready)))
+
+  const route = shortestPath({ width: 3, walls: [false, true, false, false, false, false] }, 0, 2)
+  let moves = tickEvents<int>(0)
+  for (const seat of deal(seed, [0, 1])) enqueueAt(moves, 0, seat)
+
+  let legs = [cooldown(), cooldown()]
+  let at = [0, 0]
+  let arrivals: int[] = []
+  for (let tick = 0; tick < route.length * 2; tick++) {
+    for (const i of nextEvents(moves)) {
+      if (tryUse(legs[i], tick, 2)) {
+        at[i]++
+        const tile = route[at[i]]
+        const grid = spatialGrid([{ x: tile % 3, y: Math.trunc(tile / 3) }, { x: 2, y: 0 }], 3, 2, 1)
+        forNeighbors(grid, 0, 1, j => { arrivals.push(room.seats[i].player) })
+      }
+      enqueueAt(moves, tick + 1, i)
+    }
+    if (arrivals.length > 0) break
+  }
+  expect(finishRound(room, 1, 1))
+  return arrivals
+}
+
+test("a tied finish follows the seeded turn order on every replay", () => {
+  expect(race(1)).toBe([11, 10])
+  expect(race(1)).toBe(race(1))
+})
+
+function main() uses Console {
+  console.log("Finish order", race(1))
+}

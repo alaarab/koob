@@ -50,6 +50,9 @@ typedef unsigned long uintptr_t;
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -112,11 +115,11 @@ typedef struct Obj { int64_t count, len, cap; union { const Desc *desc; int64_t 
 // A literal's count starts here, and always stays below 0.
 #define FOREVER (-((int64_t)1 << 62))
 
-enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT, NOT_TEXT };
+enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, GIVEN, BAD_FLOAT, NOT_TEXT, INPUT_ERROR, BAD_CASE };
 
 // Threads share literals, and code inside a program in Rust can run on several. So it leaves
 // their counts alone.
-#if defined(HOSTED) || defined(PART)
+#if defined(HOSTED) || defined(PART) || defined(TABLES)
 #define COUNTS(o) ((o)->count >= 0)
 #else
 #define COUNTS(o) 1
@@ -178,7 +181,7 @@ typedef struct Heap {
     char *region, *region_next, *region_end;
     int64_t live;
     // How large the next region will be, and those that are full.
-    size_t next_region;
+    size_t next_region, remaining;
     struct Full *full;
 } Heap;
 #if !defined(HOSTED) || defined(JIT)
@@ -245,8 +248,10 @@ static const char *rt_reason(int64_t code) {
     case NUMBER: return "this string isn't a whole number";
     case BAD_FLOAT: return "this string isn't a number";
     case IO: return "a file can't be read or written";
+    case INPUT_ERROR: return "can't read standard input";
     case KEY: return "there is no such key in the map";
     case NOT_TEXT: return not_text;
+    case BAD_CASE: return "a Rust function returned an enum case that does not exist";
     case GIVEN: return "a function of the program around this one failed";
     }
     return "unknown failure";
@@ -304,6 +309,8 @@ STATE LOCAL Jump rounds_env;
 static LOCAL struct {
     // Each script in a program in Rust has a heap and a lock for it. Whoever holds the lock sets this.
     Heap *heap;
+    // Whether there was no memory for something that Rust asked for. See `jit_short`.
+    int short_of_memory;
 #ifndef __wasm__
     // Where a failure goes. A call can lead to another one, through a function in Rust.
     Jump *env;
@@ -447,13 +454,15 @@ void host_memory_back(void *at, size_t size);
 typedef struct Full Full;
 struct Full { Full *next; char *end; size_t size; };
 enum { NOTE = 64 };
-static COLD void add_region(Heap *h, size_t need) {
-    if (need > (size_t)-1 - NOTE) rt_fail(MEMORY, -1);
+static COLD int try_region(Heap *h, size_t need) {
+    if (need > (size_t)-1 - NOTE) return 0;
     need += NOTE;
     size_t size = h->next_region > need ? h->next_region : need;
+    if (h->remaining && size >= h->remaining) rt_fail(MEMORY, -1);
     char *at = host_memory(size);
     if (!at && size > need) size = need, at = host_memory(size);
-    if (!at) rt_fail(MEMORY, -1);
+    if (!at) return 0;
+    if (h->remaining) h->remaining -= size;
     if (h->next_region < (size_t)1 << 24) h->next_region *= 2;
     // What is left of the old one becomes free blocks.
     for (int k = 40; k >= 6; k--)
@@ -472,6 +481,10 @@ static COLD void add_region(Heap *h, size_t need) {
     ((Full *)at)->size = size;
     h->region_next = at + NOTE;
     h->region_end = at + size;
+    return 1;
+}
+static COLD void add_region(Heap *h, size_t need) {
+    if (!try_region(h, need)) rt_fail(MEMORY, -1);
 }
 #endif
 #if defined(HOSTED) && !defined(JIT)
@@ -605,7 +618,13 @@ static COLD void region_grow(size_t need) {
 #endif
     if (!region_limit) region_limit = most_memory();
     if (!first.region) {
-        first.region = mmap(NULL, MOST_MEMORY, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        // Only the live runner reuses this region for programs with different limits.
+#ifdef JIT
+        size_t reserve = MOST_MEMORY;
+#else
+        size_t reserve = region_limit;
+#endif
+        first.region = mmap(NULL, reserve, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (first.region == MAP_FAILED) { first.region = NULL; rt_fail(MEMORY, -1); }
         first.region_next = first.region;
     }
@@ -615,11 +634,13 @@ static COLD void region_grow(size_t need) {
 #endif
 #endif
 
+// Which power of two has room for so many bytes.
+static inline int block_size(uint64_t size) { return size <= 64 ? 6 : 64 - __builtin_clzll(size - 1); }
 // The entire block, rounded up to a power of two, must fit in size_t.
 static inline Obj *rt_alloc(uint64_t payload, const Desc *d, int64_t unit) {
     if (payload > (INT64_C(1) << 40) - sizeof(Obj)) rt_fail(MEMORY, -1);
     uint64_t size = payload + sizeof(Obj);
-    int k = size <= 64 ? 6 : 64 - __builtin_clzll(size - 1);
+    int k = block_size(size);
     if (k >= 8 * sizeof(size_t)) rt_fail(MEMORY, -1);
     Heap *h = HEAP;
     Free *f = h->free_lists[k];
@@ -643,7 +664,7 @@ static inline Obj *rt_alloc(uint64_t payload, const Desc *d, int64_t unit) {
 static inline int size_of(const Obj *o) {
     size_t size = sizeof(Obj) + o->cap * (o->desc ? o->desc->size : 1);
     // `cap` was rounded down, so this rounds back up to the block's size.
-    return size <= 64 ? 6 : 64 - __builtin_clzll((uint64_t)size - 1);
+    return block_size(size);
 }
 static inline void put(Heap *h, Obj *o) {
     int k = size_of(o);
@@ -815,6 +836,20 @@ RT int64_t rt_push(int64_t x, int64_t d) {
     o->len++;
     return VAL(o);
 }
+// A speculative reservation must not grow the heap or report a failure
+// before an earlier error in the loop. Leave that case to ordinary pushes.
+RT int64_t rt_fits_extend(int64_t x, int64_t d, int64_t n) {
+    if (!n) return 1;
+    if ((uint64_t)n >> 40) return 0;
+    Obj *o = OBJ(x);
+    if (o->count == 1 && o->len + n <= o->cap) return 1;
+    const Desc *desc = (const Desc *)(uintptr_t)d;
+    uint64_t limit = (uint64_t)1 << (sizeof(size_t) == 4 ? 31 : 40);
+    if ((uint64_t)(o->len + n) > (limit - sizeof(Obj)) / desc->size) return 0;
+    int k = block_size(sizeof(Obj) + (uint64_t)(o->len + n) * desc->size);
+    Heap *h = HEAP;
+    return h->free_lists[k] || (h->region_next && ((size_t)1 << k) <= (size_t)(h->region_end - h->region_next));
+}
 // Makes room for n more items.
 RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
     if (n == 0) return x;
@@ -829,17 +864,27 @@ RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
     o->len += n;
     return VAL(o);
 }
+// A unique list with a checked last item and no references to release.
+RT int64_t rt_shorten(int64_t x, int64_t last) {
+    OBJ(x)->len = last;
+    return x;
+}
 // Takes out item i. The list is unique.
 RT int64_t rt_remove(int64_t x, int64_t i, int64_t loc) {
     Obj *o = OBJ(x);
     if ((uint64_t)i >= (uint64_t)o->len) rt_fail_index(i, o->len, loc);
     const Desc *d = o->desc;
-    char *at = ITEM(o, d, i);
-    if (d->refs)
+    // Popping a plain item changes only the length.
+    if (d->refs) {
+        char *at = ITEM(o, d, i);
         for (int64_t k = 0; k < d->slots; k++)
             if (IS_REF(d->kinds[k].kind)) rt_release(REF(at, d->kinds[k]));
+    }
     o->len--;
-    memmove(at, at + d->size, (o->len - i) * d->size);
+    if (i < o->len) {
+        char *at = ITEM(o, d, i);
+        memmove(at, at + d->size, (o->len - i) * d->size);
+    }
     return x;
 }
 static void copy_items(Obj *to, const Obj *from, const Desc *d, int64_t at, int64_t n) {
@@ -1050,6 +1095,10 @@ static int parse_int(const Obj *o, int64_t *out) {
     return 1;
 }
 RT int64_t rt_is_int(int64_t x) { int64_t n; return parse_int(OBJ(x), &n); }
+RT int64_t rt_parse_int_or(int64_t x, int64_t fallback) {
+    int64_t n;
+    return parse_int(OBJ(x), &n) ? n : fallback;
+}
 RT int64_t rt_parse_int(int64_t x, int64_t loc) {
     int64_t n;
     if (!parse_int(OBJ(x), &n)) rt_fail(NUMBER, loc);
@@ -1408,12 +1457,15 @@ static inline int64_t cell_get(const char *at, int64_t kind) {
 
 // A list is equal to itself, except for a NaN in it. That one is equal to nothing.
 static int same_list(const Obj *a, const Obj *b) { return a == b && (a->len == 0 || !a->desc->floats); }
-RT int64_t rt_hash_int(int64_t h, int64_t x) {
+// Keep the mixing constants in registers across a run of integer fields,
+// even when rt_hash_int must be callable from another compilation unit.
+static inline __attribute__((always_inline)) int64_t hash_word(int64_t h, int64_t x) {
     uint64_t z = ((uint64_t)h ^ (uint64_t)x) + 0x9e3779b97f4a7c15;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
     z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
     return z ^ (z >> 31);
 }
+RT int64_t rt_hash_int(int64_t h, int64_t x) { return hash_word(h, x); }
 // Numbers that are equal hash alike, so both zeros do, and so does every NaN.
 RT int64_t rt_hash_float(int64_t h, double x) {
     return rt_hash_int(h, x == 0 ? 0 : x != x ? 0x7ff8000000000000 : from_float(x));
@@ -1430,13 +1482,10 @@ RT int64_t rt_hash_text(int64_t h, int64_t x) {
 }
 // Rust can compare or hash snapshots on any thread without holding a heap lock. In a
 // running program use its own blocks, so a failure also reclaims the traversal stack.
+// Outside of one this is NULL if there is no memory.
 static void *walk_space(int outside, size_t size) {
 #ifdef HOSTED
-    if (outside) {
-        void *p = host_memory(size);
-        if (!p) rt_fail(MEMORY, -1);
-        return p;
-    }
+    if (outside) return host_memory(size);
 #endif
     return rt_alloc(size, NULL, 1) + 1;
 }
@@ -1452,6 +1501,15 @@ static Equal *equal_slot(Equal *table, size_t cap, Obj *a, Obj *b) {
     size_t k = rt_hash_int((uint64_t)VAL(a) * 31, VAL(b)) & (cap - 1);
     while (table[k].a && (table[k].a != a || table[k].b != b)) k = (k + 1) & (cap - 1);
     return &table[k];
+}
+
+// Can hashing read straight through this list in declaration order?
+// A packed field and its padding can take as much space as an integer.
+static int dense_ints(const Desc *d) {
+    if (d->size != d->slots * 8 || d->refs || d->floats) return 0;
+    for (int64_t k = 0; k < d->slots; k++)
+        if (d->kinds[k].kind != 0 || d->kinds[k].at != k * 8) return 0;
+    return 1;
 }
 
 // With a second list this compares, otherwise it hashes, in the original slot order.
@@ -1490,6 +1548,11 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
             } else {
                 if (left && (*left -= a->len + 1) < 0) goto over;
                 h = rt_hash_int(h, a->len);
+                if (a->len && dense_ints(d)) {
+                    int64_t n = a->len * d->slots;
+                    for (int64_t i = 0; i < n; i++) h = hash_word(h, SLOTS(a)[i]);
+                    v->i = a->len;
+                }
             }
         }
         if (v->i == a->len || !d->slots) {
@@ -1499,6 +1562,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
             if (count * 2 == cap) {
                 size_t n = cap ? cap * 2 : 32;
                 Equal *more = walk_space(outside, n * sizeof(Equal));
+                if (!more) goto full;
                 memset(more, 0, n * sizeof(Equal));
                 for (size_t j = 0; j < cap; j++)
                     if (seen[j].a) *equal_slot(more, n, seen[j].a, seen[j].b) = seen[j];
@@ -1517,6 +1581,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
         if (kind == 3) {
             if (depth == room) {
                 Visit *more = walk_space(outside, 2 * room * sizeof(Visit));
+                if (!more) goto full;
                 memcpy(more, stack, room * sizeof(Visit));
                 if (stack != local) walk_free(outside, stack, room * sizeof(Visit));
                 stack = more, room *= 2;
@@ -1532,6 +1597,13 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
     if (0) {
 over:
         if (!outside) rt_fail(TIMEOUT, -1);
+    }
+    if (0) {
+full:
+#ifdef HOSTED
+        thread.short_of_memory = 1;
+#endif
+        h = 0;
     }
     if (stack != local) walk_free(outside, stack, room * sizeof(Visit));
     if (cap) walk_free(outside, seen, cap * sizeof(Equal));
@@ -1889,13 +1961,26 @@ RT int64_t rt_find_int(int64_t keys, int64_t key) {
         return a < b && bytes[a] == key ? a : -1 - a;
     }
     if (b == 0 || k[b - 1] < key) return -1 - b;
+#ifndef SKIP_DENSE_KEYS
+    // The compiler keeps map keys in strictly increasing order. If the span
+    // has exactly b positions there are no gaps. The upper end was checked
+    // above. Unsigned subtraction also works across the full signed range.
+    // Small maps usually hit in the guess table already.
+    if (b > GUESSES && (uint64_t)k[b - 1] - (uint64_t)k[0] == (uint64_t)(b - 1))
+        return key < k[0] ? -1 : key - k[0];
+#endif
     uint32_t *g = b >= GUESS_FROM ? guess(keys, key) : NULL;
     if (g && *g < b && k[*g] == key) return *g;
-    // The key isn't after the last one. This has no branches that could be predicted wrong.
+    // The key isn't after the last one. Clang otherwise turns the selection
+    // back into a branch on the key at each step of the binary search.
     const int64_t *at = k;
     for (int64_t n = b; n > 1;) {
         int64_t half = n >> 1;
+#ifdef __clang__
+        at = __builtin_unpredictable(at[half - 1] < key) ? at + half : at;
+#else
         at = at[half - 1] < key ? at + half : at;
+#endif
         n -= half;
     }
     a = at - k;
@@ -1906,16 +1991,22 @@ RT int64_t rt_find_int(int64_t keys, int64_t key) {
 RT int64_t rt_find_text(int64_t keys, int64_t key) {
     int64_t *k = SLOTS(OBJ(keys)), a = 0, b = OBJ(keys)->len;
     uint32_t *g = NULL;
+    // Two common words can share a bucket. For larger maps keep one full index.
+    // Both halves can be stale, including after crossing the size limit.
+    int pair = b <= 65536;
     if (b >= GUESS_FROM) {
         g = guess(keys, quick_hash(OBJ(key)));
-        if (*g < b && (k[*g] == key || rt_text_eq(k[*g], key))) return *g;
+        uint32_t first = pair ? *g & 65535 : *g;
+        if (first < b && rt_text_eq(k[first], key)) return first;
+        uint32_t second = *g >> 16;
+        if (pair && second < b && rt_text_eq(k[second], key)) return second;
         // Keys that come in order go at the end.
         if (rt_text_cmp(k[b - 1], key) < 0) return -1 - b;
     }
     while (a < b) {
         int64_t m = (a + b) >> 1, c = rt_text_cmp(k[m], key);
         if (c == 0) {
-            if (g) *g = m;
+            if (g) *g = pair ? (*g << 16) | (uint32_t)m : (uint32_t)m;
             return m;
         }
         if (c < 0) a = m + 1;
@@ -2052,8 +2143,7 @@ STATE struct {
     Rounds rounds;
     const Slot *args;
     Slot *sums;
-    int64_t arg_count, sum_count, from, to, piece;
-    _Atomic(uint64_t) next;
+    int64_t arg_count, sum_count, from, to, piece, counts;
     _Atomic(int64_t) failed_at;
     int code;
     int64_t loc, a, b;
@@ -2061,9 +2151,11 @@ STATE struct {
 #ifdef JIT
     Trace trace;
 #endif
+    // Keep piece claims and arrivals off the line that idle helpers poll.
+    _Alignas(64) _Atomic(uint64_t) next;
+    _Alignas(64) _Atomic(int) busy;
     // Changes with each job. It is odd while helpers may still join.
-    _Atomic(uint32_t) turn;
-    _Atomic(int) busy;
+    _Alignas(64) _Atomic(uint32_t) turn;
 } job;
 
 static int64_t nanoseconds(void) {
@@ -2086,8 +2178,13 @@ static inline void pause_core(void) {
     __asm__("yield");
 #endif
 }
-// Each sum is followed by one of how large its parts are.
-static void add_sums(Slot *to, const Slot *from, int64_t n) {
+// Bounded counts fit by construction. Other sums have another slot
+// recording how large their parts are, to decide whether to replay.
+static void add_sums(Slot *to, const Slot *from, int64_t n, int64_t counts) {
+    if (counts) {
+        for (int64_t k = 0; k < n; k++) to[k].i += from[k].i;
+        return;
+    }
     for (int64_t k = 0; k < n; k += 2) {
         to[k].i = (int64_t)((uint64_t)to[k].i + (uint64_t)from[k].i);
         to[k + 1].f += from[k + 1].f;
@@ -2168,11 +2265,11 @@ static void share_job(void) {
             unlock(&job_lock);
             break;
         }
-        add_sums(sums, args + n, m);
+        add_sums(sums, args + n, m, job.counts);
     }
     if (m) {
         lock(&job_lock);
-        add_sums(job.sums, sums, m);
+        add_sums(job.sums, sums, m, job.counts);
         unlock(&job_lock);
     }
 }
@@ -2181,16 +2278,29 @@ static void *helper(void *unused) {
     add_alt_stack();
 #endif
     for (uint32_t seen = 0;;) {
-        for (int k = 0; k < SPIN && (job.turn == seen || !(job.turn & 1)); k++) pause_core();
-        lock(&job_lock);
-        while (job.turn == seen || !(job.turn & 1)) wait_for(&job_ready, &job_lock);
-        seen = job.turn;
+        uint32_t turn = job.turn;
+        for (int k = 0; k < SPIN && (turn == seen || !(turn & 1)); k++) {
+            pause_core();
+            turn = job.turn;
+        }
+        if (turn == seen || !(turn & 1)) {
+            lock(&job_lock);
+            while ((turn = job.turn) == seen || !(turn & 1)) wait_for(&job_ready, &job_lock);
+            unlock(&job_lock);
+        }
+        // Announce before looking again. With sequentially consistent atomics,
+        // either the caller sees us in busy or we see that it closed the job.
+        // Never touch the arguments until the second look succeeds.
         job.busy++;
-        unlock(&job_lock);
-        share_job();
-        lock(&job_lock);
-        if (--job.busy == 0) ring(&job_done);
-        unlock(&job_lock);
+        if (job.turn == turn) {
+            seen = turn;
+            share_job();
+        }
+        if (--job.busy == 0 && !(job.turn & 1)) {
+            lock(&job_lock);
+            ring(&job_done);
+            unlock(&job_lock);
+        }
     }
     return unused;
 }
@@ -2202,12 +2312,22 @@ static void stop_helpers(void) {
 #ifdef _WIN32
 static DWORD WINAPI helper_thread(void *unused) { return helper(unused), 0; }
 static int64_t core_count(void) {
+    // The mask is 0 if the process has processors of several groups.
+    DWORD_PTR allowed, all;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &all) && allowed) return __builtin_popcountll(allowed);
     SYSTEM_INFO i;
     GetSystemInfo(&i);
     return i.dwNumberOfProcessors;
 }
 #else
-static int64_t core_count(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
+// How many processors this process may use. macOS can't keep a process to some of them.
+static int64_t core_count(void) {
+#ifdef __linux__
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) == 0) return CPU_COUNT(&allowed);
+#endif
+    return sysconf(_SC_NPROCESSORS_ONLN);
+}
 #endif
 static COLD void configure_helpers(void) {
     const char *most = getenv("MAX_CORES");
@@ -2234,7 +2354,9 @@ static COLD void start_helpers(void) {
 #endif
     helper_limit = helper_count;
 }
-RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to) {
+RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to, int64_t counts) {
+    // A count can accompany stores. Never run such a loop twice.
+    int64_t retry = counts ? 0 : m;
     Rounds rounds = (Rounds)(uintptr_t)f;
     Slot *args = (Slot *)(uintptr_t)at, sums[m + 1];
     if (helper_limit < 0) {
@@ -2243,7 +2365,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         come_back();
     }
     if (helper_limit == 0 || in_rounds) {
-        direct(rounds, args, n, m, from, to);
+        direct(rounds, args, n, retry, from, to);
         return;
     }
     memset(sums, 0, sizeof sums);
@@ -2251,8 +2373,8 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
     int64_t piece = (to - from) / 256 + 1, start = nanoseconds(), first = from, took = 0;
     while (from < to && took < 4000 && !share_all) {
         int64_t end = to - from < piece ? to : from + piece;
-        if (!direct(rounds, args, n, m, from, end)) return;
-        add_sums(sums, args + n, m);
+        if (!direct(rounds, args, n, retry, from, end)) return;
+        add_sums(sums, args + n, m, counts);
         from = end;
         piece = piece > (to - from) / 2 ? to - from : piece * 2;
         took = nanoseconds() - start;
@@ -2265,8 +2387,8 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
     }
     if (rest < 40000 || !helper_count) {
         if (from < to) {
-            if (!direct(rounds, args, n, m, from, to)) return;
-            add_sums(sums, args + n, m);
+            if (!direct(rounds, args, n, retry, from, to)) return;
+            add_sums(sums, args + n, m, counts);
         }
     } else {
         // Pieces of at least 10 microseconds, and enough of them for the cores to end together.
@@ -2276,23 +2398,23 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         sharing = 1;
         lock(&job_lock);
         job.rounds = rounds, job.args = args, job.sums = sums, job.arg_count = n, job.sum_count = m, job.to = to, job.piece = piece;
-        job.code = 0;
+        job.code = 0, job.counts = counts;
         job.from = from, job.next = 0;
         job.failed_at = INT64_MAX;
         job.turn++;
         ring(&job_ready);
         unlock(&job_lock);
         share_job();
-        lock(&job_lock);
         job.turn++;
-        unlock(&job_lock);
         for (int k = 0; k < SPIN && job.busy; k++) pause_core();
-        lock(&job_lock);
-        while (job.busy) wait_for(&job_done, &job_lock);
-        unlock(&job_lock);
+        if (job.busy) {
+            lock(&job_lock);
+            while (job.busy) wait_for(&job_done, &job_lock);
+            unlock(&job_lock);
+        }
         sharing = 0;
         // With sums, the loop starts over on one core, which finds the failure again.
-        if (job.code && (m == 0 || job.code == TIMEOUT)) {
+        if (job.code && (!retry || job.code == TIMEOUT)) {
             fail_a = job.a, fail_b = job.b;
 #ifdef JIT
             thread.trap_address = job.trap;
@@ -2634,10 +2756,29 @@ __attribute__((export_name("room"))) void *web_room(int bytes) {
 }
 #endif
 #endif
+// A recorded start and its native replay draw the same integers, even above
+// the precision of a JavaScript number. A zero seed is valid too.
+static inline int64_t random_from(uint64_t *state, int64_t n) {
+    *state += 0x9e3779b97f4a7c15;
+    return n > 0 ? (uint64_t)rt_hash_int(0, *state) % n : 0;
+}
 #ifdef __wasm__
+#if !defined(HOSTED) && !defined(PAGE)
+static int starting;
+static uint64_t start_seed;
+__attribute__((export_name("starting"))) void web_starting(int on, uint32_t game) {
+    starting = on;
+    start_seed = game ^ 0x5bd1e995;
+}
+#endif
 RT int64_t rt_now(void) { return (int64_t)host_now(); }
 RT void rt_sleep(int64_t ms) { (void)ms; }
-RT int64_t rt_random(int64_t n) { return n > 0 ? (int64_t)(host_random() * n) : 0; }
+RT int64_t rt_random(int64_t n) {
+#if !defined(HOSTED) && !defined(PAGE)
+    if (starting) return random_from(&start_seed, n);
+#endif
+    return n > 0 ? (int64_t)(host_random() * n) : 0;
+}
 RT void rt_print(int64_t s) { host_print(BYTES(OBJ(s)), OBJ(s)->len); }
 #ifndef HOSTED
 RT void rt_tone(double from, double to, double seconds, double volume) { host_tone(from, to, seconds, volume); }
@@ -2646,6 +2787,7 @@ RT int64_t rt_read_file(int64_t p, int64_t loc) { (void)p; rt_fail(IO, loc); }
 RT void rt_write_file(int64_t p, int64_t s, int64_t loc) { (void)p, (void)s; rt_fail(IO, loc); }
 RT int64_t rt_file_exists(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
 RT int64_t rt_text_file(int64_t p, int64_t loc) { (void)p, (void)loc; return 0; }
+RT int64_t rt_read_line(int64_t loc) { (void)loc; return VAL(&rt_empty); }
 RT int64_t rt_read_input(int64_t loc) { (void)loc; return VAL(&rt_empty); }
 RT int64_t rt_args(int64_t loc, int64_t d) { (void)loc, (void)d; return VAL(&rt_empty); }
 RT int64_t rt_list_files(int64_t p, int64_t loc, int64_t d) { (void)p, (void)d; rt_fail(IO, loc); }
@@ -2723,8 +2865,7 @@ RT int64_t rt_random(int64_t n) {
         seed = real_now() * 1000003 ^ process_id() ^ (uint64_t)(uintptr_t)&seed << 20;
         seeded = 1;
     }
-    seed += 0x9e3779b97f4a7c15;
-    return n > 0 ? (uint64_t)rt_hash_int(0, seed) % n : 0;
+    return random_from(&seed, n);
 }
 // C on Windows turns each new line into two characters, also one inside of a text. A program prints the same everywhere.
 #ifdef _WIN32
@@ -2738,7 +2879,13 @@ static void as_it_is(FILE *f) {
 #else
 #define as_it_is(f) ((void)0)
 #endif
+#ifdef JIT
+static int sample_output(int64_t s);
+#endif
 RT void rt_print(int64_t s) {
+#ifdef JIT
+    if (sample_output(s)) return;
+#endif
     if (FAKED(3)) return;
     go_away();
     PRINTING(1);
@@ -2786,13 +2933,21 @@ static void check_text(const char *what, const char *s, int64_t len, int64_t loc
     put_text(put_int(to, line), ", isn't UTF-8");
     rt_fail(NOT_TEXT, loc);
 }
-static int64_t read_all(FILE *f) {
-    Obj *o = text_new(4000);
+static int64_t read_stream(FILE *f, int one_line) {
+    Obj *o = text_new(one_line ? 128 : 4000);
     o->len = 0;
     for (;;) {
-        size_t n = fread(BYTES(o) + o->len, 1, o->cap - o->len, f);
-        o->len += n;
-        if (n == 0) return VAL(o);
+        if (one_line) {
+            // Keep the newline so even a blank line differs from EOF. A zero byte is text too.
+            int c = getc(f);
+            if (c == EOF) return VAL(o);
+            BYTES(o)[o->len++] = (char)c;
+            if (c == '\n') return VAL(o);
+        } else {
+            size_t n = fread(BYTES(o) + o->len, 1, o->cap - o->len, f);
+            o->len += n;
+            if (n == 0) return VAL(o);
+        }
         if (o->len == o->cap) {
             Obj *b = text_new(o->cap * 2);
             b->len = o->len;
@@ -2802,15 +2957,23 @@ static int64_t read_all(FILE *f) {
         }
     }
 }
-RT int64_t rt_read_input(int64_t loc) {
+static int64_t read_input(int64_t loc, int one_line) {
     if (FAKED(3)) return VAL(&rt_empty);
     go_away();
 #ifdef _WIN32
     // Otherwise byte 26 is the end.
     _setmode(_fileno(stdin), _O_BINARY);
 #endif
-    int64_t s = read_all(stdin);
+    // A client connected by a pipe may be waiting for our reply.
+    if (one_line) {
+        PRINTING(1);
+        fflush(stdout);
+        PRINTING(0);
+    }
+    int64_t s = read_stream(stdin, one_line);
+    int bad = ferror(stdin);
     come_back();
+    if (bad) rt_fail(INPUT_ERROR, loc);
     check_text("the input", BYTES(OBJ(s)), OBJ(s)->len, loc);
 #ifdef _WIN32
     // Lines end the same way on every computer.
@@ -2822,6 +2985,8 @@ RT int64_t rt_read_input(int64_t loc) {
 #endif
     return s;
 }
+RT int64_t rt_read_input(int64_t loc) { return read_input(loc, 0); }
+RT int64_t rt_read_line(int64_t loc) { return read_input(loc, 1); }
 #if defined(_WIN32) && !defined(JIT) && !defined(HOSTED)
 #define WIDE_ARGS
 #endif
@@ -2888,7 +3053,7 @@ RT int64_t rt_read_file(int64_t p, int64_t loc) {
     go_away();
     FILE *f = open_file(path_of(p, loc), "rb");
     if (!f) rt_fail(IO, loc);
-    int64_t s = read_all(f);
+    int64_t s = read_stream(f, 0);
     int bad = ferror(f);
     fclose(f);
     if (bad) rt_fail(IO, loc);
@@ -2905,7 +3070,7 @@ RT int64_t rt_text_file(int64_t p, int64_t loc) {
     if (OBJ(p)->len >= 4096) return 0;
     go_away();
     FILE *f = open_file(path_of(p, loc), "rb");
-    int64_t s = f ? read_all(f) : 0;
+    int64_t s = f ? read_stream(f, 0) : 0;
     int text = f && !ferror(f) && wrong_byte(BYTES(OBJ(s)), OBJ(s)->len) < 0;
     if (f) fclose(f), rt_release(s);
     come_back();
@@ -3027,7 +3192,102 @@ struct { int64_t game, step, all_steps, nanoseconds, slowest; } jit_played;
 static int64_t step_start;
 void (*jit_picture)(const char *path, int64_t len, const Draw *draws, int64_t count);
 
+// The replay comparison owns this scratch buffer while the timed game runs.
+// No callback or allocation here. A timer can interrupt any instruction, so
+// publish the end offset only after a whole value or event has been written.
+typedef struct { int64_t tick, start, end; } Sample;
+static LOCAL Sample *samples;
+static LOCAL unsigned char *sample_bytes;
+static LOCAL int64_t sample_capacity, sample_room, used;
+static LOCAL volatile int64_t sample_count;
+static LOCAL uint64_t draw_seed;
+static LOCAL int64_t draw_clock;
+static LOCAL int observing;
+
+void jit_sample_start(Sample *frames, int64_t capacity, unsigned char *buffer, int64_t room) {
+    samples = frames, sample_capacity = capacity;
+    sample_bytes = buffer, sample_room = room;
+    sample_count = used = observing = 0;
+}
+int64_t jit_sample_stop(void) {
+    sample_bytes = NULL, samples = NULL;
+    observing = 0;
+    return sample_count;
+}
+static void sample_put(const void *p, int64_t n) {
+    if (n > sample_room - used) {
+        sample_count = -2;
+        rt_fail(MEMORY, -1);
+    }
+    memcpy(sample_bytes + used, p, n);
+    used += n;
+}
+static void sample_int(int64_t x) { sample_put(&x, sizeof x); }
+static void sample_text(Obj *o) {
+    sample_int(o->len);
+    sample_put(BYTES(o), o->len);
+}
+// A scalar takes one word. A reference has its byte length in front, so
+// another case's unused slots can be passed over without visiting children.
+static void sample_list(Obj *o, int depth) {
+    if (depth > 500) {
+        sample_count = -2;
+        rt_fail(MEMORY, -1);
+    }
+    int64_t from = used;
+    sample_int(0);
+    sample_int(o->len);
+    const Desc *d = o->desc;
+    if (o->len && d->slots) {
+        for (int64_t i = 0; i < o->len; i++) {
+            for (int64_t k = 0; k < d->slots; k++) {
+                SlotKind slot = d->kinds[k];
+                int64_t x = cell_get(ITEM(o, d, i) + slot.at, slot.kind);
+                if (slot.kind == 3) sample_list(OBJ(x), depth + 1);
+                else if (slot.kind == 2) sample_text(OBJ(x));
+                else sample_int(x);
+            }
+        }
+    }
+    int64_t n = used - from - 8;
+    memcpy(sample_bytes + from, &n, sizeof n);
+}
+RT void rt_play_sample(int64_t result, int64_t list) {
+    if (!sample_bytes) return;
+    if (result) {
+        sample_int(8);
+        sample_list(OBJ(list), 0);
+        samples[sample_count - 1].end = used;
+        return;
+    }
+    if (sample_count >= sample_capacity) {
+        sample_count = -1;
+        rt_fail(TIMEOUT, -1);
+    }
+    int64_t start = used;
+    sample_list(OBJ(list), 0);
+    samples[sample_count] = (Sample){jit_played.step, start, used};
+    sample_count++;
+}
+static int sample_output(int64_t s) {
+    if (sample_bytes && sample_count > 0) {
+        sample_int(7);
+        sample_text(OBJ(s));
+        samples[sample_count - 1].end = used;
+    }
+    return observing;
+}
 static void drawn(int64_t kind, double a, double b, double c, double d, double e, double f, int64_t color, int64_t text) {
+    if (sample_bytes && sample_count > 0) {
+        static const int counts[] = {0, 4, 3, 5, 5, 3, 5};
+        double args[] = {a, b, c, d, e};
+        sample_int(kind);
+        sample_put(args, counts[kind] * sizeof(double));
+        if (kind != 6) sample_int(color);
+        if (kind >= 5) sample_text(OBJ(text));
+        samples[sample_count - 1].end = used;
+        return;
+    }
     if (!recording) return;
     if (draw_count == draw_room) draws = realloc(draws, (draw_room = 2 * draw_room + 256) * sizeof *draws);
     char *copy = NULL;
@@ -3048,21 +3308,20 @@ RT void rt_play_step(void) {
     if (took > jit_played.slowest) jit_played.slowest = took;
     step_start = now;
 }
-// Only instrumented replays sample the state. Keep allocation out of the
-// timed step, which can be interrupted at any instruction.
-static int64_t samples[65536][2];
-int64_t jit_sample_count;
-RT void rt_play_sample(int64_t hash) {
-    if (jit_sample_count < 0 || jit_sample_count == (int64_t)(sizeof samples / sizeof *samples)) {
-        jit_sample_count = -1;
-        rt_fail(TIMEOUT, -1);
+RT void rt_play_record(void) {
+    // Observing a frame must not consume the replay's next random number
+    // or advance its fake clock. Explicit draw commands still do both.
+    if (sample_bytes) {
+        observing = 1, draw_seed = seed, draw_clock = fake_state[0];
+        return;
     }
-    samples[jit_sample_count][0] = jit_played.step;
-    samples[jit_sample_count++][1] = hash;
+    recording = 1, draw_count = 0;
 }
-const int64_t *jit_samples(void) { return samples[0]; }
-RT void rt_play_record(void) { recording = 1, draw_count = 0; }
 RT void rt_play_picture(int64_t path) {
+    if (sample_bytes) {
+        observing = 0, seed = draw_seed, fake_state[0] = draw_clock;
+        return;
+    }
     recording = 0;
     fflush(stdout);
     jit_picture(BYTES(OBJ(path)), OBJ(path)->len, draws, draw_count);
@@ -3311,6 +3570,7 @@ Heap *jit_heap(void) {
     h->next_region = (size_t)1 << 18;
     return h;
 }
+void jit_heap_limit(Heap *h, size_t bytes) { h->remaining = bytes; }
 void jit_heap_free(Heap *h) {
     for (Full *r = h->full; r;) {
         Full *next = r->next;
@@ -3326,6 +3586,28 @@ Heap *jit_enter(Heap *h) {
     HEAP = h;
     return before;
 }
+// A batch enters the ordinary failure guard once. The calls stay in C so a
+// failure never has to jump over a Rust frame. Each row has its own budget.
+typedef struct {
+    Call call;
+    int64_t steps;
+    const uint8_t *input;
+    size_t len, in_bytes, out_bytes;
+    size_t *index;
+} RowsToCall;
+static void call_rows(const int64_t *args, int64_t *result, Run *run) {
+    const RowsToCall *rows = (const RowsToCall *)args;
+    const uint8_t *from = rows->input;
+    uint8_t *to = (uint8_t *)result;
+    for (size_t i = 0; i < rows->len; i++) {
+        *rows->index = i;
+        run->steps = rows->steps;
+        rows->call((const int64_t *)from, (int64_t *)to, run);
+        from += rows->in_bytes;
+        to += rows->out_bytes;
+    }
+}
+
 // Calls f for a program that has values of its own in the heap that this thread uses.
 int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, int64_t *result, Report *out) {
     Run *run = &HEAP->run;
@@ -3334,6 +3616,8 @@ int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, i
 #ifdef __wasm__
     void *stack;
     __asm__("global.get __stack_pointer\nlocal.set %0" : "=r"(stack));
+    // A function in Rust around this one may still fail after it dealt with our failure.
+    int64_t code_before = fail_code, loc_before = fail_loc;
     fail_code = 0, fail_loc = -1;
     int code = 0;
     if (host_guard(f, args, result, run)) {
@@ -3359,18 +3643,91 @@ int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, i
     thread.env = before;
 #endif
     if (code) report(code, out);
-#ifndef __wasm__
+#ifdef __wasm__
+    fail_code = code_before, fail_loc = loc_before;
+#else
     // The call around this one may fail for another reason.
     thread.trap_address = 0;
 #endif
     return code;
 }
+// Whether there was no memory for something since the last time that Rust asked.
+int jit_short(void) {
+    int was = thread.short_of_memory;
+    thread.short_of_memory = 0;
+    return was;
+}
+int jit_batch(Call call, int64_t steps, const int64_t *given, const uint8_t *input, uint8_t *output,
+              size_t len, size_t in_bytes, size_t out_bytes, size_t *index, Report *out) {
+    RowsToCall rows = {call, steps, input, len, in_bytes, out_bytes, index};
+    return jit_call(call_rows, steps, given, (const int64_t *)&rows, (int64_t *)output, out);
+}
+
+// The pointer and length of each slice stay on this stack. They are never
+// registered with the heap and never stored in Run, even on a longjmp.
+typedef struct {
+    Call call;
+    int64_t steps, data, len, width, first;
+    const int64_t *indices;
+    size_t count, *item;
+} Borrow;
+static void borrow(const int64_t *args, int64_t *result, Run *run) {
+    const Borrow *b = (const Borrow *)args;
+    int64_t input[] = {b->data, 0, 0, b->len, b->width, b->steps};
+    for (size_t i = 0; i < b->count; i++) {
+        input[1] = VAL(b->width ? b->indices + i * b->width : b->indices);
+        input[2] = b->first + (int64_t)i;
+        *b->item = i;
+        run->steps = b->steps;
+        b->call(input, result + i, run);
+    }
+}
+int jit_borrow(Call call, int64_t steps, const uint8_t *rows, size_t len, const int64_t *indices, size_t width,
+               int64_t first, int64_t *output, size_t count, size_t *item, Report *out) {
+    Borrow b = {call, steps, VAL(rows), len, width, first, indices, count, item};
+    return jit_call(borrow, steps, NULL, (const int64_t *)&b, output, out);
+}
+
 // Calls a function in Rust. The caller made sure that what it takes and returns fits.
 extern int64_t given_call(int64_t f, const int64_t *args, int64_t *result);
 RT void rt_given(int64_t f, int64_t args, int64_t result, int64_t loc) {
-    if (given_call(f, (const int64_t *)(uintptr_t)args, (int64_t *)(uintptr_t)result)) rt_fail(GIVEN, loc);
+#ifdef __wasm__
+    // A panic in Rust goes straight back to JavaScript there.
+    fail_code = GIVEN, fail_loc = loc;
+#endif
+    int failed = given_call(f, (const int64_t *)(uintptr_t)args, (int64_t *)(uintptr_t)result), full = jit_short();
+    if (failed) rt_fail(failed == 2 ? BAD_CASE : GIVEN, loc);
+    if (full) rt_fail(MEMORY, loc);
+#ifdef __wasm__
+    fail_code = 0, fail_loc = -1;
+#endif
 }
-int64_t jit_text(const char *s, int64_t len) { return text_from(s, len); }
+// What Rust makes in a heap. A failure must not jump from here, as it would leave out what the functions in Rust still have
+// to do, such as unlocking the heap. So these give an empty text or list if there is no memory, or the list itself, and
+// `jit_short` says so. Whoever calls them has to ask for that before the heap is unlocked.
+static int has_room(uint64_t payload) {
+    if (payload > (INT64_C(1) << 40) - sizeof(Obj)) return 0;
+    int k = block_size(payload + sizeof(Obj));
+    if (k >= 8 * sizeof(size_t)) return 0;
+    Heap *h = HEAP;
+    size_t n = (size_t)1 << k;
+    return h->free_lists[k] || n <= (size_t)(h->region_end - h->region_next) || try_region(h, n);
+}
+int64_t jit_text(const char *s, int64_t len) {
+    if (len && !has_room(len)) return thread.short_of_memory = 1, VAL(&rt_empty);
+    return text_from(s, len);
+}
+int64_t jit_list(int64_t d, int64_t len) {
+    uint64_t bytes;
+    if (__builtin_mul_overflow((uint64_t)len, (uint64_t)((const Desc *)(uintptr_t)d)->size, &bytes) || (len && !has_room(bytes)))
+        return thread.short_of_memory = 1, VAL(&rt_empty);
+    return rt_list(d, len);
+}
+int64_t jit_unique(int64_t x, int64_t d) {
+    Obj *o = OBJ(x);
+    if (o->count != 1 && !has_room(o->len * ((const Desc *)(uintptr_t)d)->size)) return thread.short_of_memory = 1, x;
+    return rt_unique(x, d);
+}
 int64_t jit_live(void) { return HEAP->live; }
 #endif
 
@@ -3433,11 +3790,11 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(last),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
-    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
+    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
-    F(now), F(sleep), F(random), F(print), F(read_input), F(args), F(read_file), F(write_file),
+    F(now), F(sleep), F(random), F(print), F(read_input), F(read_line), F(args), F(read_file), F(write_file),
     F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_sample), F(play_record), F(play_picture), F(expect), F(expect_values),
 };
 const char *jit_symbol(int64_t i, void **address) {

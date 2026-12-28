@@ -1,12 +1,15 @@
 //! Writes a program as C, for clang to optimize: native executables, and WebAssembly.
 use crate::check::{Cell, Global, Program, Slot, Ty};
 use crate::opt;
-use crate::ir::{given_body, kind, runtime_functions, Bin, Body, Inst, Locs, Lower, Un, R};
+use crate::ir::{kind, runtime_functions, Bin, Body, Inst, Locs, Lower, Un, R};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use crate::page::Page;
 use crate::web::Game;
 use std::rc::Rc;
+
+#[path = "choices.rs"]
+mod choices;
 
 pub const RUNTIME: &str = include_str!("runtime.c");
 /// What a `Part` uses of the runtime that the program around it has. Its functions follow.
@@ -62,7 +65,9 @@ impl Target {
     }
 }
 
-struct Out {
+struct Out<'a> {
+    tables: &'a crate::tables::Tables,
+    used: BTreeSet<usize>,
     code: String,
     /// The functions with more arguments than a browser can take individually.
     packed: HashSet<usize>,
@@ -73,6 +78,8 @@ struct Out {
     lists: Vec<u32>,
     /// What functions are called here, if not by their number.
     names: Rc<HashMap<usize, String>>,
+    /// A native function that does a range of iterations.
+    worker: bool,
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
     /// Which registers of the function are pointers to an item.
@@ -82,8 +89,10 @@ struct Out {
     /// Whether the code is a `Part`, which counts its steps.
     part: bool,
     /// The place of the function that is being written.
-    line: usize,
+    line: String,
+    hot: bool,
     single: bool,
+    choices: Option<choices::Facts>,
 }
 
 fn c_type(float: bool) -> &'static str {
@@ -108,14 +117,92 @@ fn keep_state(p: &Program, f: usize) -> String {
     p.types.slots(ty).iter().enumerate().filter(|(_, slot)| slot.is_ref()).map(|(i, _)| format!("    rt_retain(s{i});\n")).collect()
 }
 
+fn part_header(s: &mut String) {
+    s.push_str("#define PART\n");
+    s.push_str(RUNTIME.split("// ---- Failing ----").next().unwrap());
+    s.push_str(PART);
+    for (name, params, ret) in runtime_functions() {
+        let params: Vec<&str> = params.iter().map(|&f| c_type(f)).collect();
+        let params = if params.is_empty() { "void".into() } else { params.join(", ") };
+        if !["empty_list", "fail", "fail_index", "cores"].contains(&name) {
+            writeln!(s, "{} rt_{name}({params});", ret.map_or("void", c_type)).unwrap();
+        }
+    }
+}
+
+fn invoke(i: usize, b: &Body, first: &str) -> String {
+    let args: Vec<String> = std::iter::once(first.to_string()).chain((0..b.params).map(|k| if b.regs[k] { format!("((const Slot *)a)[{k}].f") } else { format!("a[{k}]") })).collect();
+    let call = format!("f{i}({})", args.join(", "));
+    let set = |k: usize, v: &str| if b.returns[k] { format!(" ((Slot *)r)[{k}].f = {v};") } else { format!(" r[{k}] = {v};") };
+    match b.returns.len() {
+        0 => format!(" {call};"),
+        1 => set(0, &call),
+        n => format!(" {} x = {call};{}", ret_type(&b.returns), (0..n).map(|k| set(k, &format!("x.v{k}"))).collect::<String>()),
+    }
+}
+
+/// One loop from the same optimized body that the JIT saw. The enclosing
+/// version supplies its heap and step location, even after a reload.
+#[cfg(all(live, target_os = "linux"))]
+pub(crate) fn hot(p: &Program, group: &[(usize, &Body)], count: bool) -> String {
+    let mut o = Out::new(p);
+    o.hot = true;
+    o.part = count;
+    o.names = Rc::new(group.iter().enumerate().map(|(k, &(i, _))| (i, format!("f{k}"))).collect());
+    // Define callees before the functions that call them.
+    for (k, &(i, body)) in group.iter().enumerate().rev() {
+        o.line = format!("lines[{k}]");
+        o.func(i, body);
+    }
+    let mut s = String::new();
+    o.shapes(group.iter().map(|&(_, b)| b), &mut s);
+    o.data(p, &mut s);
+    s.push_str(&o.code);
+    let body = invoke(0, group[0].1, "run, lines");
+    writeln!(s, "void enter(const int64_t *a, int64_t *r, Run *run, const int64_t *lines) {{{body} }}").unwrap();
+    s
+}
+
+#[cfg(all(live, target_os = "linux"))]
+pub(crate) fn hot_header(bindings: &str) -> String {
+    let mut s = String::new();
+    part_header(&mut s);
+    s.push_str(bindings);
+    s.push_str(QUICK);
+    // Keep common operations in the loop where clang can reuse the length.
+    // The runtime still handles growth, sharing, shifting, references and errors.
+    s.push_str(r#"
+static inline int64_t quick_last(int64_t x) { return OBJ(x)->len - 1; }
+static inline int64_t quick_push(int64_t x, int64_t d) {
+    Obj *o = OBJ(x);
+    if (__builtin_expect(o->count != 1 || o->len == o->cap, 0)) return rt_push(x, d);
+    o->len++;
+    return x;
+}
+static inline int64_t quick_remove(int64_t x, int64_t i, int64_t loc) {
+    Obj *o = OBJ(x);
+    if (i < 0 || i != o->len - 1 || o->desc->refs) return rt_remove(x, i, loc);
+    o->len--;
+    return x;
+}
+"#);
+    s
+}
+
 /// Returns the C code, and the table that turns a location's number into a file and line.
-pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) {
+pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String]) -> (String, Locs) {
     let mut locs = Locs::default();
-    let bodies: Vec<Body> = funcs.iter().map(|&i| match &target {
-        Target::Part(given) if given.contains(&i) => given_body(p, i, given.iter().position(|&g| g == i).unwrap() as i64),
-        _ => Lower::func(p, &mut locs, i),
-    }).collect();
+    let host = match &target {
+        Target::Part(given) => Some(given.iter().enumerate().map(|(k, &i)| (i, k as i64)).collect()),
+        _ => None,
+    };
+    let bodies: Vec<Body> = funcs.iter().map(|&i| Lower::with_host(p, &mut locs, i, host.as_ref())).collect();
     let (bodies, funcs) = opt::program(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false);
+    emit(p, target, crate::kernel::Kernel { bodies, funcs, locs }, inside)
+}
+
+pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String]) -> (String, Locs) {
+    let crate::kernel::Kernel { bodies, funcs, mut locs } = kernel;
     let funcs = &funcs;
     let mut o = Out::new(p);
     if let Target::Page(p) = &target {
@@ -130,30 +217,34 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
     }
     for (&i, b) in funcs.iter().zip(&bodies) {
         if o.part {
-            o.line = locs.0.len();
+            o.line = locs.0.len().to_string();
             locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
         }
         o.func(i, b);
     }
 
     let mut s = String::from(if matches!(target, Target::Page(_)) { "#define PAGE\n" } else { "" });
+    if !p.tables.objects.is_empty() { s.push_str("#define TABLES\n"); }
     if o.part {
-        s.push_str("#define PART\n");
-        s.push_str(RUNTIME.split("// ---- Failing ----").next().unwrap());
-        s.push_str(PART);
-        for (name, params, ret) in runtime_functions() {
-            let params: Vec<&str> = params.iter().map(|&f| c_type(f)).collect();
-            let params = if params.is_empty() { "void".into() } else { params.join(", ") };
-            if !["empty_list", "fail", "fail_index", "cores"].contains(&name) {
-                writeln!(s, "{} rt_{name}({params});", ret.map_or("void", c_type)).unwrap();
-            }
-        }
+        part_header(&mut s);
         s.push_str(QUICK);
     } else {
         s.push_str(RUNTIME);
     }
     s.push_str("\n// ---- The program ----\n\n");
     o.shapes(bodies.iter(), &mut s);
+    let root = match &target {
+        Target::Page(app) => Some(app.start),
+        Target::Web(game) => Some(game.start),
+        Target::Part(_) => None,
+    };
+    let page = matches!(target, Target::Page(_));
+    let save = root.map(|i| {
+        let ty = p.signatures[i].ret;
+        let (info, lists) = crate::script::save::web(p, inside, ty);
+        let desc = lists.into_iter().map(|l| format!("&d{},", o.list(l))).collect::<String>();
+        (ty, info, desc)
+    });
     o.data(p, &mut s);
     for (&i, b) in funcs.iter().zip(&bodies) {
         if o.packed.contains(&i) {
@@ -176,15 +267,8 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
     match target {
         Target::Part(_) => {
             for (i, b) in funcs.iter().zip(&bodies) {
-                let args: Vec<String> = std::iter::once("run".into()).chain((0..b.params).map(|k| if b.regs[k] { format!("((const Slot *)a)[{k}].f") } else { format!("a[{k}]") })).collect();
-                let call = format!("f{i}({})", args.join(", "));
-                let set = |k: usize, v: &str| if b.returns[k] { format!(" ((Slot *)r)[{k}].f = {v};") } else { format!(" r[{k}] = {v};") };
-                let body = match b.returns.len() {
-                    0 => format!(" {call};"),
-                    1 => set(0, &call),
-                    n => format!(" {} x = {call};{}", ret_type(&b.returns), (0..n).map(|k| set(k, &format!("x.v{k}"))).collect::<String>()),
-                };
-                writeln!(s, "static void c{i}(const int64_t *a, int64_t *r, Run *restrict run) {{{body} }}").unwrap();
+                let body = invoke(*i, b, "run");
+                writeln!(s, "static void c{i}(const int64_t *a, int64_t *r, Run *run) {{{body} }}").unwrap();
             }
             let calls: Vec<String> = funcs.iter().map(|i| format!("c{i}")).collect();
             let descs: String = (0..o.lists.len()).map(|l| format!("&d{l}, ")).collect();
@@ -267,6 +351,9 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
             s.push_str("    return h;\n}\n");
         }
     }
+    if let Some((ty, info, desc)) = save {
+        web_state(&mut s, &p.types.slots(ty), &info, &desc, page);
+    }
     (s, locs)
 }
 
@@ -281,14 +368,20 @@ const BLOCK: usize = 1 << 12;
 
 /// Which places in the source each function has: blocks of numbers that depend on its name, so that they stay when others change.
 #[derive(Default)]
-struct Blocks {
+pub(crate) struct Blocks<const BITS: u32> {
     taken: HashSet<usize>,
-    rows: Vec<(u32, usize, u32)>,
+    pub(crate) rows: Vec<(u32, usize, u32)>,
 }
-impl Blocks {
-    fn lower(&mut self, p: &Program, i: usize, name: u64) -> Body {
+impl<const BITS: u32> Blocks<BITS> {
+    /// A script keeps dense location numbers for step and stack checks.
+    #[cfg(host_jit)]
+    pub(crate) fn after(entries: usize) -> Self {
+        Self { taken: (0..entries.div_ceil(BLOCK)).collect(), rows: vec![] }
+    }
+
+    pub(crate) fn lower(&mut self, p: &Program, i: usize, name: u64, given: Option<&HashMap<usize, i64>>) -> Body {
         // The highest numbers mean that there is no place.
-        let all = (1 << 32) / BLOCK - 1;
+        let all = (1 << BITS) / BLOCK - 1;
         let (mut at, mut blocks) = (name as usize % all, 1);
         loop {
             while at + blocks > all || (at..at + blocks).any(|k| self.taken.contains(&k)) {
@@ -296,7 +389,7 @@ impl Blocks {
             }
             let first = (at * BLOCK) as u32;
             let mut locs = Locs(vec![], None, first);
-            let body = Lower::func(p, &mut locs, i);
+            let body = Lower::with_host(p, &mut locs, i, given);
             let need = locs.0.len().div_ceil(BLOCK).max(1);
             if need <= blocks {
                 self.taken.extend(at..at + blocks);
@@ -321,9 +414,10 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         let n = seen.entry(name.clone()).and_modify(|n| *n += 1).or_insert(0);
         names.insert(i, hash(&format!("{name} {n}")));
     }
-    let mut blocks = Blocks::default();
-    let bodies = funcs.iter().map(|&i| blocks.lower(p, i, names[&i])).collect();
+    let mut blocks = Blocks::<32>::default();
+    let bodies = funcs.iter().map(|&i| blocks.lower(p, i, names[&i], None)).collect();
     let (bodies, funcs) = opt::program(p, &mut Locs::default(), funcs, bodies, &mut [], |i| i == main, true);
+    let optimize = std::env::var_os("SKIP_OPTIMIZER").is_none();
 
     // The rounds of a loop that cores share come after the function that has the loop.
     let place: HashMap<usize, usize> = funcs.iter().enumerate().map(|(k, &f)| (f, k)).collect();
@@ -363,7 +457,7 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
     fn in_loops(code: &[Inst], inside: bool, f: &mut impl FnMut(usize)) {
         for i in code {
             match i {
-                Inst::Loop(x) => in_loops(x, true, f),
+                Inst::Loop(x, _) => in_loops(x, true, f),
                 Inst::If(_, x, y) => [x, y].into_iter().for_each(|x| in_loops(x, inside, f)),
                 Inst::Call(_, g, ..) if inside => f(*g),
                 _ => {}
@@ -404,9 +498,13 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         let seen = |k: usize| several && outside.contains(&k) && !copied[n].contains(&k);
         let mut heads = BTreeSet::new();
         for &k in pieces[n].iter().chain(&copied[n]) {
+            o.worker = funcs[k] >= p.funcs.len();
             heads.insert(k);
             heads.extend(called(k));
             let start = o.code.len();
+            // Only clang can select the result without a branch. The live
+            // compiler would keep the branch and pay extra for the guard.
+            if optimize { o.choices = choices::Facts::new(&bodies[k]); }
             o.func(funcs[k], &bodies[k]);
             if seen(k) {
                 o.code.replace_range(start..start + "static ".len(), "");
@@ -423,7 +521,8 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         s.push_str(&o.code);
     };
     const PROGRAM: &str = "\n// ---- The program ----\n\n";
-    let mut s = format!("{}{RUNTIME}{PROGRAM}", if several { "#define PIECES\n" } else { "" });
+    let tables = if p.tables.objects.is_empty() { "" } else { "#define TABLES\n" };
+    let mut s = format!("{tables}{}{RUNTIME}{PROGRAM}", if several { "#define PIECES\n" } else { "" });
     let first = place[&main];
     if several {
         writeln!(s, "{};", &{ let mut o = Out::new(p); o.names = written.clone(); o.head(main, &bodies[first]) }["static ".len()..]).unwrap();
@@ -444,7 +543,7 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
     let mut all = vec![s];
     if several {
         all.extend((0..pieces.len()).map(|n| {
-            let mut s = format!("#define PIECE\n{RUNTIME}{PROGRAM}");
+            let mut s = format!("{tables}#define PIECE\n{RUNTIME}{PROGRAM}");
             code(&mut s, n);
             s
         }));
@@ -468,7 +567,7 @@ fn places(b: &Body) -> Vec<bool> {
             Inst::Store(_, _, r) => others(r),
             Inst::Item(_, l, i, ..) | Inst::KnownItem(_, l, i, _) => [l, i].into_iter().for_each(others),
             Inst::If(c, ..) => others(c),
-            Inst::Loop(_) => {}
+            Inst::Loop(..) => {}
             i => opt::registers(&mut i.clone(), &mut |r, _| others(r)),
         }
     });
@@ -482,7 +581,7 @@ fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
     let inside = opt::written(code);
     let mut writes = vec![0; b.regs.len()];
     opt::each(&b.code, &mut |i| {
-        if !matches!(i, Inst::If(..) | Inst::Loop(_)) {
+        if !matches!(i, Inst::If(..) | Inst::Loop(..)) {
             opt::written(std::slice::from_ref(i)).iter().for_each(|&r| writes[r as usize] += 1);
         }
     });
@@ -506,23 +605,28 @@ fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
     items.into_iter().flat_map(|(r, (l, _, fields, _))| fields.into_iter().map(move |from| (r, l, from))).collect()
 }
 
-impl Out {
-    fn new(p: &Program) -> Out {
+impl<'a> Out<'a> {
+    fn new(p: &'a Program) -> Out<'a> {
         Out {
+            tables: &p.tables, used: BTreeSet::new(),
+            worker: false,
             code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
-            part: false, line: 0, single: p.single,
+            part: false, line: String::new(), hot: false, single: p.single, choices: None,
         }
     }
     fn name(&self, i: usize) -> String {
         self.names.get(&i).cloned().unwrap_or_else(|| format!("f{i}"))
     }
     /// The functions of a `Part` hand on a pointer to what they need of the heap.
+    /// The runtime can also reach run->steps through the active heap while
+    /// hashing or comparing lists, so this pointer must allow aliasing.
     fn head(&self, i: usize, b: &Body) -> String {
         if self.packed.contains(&i) {
-            let run = if self.part { "Run *restrict run, " } else { "" };
+            let run = if self.part { "Run *run, " } else { "" };
             return format!("static {} packed{i}({run}struct args{i} args)", ret_type(&b.returns));
         }
-        let params: Vec<String> = self.part.then(|| "Run *restrict run".into()).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
+        let run = if self.hot { Some("Run *run, const int64_t *lines") } else { self.part.then_some("Run *run") };
+        let params: Vec<String> = run.map(String::from).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
         let params = if params.is_empty() { "void".into() } else { params.join(", ") };
         format!("static {} {}({params})", ret_type(&b.returns), self.name(i))
     }
@@ -543,6 +647,16 @@ impl Out {
     }
     /// The texts, and the descriptions of lists, that the code so far uses.
     fn data(&mut self, p: &Program, s: &mut String) {
+        // Only emit the reachable part of a table in each compilation unit.
+        let mut used = std::mem::take(&mut self.used);
+        let mut todo: Vec<_> = used.iter().copied().collect();
+        while let Some(i) = todo.pop() {
+            let obj = &p.tables.objects[i];
+            if let Some(l) = obj.list { self.list(l); }
+            for &(_, to) in &obj.refs {
+                if used.insert(to) { todo.push(to); }
+            }
+        }
         // Every kind of list that these lists hold needs a description too.
         let mut rows = String::new();
         let mut i = 0;
@@ -565,6 +679,25 @@ impl Out {
             writeln!(s, "static const Desc d{i};").unwrap();
         }
         s.push_str(&rows);
+        // A pointer can be 32 bits on the web, but its slot always takes eight.
+        if !used.is_empty() {
+            s.push_str("typedef union { uint64_t bits; const void *ptr; } Word;\n");
+        }
+        for &i in &used {
+            let obj = &p.tables.objects[i];
+            writeln!(s, "static const struct Table{i} {{ Obj header; Word data[{}]; }} table{i};", obj.words.len().max(1)).unwrap();
+        }
+        for &i in &used {
+            let obj = &p.tables.objects[i];
+            let n = obj.len;
+            let d = obj.list.map_or("NULL".into(), |l| format!("&d{}", self.list(l)));
+            let mut words: Vec<_> = obj.words.iter().map(|w| format!("{{0x{w:x}ULL}}")).collect();
+            for &(k, to) in &obj.refs {
+                words[k] = format!("{{.ptr=&table{to}}}");
+            }
+            if words.is_empty() { words.push("{0}".into()); }
+            writeln!(s, "static const struct Table{i} table{i} = {{{{FOREVER, {n}, {n}, {{{d}}}}}, {{{}}}}};", words.join(",")).unwrap();
+        }
         for (i, t) in self.texts.iter().enumerate() {
             let n = t.len();
             let bytes: Vec<String> = t.bytes().map(|b| b.to_string()).collect();
@@ -592,7 +725,7 @@ impl Out {
             let check = if opt::has_calls(&b.code) { format!("CHECK_STACK({}) ", self.line) } else { String::new() };
             writeln!(self.code, "{check}COUNT_STEP({})", self.line).unwrap();
         }
-        self.block(&b.code, b);
+        self.block(&b.code, b, false);
         self.code.push_str("__builtin_unreachable();\n}\n");
     }
     fn cast(&self, at: R) -> &'static str {
@@ -601,17 +734,50 @@ impl Out {
     fn value(&self, r: R) -> &'static str {
         if self.places[r as usize] { "" } else { "VAL" }
     }
-    fn block(&mut self, code: &[Inst], b: &Body) {
-        code.iter().for_each(|i| self.inst(i, b));
+    fn block(&mut self, mut code: &[Inst], b: &Body, in_loop: bool) {
+        // A flat match can become thousands of nested ifs. Keep the other
+        // branch and what comes after it off the compiler's call stack.
+        let mut pending = vec![];
+        loop {
+            while let Some((i, rest)) = code.split_first() {
+                code = rest;
+                if in_loop && self.guarded(i, b) { continue; }
+                if let Inst::If(c, yes, no) = i {
+                    writeln!(self.code, "if (r{c}) {{").unwrap();
+                    pending.push((no.as_slice(), rest));
+                    code = yes;
+                } else {
+                    self.inst(i, b);
+                }
+            }
+            let Some((other, rest)) = pending.pop() else { break };
+            if other.is_empty() {
+                self.code.push_str("}\n");
+                code = rest;
+            } else {
+                self.code.push_str("} else {\n");
+                pending.push((&[], rest));
+                code = other;
+            }
+        }
     }
     fn inst(&mut self, i: &Inst, b: &Body) {
         let list = |v: &[R]| v.iter().map(|r| format!("r{r}")).collect::<Vec<_>>().join(", ");
-        let pass = |v: &[R]| if !self.part { list(v) } else if v.is_empty() { "run".into() } else { format!("run, {}", list(v)) };
+        let pass = |v: &[R]| {
+            let prefix = if self.hot { "run, lines" } else if self.part { "run" } else { return list(v) };
+            if v.is_empty() { prefix.into() } else { format!("{prefix}, {}", list(v)) }
+        };
         let line = match i {
             Inst::Int(r, n) if *n == i64::MIN => format!("r{r} = -INT64_C({}) - 1;", i64::MAX),
             Inst::Int(r, n) => format!("r{r} = INT64_C({n});"),
+            Inst::Float(r, n) if n.is_nan() => format!("r{r} = ((union {{ uint64_t bits; double value; }}){{0x{:x}ULL}}).value;", n.to_bits()),
             Inst::Float(r, n) if n.is_finite() => format!("r{r} = {n:e};"),
             Inst::Float(r, n) => format!("r{r} = {}__builtin_inf();", if *n < 0.0 { "-" } else { "" }),
+            Inst::Table(r, i, k) => {
+                let id = self.tables.values[*i][*k] as usize;
+                self.used.insert(id);
+                format!("r{r} = VAL(&table{id});")
+            }
             Inst::Text(r, s) => {
                 let k = self.texts.iter().position(|t| t == s).unwrap_or_else(|| {
                     self.texts.push(s.clone());
@@ -684,6 +850,9 @@ impl Out {
             Inst::Load(r, at, s) => format!("r{r} = *({} *){}(r{at} + {});", cell_type(s.cell), self.cast(*at), s.from),
             Inst::Store(at, s, r) => format!("*({} *){}(r{at} + {}) = r{r};", cell_type(s.cell), self.cast(*at), s.from),
             Inst::Len(r, a) => format!("r{r} = OBJ(r{a})->len;"),
+            Inst::Row(r, data, i, len, n, loc) => format!(
+                "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)r{len}, 0)) rt_fail_index(r{i}, r{len}, {loc}); r{r} = VAL((const char *)(uintptr_t)r{data} + r{i} * {n});"
+            ),
             Inst::Item(r, l, i, n, loc) => format!(
                 "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)OBJ(r{l})->len, 0)) rt_fail_index(r{i}, OBJ(r{l})->len, {loc}); r{r} = {}(BYTES(OBJ(r{l})) + r{i} * {n});", self.value(*r)
             ),
@@ -704,10 +873,12 @@ impl Out {
             },
             Inst::Runtime(out, name, args, _) => {
                 let set = out.map_or(String::new(), |r| format!("r{r} = "));
-                let how = if self.part && ["retain", "release", "unique"].contains(name) { "quick" } else { "rt" };
+                let quick = (self.part || self.hot) && ["retain", "release", "unique"].contains(name)
+                    || self.hot && ["last", "push", "remove"].contains(name);
+                let how = if quick { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))
             }
-            Inst::Given(outs, f, args) => {
+            Inst::Given(outs, f, args, site) => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
                 let n = args.len();
                 let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
@@ -715,30 +886,53 @@ impl Out {
                     let round = if self.single && b.regs[*r as usize] { "(double)(float)" } else { "" };
                     format!(" r{r} = {round}a[{}].{};", n + k, part(r))
                 }).collect();
-                format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, self.line)
+                let loc = if *site == crate::ir::NO_CALL { self.line.clone() } else { site.to_string() };
+                format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, loc)
             }
-            Inst::Cores { f, args, from, to, outs } => {
+            Inst::Cores { f, args, from, to, outs, counts, parallel } => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
                 let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
                 let n = args.len();
                 let gets: String = outs.iter().enumerate().map(|(k, r)| format!(" r{r} = a[{}].{};", n + k, part(r))).collect();
-                format!("{{ Slot a[{}];{sets} rt_cores(VAL({}), VAL(a), {n}, {}, r{from}, r{to});{gets} }}", n + outs.len() + 1, self.name(*f), outs.len())
+                let counts = *counts as u8;
+                let name = self.name(*f);
+                let direct = parallel.map_or_else(String::new, |r| format!(" if (!r{r}) {name}(VAL(a), r{from}, r{to}); else"));
+                format!("{{ Slot a[{}];{sets}{direct} rt_cores(VAL({name}), VAL(a), {n}, {}, r{from}, r{to}, {counts});{gets} }}", n + outs.len() + 1, outs.len())
             }
-            Inst::If(c, x, y) => {
-                writeln!(self.code, "if (r{c}) {{").unwrap();
-                self.block(x, b);
-                if !y.is_empty() {
-                    self.code.push_str("} else {\n");
-                    self.block(y, b);
+            Inst::If(..) => unreachable!("handled by block"),
+            Inst::Wide { i, end, cell, ops } => {
+                use crate::ir::Packed::*;
+                let lanes = 16 / cell.size();
+                let width = lanes * if ops.len() <= 12 { 4 } else { 1 };
+                let kind = if *cell == Cell::Single { "float" } else { "double" };
+                let splat = |v: String| vec![v; lanes as usize].join(", ");
+                writeln!(self.code, "if (r{i} < r{end}) {{").unwrap();
+                writeln!(self.code, "int64_t stop = r{end} - (int64_t)(((uint64_t)r{end} - (uint64_t)r{i}) % {width});").unwrap();
+                writeln!(self.code, "for (; r{i} < stop; r{i} += {width}) for (int j = 0; j < {width}; j += {lanes}) {{").unwrap();
+                writeln!(self.code, "typedef {kind} Vector __attribute__((vector_size(16)));").unwrap();
+                for (k, op) in ops.iter().enumerate() {
+                    let at = |r| format!("BYTES(OBJ(r{r})) + (r{i} + j) * {}", cell.size());
+                    let line = match *op {
+                        Load(r) => format!("Vector v{k}; __builtin_memcpy(&v{k}, {}, 16);", at(r)),
+                        Store(r, v) => format!("__builtin_memcpy({}, &v{v}, 16);", at(r)),
+                        Splat(r) => format!("Vector v{k} = {{{}}};", splat(format!("r{r}"))),
+                        Number(n) => format!("Vector v{k} = {{{}}};", splat(format!("{n:e}"))),
+                        Bin(op, a, b, _) => {
+                            use crate::ir::Bin::*;
+                            let sign = match op { FAdd => "+", FSub => "-", FMul => "*", FDiv => "/", _ => unreachable!() };
+                            format!("Vector v{k} = v{a} {sign} v{b};")
+                        }
+                    };
+                    writeln!(self.code, "{line}").unwrap();
                 }
-                "}".into()
+                "}\n}".into()
             }
             Inst::Rounds(..) if !self.part => return,
             Inst::Rounds(i, end) => {
                 self.counted = true;
                 format!("COUNT_ROUNDS(r{i}, r{end}, {})", self.line)
             }
-            Inst::Loop(code) => {
+            Inst::Loop(code, _) => {
                 let counted = std::mem::take(&mut self.counted);
                 let fields = if counted { apart(code, b, &self.places) } else { vec![] };
                 self.code.push_str("{\n");
@@ -749,11 +943,24 @@ impl Out {
                 items.dedup();
                 items.iter().for_each(|r| writeln!(self.code, "int64_t r{r}_at = 0;").unwrap());
                 let outer = std::mem::replace(&mut self.apart, items);
+                // Two records share the pointer advance and loop test. Keep
+                // the hint off number vectors, large bodies and nested loops.
+                if self.worker && code.iter().any(|i| matches!(i, Inst::KnownItem(_, _, _, size) if *size > 8)) {
+                    let (mut stores, mut small) = (false, opt::size(code) <= 48);
+                    opt::each(code, &mut |i| match i {
+                        Inst::Store(..) => stores = true,
+                        Inst::Loop(..) | Inst::Call(..) | Inst::Runtime(..) => small = false,
+                        _ => {}
+                    });
+                    if stores && small {
+                        self.code.push_str("#pragma clang loop unroll_count(2)\n");
+                    }
+                }
                 self.code.push_str("for (;;) {\n");
                 if self.part && !counted {
                     writeln!(self.code, "COUNT_STEP({})", self.line).unwrap();
                 }
-                self.block(code, b);
+                self.block(code, b, true);
                 self.apart = outer;
                 "}\n}".into()
             }
@@ -846,4 +1053,42 @@ fn cell_type(cell: Cell) -> &'static str {
         Cell::Single => "float",
         Cell::Byte => "uint8_t",
     }
+}
+
+/// A save borrows the state. A restore owns a fresh value until every byte
+/// has checked out, so an error can release it and leave the program alone.
+fn web_state(s: &mut String, slots: &[Slot], info: &[u8], desc: &str, page: bool) {
+    let data = info.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    writeln!(s, "static const uint8_t schema[] = {{{data}}};\nstatic const Desc *columns[] = {{{desc}NULL}};").unwrap();
+    writeln!(s, "static int64_t state[{}];", slots.len().max(1)).unwrap();
+    s.push_str(r#"
+#define EXPORT(name) __attribute__((export_name(#name)))
+EXPORT(state_info) const void *state_info(void) { return schema; }
+EXPORT(state_size) int state_size(void) { return sizeof schema; }
+EXPORT(state_text) Obj *state_text(int n) { return text_new(n); }
+EXPORT(state_list) Obj *state_list(int i, int n) {
+    const Desc *d = columns[i];
+    Obj *o = OBJ(rt_list(VAL(d), n));
+    if (n) memset(BYTES(o), 0, n * d->size);
+    for (int k = 0; k < d->slots; k++) if (IS_REF(d->kinds[k].kind))
+        for (int j = 0; j < n; j++) REF(ITEM(o, d, j), d->kinds[k]) = VAL(&rt_empty);
+    return o;
+}
+EXPORT(state_begin) int64_t *state_begin(int fresh) {
+"#);
+    for (i, slot) in slots.iter().enumerate() {
+        let empty = if slot.is_ref() { "VAL(&rt_empty)" } else { "0" };
+        let get = if *slot == Slot::Float { format!("from_float(s{i})") } else { format!("s{i}") };
+        writeln!(s, "    state[{i}] = fresh ? {empty} : {get};").unwrap();
+    }
+    s.push_str("    return state;\n}\nEXPORT(state_end) void state_end(int commit) {\n");
+    for (i, slot) in slots.iter().enumerate() {
+        if slot.is_ref() {
+            writeln!(s, "    rt_release(commit ? s{i} : state[{i}]);").unwrap();
+        }
+        let get = if *slot == Slot::Float { format!("as_float(state[{i}])") } else { format!("state[{i}]") };
+        writeln!(s, "    if (commit) s{i} = {get};").unwrap();
+    }
+    if page { s.push_str("    if (commit) show();\n"); }
+    s.push_str("}\n");
 }

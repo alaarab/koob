@@ -239,20 +239,33 @@ function collatz(limit: int): int {
   return best
 }
 
+function measure<T>(only: string[], name: string, run: () => T) uses Clock, Console {
+  if (only.length == 0 || only.includes(name)) {
+    const t = Date.now()
+    console.log(name + " " + run())
+    console.log(Date.now() - t)
+  }
+}
+
 function main() uses Clock, Console {
-  let t = Date.now()
-  console.log("gravity " + runBodies()); console.log(Date.now() - t); t = Date.now()
-  console.log("matrix " + runMatrix()); console.log(Date.now() - t); t = Date.now()
-  console.log("primes " + runPrimes()); console.log(Date.now() - t); t = Date.now()
-  console.log("sparks " + runSparks()); console.log(Date.now() - t); t = Date.now()
-  console.log("fractal " + runFractal()); console.log(Date.now() - t); t = Date.now()
-  console.log("maze " + runMaze()); console.log(Date.now() - t); t = Date.now()
-  console.log("life " + runLife()); console.log(Date.now() - t); t = Date.now()
-  console.log("words " + runWords()); console.log(Date.now() - t); t = Date.now()
-  console.log("sort " + runSort()); console.log(Date.now() - t); t = Date.now()
-  console.log("shapes " + runShapes()); console.log(Date.now() - t); t = Date.now()
-  console.log("fib " + fib(38)); console.log(Date.now() - t); t = Date.now()
-  console.log("collatz " + collatz(3_000_000)); console.log(Date.now() - t); t = Date.now()
-  console.log("enemies " + enemies(1000, 20000)); console.log(Date.now() - t); t = Date.now()
-  console.log("rollback " + rollback(1000, 1000)); console.log(Date.now() - t)
+  const only = args()
+  measure(only, "gravity", () => runBodies())
+  measure(only, "matrix", () => runMatrix())
+  measure(only, "primes", () => runPrimes())
+  measure(only, "sparks", () => runSparks())
+  measure(only, "fractal", () => runFractal())
+  measure(only, "maze", () => runMaze())
+  measure(only, "life", () => runLife())
+  measure(only, "words", () => runWords())
+  measure(only, "sort", () => runSort())
+  measure(only, "shapes", () => runShapes())
+  measure(only, "fib", () => fib(38))
+  measure(only, "collatz", () => collatz(3_000_000))
+  measure(only, "enemies", () => enemies(1000, 20000))
+  measure(only, "rollback", () => rollback(1000, 1000))
+  measure(only, "fight", () => matches(96, fight))
+  measure(only, "contacts", () => matches(48, contacts))
+  measure(only, "path", () => matches(1500, path))
+  measure(only, "rules", () => matches(128, applyRules))
+  measure(only, "replay", () => matches(160, replay))
 }

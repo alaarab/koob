@@ -228,6 +228,7 @@ class Body:
         }
         if t[0] == "list":
             ways.update({
+                "whole slice": rnd.choice([f"{c}.slice()", f"{c}.slice(0, {c}.length)"]),
                 "slice": f"{c}.slice(0)", "spread": f"[...{c}]", "filter": f"{c}.filter(y => true)", "map": f"{c}.map(y => y)", "sort": f"{c}.sort((a, b) => 0)",
                 "sortBy": f"{c}.sortBy(y => 1)", "pushed one by one": f"built{n}({c})", "appended to nothing": f"[...[], ...{c}]", "joined": f"[...{c}, ...{c}].slice(0, {c}.length)",
             })
@@ -237,7 +238,7 @@ class Body:
             ways["object spread"] = f"{{ ...{c}, {t[2][0][0]}: {c}.{t[2][0][0]} }}"
         how = "object spread" if t[0] == "struct" and rnd.random() < 0.3 else rnd.choice(sorted(ways))
         if t[0] == "list" and rnd.random() < 0.5:
-            how = rnd.choice(["slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "appended to nothing", "joined"])
+            how = rnd.choice(["slice", "whole slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "appended to nothing", "joined"])
         shapes["shared: " + how] += 1
         return ways[how]
 
@@ -555,12 +556,22 @@ def program():
     main.done = []
     for v in "ab":
         x = value(t)
-        main.do(f"let {v}: {types.text(t)} = {literal(t, x)}", lambda e: e.__setitem__(v, x))
+        source = literal(t, x)
+        if v == "a" and rnd.random() < 0.5:
+            shapes["shared: constant table"] += 1
+            code.append(f"const TABLE: {types.text(t)} = {source.replace('given[0]', '(0)')}")
+            source = "TABLE"
+            env["TABLE"] = copy.deepcopy(x)
+        main.do(f"let {v}: {types.text(t)} = {source}", lambda e: e.__setitem__(v, x))
         main.vars.append(Place(v, (v,), t))
     for _ in range(rnd.randrange(2, 5)):
         # A function gets one variable to change, and a copy of another one that it may keep and change as well.
         f = main.name()
-        inner = {"say": say, "p": env["a"], "q": copy.deepcopy(env["b"])}
+        # Rust can also lend the same state twice, even to a rule changing its first argument.
+        other = rnd.choice(["a", "b", "b"])
+        if other == "a":
+            shapes["shared: ref and value together"] += 1
+        inner = {"say": say, "p": env["a"], "q": copy.deepcopy(env[other])}
         body = Body(types, inner, [Place("p", ("p",), t), Place("q", ("q",), t)])
         body.done = []
         body.line("let q = q0")
@@ -569,12 +580,14 @@ def program():
         body.say(Place("p", ("p",), t))
         body.say(Place("q", ("q",), t))
         code += [f"function {f}(ref p: {types.text(t)}, q0: {types.text(t)}, given: int[]) uses Console {{"] + body.lines + ["}"]
-        main.line(f"{f}(a, b, given)")
+        main.line(f"{f}(a, {other}, given)")
         env["a"] = inner["p"]
         main.say(Place("b", ("b",), t))
         if rnd.random() < 0.5:
             main.stmt(1)
     main.say(Place("a", ("a",), t))
+    if "TABLE" in env:
+        main.say(Place("TABLE", ("TABLE",), t))
     code = types.code + code + ["function main() uses Console {", f"  let given = [{', '.join(map(str, range(10)))}]"] + main.lines + ["}"]
     return "\n".join(code) + "\n", say
 
@@ -652,9 +665,9 @@ def main():
     assert count < 50 or not rare(), f"these shapes got rare: {rare()}"
 
 
-ALL = ["shared: " + s for s in ("assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "among a map's values", "looked up", "in a list and out", "from the end", "reduced",
-    "slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "appended to nothing", "joined", "object spread", "into a part of something", "with a function that changes its own",
-    "given back through ref", "into a new variable")] + ["changed: " + s for s in ("in place", "through ref", "to another part", "to something new", "in a loop over it", "push", "insert",
+ALL = ["shared: " + s for s in ("constant table", "assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "among a map's values", "looked up", "in a list and out", "from the end", "reduced",
+    "slice", "whole slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "appended to nothing", "joined", "object spread", "into a part of something", "with a function that changes its own",
+    "given back through ref", "ref and value together", "into a new variable")] + ["changed: " + s for s in ("in place", "through ref", "to another part", "to something new", "in a loop over it", "push", "insert",
     "pop or splice", "key deleted", "key set", "the first one", "the copy", "inside of a part that is shared")] + ["changed three deep or more", "shared in loops", "a list of its own that goes into another one",
     "a list turned", "a list sorted", "a list longer", "a list doubled", "a list fewer",
     "named twice in a return", "named twice in its own new value",

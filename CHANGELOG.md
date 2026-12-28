@@ -1,11 +1,30 @@
 # Changes
 
-## Unreleased
+## 0.1.5
 
+- `koob new` starts a playable puzzle. `koob guide --short` prints the [cheat sheet](docs/cheatsheet.md) included in new projects.
+  `koob check PATH` reports mistakes without running tests or calling `main`.
+- The editor can rename symbols across files, find uses, suggest fixes and show test results beside the code.
+- The compiler now packs independent numeric updates into vectors. On Linux, frequently called loops can compile in the background.
+- Browser builds use Canvas 2D when the browser reports a software WebGL renderer.
+- Saves identify types by module, so an unrelated type with the same name cannot replace a saved value.
+  Rust and browser restores report losses before applying changes. They reject development saves from format 1.
+- Replay checks now compare enum cases by name and detect changes in drawing. Recordings keep the initial random seed.
+  A recording that cannot be read or parsed fails the test and names the file.
+- A top-level `const` can hold a list, record, map or enum and call functions without effects.
+  The compiler evaluates it once. Edits to an inferred type invalidate cached tests that use the constant.
+- `koob map PATH NAME --tests` shows callers, tests and recordings that use a definition.
+  `koob map PATH --join LEFT RIGHT` compares changes in two branches.
+- `console.readLine()` reads a line of input, `Number.parseIntOr` takes a fallback and `minIndexBy` returns the first index with the lowest key.
+  The [simulation examples](examples/parts) cover timers, turn order, navigation and replay.
+- Rust programs can borrow numeric slices, call a rule on a batch of numeric rows and generate type declarations with `Declarations`.
+  Restoring a save keeps new defaults in a recursive case and drops values whose map keys no longer exist.
 - **Objects and enums can hold more than 64 values.** The new limit is 65,535 slots, counting nested fields and the tag of an enum.
   The same limit applies separately to a call's arguments and to its results, including updated `ref` parameters.
 - **New: `koob run --profile PATH` and `koob test --profile PATH`** show which functions and lines take the CPU time, library work included. Some systems take
   only about 100 samples a second, so let it run for a few seconds. On Linux and macOS, not on Windows.
+- A running state can be saved as bytes and restored after the code changes. Fields and enum cases match by name, and new fields get defaults.
+  See [Saving a running program](GUIDE.md#saving-a-running-program) for Rust and the browser.
 - **A program may use half of the computer's memory, and at most 64 GB.** Until 0.1.4 it was always 64 GB, so one that never stops asking for more could take
   everything from the others. On Linux, a smaller memory limit on a container counts too. The message says how much the program may use. `MAX_MEMORY=16` in the environment allows 16 GB, for `koob run` and for executables. Only a plain number counts, and 0.1 is the least. A test may
   still use 1 GB. Scripts in a program in Rust and pages in a browser are as before.
@@ -18,6 +37,18 @@
 - Counting loops can omit integer overflow checks when the number of iterations and the changes on each iteration prove the result fits.
 - `koob impact PATH` compares recorded games after each save and reports the first tick that changed,
   even if the final state agrees. Add `--against BASE` to compare two versions once.
+- A comparison passed to `sort` now calls functions only when comparing two items. For a costly key that should run once per item, use `sortBy`.
+  Sorting from high to low with `(a, b) => b - a` works even for the smallest `int`.
+  Computed numeric keys put NaNs last, just like field keys.
+- Reserving space for a list no longer hides earlier output or arithmetic errors in a loop.
+- A negative start in a list's `indexOf` counts from the end, as in `at` and `slice`.
+- `toFixed` keeps the last digits at high precision. With `FLOAT_BITS = 32`, `0.5.toFixed(18)` used to give `0.499999992153374720`.
+- In Rust, `make` names both files if a type name is ambiguous. `quick` and `write` reject out-of-range `UncheckedCase` numbers.
+  Deep lists can pass through `adopt` without exhausting the stack. A failed Rust callback points to the line that called it.
+- In Rust, a script that has no memory for an argument or a change now gives back an error, also inside of a callback. Until now that ended the program,
+  or left the script locked forever. `==` and `hash` on deep values panic instead.
+- Loops share only the processors that the process may use, on Linux and Windows.
+- More errors show a repair, including a missing starting value in `reduce`, `=` in a comparison and a misspelled field name.
 
 ## 0.1.4
 

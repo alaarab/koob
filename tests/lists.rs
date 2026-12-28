@@ -1,5 +1,5 @@
 //! Checks the lists that Rust gives to a function.
-use koob::{Script, UncheckedCase, NAME};
+use koob::{Script, UncheckedCase, Value, NAME};
 
 koob::fields! {
     #[derive(Clone, PartialEq, Debug)]
@@ -75,6 +75,7 @@ fn pick(items: &[Item], me: &Item, had: i64) -> i64 {
 /// One test, because `Script::live` counts what every script in the program has.
 #[test]
 fn lists() {
+    borrowed();
     push_range();
     nested_lists();
     empty_update();
@@ -214,4 +215,68 @@ fn wrong_lists() {
     // An enum's case is a byte as well, but not every byte is a `bool`.
     assert!(why(w.read::<bool>("moods", "").err()).starts_with("Mood has a value that is an enum where Rust has no names for the cases."));
     assert_eq!(w.read::<UncheckedCase>("moods", "").unwrap(), [UncheckedCase(2), UncheckedCase(0)]);
+}
+
+fn borrowed() {
+    let code = "type Pair = { x: number, y: number }
+type State = { pairs: Pair[], deep: int[][], flags: boolean[] }
+function start(): State { return { pairs: [{ x: 1, y: 2 }], deep: [[3, 4]], flags: [true] } }
+function change(ref w: State) { w.deep[0][0]++ }
+function at(xs: int[], i: int): int { return xs[i] }
+function keep(xs: int[]): int[] { return xs }
+function empty(): int[] { return [] }
+";
+    let before = Script::live();
+    let s = load("borrow", code);
+    let mut w = s.call("start", []).unwrap();
+    let old = w.clone();
+    let prior = old.slice::<i64>("deep.0").unwrap();
+    assert_eq!(w.slice::<i64>("deep.0").unwrap().as_ptr(), prior.as_ptr());
+    w.slice_mut::<i64>("deep.0").unwrap()[0] = 7;
+    assert_eq!(prior, [3, 4]);
+    assert_eq!(w.get("deep.0.0").unwrap().int(), 7);
+    assert!(w.slice::<At>("pairs").is_err()); // wrong precision
+    assert!(w.slice::<bool>("flags").is_err());
+    assert!(w.slice_mut::<i64>("deep.1").is_err());
+    assert!(w.slice::<i64>("deep").is_err());
+    assert_eq!(w.slice::<[f64; 2]>("pairs").unwrap(), [[1., 2.]]);
+    let mut empty = s.call("empty", []).unwrap();
+    assert!(empty.slice_mut::<i64>("").unwrap().is_empty());
+    let mut resident = s.list(&[5_i64, 6]).unwrap();
+    let ptr = resident.as_slice().as_ptr();
+    resident.as_mut_slice().unwrap()[0] = 8;
+    assert_eq!(ptr, resident.as_slice().as_ptr());
+    let snapshot = resident.value().clone();
+    resident.as_mut_slice().unwrap()[1] = 9;
+    assert_eq!(snapshot.slice::<i64>("").unwrap(), [8, 6]);
+    assert_eq!(resident.as_slice(), [8, 9]);
+    assert_eq!(s.quick::<(&Value, i64), i64>("at").unwrap().call((resident.value(), 1)).unwrap(), 9);
+    assert!(s.list::<i64>(&[]).unwrap().as_mut_slice().unwrap().is_empty());
+    assert!(s.list::<bool>(&[false]).is_err());
+    assert!(s.list::<At>(&[At { x: 1., y: 2. }]).is_err());
+    assert!(w.clone().into_list::<i64>().is_err());
+    let typed = w.get("pairs").unwrap().into_list::<[f64; 2]>().unwrap();
+    assert_eq!(typed.as_slice(), [[1., 2.]]);
+    drop((resident, snapshot, typed));
+    let change = s.quick::<&Value, Value>("change").unwrap();
+    let changed = change.call(&w).unwrap();
+    assert_eq!(changed.get("deep.0.0").unwrap().int(), 8);
+    assert_eq!(w.get("deep.0.0").unwrap().int(), 7);
+    let list = w.get("deep.0").unwrap();
+    let at = s.quick::<(&Value, i64), i64>("at").unwrap();
+    let keep = s.quick::<&Value, Value>("keep").unwrap();
+    let mut alias = keep.call(&list).unwrap();
+    let held = list.slice::<i64>("").unwrap();
+    assert_eq!(held.as_ptr(), alias.slice::<i64>("").unwrap().as_ptr());
+    alias.slice_mut::<i64>("").unwrap()[0] = 12;
+    assert!(at.call((&list, 9)).unwrap_err().contains("there is no item"));
+    assert_eq!(at.call((&list, 0)).unwrap(), 7);
+    assert_eq!(held, [7, 4]);
+    assert_eq!(alias.slice::<i64>("").unwrap(), [12, 4]);
+    assert!(at.call((&w, 0)).is_err());
+    let other = load("borrow-other", code);
+    assert!(other.quick::<&Value, Value>("change").unwrap().call(&w).is_err());
+    assert_eq!(prior, [3, 4]);
+    drop((w, old, empty, changed, alias, list));
+    assert_eq!(Script::live(), before);
 }

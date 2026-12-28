@@ -14,6 +14,124 @@ function step(w: int, input: int): int {
 }
 """
 
+def compare_versions(before, after, command):
+    with tempfile.TemporaryDirectory() as folder:
+        old, new = (Path(folder) / name for name in ("old", "new"))
+        for at, text in [(old, before), (new, after)]:
+            (at / "replays").mkdir(parents=True)
+            (at / ("main." + Path(compiler).stem)).write_text(text)
+            (at / "replays" / "a.play").write_text(command)
+        r = subprocess.run([compiler, "impact", new, "--against", old], capture_output=True, text=True, timeout=20)
+        return r.returncode, r.stdout + r.stderr
+
+
+def difference(before, after, command, tick, path, left, right):
+    code, out = compare_versions(before, after, command)
+    assert code == 1 and "1 of 1 replays changed" in out, out
+    assert f"first difference at tick {tick}" in out and f"{path}: {left} -> {right}" in out, out
+
+
+# Type names alone are not part of play. The first changed tick can be
+# later than a rename, including in a payload or a list initially empty.
+counter = """type World = { n: int }
+function start(): World { return { n: 0 } }
+function step(w: World, input: int): World { w.n += input; return w }
+"""
+renamed = counter.replace("World", "State")
+code, out = compare_versions(counter, renamed, "input 1\n1\n")
+assert code == 0 and "0 of 1 replays changed" in out, out
+difference(counter, renamed.replace("+= input", "+= input * 2"), "input 1\n1\n", 1, "world.n", "1", "2")
+events = """enum Event { Add(int), End }
+type World = { events: Event[] }
+function start(): World { return { events: [] } }
+function step(w: World, input: int): World { w.events.push(Event.Add(input)); return w }
+"""
+renamed = events.replace("Event", "Change")
+code, out = compare_versions(events, renamed, "input 1\n1\n")
+assert code == 0 and "0 of 1 replays changed" in out, out
+difference(events, renamed.replace("Add(input)", "Add(input + 1)"), "input 1\n1\n", 1, "world.events[0].Add[0]", "1", "2")
+
+# An enum's first case can change its meaning while retaining the value 0.
+outcome = """enum Result { Win, Lose }
+type World = { result: Result }
+function start(): World { return { result: Result.Win } }
+function step(w: World, input: int): World { return w }
+"""
+difference(outcome, outcome.replace("Win, Lose", "Lose, Win").replace("Result.Win", "Result.Lose"),
+           "input 0\n1\n", 0, "world.result", "Result.Win", "Result.Lose")
+mode = """enum Mode { Calm, Mad }
+function start(): Mode { return Mode.Calm }
+function step(w: Mode, input: int): Mode { return w }
+"""
+difference(mode, mode.replace("Calm, Mad", "Mad, Calm").replace("Mode.Calm", "Mode.Mad"),
+           "input 0\n1\n", 0, "world", "Mode.Calm", "Mode.Mad")
+
+# A new recursive case can put an existing payload into a one-item
+# box without changing its logical value. A real list is still a list.
+flat = """enum World { A(State), C }
+enum State { X, Y }
+function start(): World { return World.A(State.X) }
+function step(w: World, input: int): World { return w }
+"""
+deep = flat.replace("X, Y", "X, Y, Z(World)")
+
+
+def payload(text, n):
+    return text.replace("X, Y", "X(int), Y").replace("State.X", f"State.X({n})")
+
+
+for old, new in [(flat, deep), (deep, flat)]:
+    code, out = compare_versions(old, new, "input 1\n1\n")
+    assert code == 0 and "0 of 1 replays changed" in out, out
+    difference(old, new.replace("State.X", "State.Y"), "input 1\n1\n", 0, "world.A[0]", "State.X", "State.Y")
+    code, out = compare_versions(payload(old, 43), payload(new, 43), "input 1\n1\n")
+    assert code == 0 and "0 of 1 replays changed" in out, out
+    difference(payload(old, 43), payload(new, 42), "input 1\n1\n", 0, "world.A[0].X[0]", "43", "42")
+listed = flat.replace("A(State)", "A(State[])").replace("A(State.X)", "A([State.X])")
+difference(deep, listed, "input 1\n1\n", 0, "world.A[0]", "State.X", "State[]")
+
+# A game can expose its result separately, or only show it on the canvas.
+base = source.replace("RATE", "1")
+result = base + """enum Result { Win, Lose }
+function result(w: int): Result { return w == 3 ? Result.Win : Result.Lose }
+"""
+difference(result, result.replace("Result.Win", "Result.Lose"),
+           "input 1\n1\n", 3, "result", "Result.Win", "Result.Lose")
+draw = base + """function draw(w: int) uses Canvas {
+  clear(0)
+  if (w == 4) label(10, 20, 8, 0, "Win")
+}
+"""
+difference(draw, draw.replace("Win", "Lose"),
+           "input 1\n1\n", 4, "draw[1].label.text", '"Win"', '"Lose"')
+difference(draw, draw.replace("clear(0)", "clear(3)"),
+           "input 1\n1 draw\n", 0, "draw[0].clear.color", "0", "3")
+nested = """enum Answer { One(string), Other(int) }
+type World = { table: Record<string, Answer[]> }
+function start(): World { return { table: { hello: [Answer.Other(3), Answer.One("Win")] } } }
+function step(w: World, input: int): World { return w }
+"""
+difference(nested, nested.replace("Win", "Lose"),
+           "input 0\n1\n", 0, 'world.table["hello"][1].One[0]', '"Win"', '"Lose"')
+number = """function start(): number { return -0.0 }
+function step(w: number, input: int): number { return w }
+"""
+difference(number, number.replace("-0.0", "0.0"), "input 0\n1\n", 0, "world", "-0.0", "0.0")
+
+
+difference(result, base, "input 1\n1\n", 0, "result", "Result.Lose", "<missing>")
+difference(draw, base, "input 1\n1\n", 0, "draw[0]", "clear(0)", "<missing>")
+empty = """type World = { ready: boolean }
+function start(): World { return { ready: true } }
+function step(w: World, input: int): World { return w }
+"""
+difference(nested, empty, "input 0\n1\n", 0, 'world.table["hello"][0]', 'Answer.Other', '<missing>')
+recursive = """enum Tree { Leaf(int), Branch(Tree) }
+function start(): Tree { return Tree.Leaf(1) }
+function step(w: Tree, input: int): Tree { return Tree.Branch(w) }
+"""
+difference(recursive, recursive.replace("Leaf(1)", "Leaf(9)"), "input 0\n7\n", 0, "world.Leaf[0]", "1", "9")
+
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     code = root / ("main." + Path(compiler).stem)
@@ -53,7 +171,7 @@ with tempfile.TemporaryDirectory() as folder:
             report = until("2 of 3 replays changed")
             assert "reset.play: first difference at tick 31, same final state" in report, report
             assert "run.play: first difference at tick 1, different final state" in report, report
-            assert "idle.play" not in report, report
+            assert "idle.play" not in report and report.count("world: 1 -> 2") == 2, report
             save("missing")
             until("missing")
             save("1")
@@ -104,3 +222,33 @@ with tempfile.TemporaryDirectory() as folder:
     assert not Path("frame.png").exists() and not (root / "frame.png").exists()
     (old / "replays" / "idle.play").write_text("input 1\n1092.27\n")
     compare(2, "too many samples")
+
+    # The second script can fail in generated code. Its source line, clock
+    # and partial trace must belong to it. The third starts clean either way.
+    for directory in (replays, old / "replays"):
+        for path in directory.glob("*.play"):
+            path.unlink()
+        (directory / "a.play").write_text("input 1\n1 show world\n")
+        (directory / "b.play").write_text("input 1\n0.5 show world\nexpect world == 30\n")
+        (directory / "c.play").write_text("input 0\n1 expect world == 0\n")
+    (old / code.name).write_text(source.replace("RATE", "1"))
+    save("2")
+    out = compare(2, "1 of 2 replays changed, 1 not compared")
+    assert "b.play:3: this expectation is false" in out and "after 0.50 s" in out, out
+    assert "b.play: first difference at tick 1, replay failed" in out, out
+
+    # A compilation error cannot suppress or duplicate either neighbour.
+    (old / "replays" / "b.play").write_text("input 1\nexpect ghostValue\n")
+    (old / "replays" / "c.play").write_text("input 7\n1 show world\n")
+    out = compare(2, "no baseline, 1 failed")
+    assert "b.play:2: there is no variable `ghostValue`" in out, out
+    assert out.count("1.00 s  60") == out.count("1.00 s  420") == 1, out
+
+    # Overflow inside the shared random input helper has the same location
+    # whether a recording is played alone or with others.
+    (old / code.name).write_text("function start(): int { return 0 }\n"
+                                 "function step(x: int, i: Input): int { return x + 1 }\n")
+    for path in (old / "replays").glob("*.play"):
+        path.write_text("random 9223372036854775807\n0.1\n")
+    out = compare(2, "no baseline, 3 failed")
+    assert out.count("page:1: integer overflow") == 3, out

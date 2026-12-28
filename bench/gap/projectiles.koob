@@ -1,0 +1,35 @@
+type Shot = { x: int, y: int, vx: int, vy: int, life: int }
+
+// Fire a burst each tick. Reuse the hole left by an expired shot.
+function run(seed: int): int {
+  let shots: Shot[] = []
+  let rng = seed
+  let impacts = 0
+  for (let tick = 0; tick < 120; tick++) {
+    for (let k = 0; k < 24; k++) {
+      rng = (rng * 48271) % 2147483647
+      shots.push({
+        x: 512 + tick, y: 64,
+        vx: rng % 33 - 16, vy: 8 + (rng >> 8) % 32, life: 30 + (rng >> 16) % 60
+      })
+    }
+    let i = 0
+    while (i < shots.length) {
+      let p = shots[i]
+      p.x += p.vx
+      p.y += p.vy
+      p.vy--
+      p.life--
+      if (p.y <= 0 || p.life == 0 || p.x < 0 || p.x >= 1024) {
+        if (p.y <= 0) impacts += (tick + 1) * p.x
+        const tail = shots.pop()
+        if (i < shots.length) shots[i] = tail
+      } else {
+        shots[i] = p
+        i++
+      }
+    }
+  }
+  for (const p of shots) impacts += p.x + 1024 * p.y + 1048576 * p.life
+  return impacts
+}

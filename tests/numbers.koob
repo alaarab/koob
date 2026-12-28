@@ -61,3 +61,56 @@ test("toFixed just below one half", () => {
   expect((-0.49999999999999994).toFixed(0) == "0")
   expect(0.49999999999999994.toFixed(1) == "0.5")
 })
+
+test("toFixed keeps all the digits of a long fraction", () => {
+  expect(0.12345678901234568.toFixed(18) == "0.123456789012345677")
+})
+
+test("integer floor division rounds down across the entire signed range", () => {
+  const inputs = [-9223372036854775808, -9, -8, -1, 0, 7, 8, 9223372036854775807]
+  const tiles = [-1152921504606846976, -2, -1, -1, 0, 0, 1, 1152921504606846975]
+  for (let i = 0; i < inputs.length; i++) {
+    const x = inputs[i]
+    expect(Math.floor(x / 8) == tiles[i])
+    expect(Math.floor(x / 1) == x)
+    expect(Math.floor(x / 4611686018427387904) == (i == 0 ? -2 : x < 0 ? -1 : i == 7 ? 1 : 0))
+  }
+  expect(Math.floor(9 / -8) == -2)
+  expect(Math.trunc(-9 / 8) == -1)
+})
+
+test("a zero remainder has no sign", () => {
+  for (const x of [-9223372036854775808, -9, -8, -1, 0, 7, 8, 9223372036854775807]) {
+    const rest = x % 8
+    expect((x % 8 == 0) == (rest == 0))
+    expect((0 != x % 8) == (rest != 0))
+    expect(x % 1 == 0)
+  }
+  expect(-9 % 8 == -1)
+  expect(8.5 % 8 != 0)
+})
+
+function negativeLeaves(n: int): int {
+  return n <= -1 ? n : negativeLeaves(n - 1) + negativeLeaves(n - 2)
+}
+
+function weightedLeaves(n: int): int {
+  return n < 2 ? n + 1 : weightedLeaves(n - 1) + weightedLeaves(n - 2)
+}
+
+test("recursive calls use the exact base case", () => {
+  expect(negativeLeaves(-9223372036854775808) == -9223372036854775808)
+  expect(negativeLeaves(-1) == -1)
+  expect(negativeLeaves(0) == -3)
+  expect(negativeLeaves(5) == -29)
+  expect(weightedLeaves(6) == 21)
+})
+
+function identityKey(x: number): number { return x }
+
+test("taking a sort key through an identity function preserves the order", () => {
+  const xs = [0 / 0, 1.0]
+  const direct = xs.sort((a, b) => a - b)
+  const indirect = xs.sort((a, b) => identityKey(a) - identityKey(b))
+  expect(Number.isNaN(direct[0])).toBe(Number.isNaN(indirect[0]))
+})

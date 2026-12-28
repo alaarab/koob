@@ -1,0 +1,102 @@
+export type Point = { x: int, y: int }
+export type SpatialGrid = {
+  points: Point[], columns: int, rows: int, size: int, first: int[], next: int[]
+}
+
+// Snapshot of [0, width) by [0, height). Rebuild after moving the points.
+// Use cells about as wide as the usual search radius. One list head per cell.
+// The dimension limit keeps even the squared diagonal within a signed int.
+export function spatialGrid(points: Point[], width: int, height: int, size: int): SpatialGrid {
+  if (width <= 0 || height <= 0 || width > 0x7fffffff || height > 0x7fffffff || size <= 0) {
+    return { points: [], columns: 0, rows: 0, size: 1, first: [], next: [] }
+  }
+  const columns = 1 + Math.trunc((width - 1) / size)
+  const rows = 1 + Math.trunc((height - 1) / size)
+  let first: int[] = []
+  for (let i = 0; i < columns * rows; i++) first.push(-1)
+  let next = points.map(p => -2)
+  // Insert backwards so the linked lists follow input order.
+  for (let i = points.length - 1; i >= 0; i--) {
+    const p = points[i]
+    if (p.x < 0 || p.y < 0 || p.x >= width || p.y >= height) continue
+    const cell = Math.trunc(p.y / size) * columns + Math.trunc(p.x / size)
+    next[i] = first[cell]
+    first[cell] = i
+  }
+  return { points, columns, rows, size, first, next }
+}
+
+// Visit other point indices within the radius, including its boundary.
+// Visit cells in row order, then input order in each. Off-board points are absent.
+export function forNeighbors(grid: SpatialGrid, i: int, radius: int, visit: (j: int) => void) {
+  if (i < 0 || i >= grid.next.length || grid.next[i] == -2 || radius < 0) return
+  const p = grid.points[i]
+  const r = Math.min(radius, 3037000499) // Largest integer whose square fits.
+  const left = Math.trunc(Math.max(0, p.x - r) / grid.size)
+  const top = Math.trunc(Math.max(0, p.y - r) / grid.size)
+  const right = Math.min(grid.columns - 1, Math.trunc((p.x + r) / grid.size))
+  const bottom = Math.min(grid.rows - 1, Math.trunc((p.y + r) / grid.size))
+  const squared = r * r
+  for (let y = top; y <= bottom; y++) {
+    const row = y * grid.columns
+    const end = row + right
+    for (let cell = row + left; cell <= end; cell++) {
+      let j = grid.first[cell]
+      while (j >= 0) {
+        if (j != i) {
+          const dx = grid.points[j].x - p.x
+          const dy = grid.points[j].y - p.y
+          if (dx * dx + dy * dy <= squared) visit(j)
+        }
+        j = grid.next[j]
+      }
+    }
+  }
+}
+
+test("a blast reaches across cells in a stable order", () => {
+  let points: Point[] = [{ x: 4, y: 4 }, { x: 7, y: 8 }, { x: 4, y: 4 }, { x: 0, y: 1 }, { x: 1, y: 0 }]
+  const grid = spatialGrid(points, 9, 9, 4)
+  points[1].x = 8
+  let hits: int[] = []
+  forNeighbors(grid, 0, 5, j => { hits.push(j) })
+  expect(hits).toBe([3, 4, 2, 1])
+  let same: int[] = []
+  forNeighbors(grid, 0, 0, j => { same.push(j) })
+  expect(same).toBe([2])
+})
+
+test("neighbor sets agree with checking all pairs", () => {
+  let points: Point[] = []
+  for (let i = 0; i < 35; i++) points.push({ x: i % 7, y: Math.trunc(i / 7) })
+  points.push({ x: -1, y: 0 })
+  points.push({ x: 7, y: 4 })
+  const grid = spatialGrid(points, 7, 5, 2)
+  for (let i = 0; i < points.length; i++) {
+    for (let r = -1; r < 9; r++) {
+      let want: int[] = []
+      if (i < 35 && r >= 0) {
+        for (let j = 0; j < 35; j++) {
+          const dx = points[i].x - points[j].x
+          const dy = points[i].y - points[j].y
+          if (i != j && dx * dx + dy * dy <= r * r) want.push(j)
+        }
+      }
+      let found: int[] = []
+      forNeighbors(grid, i, r, j => { found.push(j) })
+      expect(found.sort()).toBe(want)
+    }
+  }
+})
+
+test("the longest diagonal fits and out-of-range queries are empty", () => {
+  const points: Point[] = [{ x: 0, y: 0 }, { x: 2147483646, y: 2147483646 }]
+  const grid = spatialGrid(points, 2147483647, 2147483647, 2147483647)
+  let found: int[] = []
+  forNeighbors(grid, -1, 1, j => { found.push(j) })
+  forNeighbors(grid, 2, 1, j => { found.push(j) })
+  forNeighbors(spatialGrid(points, 4, 4, 0), 0, 1, j => { found.push(j) })
+  expect(found.length).toBe(0)
+  forNeighbors(grid, 0, 9223372036854775807, j => { found.push(j) })
+  expect(found).toBe([1])
+})

@@ -42,12 +42,25 @@ pub struct Spot {
 /// Stands for the type of a list when the item is a byte of a text.
 const TEXT: u32 = u32::MAX;
 
+/// One packed operation. Load and Store use the current index in a list.
+/// Arithmetic operands are positions in this sequence, in evaluation order.
+#[derive(Clone, Copy, Debug)]
+pub enum Packed {
+    Load(R),
+    Splat(R),
+    Number(f64),
+    Bin(Bin, usize, usize, u32),
+    Store(R, usize),
+}
+
 #[derive(Clone, Debug)]
 pub enum Inst {
     Int(R, i64),
     Float(R, f64),
     /// The address of a literal.
     Text(R, Rc<str>),
+    /// One slot of an outside constant, by declaration and position.
+    Table(R, usize, usize),
     /// The address of the description of a list type.
     Desc(R, u32),
     Copy(R, R),
@@ -60,21 +73,26 @@ pub enum Inst {
     Len(R, R),
     /// The address of an item, given the list or text, the index and the bytes per item.
     Item(R, R, R, u32, u32),
+    /// Checked borrowed item: result, data, index, length, stride and location. Only after optimization.
+    Row(R, R, R, R, u32, u32),
     /// The same without a check, for an index that is known to be good.
     KnownItem(R, R, R, u32),
     /// The last number on both sorts of calls remembers who called whom.
     Call(Vec<R>, usize, Vec<R>, u32),
     Runtime(Option<R>, &'static str, Vec<R>, u32),
     /// Calls a function of the program around this one, given by its address.
-    Given(Vec<R>, i64, Vec<R>),
+    Given(Vec<R>, i64, Vec<R>, u32),
     /// Calls `f`, which does some of the rounds of a loop, for all of them. The cores share that
-    /// work. `outs` are pairs of a sum and its size.
-    Cores { f: usize, args: Vec<R>, from: R, to: R, outs: Vec<R> },
+    /// work. `outs` are either bounded counts or pairs of a sum and its size.
+    /// If `parallel` is present and false, call the function directly.
+    Cores { f: usize, args: Vec<R>, from: R, to: R, outs: Vec<R>, counts: bool, parallel: Option<R> },
+    /// Advance the index by full vectors. The original loop does the tail.
+    Wide { i: R, end: R, cell: Cell, ops: Vec<Packed> },
     If(R, Vec<Inst>, Vec<Inst>),
     /// Counts all rounds of the loop right after it at once, from the first number up to the
     /// second. Only code that counts its steps needs it.
     Rounds(R, R),
-    Loop(Vec<Inst>),
+    Loop(Vec<Inst>, Option<u32>),
     Break,
     Continue,
     Return(Vec<R>),
@@ -140,7 +158,7 @@ impl Locs {
 }
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 45] = [
+const INTERNAL: [(&str, &str, &str); 47] = [
     ("slice", "iii", "i"),
     ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
@@ -164,9 +182,11 @@ const INTERNAL: [(&str, &str, &str); 45] = [
     ("reuse", "ii", "i"),
     ("cut", "ii", "i"),
     ("extend", "iii", "i"),
+    ("fits_extend", "iii", "i"),
     ("unique", "ii", "i"),
     ("push", "ii", "i"),
     ("remove", "iii", "i"),
+    ("shorten", "ii", "i"),
     ("fail", "ii", ""),
     ("last", "i", "i"),
     ("concat", "ii", "i"),
@@ -247,7 +267,7 @@ fn shape_of(p: &Program, t: Ty) -> String {
 }
 
 /// Builtins that take one more argument, the source location, because they can fail.
-const CAN_FAIL: [&str; 9] = ["read_input", "args", "text_file", "read_file", "list_files", "write_file", "file_exists", "parse_int", "checked_float"];
+const CAN_FAIL: [&str; 10] = ["read_input", "read_line", "args", "text_file", "read_file", "list_files", "write_file", "file_exists", "parse_int", "checked_float"];
 
 /// Each runtime function's parameters and result. `true` stands for a Float.
 pub fn runtime_functions() -> Vec<(&'static str, Vec<bool>, Option<bool>)> {
@@ -286,13 +306,13 @@ fn paths(p: &Program, names: &Names, t: Ty) -> Vec<Name> {
     }
 }
 /// A function that only calls the one of the program around it that `at` stands for.
-pub fn given_body(p: &Program, i: usize, at: i64) -> Body {
+fn given_body(p: &Program, i: usize, at: i64) -> Body {
     let floats = |t| p.types.slots(t).iter().map(|&s| s == Slot::Float).collect::<Vec<_>>();
     let mut regs: Vec<bool> = p.signatures[i].params.iter().flat_map(|q| floats(q.1)).collect();
     let (params, returns) = (regs.len(), floats(p.signatures[i].ret));
     regs.extend(&returns);
     let outs: Vec<R> = (params as R..regs.len() as R).collect();
-    let code = vec![Inst::Given(outs.clone(), at, (0..params as R).collect()), Inst::Return(outs)];
+    let code = vec![Inst::Given(outs.clone(), at, (0..params as R).collect(), NO_CALL), Inst::Return(outs)];
     Body { regs, origins: vec![], single: vec![], params, returns, code }
 }
 
@@ -320,12 +340,18 @@ struct Live {
     owned: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Step<'p> {
+    Statement(&'p Stmt),
+    Advance(R, R),
+}
+
 /// What `break` and `continue` in a loop's body need to know about the loop.
 struct Round<'p> {
     /// How much of `live` was there when the body began.
     live: usize,
     /// What the loop does after each round.
-    step: Option<&'p Stmt>,
+    step: Option<Step<'p>>,
     /// Where the step says that it left the loop around this one, see `Head`.
     left: R,
 }
@@ -347,6 +373,7 @@ enum Home {
 pub struct Lower<'p, 'a> {
     p: &'p Program<'a>,
     locs: &'p mut Locs,
+    given: Option<&'p HashMap<usize, i64>>,
     file: usize,
     here: u32,
     origins: Vec<u32>,
@@ -394,6 +421,21 @@ fn prefix_and_suffix_need_no_temporary_text() {
 }
 
 #[test]
+fn only_a_whole_list_can_share_its_slice() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("slices", "function all(xs: int[]): int[][] { return [xs.slice(), xs.slice(0), xs.slice(0, xs.length)] }
+        function part(xs: int[], ys: int[], i: int): int[][] { return [xs.slice(1), xs.slice(i), xs.slice(0, ys.length)] }");
+    project.checked(|p| {
+        for (name, copies) in [("all", 0), ("part", 3)] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            let b = Lower::func(p, &mut Locs::default(), i);
+            let slices = b.code.iter().filter(|i| matches!(i, Inst::Runtime(_, "slice_list", ..))).count();
+            assert_eq!(slices, copies, "{name}");
+        }
+    }).unwrap();
+}
+
+#[test]
 fn literal_operands_are_checked_once() {
     let mut project = crate::project::Project::open("", false);
     let list = vec!["1"; 512].join(",");
@@ -413,13 +455,21 @@ fn literal_operands_are_checked_once() {
 impl<'p, 'a> Lower<'p, 'a> {
     fn new(p: &'p Program<'a>, locs: &'p mut Locs, file: usize, ret: Ty) -> Self {
         Lower {
-            p, locs, file, ret, here: 0, origins: vec![], refs: &[], regs: vec![], code: vec![], live: vec![], params: 0, loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
+            p, locs, file, ret, given: None, here: 0, origins: vec![], refs: &[], regs: vec![], code: vec![], live: vec![], params: 0, loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
         }
     }
     pub fn func(p: &'p Program<'a>, locs: &'p mut Locs, i: usize) -> Body {
+        Self::with_host(p, locs, i, None)
+    }
+    pub fn with_host(p: &'p Program<'a>, locs: &'p mut Locs, i: usize, given: Option<&'p HashMap<usize, i64>>) -> Body {
+        if let Some(&at) = given.and_then(|g| g.get(&i)) {
+            // Rust can also call the declaration itself by name.
+            return given_body(p, i, at);
+        }
         let (file, f) = (p.funcs[i].0, &p.funcs[i].1);
         let sig = &p.signatures[i];
         let mut l = Lower::new(p, locs, file, sig.ret);
+        l.given = given;
         l.refs = &sig.refs;
         l.params = sig.params.len();
         for &(name, ty, mutable) in &sig.params {
@@ -462,6 +512,12 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn emit(&mut self, i: Inst) {
         self.code.push(i);
+    }
+    fn repeat(&mut self, code: Vec<Inst>, line: u32) {
+        // While evaluating constants a loop can be inlined into the initializer.
+        // Keep its own line for the step limit even in that case.
+        let at = (!self.p.tables.ready && !self.p.tables.values.is_empty()).then(|| self.loc(line));
+        self.emit(Inst::Loop(code, at));
     }
     fn loc(&mut self, line: u32) -> u32 {
         let at = (self.file, line);
@@ -825,7 +881,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         })).collect();
         Val { ty: Ty::Enum(i), regs, owned: true }
     }
-    fn body(&mut self, b: &'p Block, step: Option<&'p Stmt>, left: R) {
+    fn body(&mut self, b: &'p Block, step: Option<Step<'p>>, left: R) {
         let head = self.head.take();
         self.loops.push(Round { live: self.live.len(), step, left });
         self.block(b, Ty::Unit);
@@ -851,7 +907,10 @@ impl<'p, 'a> Lower<'p, 'a> {
         if !ends {
             // Every variable of the loop's body is gone by now, and so is what an assignment in it has moved.
             let round = self.loops.pop().unwrap();
-            if let Some(step) = round.step {
+            if let Some(Step::Advance(i, next)) = round.step {
+                self.emit(Inst::Copy(i, next));
+            }
+            if let Some(Step::Statement(step)) = round.step {
                 let live = self.live.split_off(round.live);
                 let moved = std::mem::take(&mut self.moved);
                 self.in_head(round.left, round.live, |l| l.stmt(step));
@@ -903,12 +962,24 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Method::Pop | Method::Remove | Method::Delete => {
                         let new = self.runtime("unique", vec![old, d], false);
                         self.write(&home, &[new]);
-                        let i = match arg {
-                            Some(v) => v.regs[0],
-                            None => self.runtime("last", vec![new], false),
+                        let new = if arg.is_none() && self.refs(item).is_empty() {
+                            // The last item has no references to release. Use the
+                            // ordinary checked index, often already read by pop.
+                            let len = self.reg(false);
+                            self.emit(Inst::Len(len, new));
+                            let one = self.int(1);
+                            let last = self.bin(Bin::Sub, len, one, loc);
+                            let at = self.reg(false);
+                            self.emit(Inst::Item(at, new, last, self.p.layout(l).size, loc));
+                            self.runtime("shorten", vec![new, last], false)
+                        } else {
+                            let i = match arg {
+                                Some(v) => v.regs[0],
+                                None => self.runtime("last", vec![new], false),
+                            };
+                            let loc = self.int(loc as i64);
+                            self.runtime("remove", vec![new, i, loc], false)
                         };
-                        let loc = self.int(loc as i64);
-                        let new = self.runtime("remove", vec![new, i, loc], false);
                         self.write(&home, &[new]);
                     }
                 }
@@ -918,16 +989,16 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let (code, _) = self.inside(|l| {
                     let c = l.in_head(left, live, |l| l.expr(c, Ty::Bool).regs[0]);
                     l.emit(Inst::If(c, vec![], vec![Inst::Break]));
-                    l.body(b, step.as_deref(), left);
+                    l.body(b, step.as_deref().map(Step::Statement), left);
                     if let (Some(s), false) = (step, ends(b)) {
                         l.in_head(left, live, |l| l.stmt(s));
                     }
                 });
                 if !self.left.contains(&left) {
-                    return self.emit(Inst::Loop(code));
+                    return self.repeat(code, s.line);
                 }
                 self.emit(Inst::Int(left, 0));
-                self.emit(Inst::Loop(code));
+                self.repeat(code, s.line);
                 for ends in [false, true] {
                     let n = self.int(1 + ends as i64);
                     let hit = self.bin(Bin::Eq, left, n, 0);
@@ -984,8 +1055,8 @@ impl<'p, 'a> Lower<'p, 'a> {
                 }
             };
             let next = l.bin(Bin::Add, i, one, loc);
-            l.emit(Inst::Copy(i, next));
             if kind.is_none() {
+                l.emit(Inst::Copy(i, next));
                 // Nothing starts at the other bytes of a character. The one that does is new.
                 let len = l.reg(false);
                 l.emit(Inst::Len(len, regs[0]));
@@ -1002,10 +1073,22 @@ impl<'p, 'a> Lower<'p, 'a> {
                 return;
             }
             l.live.push(Live { name: Some(name), ty: item, regs, owned: false });
-            l.body(b, None, i);
+            if !l.loops.is_empty() && matches!(from.kind, Kind::Index(..)) {
+                // A bucket inside an outer loop can be empty or very short.
+                // Advance immediately and avoid a worker dispatch check per bucket.
+                l.emit(Inst::Copy(i, next));
+                l.body(b, None, i);
+            } else {
+                // Leave the index at this item until the step, as in a counted
+                // loop. This lets the same proof split the work and place pushes.
+                l.body(b, Some(Step::Advance(i, next)), i);
+                if !ends(b) {
+                    l.emit(Inst::Copy(i, next));
+                }
+            }
             l.live.pop();
         });
-        self.emit(Inst::Loop(code));
+        self.repeat(code, line);
         self.release_from(self.live.len() - 1);
         self.live.pop();
         self.lent.truncate(lent);
@@ -1080,7 +1163,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         let zero = self.int(0);
         self.bin(Bin::Lt, r, zero, 0)
     }
-    /// Only a negative index passed to `.at` is relative to the length.
+    /// Negative indices in `.at` and list searches count back from the end.
     fn relative_index(&mut self, i: R, list: impl FnOnce(&mut Self) -> R) -> R {
         let (negative, out, len) = (self.negative(i), self.reg(false), self.reg(false));
         self.emit(Inst::Copy(out, i));
@@ -1556,8 +1639,22 @@ impl<'p, 'a> Lower<'p, 'a> {
                 None if self.p.written(e).is_some() => self.named_argument(e, want),
                 None => {
                     let Global::Const(i) = self.p.by_name[n] else { unreachable!() };
-                    let c: &'p Expr = &self.p.consts[i].1.value;
-                    self.expr(c, want)
+                    let tables = &self.p.tables;
+                    if tables.init[i].is_none() {
+                        return self.expr(&self.p.consts[i].1.value, want);
+                    }
+                    let ty = tables.types[i].get().unwrap();
+                    let regs = self.fresh(ty);
+                    for (k, (&r, slot)) in regs.iter().zip(self.p.types.slots(ty)).enumerate() {
+                        self.emit(if !tables.ready || slot.is_ref() {
+                            Inst::Table(r, i, k)
+                        } else if slot == Slot::Float {
+                            Inst::Float(r, f64::from_bits(tables.values[i][k] as u64))
+                        } else {
+                            Inst::Int(r, tables.values[i][k])
+                        });
+                    }
+                    Val { ty, regs, owned: false }
                 }
             },
             // The name of a function, such as `Math.sqrt`.
@@ -1594,10 +1691,15 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Val { ty: want, regs, owned: false }
                 }
             },
-            Kind::Neg(x) => {
+            Kind::SortKey(SortKey::Text | SortKey::Number, x) => self.expr(x, Ty::Unit),
+            Kind::Neg(x) | Kind::SortKey(SortKey::Descending, x) => {
                 let v = self.expr(x, Ty::Unit);
                 let r = if v.ty == Ty::Float {
                     self.un(Un::FNeg, v.regs[0])
+                } else if matches!(e.kind, Kind::SortKey(SortKey::Descending, _)) {
+                    // Complement reverses signed order without overflowing.
+                    let mask = self.int(-1);
+                    self.bin(Bin::Xor, v.regs[0], mask, 0)
                 } else {
                     let (zero, loc) = (self.int(0), self.loc(e.line));
                     self.bin(Bin::Sub, zero, v.regs[0], loc)
@@ -2140,7 +2242,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             let next = m.bin(Bin::Add, i, one, loc);
             m.emit(Inst::Copy(i, next));
         });
-        self.emit(Inst::Loop(code));
+        self.repeat(code, line);
         self.movable = old;
         let all = self.live.pop().unwrap();
         if s == Special::SortBy {
@@ -2206,7 +2308,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             let next = m.bin(Bin::Add, i, one, loc);
             m.emit(Inst::Copy(i, next));
         });
-        self.emit(Inst::Loop(code));
+        self.repeat(code, line);
         self.live.truncate(at - 1);
         self.movable = old;
         self.done(&xs);
@@ -2223,6 +2325,18 @@ impl<'p, 'a> Lower<'p, 'a> {
             let d = self.desc(l);
             let r = self.runtime("reverse", vec![v.regs[0], d], false);
             return Val { ty, regs: vec![r], owned: true };
+        }
+        // A whole slice is an ordinary assignment. Let the usual ownership rules
+        // move the list or retain it, so even a loop sees that it can be shared.
+        // Only omit bounds that cannot have effects or fail.
+        if s == Special::Slice && matches!(ty, Ty::List(_)) && es.get(1).is_none_or(|e| matches!(e.kind, Kind::Int(0))) {
+            let whole = es.get(2).is_none_or(|e| {
+                matches!(&e.kind, Kind::Field(x, f) if *f == self.p.len && x.ty.get() == ty
+                    && self.fixed_place(x).is_some_and(|place| Some(place) == self.fixed_place(es[0])))
+            });
+            if whole && std::env::var_os("SKIP_WHOLE_SLICE").is_none() {
+                return self.owned(es[0], ty);
+            }
         }
         let second = if matches!(s, Special::Slice | Special::CharCode) { Ty::Int } else { item };
         let vals = self.all(es, &[ty, second, Ty::Int][..es.len()]);
@@ -2253,8 +2367,14 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             (_, Ty::List(l)) => {
                 let (at, i, end, one, loc) = (self.int(-1), self.reg(false), self.reg(false), self.int(1), self.loc(line));
-                let from = vals.get(2).map_or_else(|| self.int(0), |v| v.regs[0]);
-                self.emit(Inst::Copy(i, from));
+                let zero = self.int(0);
+                if let Some(start) = vals.get(2) {
+                    let from = self.relative_index(start.regs[0], |_| list);
+                    let before = self.negative(from);
+                    self.emit(Inst::If(before, vec![Inst::Copy(i, zero)], vec![Inst::Copy(i, from)]));
+                } else {
+                    self.emit(Inst::Copy(i, zero));
+                }
                 self.emit(Inst::Len(end, list));
                 let (code, _) = self.inside(|m| {
                     let more = m.bin(Bin::Lt, i, end, loc);
@@ -2274,7 +2394,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     let next = m.bin(Bin::Add, i, one, loc);
                     m.emit(Inst::Copy(i, next));
                 });
-                self.emit(Inst::Loop(code));
+                self.repeat(code, line);
                 self.val(Ty::Int, at)
             }
             // `[]` has nothing in it.
@@ -2370,13 +2490,22 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     /// Remembers a call for the trace of a failure.
     fn site(&mut self, i: usize, line: u32) -> u32 {
-        if self.locs.1.is_some() { self.locs.add((self.file, line), Site::Call(i as u32)) } else { NO_CALL }
+        if self.locs.1.is_some() || self.given.is_some() && self.p.funcs[i].1.declared {
+            self.locs.add((self.file, line), Site::Call(i as u32))
+        } else {
+            NO_CALL
+        }
     }
     fn call_with(&mut self, i: usize, vals: Vec<Val>, site: u32) -> Val {
         let sig = &self.p.signatures[i];
         let regs = vals.iter().flat_map(|v| v.regs.clone()).collect();
         let out = self.fresh(sig.ret);
-        self.emit(Inst::Call(out.clone(), i, regs, site));
+        // Keep the call line even if this function is copied into another.
+        if let Some(&at) = self.given.and_then(|g| g.get(&i)) {
+            self.emit(Inst::Given(out.clone(), at, regs, site));
+        } else {
+            self.emit(Inst::Call(out.clone(), i, regs, site));
+        }
         for (v, p) in vals.iter().zip(&sig.params) {
             if !p.2 {
                 self.done(v);
@@ -2584,8 +2713,16 @@ impl<'p, 'a> Lower<'p, 'a> {
             return out;
         }
         if let (Special::Floor, Kind::Bin(Op::Div, a, b), Ty::Int) = (s, &es[0].kind, want) {
-            // Goes down also when the result is negative.
             let v = self.pair(a, b);
+            // A signed right shift already rounds down, including for negative odd inputs.
+            // A positive divisor cannot cause either division failure.
+            if let Kind::Int(n) = b.kind {
+                if n > 0 && n.count_ones() == 1 {
+                    let by = self.int(n.trailing_zeros() as i64);
+                    let r = self.bin(Bin::Right, v[0].regs[0], by, 0);
+                    return self.val(Ty::Int, r);
+                }
+            }
             let loc = self.loc(line);
             let out = self.arithmetic(Op::Div, &v[0], &v[1], line);
             let rest = self.bin(Bin::Rem, v[0].regs[0], v[1].regs[0], loc);
@@ -2713,7 +2850,7 @@ pub fn walk(e: &Expr, f: &mut impl FnMut(&Kind)) {
                 walk(&x.value, f);
             }
         }
-        Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => walk(e, f),
+        Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => walk(e, f),
         Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
             walk(a, f);
             walk(b, f);

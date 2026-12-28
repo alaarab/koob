@@ -1,0 +1,6 @@
+// Each side of a pair starts with the same seed. Draw in the same order on
+// every turn, including turns where the player cannot afford a boost.
+export function roll(ref seed: int, n: int): int {
+  seed = seed * 48271 % 2147483647
+  return seed % n
+}

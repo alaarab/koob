@@ -1,0 +1,16 @@
+import { deal as shuffled } from "../../examples/parts/draws"
+
+// The same sixteen decks as draws, this time asking for the whole order.
+export function deal(seed: int): int {
+  let deck: int[] = []
+  for (let i = 0; i < 52; i++) deck.push(i)
+  let total = 0
+  for (let table = 0; table < 16; table++) {
+    let turn = 0
+    for (const card of shuffled((seed & 0xffffffff) + table, deck)) {
+      turn++
+      total += card * turn * (table + 1)
+    }
+  }
+  return total
+}

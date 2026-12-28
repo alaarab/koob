@@ -26,7 +26,8 @@ pub fn tests(p: &Program, funcs: &[usize], tests: &[usize]) -> Option<(Code, Opt
 
 pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool) -> (Code, Option<Timer>) {
     let mut profile = FILES.get().map(|_| Profile { place: call_place(), ..Profile::default() });
-    let code = compile_inner(p, funcs, tests, optimize, None, profile.as_mut());
+    let hot = optimize && tests.is_empty() && profile.is_none();
+    let code = compile_inner(p, funcs, tests, optimize, None, profile.as_mut(), hot);
     let timer = profile.map(|pr| pr.start(&code));
     (code, timer)
 }
@@ -48,6 +49,7 @@ pub(super) struct Profile {
     pub(super) place: i64,
     /// Where the blocks of its machine code start.
     pub(super) blocks: HashMap<FuncId, Vec<u32>>,
+    pub(super) edges: HashMap<FuncId, Vec<(u32, u32)>>,
 }
 
 /// The same places, but up to `size` and without gaps. Cranelift has no location for what it made itself, such as the steps of a
@@ -73,6 +75,31 @@ fn fill<T: Copy>(known: &[(u32, u32, T)], blocks: &[u32], size: u32) -> Vec<(u32
     }
     out
 }
+/// A branch can need a block just to shuffle registers. If every incoming
+/// branch is on the same line, the shuffle belongs to that line as well.
+/// Never use the previous block in memory as evidence of control flow.
+fn branches<T: Copy + Eq>(spans: &mut [(u32, u32, Option<T>)], blocks: &[u32], edges: &[(u32, u32)]) {
+    if !spans.iter().any(|s| s.2.is_none()) { return; }
+    let mut incoming = HashMap::new();
+    for &(from, to) in edges {
+        let Ok(k) = blocks.binary_search(&from) else { continue };
+        let end = blocks.get(k + 1).copied().unwrap_or(u32::MAX);
+        let last = spans.partition_point(|s| s.0 < end);
+        let site = last.checked_sub(1).and_then(|i| spans[i].2);
+        let entry = incoming.entry(to).or_insert(site);
+        if *entry != site { *entry = None; }
+    }
+    for (start, _, site) in spans {
+        if site.is_none() { *site = incoming.get(start).copied().flatten(); }
+    }
+}
+#[test]
+fn branches_only_supply_an_unambiguous_line() {
+    let blocks = [0, 10, 20, 30, 40, 50];
+    let mut spans = fill(&[(0, 5, 'a'), (5, 8, 'b'), (12, 15, 'c')], &blocks, 60);
+    branches(&mut spans, &blocks, &[(0, 20), (0, 30), (10, 30), (10, 40), (50, 40)]);
+    assert_eq!(&spans[spans.len() - 4..], &[(20, 30, Some('b')), (30, 40, None), (40, 50, None), (50, 60, None)]);
+}
 #[test]
 fn code_without_a_location_stays_in_its_block() {
     let known = [(2, 4, 'a'), (6, 8, 'b'), (18, 24, 'c')];
@@ -88,9 +115,15 @@ fn code_without_a_location_stays_in_its_block() {
 fn place(i: &Inst, body: &Body) -> Option<u32> {
     let origin = |r: &u32| body.origins.get(*r as usize).copied().filter(|&l| l != 0);
     match i {
-        Inst::Bin(_, _, _, _, loc) | Inst::Item(_, _, _, _, loc) if *loc != 0 => Some(*loc),
+        // A guard before a recursive call reuses the result register. Its
+        // NO_CALL marker has no source line, but the register still has one.
+        Inst::Bin(_, _, _, _, loc) | Inst::Item(_, _, _, _, loc) if *loc != 0 && *loc != crate::ir::NO_CALL => Some(*loc),
         Inst::Bin(_, r, ..) | Inst::Un(_, r, _) | Inst::Load(r, ..) | Inst::Len(r, _)
         | Inst::KnownItem(r, ..) => origin(r),
+        Inst::Wide { ops, .. } => ops.iter().find_map(|op| match op {
+            crate::ir::Packed::Bin(_, _, _, loc) if *loc != 0 => Some(*loc),
+            _ => None,
+        }),
         Inst::Call(out, ..) => out.first().and_then(origin),
         Inst::Runtime(_, "release", _, at) if *at != crate::ir::NO_CALL => Some(*at),
         Inst::Runtime(out, name, ..) if *name != "retain" => out.as_ref().and_then(origin),
@@ -102,7 +135,7 @@ pub(super) fn first_place(code: &[Inst], body: &Body) -> Option<u32> {
     for i in code {
         match i {
             // What comes after these can run less often.
-            Inst::If(..) | Inst::Loop(_) | Inst::Break | Inst::Continue | Inst::Return(_) => return None,
+            Inst::If(..) | Inst::Loop(..) | Inst::Break | Inst::Continue | Inst::Return(_) => return None,
             _ => if let Some(l) = place(i, body) { return Some(l) },
         }
     }
@@ -120,6 +153,7 @@ fn a_line_that_only_made_a_value_is_not_where_it_is_used() {
     assert_eq!(first_place(&[Inst::Copy(1, 0), Inst::If(1, vec![], vec![])], &body), None);
     assert_eq!(first_place(&[store, Inst::Len(2, 1)], &body), Some(7));
     assert_eq!(first_place(&[Inst::Bin(Bin::Lt, 2, 0, 1, 9), Inst::If(2, vec![], vec![])], &body), Some(9));
+    assert_eq!(place(&Inst::Bin(Bin::Lt, 2, 0, 2, crate::ir::NO_CALL), &body), Some(7));
 }
 
 /// Whether there is a call that a sample can be in.
@@ -236,7 +270,9 @@ impl Profile {
             let mut add = |start: u32, end: u32, site| {
                 if start < end { spans.push((base + start as usize, base + end as usize, site)); }
             };
-            for (start, end, site) in before.into_iter().chain(fill(&known, &self.blocks[id], *size)).chain([(*size, *size, None)]) {
+            let mut filled = fill(&known, &self.blocks[id], *size);
+            branches(&mut filled, &self.blocks[id], &self.edges[id]);
+            for (start, end, site) in before.into_iter().chain(filled).chain([(*size, *size, None)]) {
                 // Code that nobody told us about only makes a profile less exact. Our tests want to know.
                 assert!(start == at || !check, "a profile has to know all code of a function, but {at} is followed by {start}");
                 add(at, start, own);
@@ -279,7 +315,7 @@ pub(super) fn call_place() -> i64 {
     unsafe { rt_call_place() as i64 }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Site {
     Line(usize, u32),
     Call(&'static str, Option<(usize, u32)>),
@@ -452,6 +488,15 @@ fn a_loop_that_fills_a_map_has_an_origin_for_each_register() {
   let m: Record<int, int> = {}
   for (let i = 0; i < n; i++) m[i * 7 % 1000] = i
   console.log(m.length)
+}
+"#);
+}
+#[test]
+fn guards_on_arithmetic_choices_keep_register_origins_aligned() {
+    operations(r#"function main() uses Console {
+  let n = parseInt(args()[0])
+  while (n > 1) n = n % 2 == 0 ? Math.trunc(n / 2) : 3 * n + 1
+  console.log(n)
 }
 "#);
 }

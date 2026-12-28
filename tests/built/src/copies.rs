@@ -21,8 +21,8 @@ koob::fields! {
 }
 
 const CODE: &str = include_str!("../copies/copies.koob");
-const WAYS: [&str; 17] = ["cloned", "from the end", "joined in the code", "changed in the code", "a call that fails", "a call that runs out of steps", "set to a number", "set to a text",
-    "set to a part of another value", "a column written", "a list written", "arranged", "adopted", "taken out as items", "a list for quick", "a state for quick", "a state for quick that fails"];
+const WAYS: [&str; 18] = ["cloned", "from the end", "joined in the code", "changed in the code", "a call that fails", "a call that runs out of steps", "set to a number", "set to a text",
+    "set to a part of another value", "a column written", "a list written", "arranged", "adopted", "taken out as items", "a list for quick", "a state for quick", "a state for quick that fails", "saved and restored"];
 
 /// All that a value holds, and what `get` finds inside.
 fn text(w: &Value) -> String {
@@ -50,12 +50,25 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
     let mut r = Random(seed);
     let mut p = Pool { all: vec![], ways: BTreeMap::new() };
     (0..3).for_each(|n| p.add(s.call("start", [n.into()]).unwrap()));
+    // A retained slice can outlive both the call and the value passed to it.
+    let mut world = s.call("start", [7.into()]).unwrap();
+    let mut views = s.call("snapshots", [world.clone()]).unwrap();
+    world.set("mids.0.leaves.0.xs.0", 10).unwrap();
+    drop(world);
+    for k in 0..3 {
+        let path = format!("{k}.0.leaves.0.xs.0");
+        assert_eq!(views.get(&path).unwrap().int(), 7);
+        views.set(&path, k as i64 + 11).unwrap();
+    }
+    drop(views);
+    p.add(s.call("template", []).unwrap());
     for round in 0..rounds {
         if round % 250 == 249 {
             // Without any value, the scripts have nothing in memory. A reload can take the old memory along, so this looks often.
             p.all.clear();
             assert_eq!(Script::live(), 0, "something is left in memory");
             (0..3).for_each(|n| p.add(s.call("start", [n.into()]).unwrap()));
+            p.add(s.call("template", []).unwrap());
         }
         let (i, j, n) = (r.below(p.all.len()), r.below(p.all.len()), r.below(90) as i64 + 10);
         // Sometimes the value itself moves into a call and is gone, so it can be changed in place.
@@ -82,6 +95,20 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
             }
             "set to a number" => {
                 let path = ["mids.0.leaves.0.xs.0", "mids.1.leaves.0.n", "grid.0.0.0", "mids.0.by.a.0", "spare.xs.0", "id"][r.below(6)];
+                if let Some(list) = path.strip_suffix(".0") {
+                    let old = w.clone();
+                    let before = old.slice::<i64>(list).unwrap();
+                    let was = before[0];
+                    let mut resident = s.list(before).unwrap();
+                    resident.as_mut_slice().unwrap()[0] = n + 2;
+                    let held = resident.value().clone().into_list::<i64>().unwrap();
+                    resident.as_mut_slice().unwrap()[0] = n + 3;
+                    assert_eq!(held.as_slice()[0], n + 2, "{after}");
+                    assert_eq!(resident.as_slice()[0], n + 3, "{after}");
+                    w.slice_mut::<i64>(list).unwrap()[0] = n + 1;
+                    assert_eq!(w.get(path).unwrap().int(), n + 1);
+                    assert_eq!(before[0], was, "{after}");
+                }
                 w.set(path, n).unwrap();
                 assert_eq!(w.get(path).unwrap().int(), n);
             }
@@ -160,7 +187,12 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
                 // Sometimes one value is both of them.
                 let both = if r.below(4) == 0 { w.clone() } else { from };
                 let same = both == w;
+                let borrowed = s.quick::<(&Value, &Value, i64, i64, i64), (Vec<String>, Value, Value)>("pair").unwrap();
+                let had = [text(&w), text(&both)];
+                let result = borrowed.call((&w, &both, how, then, n)).unwrap();
+                assert_eq!([text(&w), text(&both)], had, "{after}");
                 let (names, new, other) = quick.call((w, both, how, then, n)).unwrap();
+                assert_eq!((&result.0, &result.1, &result.2), (&names, &new, &other), "{after}");
                 assert_eq!(names, new.read::<String>("names", "").unwrap(), "{after}");
                 if !same {
                     assert_eq!((text(&new), text(&other)), (text(&slow), text(&slow_from)), "{after}");
@@ -172,9 +204,25 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
                 p.add(other);
                 w = new;
             }
+            "saved and restored" => {
+                let bytes = w.save().unwrap();
+                // Sometimes into the parts of another value, which has to stay as it was.
+                let made = if r.below(2) == 0 { s.restore(&bytes) } else { s.restore_into(&bytes, Some(from)) }.unwrap();
+                assert_eq!(text(&made), text(&w), "{after}");
+                let mut cut = bytes.clone();
+                cut[r.below(bytes.len())] ^= 1;
+                assert!(s.restore(&cut).is_err());
+                w = s.call("change", [made, then.into(), n.into()]).unwrap();
+            }
             "a state for quick that fails" => {
                 let quick = s.quick::<(Value, Value, i64, i64), i64>("fails").unwrap();
+                let borrowed = s.quick::<(&Value, &Value, i64, i64), i64>("fails").unwrap();
+                let held = w.slice::<i64>("grid.0.0").unwrap();
+                let had = held.to_vec();
+                let failed = borrowed.call((&w, &from, how, then)).unwrap_err();
                 let e = quick.call((w.clone(), from, how, then)).unwrap_err();
+                assert_eq!(e, failed);
+                assert_eq!(held, had, "{after}");
                 assert!(e.contains("there is no item"), "{e}");
             }
             _ => {

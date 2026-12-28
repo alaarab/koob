@@ -1,0 +1,30 @@
+type Body = { x: int, y: int }
+
+// Insert by centre in a padded 32 by 32 grid. Each new box only
+// checks earlier boxes in the nine cells it could overlap.
+function run(seed: int): int {
+  let cells: int[][] = []
+  for (let i = 0; i < 34 * 34; i++) cells.push([])
+  let bodies: Body[] = []
+  let rng = seed
+  let contacts = 0
+  for (let i = 0; i < 4096; i++) {
+    rng = (rng * 48271) % 2147483647
+    const x = rng & 1023
+    const y = (rng >> 10) & 1023
+    const cell = 35 + (y >> 5) * 34 + (x >> 5)
+    for (let row = cell - 34; row <= cell + 34; row += 34) {
+      for (let k = row - 1; k <= row + 1; k++) {
+        for (const j of cells[k]) {
+          const b = bodies[j]
+          if (Math.abs(x - b.x) < 16 && Math.abs(y - b.y) < 16) {
+            contacts += i * 4096 + j
+          }
+        }
+      }
+    }
+    bodies.push({ x: x, y: y })
+    cells[cell].push(i)
+  }
+  return contacts
+}

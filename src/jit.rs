@@ -1,9 +1,9 @@
 //! Compiles functions straight into memory with Cranelift, so there is no linking step.
 use crate::check::{Cell, Program, Slot};
-use crate::ir::{self, given_body, kind, Body, Calls, Inst, Locs, Lower, Site, NO_CALL, R};
+use crate::ir::{self, kind, Body, Calls, Inst, Locs, Lower, Site, NO_CALL, R};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    types::{F32, F64, I64},
+    types::{F32, F32X4, F64, F64X2, I64},
     AbiParam, Block, FuncRef, InstBuilder, InstructionData, MemFlagsData, Opcode, SourceLoc, StackSlotData, StackSlotKind, TrapCode, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
@@ -19,9 +19,19 @@ use std::ffi::{c_char, c_void, CStr};
 use std::rc::Rc;
 use std::sync::{mpsc::Sender, Mutex};
 
+#[path = "pairs.rs"]
+mod pairs;
+#[cfg(all(live, target_os = "linux"))]
+#[path = "hot.rs"]
+mod hot;
+
 #[path = "profile.rs"]
 pub(crate) mod profile;
 use profile::Profile;
+#[path = "wide.rs"]
+mod wide;
+#[path = "conditions.rs"]
+mod conditions;
 
 pub type Entry = extern "C" fn() -> i64;
 
@@ -34,6 +44,10 @@ extern "C" {
     fn jit_symbol(i: i64, address: *mut *const u8) -> *const c_char;
 }
 
+// A part may be the first code in a host, or run inside the command.
+// Install the signal handlers exactly once, before either can trap.
+static START: std::sync::Once = std::sync::Once::new();
+
 /// `args` are what the program sees as its arguments.
 pub fn init(args: &[String]) {
     crate::script::shared();
@@ -41,13 +55,13 @@ pub fn init(args: &[String]) {
         .iter()
         .map(|a| std::ffi::CString::new(a.as_str()).unwrap().into_raw() as *const c_char)
         .collect();
-    unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr(), 1) }
+    START.call_once(|| unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr(), 1) });
 }
 
 /// Embedded calls count steps and never arm the command's wall-clock timer.
 pub fn init_script() {
     crate::script::shared();
-    unsafe { jit_init(0, std::ptr::null(), 0) }
+    START.call_once(|| unsafe { jit_init(0, std::ptr::null(), 0) });
 }
 
 pub enum Outcome {
@@ -182,6 +196,8 @@ unsafe extern "C" fn record(code: *const c_void, trace: &mut Trace, pc: usize) -
 
 pub struct Code {
     module: JITModule,
+    #[cfg(all(live, target_os = "linux"))]
+    _hot: Vec<Option<hot::Binding>>,
     funcs: HashMap<usize, FuncId>,
     tests: Vec<FuncId>,
     calls: Vec<FuncId>,
@@ -189,6 +205,8 @@ pub struct Code {
     spans: Vec<(usize, usize, u32)>,
     names: HashMap<usize, String>,
     locs: Locs,
+    /// Locations in reusable script functions, ordered by their stable number.
+    rows: Vec<(u32, usize, u32)>,
     /// Which thread the code is for, if it has a profile.
     place: Option<i64>,
     // The code refers to these by address.
@@ -201,6 +219,7 @@ pub struct Code {
 #[derive(Default)]
 struct Data {
     texts: HashMap<Rc<str>, Box<[u64]>>,
+    frozen: Vec<Box<[u64]>>,
     descs: HashMap<u32, Box<DescData>>,
     kinds: Vec<Box<[Kind]>>,
 }
@@ -242,6 +261,11 @@ impl Data {
 }
 
 impl Code {
+    #[cfg(all(live, test, target_os = "linux"))]
+    pub(crate) fn promoted(&self) -> Option<usize> {
+        self._hot.iter().flatten().find_map(|binding| binding.unit.address())
+    }
+
     fn entry(&self, id: FuncId) -> Entry {
         unsafe { std::mem::transmute(self.module.get_finalized_function(id)) }
     }
@@ -304,7 +328,11 @@ impl Code {
     /// The file and line where a call failed.
     pub(crate) fn place(&self, r: &Report) -> Option<(usize, u32)> {
         let loc = if r.trap != 0 { self.source(r.trap as usize)? as i64 } else { r.loc };
-        self.locs.0.get(loc as usize).copied()
+        self.locs.0.get(loc as usize).copied().or_else(|| {
+            let id = u32::try_from(loc).ok()?;
+            let k = self.rows.binary_search_by_key(&id, |row| row.0).ok()?;
+            Some((self.rows[k].1, self.rows[k].2))
+        })
     }
 }
 
@@ -314,6 +342,7 @@ fn param(float: bool) -> AbiParam {
 
 /// What a program that runs the code from inside itself needs.
 pub struct Embed {
+    pub(crate) kernel: Option<crate::kernel::Kernel>,
     /// The heap that the code uses. It has to stay as long as the code.
     pub(crate) run: *mut Run,
     /// Functions of that program that take the place of some of these, by address.
@@ -325,6 +354,56 @@ thread_local! {
     static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(live)]
+#[test]
+fn arithmetic_failure_in_a_part() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("rules", "function rule(n: int): int { return 10 % n }");
+    let script = crate::Script::part(&project, "rule").unwrap();
+    assert!(script.call("rule", [0.into()]).is_err());
+    assert_eq!(script.call("rule", [3.into()]).unwrap().int(), 1);
+}
+
+#[cfg(all(live, target_os = "linux"))]
+#[test]
+fn hot_calls_inside_main_keep_their_failure_trace() {
+    use std::time::{Duration, Instant};
+    init_script();
+    let mut project = crate::project::Project::open("", false);
+    // Large enough to stay a separate call. Each run invokes it nine times.
+    let mix = "x = (x * 31 + i) % 10007\n".repeat(24);
+    let source = format!("function work(n: int): int {{
+        let x = 42
+        for (let i = 0; i < 10; i++) {{ {mix} }}
+        return x % n
+    }}
+    function main(): int {{
+        let answer = 0
+        for (let k = 8; k >= 0; k--) answer += work(k)
+        return answer
+    }}");
+    project.add("main", &source);
+    project.checked(|p| {
+        let main = crate::project::entry(p, "main").unwrap();
+        let work = crate::project::entry(p, "work").unwrap();
+        let (code, _) = profile::compile(p, &[work, main], &[], true);
+        let fail = || match code.run_with_files(code.func(main), &[], 0, 0, &project.file_names()) {
+            Outcome::Failed(message, Some(site)) => (message, site),
+            _ => panic!("the last call should fail"),
+        };
+        let before = fail();
+        assert!(before.0.contains("in work, called from"), "{before:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while code.promoted().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(code.promoted().is_some());
+        assert_eq!(fail(), before);
+        code.free();
+    }).unwrap();
+}
+
+#[cfg(live)]
 #[test]
 fn contexts_are_reused_for_call_wrappers_too() {
     let mut project = crate::project::Project::open("", false);
@@ -337,13 +416,46 @@ fn contexts_are_reused_for_call_wrappers_too() {
     assert!(CONTEXTS.get() <= 11);
 }
 
-/// `embed` adds what is needed to call each function from outside.
-pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>) -> Code {
-    compile_inner(p, funcs, tests, optimize, embed, None)
+/// The program around the compiler can give its threads small stacks, and those that compile still need enough.
+#[test]
+fn helpers_have_their_own_stack_size() {
+    const INNER: &str = "HELPER_STACK_TEST";
+    if std::env::var_os(INNER).is_none() {
+        // The default is read once in a program, so this needs a new one. Its test is on the main thread.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "jit::helpers_have_their_own_stack_size", "--test-threads=1"])
+            .env(INNER, "1").env("RUST_MIN_STACK", "65536").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{}\n{said}{}", out.status, String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    crate::project::roomy(|| {
+        let mut project = crate::project::Project::open("", false);
+        let code: String = (0..200).map(|i| format!("function rule{i}(n: int): int {{ return (n + {i}) * 3 - (n & 7) }}\n")).collect();
+        project.add("rules", &code);
+        let script = crate::Script::part(&project, "rule").unwrap();
+        assert_eq!(script.call("rule199", [1.into()]).unwrap().int(), 599);
+    });
 }
 
-fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>, mut profile: Option<&mut Profile>) -> Code {
+/// The stack of each thread that helps to compile. Cranelift's `simplify` calls itself up to five times, however
+/// deep the code is. That takes 0.3 MiB in a normal build, but with address checks and no optimizer one
+/// of its frames is 0.5 MiB, and all of them don't fit into the 2 MiB that a thread gets by default.
+const HELPER_STACK: usize = 8 << 20;
+
+/// `embed` adds what is needed to call each function from outside.
+pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>) -> Code {
+    compile_inner(p, funcs, tests, optimize, embed, None, false)
+}
+
+pub(crate) fn script(p: &Program, funcs: &[usize], embed: Embed, hot: bool) -> Code {
+    compile_inner(p, funcs, &[], true, Some(embed), None, hot)
+}
+
+fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>, mut profile: Option<&mut Profile>, _hot: bool) -> Code {
     let callable = embed.is_some();
+    let mut embed = embed;
+    let kernel = embed.as_mut().and_then(|e| e.kernel.take());
     let (run, given) = embed.map_or_else(|| (unsafe { jit_first() }, HashMap::new()), |e| (e.run, e.given));
     let mut flags = settings::builder();
     let mut set = |k, v| flags.set(k, v).unwrap();
@@ -384,7 +496,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     runtime.push(("out_of_steps", vec![false], None));
     runtime.push(("out_of_stack", vec![false], None));
     runtime.push(("given", vec![false; 4], None));
-    runtime.push(("cores", vec![false; 6], None));
+    runtime.push(("cores", vec![false; 7], None));
     if profile.is_some() { runtime.push(("call_place", vec![], Some(false))); }
     for (name, params, ret) in runtime {
         let s = sig(&module, &params, ret.as_slice());
@@ -396,11 +508,22 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     if !callable {
         locs.1 = Some(Calls { profiling, ..Calls::default() });
     }
-    let bodies: Vec<Body> = funcs.iter().map(|&i| match given.get(&i) {
-        Some(&at) => given_body(p, i, at),
-        None => {
-            if let Some(pr) = &mut profile { pr.function(p, &mut locs, i); }
-            Lower::func(p, &mut locs, i)
+    let host = (!given.is_empty()).then_some(&given);
+    // Number locations by function, as in a native build. Adding a rule
+    // earlier in the file then leaves both code and embedded checks alone.
+    let promote = cfg!(all(live, target_os = "linux")) && _hot && std::env::var_os("SKIP_HOT").is_none();
+    // Cranelift reserves the high bit for relative locations.
+    let mut blocks = (promote && callable).then(|| crate::cgen::Blocks::<31>::after(funcs.len()));
+    let mut seen = HashMap::new();
+    let bodies: Vec<Body> = funcs.iter().map(|&i| {
+        if let Some(pr) = &mut profile { pr.function(p, &mut locs, i); }
+        if let Some(blocks) = &mut blocks {
+            let name = p.funcs[i].1.name;
+            let n = seen.entry(name).and_modify(|n| *n += 1).or_insert(0);
+            let key = blake3::hash(format!("{} {n}", p.names.get(name)).as_bytes());
+            blocks.lower(p, i, u64::from_le_bytes(key.as_bytes()[..8].try_into().unwrap()), host)
+        } else {
+            Lower::with_host(p, &mut locs, i, host)
         }
     }).collect();
     let mut test_bodies: Vec<Body> = tests.iter().map(|&i| {
@@ -424,7 +547,13 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         }
     }
     let called = funcs;
-    let (bodies, kept) = opt::program(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable);
+    let rows = kernel.is_some();
+    let (bodies, kept) = if let Some(kernel) = kernel {
+        locs = kernel.locs;
+        (kernel.bodies, kernel.funcs)
+    } else {
+        opt::program(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable)
+    };
     if let Some(pr) = &mut profile { pr.first_call = locs.0.len() as u32; }
     let funcs = &kept[..];
     debug_assert!(!profiling || bodies.iter().chain(&test_bodies).all(|b| b.origins.is_empty() || b.origins.len() == b.regs.len()));
@@ -441,7 +570,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     }
     let signature = |m: &JITModule, b: &Body| sig(m, &b.regs[..b.params], &b.returns);
     for (&i, b) in funcs.iter().zip(&bodies) {
-        let s = signature(&module, b);
+        let s = if rows && i == funcs[0] { sig(&module, &[false; 3], &[]) } else { signature(&module, b) };
         ids.funcs.insert(i, module.declare_function(&format!("f{i}"), Linkage::Local, &s).unwrap());
     }
     let mut test_ids = vec![];
@@ -450,7 +579,26 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         test_ids.push(module.declare_function(&format!("t{i}"), Linkage::Local, &s).unwrap());
     }
 
+    let quick_push = !profiling && std::env::var_os("SKIP_INLINE_PUSH").is_none();
+    #[cfg(all(live, target_os = "linux"))]
+    let _hot = if promote {
+        hot::prepare(p, funcs, &bodies, locs.1.as_ref(), &lines)
+    } else { vec![] };
     let mut data = Data::default();
+    // Allocate every object before filling in pointers to the other objects.
+    for object in &p.tables.objects {
+        let mut words = vec![0u64; 4 + object.words.len()].into_boxed_slice();
+        let len = object.len as i64;
+        let desc = object.list.map_or(0, |l| data.desc(p, l)) as *const c_void;
+        unsafe { (words.as_mut_ptr() as *mut Literal).write(Literal { count: -(1 << 62), len, cap: len, desc }) };
+        words[4..].copy_from_slice(&object.words);
+        data.frozen.push(words);
+    }
+    for (i, object) in p.tables.objects.iter().enumerate() {
+        for &(k, to) in &object.refs {
+            data.frozen[i][4 + k] = data.frozen[to].as_ptr() as u64;
+        }
+    }
     let mut fcx = FunctionBuilderContext::new();
     let all: Vec<FuncId> = funcs.iter().map(|i| ids.funcs[i]).chain(test_ids.iter().copied()).collect();
     // Cranelift takes most of the time, and can work on many functions at once.
@@ -471,7 +619,10 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         let placed = buffer.get_srclocs_sorted().iter().filter(|s| !s.loc.as_abs().is_default());
         let spans: Vec<_> = placed.map(|s| (s.start, s.end, s.loc.as_abs().bits())).collect();
         let relocs: Vec<_> = buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &cx.func, id)).collect();
-        let blocks = profiling.then(|| cx.compiled_code().unwrap().bb_starts.clone());
+        let blocks = profiling.then(|| {
+            let code = cx.compiled_code().unwrap();
+            (code.bb_starts.clone(), code.bb_edges.clone())
+        });
         let result = (id, buffer.min_alignment as u64, buffer.data().to_vec(), relocs, spans, blocks);
         cx.clear();
         let _ = give_back.send(cx);
@@ -487,7 +638,9 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     };
     let mut calls = vec![];
     let mut compiled = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..helpers).map(|_| give_back.clone()).map(|g| scope.spawn(|| work(g))).collect();
+        let threads: Vec<_> = (0..helpers).map(|_| give_back.clone()).map(|g| {
+            std::thread::Builder::new().stack_size(HELPER_STACK).spawn_scoped(scope, || work(g)).expect("a thread to compile in")
+        }).collect();
         // When the queue fills, help compile instead of building up contexts. With no
         // helpers the queue has no slots and this thread compiles every function.
         let mut done = vec![];
@@ -499,26 +652,43 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         };
         for (k, ((&id, body), &line)) in all.iter().zip(bodies.iter().chain(&test_bodies)).zip(&lines).enumerate() {
             let mut cx = context();
-            cx.func.signature = signature(&module, body);
+            // Only Rust can call a borrowed entry. Generate its final ABI
+            // directly, avoiding a second frame and call for every window.
+            let row = rows && k == 0;
+            cx.func.signature = if row { sig(&module, &[false; 3], &[]) } else { signature(&module, body) };
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
+            #[cfg(all(live, target_os = "linux"))]
+            if let Some(Some(binding)) = _hot.get(k) {
+                if binding.unit.dispatch(&mut b, entry, run, binding.lines.as_ptr()) {
+                    b.seal_all_blocks();
+                    b.finalize(config);
+                    submit(id, cx);
+                    continue;
+                }
+            }
             let vars: Vec<Variable> = (0..body.regs.len()).map(|k| b.declare_var(if body.is_single(k as R) { F32 } else if body.regs[k] { F64 } else { I64 })).collect();
+            let output = row.then(|| b.block_params(entry)[1]);
             for k in 0..body.params {
-                let v = b.block_params(entry)[k];
+                let v = if row {
+                    let from = b.block_params(entry)[0];
+                    b.ins().load(I64, MemFlagsData::trusted(), from, k as i32 * 8)
+                } else { b.block_params(entry)[k] };
                 let v = if body.is_single(k as R) { b.ins().fdemote(F32, v) } else { v };
                 b.def_var(vars[k], v);
             }
             // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
-            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
             g.stack(&body.code);
-            g.step();
+            g.step(None);
             g.code(&body.code);
             // Every way through the body has returned by now.
             g.b.ins().trap(TrapCode::unwrap_user(1));
@@ -526,7 +696,8 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             g.b.finalize(config);
             submit(id, cx);
         }
-        for (&i, body) in funcs.iter().zip(&bodies).filter(|_| callable) {
+        if rows { calls.push(ids.funcs[&funcs[0]]); }
+        for (&i, body) in funcs.iter().zip(&bodies).filter(|_| callable && !rows) {
             let mut cx = context();
             cx.func.signature = sig(&module, &[false; 3], &[]);
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
@@ -554,8 +725,9 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         done
     });
     for (id, alignment, bytes, relocs, spans, blocks) in &mut compiled {
-        if let (Some(pr), Some(blocks)) = (&mut profile, blocks.take()) {
+        if let (Some(pr), Some((blocks, edges))) = (&mut profile, blocks.take()) {
             pr.blocks.insert(*id, blocks);
+            pr.edges.insert(*id, edges);
             pr.sources.push((*id, bytes.len() as u32, spans.clone()));
             for (_, _, loc) in spans { *loc = pr.trace_site(*loc); }
         }
@@ -584,8 +756,14 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             data.desc(p, l);
         }
     }
-    let _texts = data.texts.into_values().collect();
-    Code { module, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs }
+    let mut rows = blocks.map_or_else(Vec::new, |b| b.rows);
+    rows.sort_unstable_by_key(|row| row.0);
+    let _texts = data.texts.into_values().chain(data.frozen).collect();
+    Code {
+        #[cfg(all(live, target_os = "linux"))]
+        _hot,
+        module, rows, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs,
+    }
 }
 
 struct Ids {
@@ -595,18 +773,23 @@ struct Ids {
 
 struct Gen<'x, 'p, 'a> {
     b: FunctionBuilder<'x>,
+    output: Option<Value>,
     module: &'x mut JITModule,
     p: &'p Program<'a>,
     ids: &'x Ids,
     data: &'x mut Data,
     refs: HashMap<FuncId, FuncRef>,
     vars: Vec<Variable>,
+    pairs: Option<pairs::Uses>,
     body: &'x Body,
+    literals: Option<Vec<Option<i64>>>,
+    reads: Option<Vec<usize>>,
     /// Where `continue` and `break` go.
     loops: Vec<(Block, Block)>,
     /// The location of the function, if its steps count.
     line: Option<i64>,
     watch: Watch,
+    quick_push: bool,
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
     run: *mut Run,
@@ -622,6 +805,9 @@ enum Watch {
     Count,
     Look,
 }
+
+#[path = "scan.rs"]
+mod scan;
 
 const HEADER: i32 = 32;
 
@@ -673,11 +859,11 @@ impl Gen<'_, '_, '_> {
         self.b.ins().store(MemFlagsData::trusted().with_volatile(true), n, at, 0);
     }
     /// Counts a call or a round of a loop, and fails when there were too many.
-    fn step(&mut self) {
+    fn step(&mut self, at: Option<u32>) {
         if self.watch == Watch::Nothing {
             return;
         }
-        let line = self.line.unwrap_or(-1);
+        let line = at.map(i64::from).or(self.line).unwrap_or(-1);
         let flags = MemFlagsData::trusted();
         let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
         let n = self.b.ins().load(I64, flags, at, 0);
@@ -729,7 +915,34 @@ impl Gen<'_, '_, '_> {
         let b = self.b.create_block();
         self.b.switch_to_block(b);
     }
+    // Same guard as rt_push. A single owner and a spare slot are both
+    // necessary. Shared lists, literals and full blocks go to the runtime.
+    fn push(&mut self, args: &[Value], out: R) {
+        let (list, flags) = (args[0], MemFlagsData::trusted());
+        let count = self.b.ins().load(I64, flags, list, 0);
+        let len = self.b.ins().load(I64, flags, list, 8);
+        let cap = self.b.ins().load(I64, flags, list, 16);
+        let unique = self.b.ins().icmp_imm_s(IntCC::Equal, count, 1);
+        let room = self.b.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+        let fits = self.b.ins().band(unique, room);
+        let (append, grow, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(grow);
+        self.b.ins().brif(fits, append, &[], grow, &[]);
+        self.b.switch_to_block(append);
+        let next = self.b.ins().iadd_imm_s(len, 1);
+        self.b.ins().store(flags, next, list, 8);
+        self.set(out, list);
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(grow);
+        self.call(self.ids.runtime["push"], args, &[out]);
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(after);
+    }
     fn item(&mut self, list: Value, i: Value, size: u32) -> Value {
+        #[cfg(test)]
+        if self.loops.is_empty() {
+            scan::OUTSIDE.set(scan::OUTSIDE.get() + 1);
+        }
         let offset = self.b.ins().imul_imm_s(i, size as i64);
         let at = self.b.ins().iadd(list, offset);
         self.b.ins().iadd_imm_s(at, HEADER as i64)
@@ -742,10 +955,82 @@ impl Gen<'_, '_, '_> {
         }
         self.code(code);
     }
-    fn code(&mut self, code: &[Inst]) {
-        code.iter().for_each(|i| self.inst(i));
+    fn code(&mut self, mut code: &[Inst]) {
+        while !code.is_empty() {
+            if let Some(n) = self.pairs.as_ref().and_then(|uses| uses.width(code)) {
+                self.pair(&code[..n]);
+                code = &code[2 * n..];
+            } else {
+                let mut n = if self.profile.is_some() { 0 } else { conditions::prefix(code) };
+                if n > 2 && !self.temporary_conditions(&code[..n]) {
+                    n = 0;
+                }
+                self.inst(&code[n], &code[..n]);
+                code = &code[n + 1..];
+            }
+        }
     }
-    fn inst(&mut self, i: &Inst) {
+    /// Run complete groups of vectors. A worker can start at an odd index,
+    /// so even an aligned list needs unaligned vector loads and stores.
+    fn packed_loop(&mut self, index: R, end: R, cell: Cell, ops: &[ir::Packed]) {
+        use ir::Packed::*;
+        let flags = MemFlagsData::new().with_notrap();
+        let vector = if cell == Cell::Single { F32X4 } else { F64X2 };
+        let groups = if ops.len() <= 12 { 4 } else { 1 };
+        let width = groups * (16 / cell.size()) as i64;
+        let (start, end) = (self.get(index), self.get(end));
+        let n = self.bin(ir::Bin::Distance, end, start);
+        let whole = self.b.ins().band_imm_s(n, -width);
+        let stop = self.b.ins().iadd(start, whole);
+        let (head, body, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let mut values = vec![end; ops.len()];
+        for (k, op) in ops.iter().enumerate() {
+            let v = match *op {
+                Splat(r) => self.get(r),
+                Number(n) => self.b.ins().f64const(n),
+                _ => continue,
+            };
+            let v = if cell == Cell::Single { self.b.ins().fdemote(F32, v) } else { v };
+            values[k] = self.b.ins().splat(vector, v);
+        }
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(head);
+        self.step(None);
+        let i = self.get(index);
+        let full = self.b.ins().icmp(IntCC::SignedLessThan, i, stop);
+        self.b.ins().brif(full, body, &[], after, &[]);
+        self.b.switch_to_block(body);
+        for group in 0..groups {
+            let offset = (16 * group) as i32;
+            for (k, op) in ops.iter().enumerate() {
+                values[k] = match *op {
+                    Load(r) => {
+                        let list = self.get(r);
+                        let at = self.item(list, i, cell.size());
+                        self.b.ins().load(vector, flags, at, offset)
+                    }
+                    Bin(op, a, b, loc) => {
+                        if self.profile.is_some() && loc != 0 {
+                            self.b.set_srcloc(SourceLoc::new(loc));
+                        }
+                        self.bin(op, values[a], values[b])
+                    }
+                    Store(r, v) => {
+                        let list = self.get(r);
+                        let at = self.item(list, i, cell.size());
+                        self.b.ins().store(flags, values[v], at, offset);
+                        continue;
+                    }
+                    Splat(_) | Number(_) => continue,
+                };
+            }
+        }
+        let next = self.b.ins().iadd_imm_s(i, width);
+        self.set(index, next);
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(after);
+    }
+    fn inst(&mut self, i: &Inst, prefix: &[Inst]) {
         if let Some(pr) = &mut self.profile {
             if let Some(loc) = pr.location(i, self.body) {
                 self.b.set_srcloc(SourceLoc::new(loc));
@@ -761,12 +1046,24 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().f64const(*n);
                 self.set(*r, v);
             }
+            Inst::Table(r, i, k) => {
+                let tables = &self.p.tables;
+                let v = if tables.ready {
+                    let at = self.data.frozen[tables.values[*i][*k] as usize].as_ptr();
+                    self.b.ins().iconst(I64, at as i64)
+                } else {
+                    let at = self.b.ins().iconst(I64, tables.values[*i].as_ptr() as i64);
+                    let kind = if self.body.regs[*r as usize] { F64 } else { I64 };
+                    self.b.ins().load(kind, flags, at, 8 * *k as i32)
+                };
+                self.set(*r, v);
+            }
             Inst::Text(r, s) => {
                 let at = self.data.text(s);
                 let v = self.b.ins().iconst(I64, at);
                 self.set(*r, v);
             }
-            Inst::Cores { f, args, from, to, outs } => {
+            Inst::Cores { f, args, from, to, outs, counts, parallel } => {
                 let size = 8 * (args.len() + outs.len()).max(1) as u32;
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
                 let at = self.b.ins().stack_addr(I64, slot, 0);
@@ -777,17 +1074,32 @@ impl Gen<'_, '_, '_> {
                 let f = self.module.declare_func_in_func(self.ids.funcs[f], self.b.func);
                 // The only compiled code that the runtime can call: nothing else gives it an address. `--profile` relies on that, see `call`
                 // in runtime.c. It never has an `Inst::Given`, which could run a script, because only `embed` makes those.
+                let (from, to) = (self.get(*from), self.get(*to));
+                let after = parallel.map(|r| {
+                    let condition = self.get(r);
+                    let (share, local, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(condition, share, &[], local, &[]);
+                    self.b.switch_to_block(local);
+                    self.b.ins().call(f, &[at, from, to]);
+                    self.b.ins().jump(after, &[]);
+                    self.b.switch_to_block(share);
+                    after
+                });
                 let f = self.b.ins().func_addr(I64, f);
                 let (n, m) = (self.b.ins().iconst(I64, args.len() as i64), self.b.ins().iconst(I64, outs.len() as i64));
-                let (from, to) = (self.get(*from), self.get(*to));
-                self.call(self.ids.runtime["cores"], &[f, at, n, m, from, to], &[]);
+                let counts = self.b.ins().iconst(I64, *counts as i64);
+                self.call(self.ids.runtime["cores"], &[f, at, n, m, from, to, counts], &[]);
+                if let Some(after) = after {
+                    self.b.ins().jump(after, &[]);
+                    self.b.switch_to_block(after);
+                }
                 for (k, &r) in outs.iter().enumerate() {
-                    let kind = if k % 2 == 1 { F64 } else { I64 };
+                    let kind = if self.body.regs[r as usize] { F64 } else { I64 };
                     let v = self.b.ins().load(kind, flags, at, 8 * (args.len() + k) as i32);
                     self.set(r, v);
                 }
             }
-            Inst::Given(outs, f, args) => {
+            Inst::Given(outs, f, args, site) => {
                 let size = 8 * (args.len() + outs.len()).max(1) as u32;
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
                 let from = self.b.ins().stack_addr(I64, slot, 0);
@@ -796,7 +1108,8 @@ impl Gen<'_, '_, '_> {
                     self.b.ins().store(flags, v, from, 8 * k as i32);
                 }
                 let to = self.b.ins().iadd_imm_s(from, 8 * args.len() as i64);
-                let (f, line) = (self.b.ins().iconst(I64, *f), self.b.ins().iconst(I64, self.line.unwrap_or(0)));
+                let loc = if *site == NO_CALL { self.line.unwrap_or(0) } else { *site as i64 };
+                let (f, line) = (self.b.ins().iconst(I64, *f), self.b.ins().iconst(I64, loc));
                 self.call(self.ids.runtime["given"], &[f, from, to, line], &[]);
                 for (k, &r) in outs.iter().enumerate() {
                     let kind = if self.body.regs[r as usize] { F64 } else { I64 };
@@ -869,9 +1182,10 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().load(I64, flags, a, 8);
                 self.set(*r, v);
             }
-            Inst::Item(r, list, i, slots, loc) => {
-                let (list, i) = (self.get(*list), self.get(*i));
-                let len = self.b.ins().load(I64, flags, list, 8);
+            Inst::Item(r, list, index, slots, loc) | Inst::Row(r, list, index, _, slots, loc) => {
+                let borrowed = if let Inst::Row(_, _, _, len, ..) = i { Some(self.get(*len)) } else { None };
+                let (list, i) = (self.get(*list), self.get(*index));
+                let len = borrowed.unwrap_or_else(|| self.b.ins().load(I64, flags, list, 8));
                 let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
                 let (bad, after) = (self.b.create_block(), self.b.create_block());
                 self.b.set_cold_block(bad);
@@ -883,7 +1197,12 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(SourceLoc::default());
                 self.b.ins().trap(TrapCode::unwrap_user(1));
                 self.b.switch_to_block(after);
-                let v = self.item(list, i, *slots);
+                let v = if borrowed.is_some() {
+                    let offset = self.b.ins().imul_imm_s(i, *slots as i64);
+                    self.b.ins().iadd(list, offset)
+                } else {
+                    self.item(list, i, *slots)
+                };
                 self.set(*r, v);
             }
             Inst::KnownItem(r, list, i, slots) => {
@@ -900,10 +1219,23 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Runtime(out, name, args, site) => {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
+                if let ("last", Some(r)) = (*name, *out) {
+                    // A push returns the list, which may have moved. Read the
+                    // new length there instead of making another runtime call.
+                    let len = self.b.ins().load(I64, flags, args[0], 8);
+                    let last = self.b.ins().iadd_imm_s(len, -1);
+                    self.set(r, last);
+                    return;
+                }
+                if *name == "shorten" {
+                    self.b.ins().store(flags, args[1], args[0], 8);
+                    self.set(out.unwrap(), args[0]);
+                    return;
+                }
                 if *name == "retain" {
                     let n = self.b.ins().load(I64, flags, args[0], 0);
                     // Threads share some literals, which have counts below 0.
-                    let shared = self.watch == Watch::Count;
+                    let shared = self.watch == Watch::Count || !self.p.tables.objects.is_empty();
                     let after = shared.then(|| {
                         let (counts, after) = (self.b.create_block(), self.b.create_block());
                         let literal = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
@@ -921,7 +1253,23 @@ impl Gen<'_, '_, '_> {
                 }
                 let previous = self.b.srcloc();
                 if self.profile.is_none() { self.b.set_srcloc(SourceLoc::new(*site)); }
-                if *name == "fail" {
+                // Adding blocks for a long sequence of individual pushes can
+                // nearly double live compilation work. Pay for them in loops only.
+                let in_loop = self.quick_push && !self.loops.is_empty();
+                if in_loop && *name == "push" {
+                    self.push(&args, out.unwrap());
+                } else if *name == "unique" && !self.loops.is_empty() && self.profile.is_none() {
+                    let count = self.b.ins().load(I64, flags, args[0], 0);
+                    let alone = self.b.ins().icmp_imm_s(IntCC::Equal, count, 1);
+                    let (copy, after) = (self.b.create_block(), self.b.create_block());
+                    self.b.set_cold_block(copy);
+                    self.set(out.unwrap(), args[0]);
+                    self.b.ins().brif(alone, after, &[], copy, &[]);
+                    self.b.switch_to_block(copy);
+                    self.call(self.ids.runtime["unique"], &args, out.as_slice());
+                    self.b.ins().jump(after, &[]);
+                    self.b.switch_to_block(after);
+                } else if *name == "fail" {
                     // Arithmetic that always fails. It stops here as any other does, so that Windows can show the calls, too.
                     // Not `trap`: Cranelift moves that to the branch before it, which has no location.
                     let yes = self.b.ins().iconst(I64, 1);
@@ -935,10 +1283,11 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(previous);
             }
             Inst::If(c, a, z) => {
-                let c = self.get(*c);
                 let (x, y, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 // What comes after it runs as often as what came before, and an arm perhaps never.
                 let place = self.b.srcloc();
+                self.conditions(prefix, x, y);
+                let c = self.get(*c);
                 self.b.ins().brif(c, x, &[], y, &[]);
                 self.b.switch_to_block(x);
                 self.part(a);
@@ -950,6 +1299,7 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(place);
                 self.b.switch_to_block(after);
             }
+            Inst::Wide { i, end, cell, ops } => self.packed_loop(*i, *end, *cell, ops),
             Inst::Rounds(i, end) => {
                 if self.watch == Watch::Count {
                     self.counted = true;
@@ -957,12 +1307,15 @@ impl Gen<'_, '_, '_> {
                     self.rounds(i, end);
                 }
             }
-            Inst::Loop(code) => {
+            Inst::Loop(code, at) => {
+                if self.profile.is_none() && !self.scan(code) {
+                    self.wide(code);
+                }
                 let (head, after) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
                 if !std::mem::take(&mut self.counted) {
-                    self.step();
+                    self.step(*at);
                 }
                 self.loops.push((head, after));
                 let place = self.b.srcloc();
@@ -983,16 +1336,25 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Return(rs) => {
                 let v: Vec<Value> = rs.iter().map(|&r| self.get(r)).collect();
-                self.b.ins().return_(&v);
+                if let Some(out) = self.output {
+                    self.b.ins().store(flags, v[0], out, 0);
+                    self.b.ins().return_(&[]);
+                } else {
+                    self.b.ins().return_(&v);
+                }
                 self.dead();
             }
         }
     }
+    fn constant(&self, v: Value) -> Option<i64> {
+        let dfg = &self.b.func.dfg;
+        let made_by = dfg.value_def(dfg.resolve_aliases(v)).inst()?;
+        let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = dfg.insts[made_by] else { return None };
+        Some(imm.bits())
+    }
     /// k, if `v` is known to be 2^k and k isn't 0.
     fn power(&self, v: Value) -> Option<u32> {
-        let made_by = self.b.func.dfg.value_def(v).inst()?;
-        let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = self.b.func.dfg.insts[made_by] else { return None };
-        let n = imm.bits();
+        let n = self.constant(v)?;
         (n > 1 && n.count_ones() == 1).then(|| n.trailing_zeros())
     }
     fn bin(&mut self, op: ir::Bin, a: Value, b: Value) -> Value {
@@ -1037,12 +1399,11 @@ impl Gen<'_, '_, '_> {
             Right => return i.sshr(a, b),
             Div | DivFast => return i.sdiv(a, b),
             Rem => {
-                // Signed remainder alone gives zero for the overflowing division.
-                let min = i.icmp_imm_s(IntCC::Equal, a, i64::MIN);
-                let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
-                let over = self.b.ins().band(min, minus_one);
-                self.b.ins().trapnz(over, TrapCode::INTEGER_OVERFLOW);
-                return self.b.ins().srem(a, b);
+                // Signed remainder alone accepts MIN % -1. Division traps
+                // there and at zero, and the product fits whenever it succeeds.
+                let quotient = i.sdiv(a, b);
+                let whole = self.b.ins().imul(quotient, b);
+                return self.b.ins().isub(a, whole);
             }
             RemFast => return i.srem(a, b),
             FAdd => return i.fadd(a, b),

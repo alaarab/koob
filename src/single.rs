@@ -6,7 +6,21 @@ use crate::check::Cell;
 use crate::ir::{Bin, Body, Inst, Un, R};
 use crate::opt::{each, registers};
 
-pub fn body(b: &mut Body) {
+pub fn program<'a>(bodies: impl Iterator<Item = &'a mut Body>, first: usize, chunks: &mut [Body]) {
+    for b in bodies {
+        body(b, &[]);
+        // Each chunk belongs to one Cores instruction. Its arguments travel
+        // in 64-bit slots, but some are already rounded in the caller.
+        each(&b.code, &mut |i| {
+            if let Inst::Cores { f, args, .. } = i {
+                let rounded: Vec<_> = args.iter().map(|&r| b.is_single(r)).collect();
+                body(&mut chunks[*f - first], &rounded);
+            }
+        });
+    }
+}
+
+fn body(b: &mut Body, rounded: &[bool]) {
     let (mut writes, mut reads) = (vec![0u32; b.regs.len()], vec![0u32; b.regs.len()]);
     count(&mut b.code, &mut writes, &mut reads);
     // All, until something else is written into them. What a function takes and returns is rounded.
@@ -17,6 +31,8 @@ pub fn body(b: &mut Body) {
             let mut wide = |r: &R| changed |= std::mem::replace(&mut single[*r as usize], false);
             match i {
                 Inst::Float(r, n) if (*n as f32 as f64).to_bits() != n.to_bits() => wide(r),
+                // Register zero is the argument area in cores::chunk.
+                Inst::Load(_, 0, s) if s.cell == Cell::Float && rounded.get(s.from as usize / 8) == Some(&true) => {}
                 Inst::Load(r, _, s) if s.cell != Cell::Single => wide(r),
                 Inst::Bin(_, r, ..) | Inst::Runtime(Some(r), ..) | Inst::Un(Un::Sqrt | Un::ToFloat, r, _) => wide(r),
                 Inst::Cores { outs, .. } => outs.iter().for_each(wide),
@@ -42,7 +58,7 @@ fn count(code: &mut [Inst], writes: &mut [u32], reads: &mut [u32]) {
                 count(x, writes, reads);
                 count(y, writes, reads);
             }
-            Inst::Loop(x) => count(x, writes, reads),
+            Inst::Loop(x, _) => count(x, writes, reads),
             _ => {}
         }
     }
@@ -55,7 +71,7 @@ fn join(code: Vec<Inst>, single: &[bool], once: &impl Fn(R) -> bool) -> Vec<Inst
     for i in code {
         let next = match i {
             Inst::If(c, x, y) => Inst::If(c, join(x, single, once), join(y, single, once)),
-            Inst::Loop(x) => Inst::Loop(join(x, single, once)),
+            Inst::Loop(x, at) => Inst::Loop(join(x, single, once), at),
             Inst::Un(Un::Round, r, t) if is(r) && is(t) => Inst::Copy(r, t),
             // The step is almost always right in front of its rounding.
             Inst::Un(Un::Round, r, t) if is(r) && once(t) => match out.last() {

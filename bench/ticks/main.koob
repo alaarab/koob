@@ -1,0 +1,79 @@
+// The same work and inputs as ticks.rs. No thread counts in the program.
+type Unit = { x: number, y: number, vx: number, vy: number, life: int }
+function move(ref units: Unit[], dt: number) {
+  for (const u of units) {
+    if (u.life > 0) {
+      u.x += u.vx * dt
+      u.y += u.vy * dt
+      u.life--
+    } else {
+      u.x = 1.0
+      u.y = 1.0
+      u.life = 100
+    }
+  }
+}
+
+function fight(seed: int): int {
+  let r = seed & 0x7fffffff
+  let a = 100
+  let b = 100
+  let turn = 0
+  while (a > 0 && b > 0) {
+    r = (r * 1103515245 + 12345) & 0x7fffffff
+    const hit = 1 + (r >> 16) % 12
+    if ((turn & 1) == 0) b -= hit
+    else a -= hit
+    turn++
+  }
+  return turn * 65536 + (a + 12) * 256 + b + 12
+}
+
+function tournament(seeds: int[]): int[] {
+  let results: int[] = []
+  for (const seed of seeds) results.push((seed * 31 + fight(seed)) & 0x7fffffff)
+  return results
+}
+
+function scale(ref a: number[], factor: number, offset: number) {
+  for (let i = 0; i < a.length; i++) a[i] = a[i] * factor + offset
+}
+
+function main() uses Console, Clock {
+  const g = args()
+  const n = parseInt(g[1])
+  const steps = parseInt(g[2])
+  if (g[0] == "units") {
+    let u: Unit[] = []
+    for (let i = 0; i < n; i++) {
+      u.push({ x: 1 + i % 999, y: 1 + i * 7 % 999, vx: 1 + (i % 13) * 0.5, vy: 1 + (i % 11) * 0.5, life: i % 101 })
+    }
+    move(u, 0.015625)
+    const t = Date.now()
+    for (let s = 0; s < steps; s++) move(u, 0.015625)
+    const ms = Date.now() - t
+    if (g.length > 3) {
+      for (const x of u) console.log(hash(x.x), hash(x.y), hash(x.vx), hash(x.vy), x.life)
+    } else console.log(hash(u), ms)
+  } else if (g[0] == "matches") {
+    let seeds: int[] = []
+    for (let i = 0; i < n; i++) seeds.push(i * 7919)
+    seeds = tournament(seeds)
+    const t = Date.now()
+    for (let s = 0; s < steps; s++) seeds = tournament(seeds)
+    const ms = Date.now() - t
+    if (g.length > 3) {
+      for (const x of seeds) console.log(x)
+    } else console.log(hash(seeds), ms)
+  } else {
+    let a: number[] = []
+    for (let i = 0; i < n; i++) a.push(1 + (i % 1000) * 0.25)
+    scale(a, 0.999, 0.25)
+    const t = Date.now()
+    for (let s = 0; s < steps; s++) scale(a, 0.999, 0.25)
+    const ms = Date.now() - t
+    if (g.length > 3) {
+      for (const x of a) console.log(hash(x))
+    } else console.log(hash(a), ms)
+  }
+}

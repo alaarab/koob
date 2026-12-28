@@ -14,7 +14,28 @@ pub struct Hashes {
     pub test_calls: Vec<Vec<usize>>,
 }
 
+/// The named types reached through the containers of a return type
+/// or a specialization. Both the test cache and the project map need them.
+pub(crate) fn type_deps(p: &Program, mut types: Vec<Ty>, structs: usize, enums: usize, mut add: impl FnMut(usize)) {
+    while let Some(t) = types.pop() {
+        match t {
+            Ty::Struct(s) => add(structs + s as usize),
+            Ty::Enum(e) => add(enums + e as usize),
+            Ty::List(l) => types.push(p.types.item(l)),
+            Ty::Map(m) => types.extend([p.types.map(m).0, p.types.map(m).1]),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(all(test, live))]
+thread_local! {
+    pub(crate) static HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn hash(p: &Program) -> Hashes {
+    #[cfg(all(test, live))]
+    HASHES.set(HASHES.get() + 1);
     // Every definition gets a number: functions first, then structs, enums, constants, and what has
     // type parameters.
     let structs = p.funcs.len();
@@ -36,51 +57,51 @@ pub fn hash(p: &Program) -> Hashes {
             Global::Builtin(_) | Global::Special(_) => None,
         }).collect()
     };
-    // The types that `{ ... }` turned out to be, without naming them.
-    let inferred = p.inferred.borrow();
-    let types = |test: bool, i: usize| inferred.iter().filter(move |x| (x.0, x.1) == (test, i)).map(|x| structs + x.2 as usize);
-    let mut all: Vec<Vec<usize>> = prints.iter().map(|x| deps(x)).collect();
-    all[..structs].iter_mut().enumerate().for_each(|(i, d)| d.extend(types(false, i)));
-    let calls = p.calls.borrow();
-    let made = |test: bool, i: usize| calls.iter().filter(move |x| (x.0, x.1) == (test, i)).map(|x| x.2);
-    all[..structs].iter_mut().enumerate().for_each(|(i, d)| d.extend(made(false, i)));
+    let mut all: Vec<_> = prints.iter().map(|x| deps(x)).collect();
+    let mut test_calls: Vec<_> = p.tests.iter().map(|(_, t)| deps(&t.print)).collect();
+    // The checker records the function or test at each use. Append in the same order as
+    // before (names, inferred types, calls), without scanning the program for each one.
+    let mut add = |test: bool, i: usize, dep| {
+        if test { test_calls[i].push(dep) } else { all[i].push(dep) }
+    };
+    for &(test, i, s) in p.inferred.borrow().iter() {
+        add(test, i, structs + s as usize);
+    }
+    for &(test, i, f) in p.calls.borrow().iter() {
+        add(test, i, f);
+    }
+    // The initializer is checked a second time with a known return type.
+    // The first check can have inferred that type without naming it.
+    for (i, init) in p.tables.init.iter().enumerate() {
+        if let Some(f) = *init {
+            all[consts + i].push(f);
+            type_deps(p, vec![p.signatures[f].ret], structs, enums, |t| all[f].push(t));
+        }
+    }
     // What was made out of something with type parameters also depends on the types it was made for.
     let mut own: Vec<Hash> = prints.iter().map(|x| x.tokens).collect();
     let as_made = (0..structs).map(Global::Func).chain((0..p.structs.len()).map(|i| Global::Struct(i as u32))).chain((0..p.enums.len()).map(|i| Global::Enum(i as u32)));
     for (i, g) in as_made.enumerate() {
-        let Some(mut types) = p.made_for(g) else { continue };
+        let Some(types) = p.made_for(g) else { continue };
         let mut h = blake3::Hasher::new();
         h.update(&own[i]);
         for &t in &types {
             h.update(p.tag(t).as_bytes()).update(&[0]);
         }
         own[i] = *h.finalize().as_bytes();
-        while let Some(t) = types.pop() {
-            match t {
-                Ty::Struct(s) => all[i].push(structs + s as usize),
-                Ty::Enum(e) => all[i].push(enums + e as usize),
-                Ty::List(l) => types.push(p.types.item(l)),
-                Ty::Map(m) => types.extend([p.types.map(m).0, p.types.map(m).1]),
-                _ => {}
-            }
-        }
+        type_deps(p, types, structs, enums, |t| all[i].push(t));
     }
     let own: Vec<&Hash> = own.iter().collect();
     let full = combine(&own, &all);
     let mut tests = vec![];
-    let mut test_calls = vec![];
-    for (i, (_, t)) in p.tests.iter().enumerate() {
+    for ((_, t), d) in p.tests.iter().zip(&mut test_calls) {
         let mut h = blake3::Hasher::new();
         h.update(env!("BUILD_ID").as_bytes()).update(&[p.single as u8]).update(&t.print.tokens);
-        let mut d = deps(&t.print);
-        d.extend(types(true, i));
-        d.extend(made(true, i));
-        for &c in &d {
+        for &c in d.iter() {
             h.update(&full[c]);
         }
         tests.push(*h.finalize().as_bytes());
         d.retain(|&c| c < structs);
-        test_calls.push(d);
     }
     let mut funcs = full;
     funcs.truncate(structs);
@@ -91,10 +112,10 @@ pub fn hash(p: &Program) -> Hashes {
 }
 
 /// Changes with anything in the program that the code can use.
-pub fn everything(p: &Program) -> Hash {
+pub fn everything(p: &Program, hashes: &Hashes) -> Hash {
     let mut h = blake3::Hasher::new();
-    for f in hash(p).funcs {
-        h.update(&f);
+    for f in &hashes.funcs {
+        h.update(f);
     }
     let consts = p.consts.iter().map(|c| &c.1.print);
     let types = p.structs.iter().map(|s| &s.1.print).chain(p.enums.iter().map(|e| &e.1.print)).chain(p.generics.iter().map(|g| g.1.print()));

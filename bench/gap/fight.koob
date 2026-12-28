@@ -1,0 +1,44 @@
+type Unit = { x: int, y: int, hp: int }
+
+// Two teams take turns in initiative order. Break ties by enemy index.
+function run(seed: int): int {
+  let units: Unit[] = []
+  let rng = seed
+  for (let i = 0; i < 500; i++) {
+    rng = (rng * 48271) % 2147483647
+    units.push({ x: rng % 256, y: (rng >> 8) % 256, hp: 30 })
+  }
+  for (let tick = 0; tick < 6; tick++) {
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i]
+      if (u.hp <= 0) continue
+      let target = -1
+      let best = 1000000
+      const start = i < 250 ? 250 : 0
+      for (let j = start; j < start + 250; j++) {
+        const v = units[j]
+        if (v.hp <= 0) continue
+        const dx = v.x - u.x
+        const dy = v.y - u.y
+        const d = dx * dx + dy * dy
+        if (d < best) {
+          best = d
+          target = j
+        }
+      }
+      if (target < 0) continue
+      if (best <= 64) {
+        units[target].hp -= 10
+      } else {
+        units[i].x += Math.max(-2, Math.min(2, units[target].x - u.x))
+        units[i].y += Math.max(-2, Math.min(2, units[target].y - u.y))
+      }
+    }
+  }
+  let score = 0
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i]
+    score += (i + 1) * (u.x + 256 * u.y + 65536 * u.hp)
+  }
+  return score
+}

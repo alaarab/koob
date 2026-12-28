@@ -1,0 +1,10 @@
+type Sample = { name: string, points: number[], on: boolean }
+const SAMPLES: Sample[] = [{ name: "é", points: [0.25, 16777217.0], on: true }]
+function samples(): Sample[] { return SAMPLES }
+function changed(ref rows: Sample[]): string {
+  rows[0].points[0]++
+  return SAMPLES[0].name
+}
+
+const UNKNOWN = 0 / 0
+function unknownNumber(): number { return UNKNOWN }

@@ -1,0 +1,68 @@
+// All rates are fractions. The finite grid and the population of possible
+// seeds answer different questions, even after the last match.
+export type Estimate = {
+  change: number, low: number, high: number, decided: boolean,
+  seedLow: number, seedHigh: number
+}
+
+// net counts new wins minus old wins over whole rows of the seed × opponent grid.
+// Fix the checkpoints before play. looks includes the last one even if we stop.
+export function estimate(net: int, seedsDone: int, seedsTotal: int, opponents: int, looks: int): Estimate {
+  expect(seedsDone > 0 && seedsDone <= seedsTotal && opponents > 0 && looks > 0)
+  const played = seedsDone * opponents
+  expect(net >= -played && net <= played)
+  const total = seedsTotal * opponents
+  const remaining = total - played
+  const change = net / played
+
+  // Each unplayed pair can add -1, 0 or 1. Even a tie must be impossible
+  // before declaring a direction. No assumption about the order of seeds.
+  const low = (net - remaining) / total
+  const high = (net + remaining) / total
+  const decided = net > remaining || net < -remaining
+
+  // For independent draws from the same seed distribution, a whole row
+  // contributes one mean in [-1, 1]. Hoeffding bounds either tail by
+  // exp(-seedsDone * radius² / 2). Split 5% over both tails at every look.
+  const radius = Math.sqrt(2 * Math.log(40.0 * looks) / seedsDone)
+  const seedLow = Math.max(-1.0, change - radius)
+  const seedHigh = Math.min(1.0, change + radius)
+  return { change, low, high, decided, seedLow, seedHigh }
+}
+
+test("a possible tie keeps the question open", () => {
+  // Four gains in six pairs, four still to play. Losing all four cancels them.
+  const e = estimate(4, 3, 5, 2, 2)
+  expect(e.change == 4 / 6 && e.low == 0 && e.high == 0.8 && !e.decided)
+  const loss = estimate(-5, 3, 5, 2, 2)
+  expect(loss.low == -0.9 && loss.high == -0.1 && loss.decided)
+  const gain = estimate(5, 3, 5, 2, 2)
+  expect(gain.low == 0.1 && gain.high == 0.9 && gain.decided)
+})
+
+test("a complete grid is exact but new seeds remain uncertain", () => {
+  // Five looks, 200 seeds, 150 net wins in 600 pairs. Repeating each
+  // opponent three times should supply no extra independent observations.
+  const e = estimate(150, 200, 200, 3, 5)
+  expect(e.low == 0.25 && e.high == 0.25 && e.change == 0.25)
+  expect(Math.abs(e.seedLow - 0.01982) < 0.00001)
+  expect(Math.abs(e.seedHigh - 0.48018) < 0.00001)
+  expect(estimate(450, 200, 200, 9, 5)).toBe(e)
+  expect(estimate(150, 200, 200, 3, 1).seedLow > e.seedLow)
+  const tie = estimate(0, 1, 1, 1, 1)
+  expect(tie.low == 0 && tie.high == 0 && !tie.decided)
+  expect(tie.seedLow == -1 && tie.seedHigh == 1)
+})
+
+test("coverage when a fair coin always flips the winner", () => {
+  // Enumerate all 256 equally likely runs of eight independent seeds.
+  // The true change is zero. Only the two unanimous runs miss it.
+  let misses = 0
+  for (let run = 0; run < 256; run++) {
+    let net = 0
+    for (let seed = 0; seed < 8; seed++) net += (run >> seed & 1) == 1 ? 1 : -1
+    const e = estimate(net, 8, 8, 1, 1)
+    if (e.seedLow > 0 || e.seedHigh < 0) misses++
+  }
+  expect(misses).toBe(2)
+})

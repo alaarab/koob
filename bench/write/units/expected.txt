@@ -1,0 +1,7 @@
+5: duplicate scout
+6: hp
+10: fields
+11: upgrade
+12: cost
+4: guard must cost more
+7: unknown ghost

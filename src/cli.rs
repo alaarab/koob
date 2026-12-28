@@ -3,15 +3,19 @@ use crate::jit::{self, Outcome};
 use crate::project::{entry, reachable, Problem, Project};
 use crate::syntax::Test;
 use crate::{bots, cgen, check, drive, editor, hash, live, objects, page, web, NAME};
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = concat!(
     "usage: ", env!("CARGO_PKG_NAME"), " COMMAND PATH\n",
-    "  new FOLDER                        start a program, with notes for AI agents\n",
+    "  new                               make, test and run a puzzle in ./game\n",
+    "  new FOLDER --game                 do the same in a new or empty folder\n",
+    "  new FOLDER                        start a program with the short guide\n",
     "  test [--profile] PATH [--no-cache] [--list]\n",
     "                                    run the tests that an edit could affect\n",
-    "  watch PATH                        run them again on every save\n",
+    "  check PATH                        report mistakes without running the program or tests\n",
+    "  watch PATH                        run tests again on every save\n",
     "  run [--profile] PATH [ARGUMENTS]  run main() right away\n",
     "  --profile                         show CPU time by function and line\n",
     "  build PATH -o FILE                make an optimized executable (needs clang)\n",
@@ -21,10 +25,13 @@ const USAGE: &str = concat!(
     "  drive PATH --random GAMES [--seconds N] [--always EXPRESSION]\n",
     "                                    play many games with random input, to find one that\n",
     "                                    fails or breaks a rule\n",
+    "  map PATH [NAME [--tests]]         show the program or a definition and what reaches it\n",
+    "  map PATH --join LEFT RIGHT        find new names, tags and ids both branches chose\n",
     "  impact PATH                       compare saved replays to the first run on every save\n",
     "  impact PATH --against BASE        compare two versions once\n",
     "  web PATH -o DIR                   make a page that plays the game (needs clang and lld)\n",
-    "  guide                             the language and its library on one page, for people and AI agents\n",
+    "  guide                             the language and its library\n",
+    "  guide --short                     examples and common mistakes from the project notes\n",
     "  editor                            show mistakes and failed tests while you type (a language server)\n",
     "PATH is a source file, or a folder of them. A program that greets each line of its input:\n\n",
     "  function greet(name: string): string { return `Hello, ${name}!` }\n",
@@ -45,27 +52,68 @@ test(\"greet\", () => {
   expect(greet(\"Ann\")).toBe(\"Hello, Ann!\")
 })
 ";
-const AGENTS: &str = concat!("\
-This program is written in a language that looks like TypeScript, and isn't. Run `", env!("CARGO_PKG_NAME"), " guide` before
-you write any of it: one page has the whole language and its library.
+const AGENTS: &str = include_str!("../docs/cheatsheet.md");
 
-- `", env!("CARGO_PKG_NAME"), " test .` checks everything and runs the tests. Do that after each change.
-- `", env!("CARGO_PKG_NAME"), " run .` runs `main`.
-");
-
-/// Starts a program in a new folder, or in one without any code in it.
-fn create(dir: &str) -> Result<(), String> {
-    let dir = Path::new(dir);
+fn create(args: &[String]) -> Result<(), String> {
+    let (folder, game) = match args {
+        [] => ("game", true),
+        [flag] if flag == "--game" => ("game", true),
+        [dir] => (dir.as_str(), false),
+        [dir, flag] if flag == "--game" => (dir.as_str(), true),
+        [flag, dir] if flag == "--game" => (dir.as_str(), true),
+        _ => return Err(USAGE.into()),
+    };
+    if folder.is_empty() || folder.starts_with('-') {
+        return Err(USAGE.into());
+    }
+    let dir = Path::new(folder);
     let why = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(dir).map_err(why)?;
     let code = format!("main.{NAME}");
-    let files = [(&*code, FIRST), ("AGENTS.md", AGENTS), (".gitignore", concat!(".", env!("CARGO_PKG_NAME"), "-cache\n"))];
+    let mut notes = AGENTS.to_string();
+    let source = if game {
+        // Running tests also runs other source files and saved replays in the folder.
+        if std::fs::read_dir(dir).map_err(why)?.next().is_some() {
+            return Err(format!("{folder} must be empty to start a game"));
+        }
+        notes += &format!("\n- `{NAME} run . 14` presses lights 1 and 4. `{NAME} play .` runs the game in a browser.\n");
+        include_str!("starter.txt")
+    } else {
+        FIRST
+    };
+    let files = [(&*code, source), ("AGENTS.md", notes.as_str()), (".gitignore", concat!(".", env!("CARGO_PKG_NAME"), "-cache\n"))];
     // Nothing is written over.
     if let Some(f) = files.iter().find(|f| dir.join(f.0).exists()) {
         return Err(format!("{} already exists", dir.join(f.0).display()));
     }
     files.iter().try_for_each(|f| std::fs::write(dir.join(f.0), f.1)).map_err(why)?;
-    println!("made {}, and AGENTS.md for AI agents", dir.join(code).display());
+    println!("made {}, and AGENTS.md with the short guide", dir.join(code).display());
+    if game {
+        let start = Instant::now();
+        jit::init(&[]);
+        let mut project = Project::open(folder, false);
+        project.refresh().map_err(why)?;
+        if !project.test(start, true, false) || run(&mut project) != 0 {
+            return Err(format!("could not start the game in {folder}"));
+        }
+        // Let a terminal player finish the puzzle. A command in a pipe must
+        // neither wait for a move nor consume input meant for the next command.
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            println!("Which light finishes the row? Type 1 to 7 and press Enter, or just Enter to skip.");
+            let mut reply = String::new();
+            std::io::stdin().read_line(&mut reply).map_err(why)?;
+            let key = reply.trim();
+            if matches!(key.as_bytes(), [b'1'..=b'7']) {
+                // Use the generated program's rules and display for the last move too.
+                let status = std::process::Command::new(std::env::current_exe().map_err(why)?)
+                    .args(["run", folder, &format!("14{key}")]).status().map_err(why)?;
+                if !status.success() {
+                    return Err(format!("could not play the last move in {folder}"));
+                }
+            }
+        }
+        println!("In {folder}, try your own moves with `{NAME} run . 14` or play in the browser with `{NAME} play .`.");
+    }
     Ok(())
 }
 
@@ -86,16 +134,19 @@ impl Project {
     pub fn results(&mut self, start: Instant, cached: bool, list: bool, work: i64) -> (bool, String) {
         let names = self.file_names();
         let mut out = String::new();
-        let ran = self.run_tests(start, cached, |t| t.uses != 0, TIMEOUT_MS, |t, failure| match failure {
+        let paths = self.replay_paths();
+        let mut games = Ok(None);
+        let prepare = |p: &check::Program, h: &hash::Hashes| games = bots::Games::prepare(p, h, paths);
+        let ran = self.run_tests(start, cached, |t| t.uses != 0, TIMEOUT_MS, prepare, |t, failure| match failure {
             None if list => out += &format!("pass {}\n", t.name),
             None => {}
             Some(p) => out += &format!("FAIL {}\n  {}:{}: {}\n", t.name, names[p.file], p.line, p.text),
         });
-        let tried = ran.and_then(|r| Ok((r, self.try_rules(work, cached, true)?)));
-        let (ran, tried) = match tried {
+        let ran = match ran {
             Ok(r) => r,
             Err(errors) => return (false, errors),
         };
+        let tried = self.try_rules(games, work, cached, true);
         for (at, title, text) in &tried.failed {
             let at = at.map_or(String::new(), |(f, line)| format!("{}:{line}: ", names[f]));
             out += &format!("FAIL {title}\n  {at}{text}\n");
@@ -127,49 +178,14 @@ impl Project {
         cached: bool,
         real: impl Fn(&Test) -> bool,
         timeout: i64,
+        prepare: impl FnOnce(&check::Program, &hash::Hashes),
         mut each: impl FnMut(&Test, Option<Problem>),
     ) -> Result<Ran, String> {
-        let mut new = vec![];
-        let mut ran = Ran::default();
-        let names = self.file_names();
+        let mut result = None;
         self.checked(|p| {
-            let front = start.elapsed();
-            let h = hash::hash(p);
-            let pending: Vec<usize> = (0..p.tests.len())
-                .filter(|&i| if p.tests[i].1.uses != 0 { real(p.tests[i].1) } else { !self.passed.contains(&h.tests[i]) })
-                .collect();
-            let funcs = reachable(&h.func_calls, pending.iter().flat_map(|&i| &h.test_calls[i]));
-            let hashed = start.elapsed();
-            let code = jit::profile::tests(p, &funcs, &pending);
-            let compiled = start.elapsed();
-            for (k, &i) in pending.iter().enumerate() {
-                let (file, t) = p.tests[i];
-                let (code, _) = code.as_ref().unwrap();
-                match code.run_with_files(code.test(k), &t.fakes, timeout, TEST_MEMORY, &names) {
-                    Outcome::Done(_, leaked) => {
-                        // This can only be a mistake in the compiler.
-                        assert_eq!(leaked, 0, "{} left {leaked} values in memory", t.name);
-                        if t.uses == 0 {
-                            new.push(h.tests[i]);
-                        }
-                        each(t, None);
-                    }
-                    Outcome::Failed(why, at) => {
-                        ran.failed += 1;
-                        let (file, line) = at.unwrap_or((file, t.line));
-                        each(t, Some(Problem { file, line, text: why.to_string() }));
-                    }
-                }
-            }
-            if let Some((c, timer)) = code {
-                drop(timer);
-                c.free();
-            }
-            ran.passed = pending.len() - ran.failed;
-            ran.cached = p.tests.len() - pending.len();
-            ran.functions = funcs.len() + pending.len();
-            ran.times = [front, hashed, compiled, start.elapsed()];
+            result = Some(self.checked_tests(p, start, real, timeout, prepare, |i, failure| each(p.tests[i].1, failure)));
         })?;
+        let (ran, new) = result.unwrap();
         if !new.is_empty() {
             self.passed.extend(new);
             if cached {
@@ -177,6 +193,60 @@ impl Project {
             }
         }
         Ok(ran)
+    }
+
+    /// The editor also needs the checked program for navigation. Use the very same
+    /// check for tests, and identify failures by test index even if names coincide.
+    pub(crate) fn checked_tests(
+        &self,
+        p: &check::Program,
+        start: Instant,
+        real: impl Fn(&Test) -> bool,
+        timeout: i64,
+        prepare: impl FnOnce(&check::Program, &hash::Hashes),
+        mut each: impl FnMut(usize, Option<Problem>),
+    ) -> (Ran, Vec<hash::Hash>) {
+        let mut new = vec![];
+        let mut ran = Ran::default();
+        let names = &self.file_names();
+        let front = start.elapsed();
+        let h = hash::hash(p);
+        prepare(p, &h);
+        let pending: Vec<usize> = (0..p.tests.len())
+            .filter(|&i| if p.tests[i].1.uses != 0 { real(p.tests[i].1) } else { !self.passed.contains(&h.tests[i]) })
+            .collect();
+        let funcs = reachable(&h.func_calls, pending.iter().flat_map(|&i| &h.test_calls[i]));
+        let hashed = start.elapsed();
+        let code = jit::profile::tests(p, &funcs, &pending);
+        let compiled = start.elapsed();
+        for (k, &i) in pending.iter().enumerate() {
+            let (file, t) = p.tests[i];
+            let (code, _) = code.as_ref().unwrap();
+            match code.run_with_files(code.test(k), &t.fakes, timeout, TEST_MEMORY, names) {
+                Outcome::Done(_, leaked) => {
+                    // This can only be a mistake in the compiler.
+                    assert_eq!(leaked, 0, "{} left {leaked} values in memory", t.name);
+                    if t.uses == 0 {
+                        new.push(h.tests[i]);
+                    }
+                    each(i, None);
+                }
+                Outcome::Failed(why, at) => {
+                    ran.failed += 1;
+                    let (file, line) = at.unwrap_or((file, t.line));
+                    each(i, Some(Problem { file, line, text: why.to_string() }));
+                }
+            }
+        }
+        if let Some((c, timer)) = code {
+            drop(timer);
+            c.free();
+        }
+        ran.passed = pending.len() - ran.failed;
+        ran.cached = p.tests.len() - pending.len();
+        ran.functions = funcs.len() + pending.len();
+        ran.times = [front, hashed, compiled, start.elapsed()];
+        (ran, new)
     }
 }
 
@@ -294,6 +364,7 @@ fn build(p: &mut Project, out: &str) -> bool {
 /// The game's page, with its code inside. In a `live` page the code comes later.
 pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, web::Parts), String> {
     let names = p.file_names();
+    let inside = p.inside();
     let mut made = Err(String::new());
     let dir = p.dir.clone();
     p.checked(|prog| {
@@ -306,7 +377,7 @@ pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, we
         made = target.and_then(|(roots, target)| {
             let h = hash::hash(prog);
             let funcs = reachable(&h.func_calls, roots.iter());
-            let (code, locs) = cgen::generate(prog, &funcs, target);
+            let (code, locs) = cgen::generate(prog, &funcs, target, &inside);
             let wasm = std::env::temp_dir().join(format!("{NAME}-{}.wasm", std::process::id()));
             let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib", "-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
             let ok = with_source(&code, |c| clang(&[&flags[..], &[wasm.to_str().unwrap()]].concat(), c));
@@ -392,13 +463,14 @@ pub fn main() {
     if args == ["editor"] {
         return editor::serve();
     }
+    if args == ["guide", "--short"] {
+        return print!("{AGENTS}");
+    }
     if args == ["guide"] {
         return print!("{}", include_str!("../GUIDE.md"));
     }
-    if let [cmd, dir] = &args[..] {
-        if cmd == "new" {
-            return create(dir).unwrap_or_else(|e| fail(&e));
-        }
+    if args.first().is_some_and(|cmd| cmd == "new") {
+        return create(&args[1..]).unwrap_or_else(|e| fail(&e));
     }
     let [cmd, tail @ ..] = &args[..] else { fail(USAGE) };
     let profile = matches!(cmd.as_str(), "run" | "test") && tail.first().is_some_and(|a| a == "--profile");
@@ -408,6 +480,9 @@ pub fn main() {
     }
     if !Path::new(path).exists() {
         fail(&format!("there is no file or folder {path}"));
+    }
+    if cmd == "map" {
+        return crate::map::run(path, rest).unwrap_or_else(|e| fail(&e));
     }
     jit::init(rest);
     let flag = |f: &str| rest.iter().any(|a| a == f);
@@ -420,6 +495,10 @@ pub fn main() {
         if profile { jit::profile::enable(p.file_names()); }
     };
     let code = match (cmd.as_str(), rest) {
+        ("check", []) => {
+            refresh(&mut p);
+            !p.check(|_| ()) as i32
+        }
         ("watch", []) => match on_save(&mut p, |_| (), |p, start| { p.test(start, true, false); }) {
             Ok(()) => 0,
             Err(e) => fail(&format!("{path}: {e}")),

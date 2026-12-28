@@ -2,7 +2,24 @@
 // one call for all of them, however many there are. `Shape` in runtime.c has the same layout.
 const SHAPE = 12, ATLAS = 4096, [RECT, CIRCLE, PIE, LINE, PICTURE, TEXT] = [0, 1, 2, 3, 4, 5];
 const FONT = "600 100px system-ui, sans-serif";
-const gl = {{WEBGL}} && canvas.getContext("webgl2", { alpha: false, antialias: false, desynchronized: true });
+function hardwareContext() {
+  const context = canvas.getContext("webgl2", {
+    alpha: false, antialias: false, desynchronized: true, failIfMajorPerformanceCaveat: true
+  });
+  if (!context) return null;
+  // Some browsers still offer a software implementation with this flag.
+  const info = context.getExtension("WEBGL_debug_renderer_info");
+  const renderer = context.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : context.RENDERER);
+  if (!/SwiftShader|llvmpipe|softpipe|lavapipe|software rasterizer|Microsoft Basic Render Driver/i.test(renderer)) return context;
+  // A canvas that has accepted WebGL cannot also provide a 2D context.
+  // Keep its attributes and replace it before input handlers are attached.
+  const fresh = canvas.cloneNode(false);
+  canvas.replaceWith(fresh);
+  canvas = fresh;
+  context.getExtension("WEBGL_lose_context")?.loseContext();
+  return null;
+}
+const gl = {{WEBGL}} && hardwareContext();
 const g = gl ? null : canvas.getContext("2d");
 let scale = 1, ready = false;
 

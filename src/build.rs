@@ -3,18 +3,31 @@
 //!
 //! In Cargo.toml, where `rules` can also be loaded live on a computer without the last line:
 //!
-//!     [build-dependencies]
-//!     koob = { git = "https://github.com/alaarab/koob", default-features = false, features = ["build"] }
-//!     [dependencies]
-//!     koob = { git = "https://github.com/alaarab/koob", default-features = false }
+//! ```toml
+//! [build-dependencies]
+//! koob = { git = "https://github.com/alaarab/koob", default-features = false, features = ["build"] }
+//! [dependencies]
+//! koob = { git = "https://github.com/alaarab/koob", default-features = false }
+//! ```
 //!
 //! In build.rs:
 //!
+//! ```rust
+//! fn compile_rules() {
 //!     koob::build::folder("rules", "rules").unwrap_or_else(|e| koob::build::stop(&e));
+//! }
+//! ```
 //!
 //! In the program:
 //!
-//!     let rules = Script::built(koob::built!("rules"), Engine::default())?;
+//! ```rust
+//! // Pass the result of `koob::built!("rules")` to load.
+//! use koob::{Built, Engine, Script};
+//!
+//! fn load(code: Built) -> Result<Script, String> {
+//!     Script::built(code, Engine::default())
+//! }
+//! ```
 use crate::built::{Writer, FORMAT};
 use crate::check::{Global, Program, Ty};
 use crate::ir::{self, Locs};
@@ -38,6 +51,34 @@ pub(crate) fn home(p: &Program, files: &[String], t: Ty) -> String {
     };
     let made = p.made_for(g).unwrap_or_default().into_iter().map(|t| home(p, files, t)).collect::<Vec<_>>().join(" ");
     format!("{} {made}", files.get(file).map_or("", |f| f))
+}
+
+/// A save must identify a type without knowing what else was in scope.
+/// Qualify type arguments at their own definitions, even when the generic
+/// doesn't store an argument in any field. Escape punctuation in paths so
+/// they can't supply part of a generic argument or a second qualifier.
+pub(crate) fn identity(p: &Program, files: &[String], t: Ty) -> String {
+    let (file, symbol, g) = match t {
+        Ty::Struct(i) => (p.structs[i as usize].0, p.types.structs[i as usize].name, Global::Struct(i)),
+        Ty::Enum(i) => (p.enums[i as usize].0, p.types.enums[i as usize].name, Global::Enum(i)),
+        Ty::List(i) => return format!("{}[]", identity(p, files, p.types.item(i))),
+        Ty::Map(i) => {
+            let (k, v) = p.types.map(i);
+            return format!("Record<{}, {}>", identity(p, files, k), identity(p, files, v));
+        }
+        _ => return p.show(t),
+    };
+    let mut path = files[file].replace('%', "%25").replace(':', "%3A").replace(',', "%2C")
+        .replace('<', "%3C").replace('>', "%3E").replace('[', "%5B").replace(']', "%5D");
+    if path.is_empty() { path.push_str("prelude"); }
+    let name = p.names.plain(symbol);
+    match p.made_for(g) {
+        None => format!("{path}::{name}"),
+        Some(args) => {
+            let args = args.into_iter().map(|t| identity(p, files, t)).collect::<Vec<_>>();
+            format!("{path}::{name}<{}>", args.join(", "))
+        }
+    }
 }
 
 /// Compiles a source file, or a folder of them, for `built!(name)`. Only build scripts can call
@@ -88,8 +129,8 @@ fn source(path: &Path, id: &str) -> Result<String, String> {
     let mut code = String::new();
     let inside = p.inside();
     p.checked(|program| {
-        let all: Vec<usize> = (0..program.funcs.len()).collect();
-        let (c, locs) = cgen::generate(program, &all, cgen::Target::Part(ir::wanted(program, program.names).iter().map(|w| w.0).collect()));
+        let all: Vec<usize> = program.runtime_functions().collect();
+        let (c, locs) = cgen::generate(program, &all, cgen::Target::Part(ir::wanted(program, program.names).iter().map(|w| w.0).collect()), &inside);
         code = c;
         let about: Vec<String> = describe(program, program.names, &locs, &files, &inside).iter().map(|b| b.to_string()).collect();
         code += &format!("static const uint8_t about[] = {{{}}};\n", about.join(","));
@@ -135,9 +176,9 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String], inside: &
         [key, value].into_iter().for_each(|t| w.ty(t));
         lists.into_iter().for_each(|l| w.int(l as usize));
     });
-    let entries = (0..p.funcs.len()).filter_map(|i| Some((i, p.entry_name(i)?)));
-    w.list(entries.collect::<Vec<_>>(), |w, (i, entry)| {
-        w.int(i);
+    let entries = p.runtime_functions().enumerate().filter_map(|(k, i)| Some((k, i, p.entry_name(i)?)));
+    w.list(entries.collect::<Vec<_>>(), |w, (k, i, entry)| {
+        w.int(k);
         w.text(entry);
         w.list(&p.signatures[i].params, |w, q| {
             w.ty(q.1);
@@ -165,6 +206,46 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String], inside: &
     }
     for t in (0..p.types.structs.len() as u32).map(Ty::Struct).chain((0..p.types.enums.len() as u32).map(Ty::Enum)) {
         w.text(&home(p, inside, t));
+        w.text(&identity(p, inside, t));
     }
     w.0
+}
+
+/// Compile one rule for `built_rows!("pick", Unit)`. Include the same Rust
+/// struct in the build script and the program. The target compiler checks
+/// every offset, including after cross compilation.
+pub fn rows<T: crate::Row>(name: &str, file: impl AsRef<Path>) -> Result<(), String> {
+    rows_for::<T, 0>(name, file)
+}
+
+/// Like `rows`, with a hint about the usual number of indices in each
+/// window. Other widths still work and take the general path.
+pub fn rows_for<T: crate::Row, const K: usize>(name: &str, file: impl AsRef<Path>) -> Result<(), String> {
+    let file = file.as_ref();
+    println!("cargo:rerun-if-changed={}", file.display());
+    println!("cargo:rerun-if-env-changed=SKIP_OPTIMIZER");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("build::rows needs a Cargo build script")?);
+    let (mut code, entry, lines) = roomy(|| crate::kernel::compile::<T, _>(file, name, K, |p, kernel| {
+        let entry = kernel.funcs[0];
+        let (code, locs) = cgen::emit(p, cgen::Target::Part(vec![]), kernel, &[]);
+        (code, entry, locs.0.iter().map(|l| l.1).collect::<Vec<_>>())
+    }))?;
+    let stride = size_of::<T>();
+    let fields: Vec<_> = T::FIELDS.iter().map(|f| (f.name, f.offset, f.kind as u8)).collect();
+    let package = std::env::var("CARGO_PKG_NAME").map_err(|e| e.to_string())?;
+    let hash = blake3::hash(format!("{package}\n{name}\n{stride} {fields:?}\n{code}").as_bytes());
+    let id = format!("rows_{}", &hash.to_hex()[..24]);
+    code += &format!("\nextern const Call {id};\nconst Call {id} = c{entry};\n");
+    let c_file = out.join(format!("{id}.c"));
+    std::fs::write(&c_file, code).map_err(|e| e.to_string())?;
+    c::compiler().file(c_file).try_compile(&id).map_err(|e| e.to_string())?;
+    let ty = T::NAME;
+    let file = file.file_name().unwrap_or_default().to_string_lossy();
+    let binding = format!(r#"{{
+        const _: () = ::core::assert!(BoundRule::matches({ty:?}, {stride}, &{fields:?}), "Rust row layout differs from the rule build");
+        #[link(name = "{id}", kind = "static")]
+        unsafe extern "C" {{ static {id}: BoundEntry; }}
+        unsafe {{ BoundRule::built(&{id}, {file:?}, &{lines:?}) }}
+    }}"#);
+    std::fs::write(out.join(format!("{name}.rows.rs")), binding).map_err(|e| e.to_string())
 }

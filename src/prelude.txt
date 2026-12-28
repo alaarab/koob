@@ -224,15 +224,44 @@ function toFixed(x: number, digits: int = 0): string {
   // Keep the usual rounding for small values. Once half a unit no longer
   // fits, scale just the fraction so the whole part keeps all its digits.
   const single = 16777216.0 + 1 == 16777216
-  if (magnitude * scale < (single ? 4194304.0 : 4503599627370496.0)) {
+  const limit = single ? 4194304.0 : 4503599627370496.0
+  if (scale < limit && magnitude * scale < limit) {
     const n = Math.round(magnitude * scale)
     whole = Math.trunc(n / scale)
     fraction = n % scale
   } else {
-    fraction = Math.round((magnitude - whole) * scale)
+    // A large scale can itself lose digits as a number. Double the fraction
+    // exactly until it is an integer, then undo the doublings in ints.
+    // Each low bit contributes half the scale. Round only the last division.
+    let rest = magnitude - whole
+    let shifts = 0
+    while (int(rest) != rest) { rest *= 2; shifts++ }
+    let bits = int(rest)
+    while (shifts > 0) {
+      if ((bits & 1) == 1) fraction += scale
+      if (shifts == 1) fraction++
+      fraction >>= 1
+      bits >>= 1
+      shifts--
+    }
     if (fraction >= scale) { whole++; fraction = 0 }
   }
   const text = (x < 0 && (whole > 0 || fraction > 0) ? "-" : "") + whole
   if (digits == 0) return text
   return text + "." + String(fraction).padStart(digits, "0")
+}
+
+// Find a place to update without sorting or copying the list.
+function minIndexBy<T, K extends int | number>(xs: T[], key: (item: T) => K): int {
+  if (xs.length == 0) return -1
+  let best = 0
+  let least = key(xs[0])
+  for (let i = 1; i < xs.length; i++) {
+    const next = key(xs[i])
+    if (next < least) {
+      best = i
+      least = next
+    }
+  }
+  return best
 }

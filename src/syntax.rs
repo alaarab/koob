@@ -6,14 +6,22 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 pub mod html;
+pub mod sites;
 pub mod rewrite;
 mod lexer;
+#[cfg(live)]
+pub(crate) use lexer::identifier;
 use lexer::{lex, Lexer, Tok};
 
 pub type Sym = u32;
 
 #[derive(Default, Clone)]
 pub struct Names {
+    /// Only the editor needs source positions and inferred local types.
+    pub locate: bool,
+    /// Functions in checked files outside the current editor check. Their names
+    /// still take part in spelling suggestions.
+    pub suggestions: Vec<Sym>,
     map: HashMap<Rc<str>, Sym>,
     /// Strings that are cases of an enum and look like a name with a tag.
     texts: HashMap<Rc<str>, Sym>,
@@ -104,6 +112,10 @@ impl Names {
     pub fn find_builtin(&self, n: &str) -> Option<Sym> {
         self.find(&Self::written(n))
     }
+    #[cfg(live)]
+    pub(crate) fn spellings(&self) -> impl Iterator<Item = &str> {
+        self.list.iter().map(|s| &**s)
+    }
     pub fn find(&self, s: &str) -> Option<Sym> {
         self.map.get(s).copied()
     }
@@ -155,6 +167,8 @@ pub enum TypeExpr {
 /// `T` in `function first<T>(list: T[]): T`.
 #[derive(Clone)]
 pub struct TypeParam {
+    /// The editor associates fields in a constraint with this parameter.
+    pub site: u32,
     pub name: Sym,
     pub limit: Limit,
 }
@@ -171,6 +185,8 @@ pub enum Limit {
 #[derive(Clone)]
 pub struct Expr {
     pub line: u32,
+    /// One-based index of a field's token in the editor, zero for generated code.
+    pub site: u32,
     pub kind: Kind,
     /// Filled in by the checker: the type, and how the value becomes that.
     pub ty: Cell<Ty>,
@@ -197,9 +213,13 @@ pub enum Cast {
 
 impl Expr {
     pub fn new(line: u32, kind: Kind) -> Expr {
-        Expr { line, kind, ty: Cell::new(Ty::Unit), cast: Cell::new(Cast::None), made: Cell::new(0), by: Cell::new(0) }
+        Expr { line, site: 0, kind, ty: Cell::new(Ty::Unit), cast: Cell::new(Cast::None), made: Cell::new(0), by: Cell::new(0) }
     }
 }
+
+/// Keep the comparison's operand type when lowering a sort to key lookups.
+#[derive(Clone, Copy)]
+pub enum SortKey { Number, Descending, Text }
 
 #[derive(Clone)]
 pub enum Kind {
@@ -223,6 +243,7 @@ pub enum Kind {
     Object(Option<Box<Expr>>, Vec<Entry>),
     Bin(Op, Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
+    SortKey(SortKey, Box<Expr>),
     Not(Box<Expr>),
     If(Box<Expr>, Block, Option<Block>),
     Block(Block),
@@ -262,6 +283,8 @@ pub struct Entry {
 #[derive(Clone)]
 pub struct Arm {
     pub line: u32,
+    /// First editor site in this arm, shared by its patterns.
+    pub first: u32,
     /// Any of these leads here.
     pub patterns: Vec<Pattern>,
     pub body: Block,
@@ -303,7 +326,8 @@ pub enum Method {
 
 #[derive(Clone)]
 pub enum StmtKind {
-    Let { name: Sym, mutable: bool, ty: Option<TypeExpr>, value: Expr },
+    /// A source binding keeps its site even when lowering introduces more names.
+    Let { name: Sym, mutable: bool, ty: Option<TypeExpr>, value: Expr, binding: Option<usize> },
     /// `place = value`, or `place op= value`.
     Assign(Expr, Option<Op>, Expr),
     /// A change to a list in place, such as `place.push(value)`.
@@ -412,6 +436,7 @@ pub struct Enum {
 
 #[derive(Clone)]
 pub struct Const {
+    pub ty: Option<TypeExpr>,
     pub name: Sym,
     pub line: u32,
     pub value: Expr,
@@ -487,7 +512,7 @@ fn unescape(s: &str, mut line: u32) -> Res<Rc<str>> {
                     c
                 }
                 c => {
-                    let msg = format!("unknown escape `\\{}`", c.unwrap_or(' '));
+                    let msg = format!("unknown escape `\\{}`. Write `\\\\` for a backslash", c.unwrap_or(' '));
                     return Err(Error { line, msg });
                 }
             },
@@ -499,6 +524,7 @@ fn unescape(s: &str, mut line: u32) -> Res<Rc<str>> {
 
 struct Parser<'a, 'n> {
     toks: Vec<(Tok<'a>, u32)>,
+    sites: Option<&'n mut sites::Sites>,
     pos: usize,
     names: &'n mut Names,
     depth: u32,
@@ -564,6 +590,7 @@ pub type Operations = BTreeSet<String>;
 /// from the tokens, because a file may only be right once this is known.
 #[derive(Default)]
 pub struct Shared {
+    pub sites: Option<Box<sites::Sites>>,
     /// The functions in it, as `pop` or `Stack.pop`.
     pub functions: Operations,
     pub imports: Vec<Brought>,
@@ -646,33 +673,37 @@ pub fn parse(src: &str, names: &mut Names, others: &Operations) -> (Shared, Res<
         Ok(toks) => toks,
         Err(e) => return (Shared::default(), Err(e)),
     };
-    let shared = Shared::new(&toks);
+    let mut shared = Shared::new(&toks);
     if let Some(t) = toks.iter().find(|t| matches!(t.0, Tok::Ident(n) if n.contains(Names::TAG))) {
         return (shared, Err(Error { line: t.1, msg: format!("unexpected character `{}`", Names::TAG.escape_default()) }));
     }
-    let file = parse_tokens(toks, names, operations(shared.functions.union(others)));
+    shared.sites = names.locate.then(|| Box::new(sites::Sites::new(src, &toks)));
+    let file = parse_tokens(toks, names, operations(shared.functions.union(others)), shared.sites.as_deref_mut());
+    if let Some(s) = &mut shared.sites { s.finish(); }
     (shared, file)
 }
 /// The same for what the compiler wrote, which can have names that no program can.
 pub fn parse_own(src: &str, names: &mut Names, own: &Operations) -> Res<File> {
-    parse_tokens(lex(src)?, names, own.clone())
+    parse_tokens(lex(src)?, names, own.clone(), None)
 }
-fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -> Res<File> {
+fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations, sites: Option<&mut sites::Sites>) -> Res<File> {
     for n in MADE_UP.into_iter().chain(["function"]) {
         names.intern(n);
     }
-    let mut p = Parser { toks, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own, given: vec![] };
+    let mut p = Parser { toks, sites, pos: 0, names, depth: 0, height: 0, hidden: 0, merged: vec![], page: false, alone: true, own, given: vec![] };
     let mut file = File::default();
     loop {
         let line = p.line();
         let start = p.pos;
         p.given.clear();
+        p.leave(0);
+        if let Some(s) = &mut p.sites { s.owner = start; }
         if p.peek() == Tok::End {
             file.page = p.page;
             return Ok(file);
         }
         if p.word("import") {
-            let i = p.import(line)?;
+            let i = p.import(line, file.imports.len())?;
             file.imports.push(i);
             continue;
         }
@@ -684,10 +715,12 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
         let declared = p.after() == Tok::Ident("function") && p.word("declare");
         if p.word("function") {
             let mut name = p.new_name()?;
+            p.top(name, p.at("."));
             if p.eat(".") {
                 let part = p.member()?;
                 let full = format!("{}.{part}", p.names.get(name));
                 name = p.names.intern(&full);
+                p.top(name, false);
             }
             let mut f = p.func(name, line, false)?;
             f.export = export;
@@ -723,18 +756,20 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
             file.funcs.push(f);
         } else if p.word("interface") {
             let name = p.new_name()?;
+            p.top(name, false);
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("{")?;
-            let fields = p.fields()?;
+            let fields = p.fields(sites::Role::FieldDefinition(name))?;
             file.structs.push(Struct { name, line, types, fields, print: p.print(start) });
         } else if p.word("type") {
             let name = p.new_name()?;
+            p.top(name, false);
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("=")?;
             if p.eat("{") {
-                let fields = p.fields()?;
+                let fields = p.fields(sites::Role::FieldDefinition(name))?;
                 p.end()?;
                 file.structs.push(Struct { name, line, types, fields, print: p.print(start) });
                 continue;
@@ -756,11 +791,13 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
             file.enums.push(Enum { name, line, types, strings: true, cases, print: p.print(start) });
         } else if p.word("enum") {
             let name = p.new_name()?;
+            p.top(name, false);
             file.exports.extend(export.then_some(name));
             let types = p.type_params()?;
             p.need("{")?;
             let cases = p.list("}", |p| {
                 let n = p.new_name()?;
+                p.variant(name, n);
                 let one = |p: &mut Self_| {
                     // A value can have a name, which only tells the reader what it is.
                     if matches!(p.ahead(1), Tok::P(":")) {
@@ -774,15 +811,18 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
             file.enums.push(Enum { name, line, types, strings: false, cases, print: p.print(start) });
         } else if p.word("const") {
             let mut name = p.new_name()?;
+            p.top(name, p.at("."));
             if p.eat(".") {
                 let part = p.member()?;
                 let full = format!("{}.{part}", p.names.get(name));
                 name = p.names.intern(&full);
+                p.top(name, false);
             }
             file.exports.extend(export.then_some(name));
+            let ty = if p.eat(":") { Some(p.ty()?) } else { None };
             p.need("=")?;
             // `const double = (x: int): int => x * 2` is a function like any other.
-            if p.at("(") && (p.after() == Tok::P(")") || matches!(p.ahead(2), Tok::P(":"))) {
+            if ty.is_none() && p.at("(") && (p.after() == Tok::P(")") || matches!(p.ahead(2), Tok::P(":"))) {
                 let mut f = p.func(name, line, true)?;
                 p.end()?;
                 f.export = export;
@@ -792,7 +832,7 @@ fn parse_tokens(toks: Vec<(Tok<'_>, u32)>, names: &mut Names, own: Operations) -
             }
             let value = p.expr()?;
             p.end()?;
-            file.consts.push(Const { name, line, value, print: p.print(start) });
+            file.consts.push(Const { name, line, ty, value, print: p.print(start) });
         } else {
             return p.fail("expected `function`, `test`, `never`, `type`, `enum` or `const`");
         }
@@ -842,7 +882,7 @@ impl Expr {
                     e.value.each_mut(f);
                 }
             }
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.each_mut(f),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.each_mut(f),
             Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
                 a.each_mut(f);
                 b.each_mut(f);
@@ -927,7 +967,7 @@ impl Expr {
             Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter().any(|e| e.ends(what)),
             Kind::Component(_, v) => v.iter().any(|e| e.1.ends(what)),
             Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.ends(what)) || v.iter().any(|e| e.key.ends(what) || e.value.ends(what)),
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => e.ends(what),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => e.ends(what),
             Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.ends(what) || b.ends(what),
             Kind::If(c, a, b) => c.ends(what) || a.ends(what) || b.as_ref().is_some_and(|b| b.ends(what)),
             Kind::Block(b) => b.ends(what),
@@ -955,7 +995,7 @@ impl Expr {
             Kind::Handler(h) => h.captures.iter().any(|c| c.1.touches(n, how)),
             Kind::Each(names, _) if names.contains(&n) => false,
             Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.touches(n, how)) || v.iter().any(|e| e.key.touches(n, how) || e.value.touches(n, how)),
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.touches(n, how),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.touches(n, how),
             Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.touches(n, how) || b.touches(n, how),
             Kind::If(c, a, b) => c.touches(n, how) || a.touches(n, how) || b.as_ref().is_some_and(|b| b.touches(n, how)),
             Kind::Block(b) => b.touches(n, how),
@@ -1189,7 +1229,7 @@ fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, names: &mut Names) {
                 let line = i.line;
                 let mut named = |value| {
                     let name = names.made_up();
-                    out.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    out.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } });
                     Expr::new(line, Kind::Var(name))
                 };
                 let mut at = named(std::mem::replace(&mut **i, Expr::new(line, Kind::Int(0))));
@@ -1197,7 +1237,7 @@ fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, names: &mut Names) {
                     let name = names.made_up();
                     let length = Expr::new(line, Kind::Field(x.clone(), names.intern("length")));
                     let value = from_end(at.clone(), Expr::new(line, Kind::Bin(Op::Add, Box::new(length), Box::new(at))));
-                    out.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    out.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } });
                     at = Expr::new(line, Kind::Var(name));
                 }
                 **i = at;
@@ -1223,7 +1263,7 @@ fn through(name: Sym, mut list: Expr, mut body: Block, names: &mut Names) -> Stm
     });
     let size = || Box::new(new(Kind::Field(Box::new(list.clone()), length)));
     let end = grows.then(|| names.made_up());
-    stmts.extend(end.map(|n| Stmt { line, kind: StmtKind::Let { name: n, mutable: false, ty: None, value: *size() } }));
+    stmts.extend(end.map(|n| Stmt { line, kind: StmtKind::Let { binding: None, name: n, mutable: false, ty: None, value: *size() } }));
     let item = Kind::Index(Box::new(list.clone()), Box::new(new(Kind::Var(i))), false);
     let mut taken = vec![i];
     list.clone().each_mut(&mut |e| if let Kind::Var(n) = e.kind { taken.push(n) });
@@ -1234,7 +1274,7 @@ fn through(name: Sym, mut list: Expr, mut body: Block, names: &mut Names) -> Stm
         cond = Kind::Bin(Op::And, Box::new(new(before(Box::new(new(Kind::Var(n)))))), Box::new(new(cond)));
     }
     let step = StmtKind::Assign(new(Kind::Var(i)), Some(Op::Add), new(Kind::Int(1)));
-    stmts.push(Stmt { line, kind: StmtKind::Let { name: i, mutable: true, ty: None, value: new(Kind::Int(0)) } });
+    stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name: i, mutable: true, ty: None, value: new(Kind::Int(0)) } });
     stmts.push(Stmt { line, kind: StmtKind::While(new(cond), body, Some(Box::new(Stmt { line, kind: step }))) });
     StmtKind::Expr(new(Kind::Block(Block { stmts, tail: None })))
 }
@@ -1409,7 +1449,7 @@ impl<'a> Parser<'a, '_> {
             let name = self.made_up();
             let call = std::mem::replace(e, Expr::new(line, Kind::Int(0)));
             let (mut stmts, value, then) = self.taken(call);
-            let first = Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } };
+            let first = Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } };
             let tail = Some(Box::new(Expr::new(line, Kind::Var(name))));
             stmts.push(first);
             stmts.extend(then);
@@ -1473,7 +1513,7 @@ impl<'a> Parser<'a, '_> {
                 }
                 Tok::Attr(s) => (10, s.as_bytes()),
                 Tok::Words(s) => (11, s.as_bytes()),
-                Tok::Close => (12, &[]),
+                Tok::Close(_) => (12, &[]),
                 Tok::P(";") => continue,
                 Tok::P(s) => (5, s.as_bytes()),
                 Tok::End => (6, &[]),
@@ -1530,7 +1570,7 @@ impl<'a> Parser<'a, '_> {
             Tok::Open(s) => format!("`<{s}>`"),
             Tok::Attr(s) => format!("`{s}`"),
             Tok::Words(s) => format!("`{}`", s.trim()),
-            Tok::Close => "a closing tag".into(),
+            Tok::Close(_) => "a closing tag".into(),
             Tok::End => "the end of the file".into(),
         };
         Err(Error { line: self.line(), msg: format!("{msg}, found {found}") })
@@ -1596,8 +1636,8 @@ impl<'a> Parser<'a, '_> {
         let back = new(Kind::Bin(Op::Add, Box::new(new(Kind::Var(from))), Box::new(length.clone())));
         let back = new(Kind::Call(max, vec![back, new(Kind::Int(0))]));
         let first = from_end(new(Kind::Var(from)), back);
-        stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
-        stmts.push(Stmt { line, kind: StmtKind::Let { name: at, mutable: false, ty: None, value: first } });
+        stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name: from, mutable: false, ty: None, value: i } });
+        stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name: at, mutable: false, ty: None, value: first } });
         let there = new(Kind::Bin(Op::Lt, Box::new(new(Kind::Var(at))), Box::new(length)));
         let out = Stmt { line, kind: StmtKind::Mutate(place, Method::Remove, Some(new(Kind::Var(at)))) };
         stmts.push(Stmt { line, kind: StmtKind::Expr(new(Kind::If(Box::new(there), Block { stmts: vec![out], tail: None }, None))) });
@@ -1612,18 +1652,18 @@ impl<'a> Parser<'a, '_> {
         let (mut stmts, place) = self.pinned_for(place, act || acts(&i));
         let (from, slice, max) = (self.made_up(), self.names.builtin("slice"), self.names.builtin("Math.max"));
         let at = || new(Kind::Var(from));
-        stmts.push(Stmt { line, kind: StmtKind::Let { name: from, mutable: false, ty: None, value: i } });
+        stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name: from, mutable: false, ty: None, value: i } });
         let (mut count, mut items) = (count, items);
         if act {
             // These come before the list is read. They get their types from a list of the same type.
             if let Some(count) = &mut count {
                 let name = self.made_up();
                 let value = std::mem::replace(count, new(Kind::Var(name)));
-                stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } });
             }
             let name = self.made_up();
             let value = new(Kind::Method(slice, vec![place.clone(), new(Kind::Int(0)), new(Kind::Int(0))]));
-            stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: true, ty: None, value } });
+            stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: true, ty: None, value } });
             let list = new(Kind::List(std::mem::take(&mut items)));
             stmts.push(Stmt { line, kind: StmtKind::Assign(new(Kind::Var(name)), None, list) });
             items.push(new(Kind::Spread(Box::new(new(Kind::Var(name))))));
@@ -1656,13 +1696,16 @@ impl<'a> Parser<'a, '_> {
         Ok(v)
     }
     /// The fields of a type, with commas, semicolons or line breaks between them.
-    fn fields(&mut self) -> Res<Vec<(Sym, TypeExpr)>> {
+    fn fields(&mut self, role: sites::Role) -> Res<Vec<(Sym, TypeExpr)>> {
         let mut v = vec![];
         while !self.eat("}") {
+            let pos = self.pos;
             let s = self.member()?;
             let n = self.names.intern(s);
             self.need(":")?;
-            v.push((n, self.ty()?));
+            let ty = self.ty()?;
+            self.field_definition(role, n, &ty, pos);
+            v.push((n, ty));
             if !self.eat(",") {
                 self.end()?;
             }
@@ -1720,6 +1763,7 @@ impl<'a> Parser<'a, '_> {
             list(t)
         } else {
             let n = self.name()?;
+            self.used(n, true, false);
             if self.eat("<") { TypeExpr::With(n, self.list(">", Self::ty)?) } else { TypeExpr::Name(n) }
         };
         while self.at("[") && !self.new_line() {
@@ -1728,6 +1772,9 @@ impl<'a> Parser<'a, '_> {
             self.need("]")?;
             t = list(t);
         }
+        if self.at("?") && self.alone {
+            return self.fail("there are no optional types. Use an enum, as in `enum Amount { None, Some(int) }`");
+        }
         if self.at("|") && self.alone {
             return self.fail("a value has one type. For one of several, use an enum, such as `enum Found { None, At(int) }`. Expected the end of the type");
         }
@@ -1735,7 +1782,7 @@ impl<'a> Parser<'a, '_> {
         Ok(t)
     }
     /// What comes after `import`.
-    fn import(&mut self, line: u32) -> Res<Import> {
+    fn import(&mut self, line: u32, index: usize) -> Res<Import> {
         let wrong = |msg: &str| Err(Error { line, msg: msg.into() });
         self.word("type");
         if self.at("*") {
@@ -1749,7 +1796,13 @@ impl<'a> Parser<'a, '_> {
                 p.word("type");
             }
             let n = p.name()?;
-            Ok((n, if p.word("as") { p.name()? } else { n }))
+            p.imported(n, index);
+            let local = if p.word("as") {
+                let alias = p.name()?;
+                p.used(alias, false, false);
+                alias
+            } else { n };
+            Ok((n, local))
         })?;
         if !self.word("from") {
             return self.fail("expected `from` and a file, as in `from \"./enemies\"`");
@@ -1799,10 +1852,11 @@ impl<'a> Parser<'a, '_> {
         let line = self.line();
         let all = self.list(">", |p| {
             let name = p.name()?;
+            let site = p.local(name, true) as u32;
             let limit = if !p.word("extends") {
                 Limit::Any
             } else if p.eat("{") {
-                Limit::Fields(p.fields()?)
+                Limit::Fields(p.fields(sites::Role::Constraint(site as usize))?)
             } else {
                 p.eat("|");
                 let mut all = vec![p.limit_type()?];
@@ -1814,7 +1868,7 @@ impl<'a> Parser<'a, '_> {
             if p.at("=") {
                 return p.fail("a type parameter has no default. Expected `,` or `>`");
             }
-            Ok(TypeParam { name, limit })
+            Ok(TypeParam { name, limit, site })
         })?;
         if all.is_empty() {
             return Err(Error { line, msg: "expected the name of a type parameter, as in `first<T>`".into() });
@@ -1836,6 +1890,7 @@ impl<'a> Parser<'a, '_> {
         if !self.at("<") || !matches!(self.after(), Tok::Ident(_) | Tok::P("(")) || self.new_line() {
             return None;
         }
+        let count = self.count();
         let (pos, depth, height) = (self.pos, self.depth, self.height);
         self.pos += 1;
         if let Ok(all) = self.list(">", Self::ty) {
@@ -1843,6 +1898,7 @@ impl<'a> Parser<'a, '_> {
                 return Some(all);
             }
         }
+        self.rewind(count);
         (self.pos, self.depth, self.height) = (pos, depth, height);
         None
     }
@@ -1881,11 +1937,13 @@ impl<'a> Parser<'a, '_> {
         let mut params = self.list(")", |p| {
             let by_ref = p.peek() == Tok::Ident("ref") && matches!(p.after(), Tok::Ident(_)) && p.word("ref");
             let name = p.new_name()?;
+            let id = p.local(name, false);
             if !p.eat(":") {
                 let n = p.names.get(name);
                 return p.fail(&format!("say which type `{n}` is, as in `{n}: int`"));
             }
             let ty = p.ty()?;
+            if let Some(s) = &mut p.sites { s.annotations.insert(id, ty.clone()); }
             let default = if p.eat("=") { Some(p.expr()?) } else { None };
             if by_ref && default.is_some() {
                 return Err(Error { line: p.line(), msg: "a `ref` parameter is the caller's variable, so it can't have a default".into() });
@@ -1901,6 +1959,7 @@ impl<'a> Parser<'a, '_> {
             ret
         };
         let uses = self.uses()?;
+        self.signature(name);
         if arrow {
             self.need("=>")?;
         }
@@ -1926,6 +1985,9 @@ impl<'a> Parser<'a, '_> {
     }
     /// `test("name", { Clock: 5 }, () => { ... })`, where the middle part can be left out.
     fn test(&mut self, line: u32) -> Res<Test> {
+        if matches!(self.peek(), Tok::Str(_)) {
+            return Err(Error { line, msg: r#"write a test as `test("name", () => { expect(true) })`"#.into() });
+        }
         self.need("(")?;
         let Tok::Str(name) = self.peek() else { return self.fail("expected the test's name") };
         self.pos += 1;
@@ -1964,6 +2026,9 @@ impl<'a> Parser<'a, '_> {
     fn condition(&mut self) -> Res<Expr> {
         self.need("(")?;
         let e = self.expr()?;
+        if self.at("=") {
+            return self.fail("use `==` to compare values. Expected `)` or a comparison");
+        }
         self.need(")")?;
         Ok(e)
     }
@@ -1974,11 +2039,14 @@ impl<'a> Parser<'a, '_> {
         }
         self.deeper()?;
         let mut b = Block { stmts: vec![], tail: None };
+        let outside = self.enter();
         self.stmt(&mut b)?;
+        self.leave(outside);
         self.depth -= 1;
         Ok(b)
     }
     fn block(&mut self) -> Res<Block> {
+        let outside = self.enter();
         self.need("{")?;
         self.deeper()?;
         let mut b = Block { stmts: vec![], tail: None };
@@ -1993,6 +2061,7 @@ impl<'a> Parser<'a, '_> {
             }
             self.stmt(&mut b)?;
         }
+        self.leave(outside);
         self.depth -= 1;
         Ok(b)
     }
@@ -2008,10 +2077,16 @@ impl<'a> Parser<'a, '_> {
                 return self.fail("what `let` names can already change, so leave out `mut`. Expected a name");
             }
             let name = self.new_name()?;
+            let id = self.binding(name, false);
+            if !mutable { self.constant(id); }
             let ty = if self.eat(":") { Some(self.ty()?) } else { None };
+            if self.at(";") || self.at("}") || self.peek() == Tok::End {
+                return self.fail("give the variable a starting value, as in `let n: int = 0`. Expected `=`");
+            }
             self.need("=")?;
             let value = self.expr()?;
             self.end()?;
+            self.bind(id, false);
             if !self.own.is_empty() {
                 self.given.push((name, false));
             }
@@ -2020,13 +2095,13 @@ impl<'a> Parser<'a, '_> {
             if matches!(&then, Some(Stmt { kind: StmtKind::Mutate(place, ..), .. }) if variables(place).contains(&name)) {
                 // `const xs = xs.pop()` takes the item out of the old one, and `const i = rows[i].pop()` out of the old row.
                 let item = self.made_up();
-                b.stmts.push(Stmt { line, kind: StmtKind::Let { name: item, mutable: false, ty: None, value } });
+                b.stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name: item, mutable: false, ty: None, value } });
                 b.stmts.extend(then);
                 let value = Expr::new(line, Kind::Var(item));
-                b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } });
+                b.stmts.push(Stmt { line, kind: StmtKind::Let { binding: Some(id), name, mutable, ty, value } });
                 return Ok(());
             }
-            b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } });
+            b.stmts.push(Stmt { line, kind: StmtKind::Let { binding: Some(id), name, mutable, ty, value } });
             b.stmts.extend(then);
             return Ok(());
         } else if self.word("if") {
@@ -2043,7 +2118,10 @@ impl<'a> Parser<'a, '_> {
         } else if self.word("while") {
             StmtKind::While(self.condition()?, self.action()?, None)
         } else if self.word("for") {
-            return self.for_loop(line, b);
+            let outside = self.enter();
+            self.for_loop(line, b)?;
+            self.leave(outside);
+            return Ok(());
         } else if self.word("return") {
             let v = if self.eat(";") || self.at("}") || self.new_line() { None } else { Some(self.expr()?) };
             if v.is_some() {
@@ -2091,37 +2169,43 @@ impl<'a> Parser<'a, '_> {
         let list = self.eat("[");
         self.pos += !list as usize;
         let parts = self.list(if list { "]" } else { "}" }, |p| {
+            let pos = p.pos;
             let field = p.member()?;
             let field = p.names.intern(field);
-            Ok((field, if !list && p.eat(":") { p.new_name()? } else { field }))
+            let alias = !list && p.eat(":");
+            let name = if alias { p.new_name()? } else { field };
+            let id = p.binding(name, !list && !alias);
+            let site = if list { 0 } else { p.field(pos, field, !alias) };
+            Ok((field, name, id, site))
         })?;
         self.need("=")?;
         let value = self.expr()?;
         self.end()?;
+        for &(_, _, id, _) in &parts { self.bind(id, false); }
         // `const [a, b] = [b, a]` needs no list. All values are there before the first name is.
         let value = match value.kind {
             Kind::List(items) if list && items.len() == parts.len() && !items.iter().any(|i| matches!(i.kind, Kind::Spread(_))) => {
                 let first = b.stmts.len();
                 for value in items {
                     let name = self.made_up();
-                    b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value } });
+                    b.stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } });
                 }
-                for (i, (_, own)) in parts.into_iter().enumerate() {
+                for (i, (_, own, id, _)) in parts.into_iter().enumerate() {
                     let StmtKind::Let { name, .. } = b.stmts[first + i].kind else { unreachable!() };
                     let value = Expr::new(line, Kind::Var(name));
-                    b.stmts.push(Stmt { line, kind: StmtKind::Let { name: own, mutable, ty: None, value } });
+                    b.stmts.push(Stmt { line, kind: StmtKind::Let { binding: Some(id), name: own, mutable, ty: None, value } });
                 }
                 return Ok(());
             }
             kind => Expr { kind, ..value },
         };
         let whole = self.made_up();
-        let mut name = |name, mutable, value| b.stmts.push(Stmt { line, kind: StmtKind::Let { name, mutable, ty: None, value } });
-        name(whole, false, value);
-        for (i, (field, own)) in parts.into_iter().enumerate() {
+        let mut name = |name, mutable, value, binding| b.stmts.push(Stmt { line, kind: StmtKind::Let { binding, name, mutable, ty: None, value } });
+        name(whole, false, value, None);
+        for (i, (field, own, id, site)) in parts.into_iter().enumerate() {
             let from = Box::new(Expr::new(line, Kind::Var(whole)));
             let part = if list { Kind::Index(from, Box::new(Expr::new(line, Kind::Int(i as i64))), false) } else { Kind::Field(from, field) };
-            name(own, mutable, Expr::new(line, part));
+            name(own, mutable, Expr { site, ..Expr::new(line, part) }, Some(id));
         }
         Ok(())
     }
@@ -2217,7 +2301,7 @@ impl<'a> Parser<'a, '_> {
                         let some = block(p, inner, Some(n));
                         any |= some;
                         if some && left.is_none() {
-                            out.push(Stmt { line, kind: StmtKind::Let { name: n, mutable: true, ty: None, value: new(Kind::Bool(false)) } });
+                            out.push(Stmt { line, kind: StmtKind::Let { binding: None, name: n, mutable: true, ty: None, value: new(Kind::Bool(false)) } });
                         }
                         out.push(s);
                         if some {
@@ -2254,7 +2338,7 @@ impl<'a> Parser<'a, '_> {
                     x.iter_mut().for_each(|x| any |= expr(p, x, left));
                     v.iter_mut().for_each(|e| any |= expr(p, &mut e.key, left) | expr(p, &mut e.value, left));
                 }
-                Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => any |= expr(p, e, left),
+                Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => any |= expr(p, e, left),
                 Kind::Index(a, b, _) | Kind::Bin(_, a, b) => any |= expr(p, a, left) | expr(p, b, left),
                 Kind::If(c, a, b) => {
                     any |= expr(p, c, left) | block(p, a, left);
@@ -2335,12 +2419,14 @@ impl<'a> Parser<'a, '_> {
             return self.fail(if matches!(self.after(), Tok::Ident("in" | "of")) { LIST } else { "expected `const` or `let`" });
         }
         let name = self.new_name()?;
+        let id = self.binding(name, false);
         if self.at_word("in") {
             return self.fail("expected `of`. For the keys of a map, use `for (const key of Object.keys(map))`");
         }
         if self.word("of") {
             let list = self.expr()?;
             self.need(")")?;
+            self.bind(id, false);
             let body = self.action()?;
             let kind = self.for_each(name, list, body);
             out.stmts.push(Stmt { line, kind });
@@ -2350,7 +2436,8 @@ impl<'a> Parser<'a, '_> {
         self.need("=")?;
         let value = self.expr()?;
         self.need(";")?;
-        let stmts = vec![Stmt { line, kind: StmtKind::Let { name, mutable, ty, value } }, self.rounds(line)?];
+        self.bind(id, false);
+        let stmts = vec![Stmt { line, kind: StmtKind::Let { binding: Some(id), name, mutable, ty, value } }, self.rounds(line)?];
         out.stmts.push(Stmt { line, kind: StmtKind::Expr(Expr::new(line, Kind::Block(Block { stmts, tail: None }))) });
         Ok(())
     }
@@ -2455,7 +2542,7 @@ impl<'a> Parser<'a, '_> {
                         // The key comes first.
                         let name = self.made_up();
                         let has = Expr::new(line, Kind::Call(has, vec![right, Expr::new(line, Kind::Var(name))]));
-                        Kind::Block(Block { stmts: vec![Stmt { line, kind: StmtKind::Let { name, mutable: false, ty: None, value: left } }], tail: Some(Box::new(has)) })
+                        Kind::Block(Block { stmts: vec![Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value: left } }], tail: Some(Box::new(has)) })
                     }
                 }
                 _ => {
@@ -2496,6 +2583,7 @@ impl<'a> Parser<'a, '_> {
                 self.higher()?;
                 let line = self.line();
                 if self.eat(".") {
+                    let pos = self.pos;
                     let f = self.member()?;
                     let types = self.type_args();
                     let call = self.at("(") && !self.new_line();
@@ -2504,6 +2592,12 @@ impl<'a> Parser<'a, '_> {
                         _ => None,
                     };
                     let name = self.names.intern(&space.map_or(f.into(), |s| format!("{s}.{f}")));
+                    let site = if call && space.is_none() {
+                        self.method(pos, name, if let Kind::Var(n) = e.kind { Some(n) } else { None });
+                        self.count() as u32
+                    } else if space.is_none() {
+                        self.field(pos, name, false)
+                    } else { 0 };
                     let kind = if !call {
                         if space.is_some() { Kind::Var(name) } else { Kind::Field(Box::new(e), name) }
                     } else {
@@ -2521,7 +2615,7 @@ impl<'a> Parser<'a, '_> {
                             Kind::Method(name, args)
                         }
                     };
-                    e = Expr::new(line, kind);
+                    e = Expr { site, ..Expr::new(line, kind) };
                     self.comparator(&mut e)?;
                     self.from_end(&mut e);
                     if let Some(types) = types {
@@ -2583,8 +2677,17 @@ impl<'a> Parser<'a, '_> {
         struct Own<'n> {
             names: &'n mut Names,
             new: HashMap<Sym, Sym>,
+            line: u32,
         }
         impl rewrite::Rewrite for Own<'_> {
+            // Both the generated statements and their expressions belong to
+            // the sort call. The user's comparison keeps its original lines.
+            fn statement_line(&mut self, line: &mut u32) {
+                *line = self.line;
+            }
+            fn whole(&mut self, e: &mut Expr) {
+                e.line = self.line;
+            }
             fn name(&mut self, n: &mut Sym) {
                 if self.names.get(*n).starts_with("sort") {
                     let names = &mut *self.names;
@@ -2597,12 +2700,11 @@ impl<'a> Parser<'a, '_> {
         code.tail = Some(Box::new(Expr::new(line, Kind::Var(from))));
         // The two items have the names from the comparison, and all else a new one, so that the comparison can use any name.
         let new = [("sortA", a), ("sortB", b)].map(|(n, own)| (self.names.intern(n), own));
-        let mut own = Own { names: self.names, new: new.into_iter().collect() };
+        let mut own = Own { names: self.names, new: new.into_iter().collect(), line };
         rewrite::Rewrite::block(&mut own, &mut code);
         let [these, comparison, from] = [these, comparison, from].map(|n| own.new[&n]);
         self.merged.push(from);
         code.each_mut(&mut |e| {
-            e.line = line;
             match e.kind {
                 Kind::Var(n) if n == these => *e = list.clone(),
                 Kind::Var(n) if n == comparison => *e = compare.clone(),
@@ -2636,8 +2738,8 @@ impl<'a> Parser<'a, '_> {
         while let Kind::Bin(Op::Or, x, y) = &parts[0].kind {
             parts.splice(0..1, [&**x, &**y]);
         }
-        // Sorting once per key would run calls and index lookups even when
-        // earlier keys differ. Compare those keys in order during the merge.
+        // Only precompute plain fields. Calls and lookups must wait for
+        // an actual pair, even with just one key.
         fn field(e: &Expr) -> bool {
             match &e.kind {
                 Kind::Var(_) => true,
@@ -2662,25 +2764,31 @@ impl<'a> Parser<'a, '_> {
                 return Ok(());
             }
             lazy |= !field(x);
-            keys.push((x, y, desc));
+            keys.push((x, y, desc, if text { SortKey::Text } else { SortKey::Number }));
         }
-        if lazy && keys.len() > 1 {
+        let key = |x: &Expr, how| Expr::new(x.line, Kind::SortKey(how, Box::new(x.clone())));
+        if lazy {
             let order = self.made_up();
             let mut stmts = vec![Stmt { line, kind: StmtKind::Let {
-                name: order, mutable: true, ty: None, value: *new(Kind::Int(0)),
+                binding: None, name: order, mutable: true, ty: None, value: *new(Kind::Int(0)),
             } }];
-            for (x, y, _) in keys {
+            for (x, y, desc, how) in keys {
                 let [l, r] = [self.made_up(), self.made_up()];
                 let mut compare = vec![];
                 for (name, value) in [(l, x), (r, y)] {
-                    let kind = StmtKind::Let { name, mutable: false, ty: None, value: value.clone() };
+                    let kind = StmtKind::Let { binding: None, name, mutable: false, ty: None, value: key(value, how) };
                     compare.push(Stmt { line: value.line, kind });
                 }
-                let choose = |op, n, rest| {
-                    let test = new(Kind::Bin(op, new(Kind::Var(l)), new(Kind::Var(r))));
-                    *new(Kind::If(test, value_block(*new(Kind::Int(n))), Some(value_block(rest))))
+                let choose = |op, a, b, yes, no| {
+                    let test = new(Kind::Bin(op, new(Kind::Var(a)), new(Kind::Var(b))));
+                    *new(Kind::If(test, value_block(yes), Some(value_block(no))))
                 };
-                let sign = choose(Op::Lt, -1, choose(Op::Gt, 1, *new(Kind::Int(0))));
+                let int = |n| *new(Kind::Int(n));
+                let sign = choose(Op::Lt, l, r, int(-1), choose(Op::Gt, l, r, int(1), int(0)));
+                // Match sortBy: NaNs sort last in either direction. Two NaNs
+                // are tied, so the next key still gets a turn.
+                let (a, b) = if desc { (r, l) } else { (l, r) };
+                let sign = choose(Op::Ne, a, a, choose(Op::Ne, b, b, int(0), int(1)), choose(Op::Ne, b, b, int(-1), sign));
                 compare.push(Stmt { line, kind: StmtKind::Assign(*new(Kind::Var(order)), None, sign) });
                 let tied = new(Kind::Bin(Op::Eq, new(Kind::Var(order)), new(Kind::Int(0))));
                 let next = Kind::If(tied, Block { stmts: compare, tail: None }, None);
@@ -2693,12 +2801,9 @@ impl<'a> Parser<'a, '_> {
         // Sorting keeps the order of equal items, so what counts most comes last.
         let by = self.names.builtin("sortBy");
         let mut list = args[0].clone();
-        for (x, _, desc) in keys.into_iter().rev() {
-            let key = if desc {
-                Kind::Each(vec![b], new(Kind::Neg(Box::new(x.clone()))))
-            } else {
-                Kind::Each(vec![a], Box::new(x.clone()))
-            };
+        for (x, _, desc, how) in keys.into_iter().rev() {
+            let (name, how) = if desc { (b, SortKey::Descending) } else { (a, how) };
+            let key = Kind::Each(vec![name], Box::new(key(x, how)));
             list = *new(Kind::Method(by, vec![list, *new(key)]));
         }
         *e = list;
@@ -2706,10 +2811,12 @@ impl<'a> Parser<'a, '_> {
     }
     /// `pattern => value`, with a comma or a line break after it.
     fn arm(&mut self) -> Res<Arm> {
+        let outside = self.enter();
         let line = self.line();
-        let mut patterns = vec![self.pattern()?];
+        let first = self.count();
+        let mut patterns = vec![self.pattern(first)?];
         while self.eat("|") {
-            patterns.push(self.pattern()?);
+            patterns.push(self.pattern(first)?);
         }
         self.need("=>")?;
         let body = if self.at("{") && !self.object_next() {
@@ -2728,14 +2835,15 @@ impl<'a> Parser<'a, '_> {
         if !self.eat(",") {
             self.end()?;
         }
-        Ok(Arm { line, patterns, body })
+        self.leave(outside);
+        Ok(Arm { line, first: first as u32, patterns, body })
     }
     /// Whether the `{` after an arrow starts an object, which then doesn't need parentheses.
     fn object_next(&self) -> bool {
         let third = Some(self.ahead(2));
         matches!((self.after(), third), (Tok::P("..."), _) | (Tok::Ident(_) | Tok::Str(_), Some(Tok::P(":")))) || matches!((self.after(), third), (Tok::Ident(_), Some(Tok::P(","))))
     }
-    fn pattern(&mut self) -> Res<Pattern> {
+    fn pattern(&mut self, first: usize) -> Res<Pattern> {
         let minus = self.eat("-");
         let p = match self.peek() {
             Tok::Int(n) => Pattern::Int(if minus { n.wrapping_neg() } else { n }),
@@ -2746,12 +2854,21 @@ impl<'a> Parser<'a, '_> {
             Tok::Ident("_") => Pattern::Any(None),
             _ => {
                 let (mut n, mut of) = (self.name()?, None);
-                if self.eat(".") {
+                if self.at(".") {
+                    self.used(n, true, false);
+                    self.pos += 1;
                     of = Some(std::mem::replace(&mut n, self.name()?));
                 } else if self.names.get(n).starts_with(|c: char| c.is_ascii_lowercase()) && !self.at("(") {
+                    self.local(n, false);
                     return Ok(Pattern::Any(Some(n)));
                 }
-                let one = |p: &mut Self| Ok(if p.word("_") { None } else { Some(p.new_name()?) });
+                self.case_pattern(first, n);
+                let one = |p: &mut Self| {
+                    if p.word("_") { return Ok(None); }
+                    let n = p.new_name()?;
+                    p.local(n, false);
+                    Ok(Some(n))
+                };
                 return Ok(Pattern::Case(n, if self.eat("(") { Some(self.list(")", one)?) } else { None }, of));
             }
         };
@@ -2778,16 +2895,20 @@ impl<'a> Parser<'a, '_> {
         false
     }
     fn arrow(&mut self) -> Res<Kind> {
+        let outside = self.enter();
         let names = if self.eat("(") {
             self.list(")", |p| {
                 let n = p.new_name()?;
+                p.local(n, false);
                 if p.at(":") {
                     return p.fail("leave out the types here, as in `(a, b) => a + b`. They come from the function that gets this one. Expected `,` or `)`");
                 }
                 Ok(n)
             })?
         } else {
-            vec![self.new_name()?]
+            let n = self.new_name()?;
+            self.local(n, false);
+            vec![n]
         };
         self.need("=>")?;
         let line = self.line();
@@ -2801,6 +2922,7 @@ impl<'a> Parser<'a, '_> {
                 kind => Expr::new(line, Kind::Block(Block { stmts: vec![Stmt { line, kind }], tail: None })),
             }
         };
+        self.leave(outside);
         Ok(Kind::Each(names, Box::new(body)))
     }
     fn object(&mut self) -> Res<Kind> {
@@ -2814,7 +2936,7 @@ impl<'a> Parser<'a, '_> {
                 }
                 rest = Some(Box::new(self.expr()?));
             } else {
-                let (name, key) = if self.eat("[") {
+                let (name, mut key) = if self.eat("[") {
                     let k = self.expr()?;
                     self.need("]")?;
                     (None, k)
@@ -2828,6 +2950,11 @@ impl<'a> Parser<'a, '_> {
                     let s = self.member()?;
                     (Some(self.names.intern(s)), Expr::new(line, Kind::Text(s.into())))
                 };
+                if let Some(n) = name {
+                    let short = !self.at(":");
+                    if short { self.used(n, false, true); }
+                    key.site = self.field(self.pos - 1, n, short);
+                }
                 let value = match name {
                     Some(n) if !self.at(":") => Expr::new(line, Kind::Var(n)),
                     _ => {
@@ -2939,6 +3066,7 @@ impl<'a> Parser<'a, '_> {
                 return Err(Error { line, msg: "a type goes next to functions, and not inside of one".into() });
             }
             let n = self.name()?;
+            self.used(n, false, false);
             let types = self.type_args();
             if self.at("(") && !self.new_line() {
                 self.pos += 1;
@@ -3033,7 +3161,7 @@ impl Replace<'_> {
                 names.iter_mut().for_each(|n| self.bind(n));
                 self.expr(body);
             }
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => self.expr(e),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => self.expr(e),
             Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
                 self.expr(a);
                 self.expr(b);

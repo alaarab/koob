@@ -51,6 +51,9 @@ function pair(ref w: World, ref from: World, how: int, then: int, n: int): strin
   change(from, (then + 3) % 10, n)
   return w.names
 }
+function snapshots(w: World): Mid[][] {
+  return [w.mids.slice(), w.mids.slice(0), w.mids.slice(0, w.mids.length)]
+}
 function leaves(w: World): Leaf[] { return w.mids[0].leaves }
 // Changes what it got, and then fails.
 function fails(w: World, from: World, how: int, then: int): int {
@@ -132,3 +135,6 @@ function wander(t: Tree, how: int, n: int): string[] {
   }
   return out
 }
+
+const TEMPLATE = start(42)
+function template(): World { return TEMPLATE }

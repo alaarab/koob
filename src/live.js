@@ -8,23 +8,17 @@ const KEEP = 60;
 
 const save = () => saved.push({ at: now, memory: new Uint8Array(wasm.memory.buffer).slice() });
 function restart() {
-  let s = seed;
-  // `start` has to do the same thing each time too, also when it uses chance or the clock.
-  starting = () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), s | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  try { wasm.start(); } finally { starting = null; }
+  // Only startup uses the recorded seed. Drawing still gets fresh values.
+  starting = true;
+  wasm.starting(1, seed);
+  try { wasm.start(); } finally { wasm.starting(0, 0); starting = false; }
   now = 0;
   saved = [];
   every = 600;
   save();
 }
-let starting = null;
-const chance = env.random, clock = env.now, tone = env.tone;
-env.random = () => starting ? starting() : chance();
+let starting = false;
+const clock = env.now, tone = env.tone;
 env.now = () => starting ? seed : clock();
 env.tone = (...a) => { if (!busy) tone(...a); };
 
@@ -115,7 +109,7 @@ function again() {
 }
 // What the player did up to this moment, as a script that plays it again without a window.
 function script() {
-  const out = [], held = new Set();
+  const out = ["# recording", `chance ${seed}`], held = new Set();
   const spots = [{ x: 0, y: 0, down: 0 }, { x: 0, y: 0, down: 0 }];
   // With the step that failed, if one did.
   const end = now + (broken ? 1 : 0);
@@ -145,7 +139,7 @@ function script() {
       Object.assign(spot, { x, y, down: touching });
     }
   }
-  return out.concat(`${(end / 60).toFixed(3)} show world`, "").join("\n");
+  return out.concat(`${(end / 60).toFixed(3)} show world`, "# end recording", "").join("\n");
 }
 const seek = to => { playing = false; attempt(() => go(Math.min(Math.max(to, 0), log.length))); };
 $("toggle").onclick = e => { toggle(); e.target.blur(); };

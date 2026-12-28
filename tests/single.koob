@@ -24,3 +24,8 @@ test("toFixed just below one half", () => {
   expect(0.49999997.toFixed(0) == "0")
   expect((-0.49999997).toFixed(0) == "0")
 })
+
+test("toFixed keeps exact halves at large decimal scales", () => {
+  expect(0.5.toFixed(18) == "0.500000000000000000")
+  expect((-2478.75).toFixed(11) == "-2478.75000000000")
+})

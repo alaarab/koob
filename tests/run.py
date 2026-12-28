@@ -101,6 +101,47 @@ def file_paths():
     return "real and fake files reject paths with a zero byte"
 
 
+def one_line():
+    """An interactive program replies while the writer still has the pipe open."""
+    with tempfile.TemporaryDirectory() as d:
+        code = pathlib.Path(d) / f"main.{name}"
+        code.write_text("""function main() uses Console {
+  const first = args().length == 0 ? console.readLine() : readInput()
+  console.log(first.length)
+  const second = console.readLine()
+  console.log(second.length)
+  console.log(readInput().length)
+  console.log(console.readLine().length)
+}
+""")
+        run(compiler, "build", code, "-o", f"{d}/built.exe")
+        for program in ([compiler, "run", code], [f"{d}/built.exe"]):
+            with subprocess.Popen(program, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p, concurrent.futures.ThreadPoolExecutor(1) as pool:
+                try:
+                    p.stdin.write(b"\n")
+                    p.stdin.flush()
+                    assert pool.submit(p.stdout.readline).result(timeout=10).rstrip() == b"1"
+                    line = b"\0" + "é".encode() * 8000 + b"\n"
+                    rest, _ = p.communicate(line + b"end", timeout=10)
+                    assert p.returncode == 0 and rest.splitlines() == [b"16002", b"3", b"0"], rest
+                finally:
+                    p.kill()
+            last = subprocess.check_output(program, input=b"no newline", timeout=10)
+            assert last.splitlines() == [b"10", b"0", b"0", b"0"], last
+            bad = subprocess.run(program, input=b"ok\na\xff\n", capture_output=True, timeout=10)
+            assert bad.returncode == 1 and f"main.{name}:4: the input isn't text: byte 2".encode() in bad.stderr, bad
+            if sys.platform == "linux":
+                # A directory opens for reading but a read fails, even though no bytes arrive.
+                fd = os.open(d, os.O_RDONLY)
+                try:
+                    for cmd in (program, [*program, "whole"]):
+                        failed = subprocess.run(cmd, stdin=fd, capture_output=True, timeout=10)
+                        assert failed.returncode == 1 and f"main.{name}:2: can't read standard input".encode() in failed.stderr, failed
+                finally:
+                    os.close(fd)
+    return "open pipe, blank line, growth, UTF-8, final line and EOF"
+
+
 def only_text():
     """What comes from outside and isn't UTF-8 stops a program, and says where."""
     bad = {"alone": (b"ab\n\x80c", 4, 2), "cut": (b"12345678\xe2\x82", 9, 1), "long": (b"\xc0\xaf", 1, 1), "half": (b"\n\n\xed\xa0\x80", 3, 3), "far": (b"\xf4\x90\x80\x80", 1, 1), "none": (b"a\xff", 2, 1)}
@@ -308,6 +349,12 @@ def bots():
         replay.write_text("+0.1 show world\n")
         assert "begin with what the player does" in call("drive", d, replay, code=1)
         shutil.rmtree(d / "replays")
+        # A bot that fails itself has given no input to play again, but its seed.
+        with tempfile.TemporaryDirectory() as own:
+            bot = pathlib.Path(own) / f"main.{name}"
+            bot.write_text('function start(): int { return 0 }\nfunction bot(s: int, seed: int): int { return [1][s] }\nfunction step(s: int, by: int): int { return s + by }\nnever("negative", (s: int) => s < 0)\n')
+            out = call("test", own, code=1)
+            assert f"{bot}:2: there is no item 1 in a list or string of 1, on turn 2 of game 1, with the seed 1000067" in out and not (bot.parent / "replays").exists(), out
         # A bot that fails cannot supply a move for a replay.
         write("", far)
         code.write_text(code.read_text().replace("return { by:", "expect(false); return { by:"))
@@ -468,6 +515,15 @@ def imports():
         write("app/main", 'import { b } from "../lib"\nconst FLOAT_BITS = 32\ntest("x", () => { expect(16777217.0 == 16777216.0) })\n')
         check("0 failed, 1 passed", d / "app")
 
+        def table(n):
+            write("lib", f"type Row = {{ value: int }}\nexport const ROWS: Row[] = [{{ value: cost() }}]\nfunction cost(): int {{ return {n} }}\n")
+        table(7)
+        write("app/main", 'import { ROWS as DATA } from "../lib"\ntest("price", () => { expect(DATA[0].value).toBe(7) })\n')
+        check("1 passed, 0 cached", d / "app")
+        check("1 cached", d / "app")
+        table(8)
+        check("1 failed", d / "app")
+
         write("lib", "export const answer = 1\n")
         write("app/main", 'import { answer } from "../lib"\ntest("x", () => { expect(answer).toBe(1) })\n')
         results = queue.Queue()
@@ -550,10 +606,27 @@ def browser(game, steps):
             play = play.replace("w = update(", "update(")
         (d / f"main.{name}").write_text(play + f"const STEPS = {steps}\n")
         run(compiler, "web", d, "-o", d / "page")
+        if game == "tests/tables":
+            html = (d / "page/index.html").read_text()
+            assert "<title>Costs 5</title>" in html and "WIDTH = 500, HEIGHT = 360" in html
         run(compiler, "build", d, "-o", d / "native")
         got = {run(compiler, "run", d), run(d / "native"), run("node", "tests/browser.mjs", d / "page/index.html", steps)}
     assert len(got) == 1, got
     return f"{steps} steps are the same in all three"
+
+
+def save_web():
+    with tempfile.TemporaryDirectory() as d:
+        folder = root / "tests/save_web"
+        pages = []
+        for version in ("old", "new", "plain", "added", "deep", "moved"):
+            path = pathlib.Path(d) / version
+            run(compiler, "web", folder / version, "-o", path)
+            pages.append(path / "index.html")
+        run("node", folder / "names.mjs", *pages[2:])
+        got = run("node", folder / "test.mjs", *pages[:2]).strip()
+        assert got == (folder / "start.txt").read_text().strip(), got
+        return "the same bytes as Rust, and a changed program played on"
 
 
 def decimal_cache():
@@ -669,6 +742,11 @@ def in_pieces():
                 clang.write_text(f'#!/bin/sh\nexec {real} {more} "$@"\n')
                 assert (changed := build()) >= first, (more, changed)
                 assert build() == 0
+            # A replacement driver can report identical flags and version.
+            with clang.open("a") as driver:
+                driver.write("# another installation\n")
+            assert (changed := build()) >= first, changed
+            assert build() == 0
             # What clang itself takes from the environment, and a header that changes in its place.
             env["CCC_OVERRIDE_OPTIONS"] = "# +-DTHREE"
             assert (changed := build()) >= first, changed
@@ -779,6 +857,16 @@ function main() uses Console {
 test("t", () => { let s = "x"; while (s != "") { s = s + s } })
 """)
         run(compiler, "build", d, "-o", f"{d}/native")
+        # A built program with a small memory limit must also start in a small address space.
+        if sys.platform == "linux":
+            # Set the limit in a separate interpreter. The test runner already has threads.
+            limited = """import os, resource, sys
+resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+            r = subprocess.run([sys.executable, "-c", limited, f"{d}/native", "much"], capture_output=True,
+                               text=True, timeout=20, env={**os.environ, "MAX_MEMORY": "0.125"})
+            assert (r.returncode, r.stderr.splitlines()[0]) == (1, says(1 << 27)), r
         # Each process has its own limit. Both requests fail before touching the memory.
         together = [start([*cmd, "much"], env={**os.environ, "MAX_MEMORY": limit})
                     for cmd, limit in (([compiler, "run", d], "0.125"), ([f"{d}/native"], "1"))]
@@ -795,6 +883,20 @@ test("t", () => { let s = "x"; while (s != "") { s = s + s } })
     return f"stops at {usual / 2**30:g} GB unless told otherwise"
 
 
+def many_arms():
+    """A flat match still has a long chain of branches when the compiler emits it."""
+    with tempfile.TemporaryDirectory() as folder:
+        d = pathlib.Path(folder)
+        file = d / f"main.{name}"
+        arms = "".join(f"{i * 7} => {i},\n" for i in range(1000))
+        file.write_text("function f(x: int): int { return match (x) {\n" + arms +
+                        "_ => 5000\n} }\nfunction main() uses Console { console.log(f(6265), f(6266)) }\n")
+        out = d / ("built.exe" if os.name == "nt" else "built")
+        run(compiler, "build", file, "-o", out)
+        assert run(out).strip() == "895 5000"
+        return "1000 arms and a default"
+
+
 def conditions():
     """A short program with exponentially many paths through its conditions."""
     with tempfile.TemporaryDirectory() as d:
@@ -805,6 +907,17 @@ def conditions():
         r = subprocess.run([compiler, "test", d, "--no-cache"], capture_output=True, text=True, timeout=15)
         assert r.returncode == 0 and "1 passed" in r.stdout, r.stdout + r.stderr
         return "60 shared conditions"
+
+
+def long_sum():
+    """An unoptimized compiler used to exhaust an 8 MB stack before the parser's limit."""
+    with tempfile.TemporaryDirectory() as d:
+        path = pathlib.Path(d) / f"main.{name}"
+        path.write_text("function f(): int { return " + "1+" * 999 + "1 }")
+        tests(path)
+        path.write_text("function f(): int { return " + "1+" * 1000 + "1 }")
+        assert ":1: this expression is too long" in run(compiler, "test", path, "--no-cache", code=1)
+    return "the last accepted sum and the first rejected one"
 
 
 def errors():
@@ -822,6 +935,52 @@ def errors():
             got = finish(start([compiler, "test", d if more else path]))[0]
         assert f":{want.strip()}" in got, f"{code}\ngives\n{got}"
     return f"{len(all_of_it)} programs"
+
+
+def check_command():
+    """Type-check the whole program without running its tests or main."""
+    with tempfile.TemporaryDirectory() as d:
+        source = pathlib.Path(d) / f"main.{name}"
+        source.write_text('function main() { expect(false) }\ntest("fails", () => { expect(false) })')
+        run(compiler, "check", d)
+        source.write_text('test("wrong type", () => { if (1) return })')
+        out = run(compiler, "check", source, code=1)
+        assert "the condition should be boolean" in out, out
+    return "valid and invalid programs"
+
+
+def short_guide():
+    """Run every block and compare both sides of every correction with the compiler."""
+    page = run(compiler, "guide", "--short")
+    assert page == (root / "docs/cheatsheet.md").read_text()
+    blocks = re.findall(r"^```js\n(.*?)^```$", page, re.M | re.S)
+    assert len(blocks) >= 6 and page.count("```") == 2 * len(blocks)
+    for i, block in enumerate(blocks):
+        with tempfile.TemporaryDirectory() as d:
+            # The imports example names each file in a comment.
+            files = re.split(rf"^// (\w+\.{name})\n", block, flags=re.M)
+            if len(files) == 1:
+                (pathlib.Path(d) / f"main.{name}").write_text(block)
+            else:
+                assert not files[0]
+                for path, source in zip(files[1::2], files[2::2]):
+                    (pathlib.Path(d) / path).write_text(source)
+            out = run(compiler, "test", d, "--no-cache", timeout=15)
+            assert re.search(r"0 failed, [1-9]\d* passed", out), out
+            if i == 0:
+                assert run(compiler, "run", d) == "Red 3\n"
+                assert "damage stops at zero" in run(compiler, "map", d, "hit", "--tests")
+    rows = re.findall(r"^`([^`]+)` \| `([^`]+)` \| (.+)$", page, re.M)
+    assert len(rows) == 10
+    with tempfile.TemporaryDirectory() as d:
+        source = pathlib.Path(d) / f"main.{name}"
+        for wrong, right, message in rows:
+            source.write_text(wrong)
+            out = run(compiler, "check", source, code=1)
+            assert out.splitlines() == [f"{source}:1: {message}", "1 error"], (wrong, out)
+            source.write_text(right)
+            run(compiler, "check", source)
+    return f"{len(blocks)} programs and {len(rows)} corrections"
 
 
 def guide():
@@ -891,6 +1050,24 @@ def play(game):
         return run("node", "tests/play.cjs", compiler, d).strip().replace("\n", "\n      ")
 
 
+def borrowed_rows():
+    """Rust compile failures, both backends, and replay across a changed rule."""
+    host = ("-q", "--release", "--manifest-path", "bench/inside/Cargo.toml", "--features", "live")
+    run("cargo", "test", *host, "--lib", "--example", "targets")
+    run("cargo", "test", *host, "--doc")
+    check = ("cargo", "run", *host, "--example", "targets", "--")
+    with tempfile.TemporaryDirectory() as folder:
+        trace = pathlib.Path(folder) / "wave"
+        assert "matched 100 ticks" in run(*check, "--seed", seed, "--record", trace)
+        assert "matched 100 ticks" in run(*check, "--built", "--replay", trace)
+        wrong = trace.with_suffix("." + name)
+        wrong.write_text("function pick(a: Unit[], b: int[], i: int): int { return -2 }")
+        p = start((*check, "--replay", trace, "--rule=" + str(wrong)))
+        out, err = finish(p)
+        assert p.returncode == 1 and "tick 0, unit 0" in err and "got -2" in err, out + err
+    return "checked layouts, borrowed bounds, recovery and first difference"
+
+
 def built_in():
     """Also without the optimizer, in a folder of its own, so that nothing has to be built twice."""
     built = ("cargo", "run", "-q", "--release", "--manifest-path", "tests/built/Cargo.toml", "--bin", "check")
@@ -898,6 +1075,7 @@ def built_in():
     try:
         out = run(*built, "--features", "live").strip()
         # The same build has the test of values that Rust holds.
+        run("cargo", "test", "-q", "--release", "--lib", "--manifest-path", "tests/built/Cargo.toml", "--features", "live")
         out += ". " + run(*built[:-1], "copies", "--features", "live", "--", str(seed), "3000").splitlines()[0].split(" moved")[0] + " moved"
     finally:
         text = "".join(finish(plain))
@@ -919,6 +1097,8 @@ jobs["profiler"] = lambda: run(sys.executable, "tests/profiler.py", compiler).st
 jobs["samples at the end of the stack"] = lambda: runtime_work("profile")
 jobs[f"lines of a profile {seed}"] = lambda: run(sys.executable, "tests/fuzz_profile.py", compiler, seed, seconds).strip()
 jobs["zero bytes in file paths"] = file_paths
+jobs["tests in tests/tables"] = lambda: tests("tests/tables")
+jobs["constant tables in the browser"] = lambda: browser("tests/tables", 12)
 jobs["tests in tests/wide"] = lambda: tests("tests/wide")
 jobs["wide state in the browser"] = lambda: browser("tests/wide", 12)
 jobs["wide recursive calls in the browser"] = lambda: browser("tests/wide-call", 12)
@@ -929,7 +1109,11 @@ jobs["cached decimals"] = decimal_cache
 for e in sorted((root / "examples").iterdir()):
     if any("function draw(" in f.read_text() for f in e.glob(f"*.{name}")):
         jobs[f"{e.name} in the browser"] = lambda e=e: browser(f"examples/{e.name}", 12000)
+# At the minimum of 60 random programs these both produce just three overflows.
+for s in (32, 115):
+    jobs[f"counting loop coverage {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_counts.py", compiler, s, 0).strip()
 jobs[f"loops that count {seed}"] = lambda: run(sys.executable, "tests/fuzz_counts.py", compiler, seed, seconds).strip()
+jobs[f"small choices {seed}"] = lambda: run(sys.executable, "tests/fuzz_choices.py", compiler, seed, seconds).strip()
 jobs[f"order and names {seed}"] = lambda: run(sys.executable, "tests/fuzz_order.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
     jobs[f"random programs {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_values.py", compiler, s, seconds).strip()
@@ -940,9 +1124,21 @@ for s in (seed, seed + 1):
 jobs[f"random maps {seed}"] = lambda: run(sys.executable, "tests/fuzz_maps.py", compiler, seed, seconds).strip()
 jobs[f"random texts {seed}"] = lambda: run(sys.executable, "tests/fuzz_texts.py", compiler, seed, seconds).strip()
 jobs[f"stable sorts and nested lists {seed}"] = lambda: run(sys.executable, "tests/fuzz_collections.py", compiler, seed, seconds).strip()
+jobs[f"results across builds {seed}"] = lambda: run(sys.executable, "tests/fuzz_results.py", compiler, seed).strip()
 jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/fuzz_numbers.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
+jobs["runner without Node"] = lambda: run(sys.executable, "tests/without_node.py").strip()
+if os.name == "posix":
+    jobs["runner catches incomplete optimized output"] = lambda: run(sys.executable, "tests/check_fuzz_opt.py").strip()
+jobs["first failure before allocation"] = lambda: run(sys.executable, "tests/first_failure.py", compiler).strip()
 jobs["copy coverage limits"] = copy_coverage
+def needs_node(job):
+    return job if shutil.which("node") else lambda: "skipped, because it needs node"
+
+
+jobs[f"nested values across builds and web pages {seed}"] = needs_node(lambda: run(sys.executable, "tests/fuzz_torture.py", compiler, seed).strip())
+jobs[f"contact counts {seed}"] = lambda: run(sys.executable, "tests/fuzz_contacts.py", compiler, seed).strip()
+jobs[f"neighbor rows {seed}"] = lambda: run(sys.executable, "tests/fuzz_neighbors.py", compiler, seed).strip()
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()
@@ -963,10 +1159,15 @@ jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
 jobs["overlapping key presses"] = keys
 jobs["rules that bots try to break"] = bots
+jobs["one line of console input"] = one_line
 jobs["only text from outside"] = only_text
 jobs["programs with input"] = programs
+jobs["recording a random start"] = needs_node(lambda: run("node", "tests/random_start.mjs", compiler).strip())
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()
 jobs["late orders"] = lambda: run(sys.executable, "tests/late_orders.py", compiler).strip()
+for case in sorted((root / "tests").glob("map*.py")):
+    jobs[case.stem] = lambda case=case: run(sys.executable, case, compiler).strip()
+jobs["invalid replay recordings"] = lambda: run(sys.executable, "tests/replay_files.py", compiler).strip()
 jobs["replay impact"] = lambda: run(sys.executable, "tests/impact.py", compiler).strip()
 jobs["watching replays"] = watch_replays
 jobs["imports that change"] = imports
@@ -989,16 +1190,22 @@ jobs["the example page"] = lambda: page("examples/todo")
 for f in ("trees", "change", "generics", "functions", "numbers"):
     jobs[f"optimized {f}"] = lambda f=f: optimized(f)
 jobs["the guide"] = guide
+jobs["short guide"] = short_guide
+jobs["check command"] = check_command
 jobs["what errors say"] = errors
+jobs["long sum"] = long_sum
 jobs["shared conditions"] = conditions
+jobs["a match with many arms"] = many_arms
 jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
 jobs["a program that runs out of memory"] = memory
 def new():
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "new", f"{d}/app")
+        assert (pathlib.Path(d) / "app/AGENTS.md").read_text() == run(compiler, "guide", "--short")
         return run(compiler, "test", f"{d}/app", "--no-cache").strip()
 jobs["a new program"] = new
+jobs["a new game"] = lambda: run(sys.executable, "tests/new_game.py", compiler).strip()
 jobs["tests that run out of time or stack"] = lambda: run(sys.executable, "tests/ends.py", compiler).strip()
 def windows_lines():
     """Git can give each file the line breaks of Windows."""
@@ -1010,12 +1217,14 @@ def windows_lines():
 jobs["line breaks of Windows"] = windows_lines
 jobs["speed of an executable"] = speed
 jobs["runtime work"] = runtime_work
-if shutil.which("node"):
-    jobs["numbers as text"] = lambda: run("node", "tests/numbers.mjs", compiler, name).strip()
+jobs["saving in a web page"] = needs_node(save_web)
+jobs["numbers as text"] = needs_node(lambda: run("node", "tests/numbers.mjs", compiler, name).strip())
+jobs["Rust documentation examples"] = lambda: run("cargo", "test", "-q", "--release", "--doc").strip().splitlines()[-1]
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
+jobs["borrowed rows"] = borrowed_rows
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "steps", "--test", "no_memory").strip().splitlines()[-1]
 
 
 def timed(name, job):

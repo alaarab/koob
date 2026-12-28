@@ -1,5 +1,7 @@
 # Koob
 
+[Cheat sheet](docs/cheatsheet.md) (`koob guide --short`) · [Full guide](GUIDE.md)
+
 A small typed language for games, web pages and tools, written like JavaScript and TypeScript. Tests rerun
 within milliseconds of a save, and the same program runs at once, as an optimized executable, as
 a web page, or inside a Rust program.
@@ -33,12 +35,23 @@ Windows the compiler itself needs LLVM's `clang-cl`.
 
 ```
 cargo build --release
+target/release/koob new
+```
+
+`koob new` makes a puzzle in `game`, runs its tests and plays the first two moves in your terminal.
+Each digit flips a light and its neighbours. At the prompt, press one more digit and Enter to light
+all seven. With input or output redirected it finishes automatically. Try your own moves with
+`koob run game 14`.
+To play with taps and see changes on save, run `koob play game` and open the address it prints.
+Use `koob new FOLDER --game` to choose another new or empty folder.
+
+```
 target/release/koob test examples/squeeze
 target/release/koob watch examples/squeeze
 target/release/koob play examples/squeeze             # then open the address it prints
 target/release/koob web examples/squeeze -o page      # open page/index.html
 target/release/koob run examples/count .
-target/release/koob new my-app                           # start a program, with notes for AI agents
+target/release/koob new my-app                       # start a command-line program
 target/release/koob build examples/count -o count
 cargo run --release --example engine
 ```
@@ -208,7 +221,9 @@ koob drive examples/rocks script.txt
 
 Expressions can use everything that the game defines. `koob drive examples/rocks` lists the
 commands. In the page of `play`, Copy script gives you what you just did as a script, which comes to
-exactly the same state.
+exactly the same state. The first command, `chance N`, records the seed. A `start` function that
+declares `uses Random` gets the same sequence from `randomInt` and `Math.random` when replayed
+by `drive`, `test` or `impact`. Keep `update` free of effects.
 
 ### Rules that a game can never break
 
@@ -231,6 +246,11 @@ FAIL never "more than 5 rocks"
 ```
 
 The file in `replays` is a script like the one above, so it can also show values and save pictures.
+A recording that can't be read or parsed fails the test with its path. Empty files and comments
+alone fail too. Write `0` to check just the initial state. Generated recordings have a
+`# recording` header and a `# end recording` line so a cut-off file fails even at a command
+boundary. You can add expectations after that line. A hand-written script can omit the markers.
+In that case a cut at a complete command is indistinguishable from a shorter script.
 `koob test` plays it again from then on, and it passes once the rule holds. Results are cached
 like those of tests.
 
@@ -265,6 +285,54 @@ and supply a deterministic `start()`, `step(world, event)` and `valid(world)` un
 those names for the replay. Use two or three distinct, plain enum cases and a limit
 from one through the event count. Return false from `valid` for a bad state.
 A different recording with the same name gets a numbered suffix.
+See [what could belong in the test runner](examples/orders/README.md) for a design sketch.
+
+### Where is a rule used?
+
+`koob map .` shows the entry points, files and tests in at most 32 lines and
+4 KiB. Large projects get counts and a notice of what was left out. Look up
+one name to get its full set of direct callers.
+
+```text
+$ koob map . step --tests
+./rules.koob:12  function step(w: State, input: Move): State · no effects
+  used by simulate  ./round.koob:9 (use ./round.koob:14)
+  test "last move"  ./tests/round.koob:3
+  recording ./replays/close.play:5
+```
+
+Look up a function, type, constant, import alias or quoted rule title. If
+several files have their own `step`, each gets a separate answer. The first
+location on a caller line is its declaration. The second, when present, is
+the use. Map shows declared effects separately from those that callbacks
+can add in the checked program.
+
+`--tests` follows calls backwards, including through other functions. Put
+a test in any source file under the project directory. The compiler also
+follows imports outside it. Recordings come from `replays/*.play`. Map checks
+their script expressions and reports the first possible matching line, including
+implicit calls at startup, on a step or when drawing. It runs neither the tests
+nor the game. A bad script can prevent a complete answer.
+
+These are possible paths. A branch may never run. Some type uses come from
+names in a declaration and can include unrelated fields. Calls from Rust,
+data read from files and moves absent from the recordings can escape the map.
+Keep running the tests. For large directories the command can write
+`.koob-map-cache`. It checks all source paths and contents before reuse.
+Add `--no-cache` last for a single whole-program check without the index.
+See [the search comparison](bench/map.md) for reading sizes and timings.
+
+Before combining branches, run `koob map . --join LEFT RIGHT` with two local
+Git revisions. It compares each tip with their common ancestor, lists both
+locations of a possible collision and exits nonzero on a match or an error.
+It reads committed changes under the directory without changing the checkout.
+It checks top-level names, fields and enum cases within a type, test and rule
+titles, and literal integer or text values for tags, ids and names. For example,
+`const MOVE_TAG = 17` and `{ tag: 17 }` on different branches can collide.
+The key words are case insensitive and can be separated by underscores or dots.
+Independent modules or moved definitions can give false alarms. Computed
+values, outside imports and uncommitted changes can be missed. Check the
+combined program too.
 
 ### Which replays changed?
 
@@ -273,23 +341,39 @@ all the scripts passed. Edit a rule and save. Even when every expectation still 
 a difference that lasted only one step.
 
 ```text
-rules.koob:8: edited const GRAVITY
+rules.koob:8: edited const GRAVITY  ·  koob map . GRAVITY --tests
 replays/tap.play: first difference at tick 26, different final state
+  world.players[0].score: 43 -> 42
 1 of 1 replays changed, 0 not compared
 ```
 
 The line points to an edited definition. The comparison can't tell which edit caused the
 difference or what would happen after a move that no replay tried.
-Tick 0 is the result of `start()`. The command compares `hash(world)` there, after each step
-(60 per second) and after each `set`. A tie can miss a hash collision. The final state is the last
-sample in the script, even if the game would continue. A script can choose its next input from the
-world, so the same script can make different moves. Pictures are drawn without writing files.
-This compares game state only. Keep running `koob test` for tests and bot searches.
+Tick 0 is the result of `start()`. Impact compares the actual values there, after each step
+(60 per second) and after each `set`. It matches fields and enum cases by name. It also
+compares a pure `result(world)` function when present, the canvas size and commands from
+`draw(world)`, and console output such as `show`. Automatic draws leave the clock and random
+sequence alone. The report gives the first differing path and values for each recording.
+The final state is the last world in the script. A script can choose its next input from the
+world, so the same script can make different moves.
 
+Pictures are drawn without writing files. Impact compares the picture filename and placement.
+It doesn't compare the image files themselves, browser rendering, audio or frames between ticks.
+Keep running `koob test` for tests and bot searches.
+
+Impact reports added, edited and removed declarations, including changes to imports.
+A removal points to its old location in the baseline.
 The baseline stays in memory until you stop the command. An added, removed or edited script
 is reported separately. A failure can still show the first difference up to that point.
-Each script has the replay test's two-second run limit and room for 65,536 samples.
-The baseline holds up to four million samples in all.
+Each script has the replay test's two-second run limit and room for 65,536 samples
+with up to 64 MiB of data and 500 nested lists. Finding the changed field can descend
+through 1,024 nested values. The baseline holds up to four million
+samples and 512 MiB of data in all. Reaching beyond these limits fails the comparison.
+
+Short scripts share a compiled driver in batches of up to 512. Each still starts a fresh
+game. A script that fails to compile is isolated so its neighbours can still run.
+On Linux, `python3 bench/impact_many.py target/release/koob 5 rocks` times the baseline
+and five edits through the final report for 500 two-second recordings.
 
 For a single comparison, `koob impact . --against ../before` runs the earlier version first.
 Each version has its own `replays` folder beside the source file or inside the project folder.
@@ -308,8 +392,8 @@ This also works for rules without a screen, such as those of a server: `start():
 `koob drive examples/rocks --random 10000 --seconds 120` lets the bots play for longer, and `--always
 "world.score >= 0"` adds a rule for once.
 
-A frame is one list of shapes and one call to WebGL 2, however much is on screen. Without WebGL the
-page draws on a plain canvas.
+A frame is one list of shapes and one call to WebGL 2, however much is on screen. The page uses
+Canvas 2D when WebGL is unavailable or the browser reports a software renderer such as SwiftShader.
 
 ## Web pages
 
@@ -352,10 +436,19 @@ There is no routing, loading from a server, timer or storage for pages yet.
 
 ## In an editor
 
-`koob editor` is a language server. It marks type errors and failed tests in the code while you
-type, about 20 ms after a keystroke in a small program, and it can show and open definitions.
-Tests that `uses` something real never run by themselves here. A folder is one program, together
-with the folders inside it.
+Start `koob editor` over standard input and output. Open a folder as one program, including
+its subfolders. Koob checks your changes while you type, using unsaved edits in place of files on disk.
+
+- Hover over a name for its type or signature. Jump to the definition, list uses, or rename
+  across files. Renaming an import alias keeps the exported name. Renaming an export keeps
+  existing aliases. Rename needs a successful check. Review the edits in your editor.
+- Use Quick Fix on a marked mistake. Where the compiler can identify the edit, it can fix
+  a typo, add an import or a missing effect, change `const` to `let`, or add `ref`.
+- Turn on inlay hints to see **passed** or **failed** next to a test. A failure also marks
+  the line that failed. Tests that use real effects never run automatically here.
+
+See [editor timings](bench/editor.md) for the first jump, full check and subsequent edits
+in programs of 1,000 to 200,000 lines.
 
 `editors/vscode` is the extension for VS Code. `npm install`, `npm run package` and
 `code --install-extension koob.vsix` install it. The setting `koob.path` says where the compiler
@@ -374,7 +467,8 @@ separate process with its own file permissions and resource limits.
 their values by path. A `Vec` becomes a list. `reload` compiles again after a save, and `adopt` carries the running
 state over to the new code. After a mistake each `reload` compiles again, so ask a few times each second, not for every picture.
 In a path, `keys` and `values` are the lists of a map, which can only be read, so Rust can't reach entries with these two names. `limit` stops a script that never returns, after the same number of
-steps on every machine. Each `Script` has memory of its own, so a server can run one for each match, all
+steps on every machine. `save` turns a value into bytes for a file or another computer, and `Script::restore` reads them, also
+after the code has changed. Each `Script` has memory of its own, so a server can run one for each match, all
 at once on several threads.
 
 A shared tree can have many more paths than nodes. Adoption copies each shared list once.
@@ -386,8 +480,15 @@ eight bytes of a text in one. In Rust,
 program around the code can put its own in place of, with `Engine::give` and `Script::load_with`. Calling it
 `uses Engine`. Tests use what is written there. `Value::read` and `Value::write` copy whole lists, or one field
 of all their items. With `""` as the path, that is the value itself, such as a list that a function returned.
-`Script::quick` finds a function whose types are only compared once, so that calls take less than 0.1 microseconds. It takes lists
-as slices: `quick::<(&[Item], i64), i64>("pick")`. That is the way to give a small list to a rule many times.
+`Script::quick` compares types once. A [scalar increment](docs/research/inside-rust.md) took less than 0.1 microseconds per call. A slice in `quick::<(&[Item], i64), i64>("pick")` becomes a list the rule can keep
+or change. Each call copies those items.
+
+For a read-only decision per unit, [borrow Rust rows and replay a wave](docs/research/borrowed-rows.md).
+`RowRule::<Unit>::load_for::<12>` and `built_rows!("pick", Unit)` read the same structs in place.
+One batch takes the units, a window of neighbour indices for each decision and a slice for the answers.
+The companion derive supplies the type declaration and field offsets. Edit the rule with the headless
+[example](bench/inside/examples/targets.rs) running to see the first decision that changes.
+
 A state with lists inside of lists goes in and out as a `Value`, without a copy, and a `Vec` takes a list that comes back:
 `quick::<(Value, &[Event]), (Vec<Hit>, Value)>("step")` for `function step(ref world: World, events: Event[]): Hit[]`. What the function
 returns comes first, and then its `ref` parameters. To keep an older state, pass a clone. A call that fails takes the state it got with it.
@@ -467,6 +568,7 @@ An optimized executable of 2,000 generated functions (36,000 lines) on an Apple 
 | After a change to one line | 0.4 | 4.8 to 6.1 |
 
 The Rust is one crate there. Split into several, a change would take less. Koob keeps the pieces that didn't change in the user's folder for caches.
+Run `python3 bench/rebuild.py target/release/koob` for a clean build, an edit and an unchanged build, or add `--perf` on Linux for instruction and cache counts.
 
 Running time in `bench/speed`, in milliseconds:
 
@@ -477,7 +579,11 @@ Running time in `bench/speed`, in milliseconds:
 | 1,000 enemies, 20,000 ticks | 279 | 270 | 190 | 288 |
 | The same with 8 ticks of rollback, 1,000 ticks | 120 | 117 | 88 | |
 
-`python3 bench/suite.py 15` compares 14 programs with the same in ordinary Rust, on an Apple M4 with 4 cores, in milliseconds.
+`python3 bench/suite.py 15` compares 19 programs with the same in ordinary Rust. The table below covers the original 14 on an Apple M4 with 4 cores, in milliseconds.
+The five additions run independent matches so Rust can use all cores. They cover 200 fighters with targets, stun and burning,
+collisions among 384 discs, finding a route around walls, looking up combat rules and replaying a tick after a correction.
+For instruction and cache counts, pass names to either executable, for example `perf stat -e instructions:u,cache-misses:u ./built fight replay`
+or `perf stat -e instructions:u,cache-misses:u ./suite cores fight replay`.
 Koob shares loops between cores by itself. The Rust runs once on one core and once with rayon wherever its loops or calls can be
 shared. Koob checks every integer for overflow, so there is also Rust that does. The last two columns are Koob `build` against Rust on one core
 and on all: under 0.95 is won, over 1.05 is lost.
@@ -545,7 +651,7 @@ browser each time, and varies by 20% from run to run:
   order takes a second.
 - A program can't mix 32-bit and 64-bit decimals.
 - No real phone has run it yet, only Android's emulator and the iPhone simulator.
-- No debugger or packages. The editor support has no completion, renaming or formatting.
+- No debugger or packages. The editor still lacks completion and formatting.
 
 `./rename.sh NAME` renames the language.
 

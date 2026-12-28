@@ -1,0 +1,160 @@
+export enum LobbyPhase { Waiting, Playing, Finished }
+export enum SeatAction { Sit, Leave, Ready, Rematch }
+export type LobbySeat = { player: int, vote: int }
+export type Lobby = {
+  id: int, round: int, phase: LobbyPhase, version: int, seats: LobbySeat[], votes: int
+}
+export type SeatCommand = { id: int, version: int, seat: int, voted: boolean, action: SeatAction }
+
+// Use a fresh id when recreating a room. Player zero denotes an empty seat.
+export function openLobby(id: int, count: int): Lobby {
+  let seats: LobbySeat[] = []
+  for (let i = 0; i < count; i++) seats.push({ player: 0, vote: 0 })
+  return { id, round: 0, phase: LobbyPhase.Waiting, version: 1, seats, votes: 0 }
+}
+
+export function hasVoted(room: Lobby, seat: int): boolean {
+  return seat >= 0 && seat < room.seats.length && room.seats[seat].vote == room.version
+}
+
+// Make this from the player's view when they act. Deliver that same value later.
+export function seatCommand(seen: Lobby, seat: int, action: SeatAction): SeatCommand {
+  return { id: seen.id, version: seen.version, seat, voted: hasVoted(seen, seat), action }
+}
+
+// Any roster or phase change invalidates outstanding votes and commands.
+// Players can still cast votes concurrently from the same view.
+function enterPhase(ref room: Lobby, phase: LobbyPhase) {
+  room.version++
+  room.phase = phase
+  room.votes = 0
+}
+
+// Seat changes are rare compared with votes.
+function changeSeat(ref room: Lobby, sender: int, i: int, sit: boolean): boolean {
+  if (sit) {
+    if (room.seats[i].player != 0 || room.seats.some(s => s.player == sender)) return false
+    room.seats[i].player = sender
+  } else {
+    if (room.seats[i].player != sender) return false
+    room.seats[i].player = 0
+  }
+  enterPhase(room, LobbyPhase.Waiting)
+  return true
+}
+
+// The caller supplies the actual sender separately from the command.
+export function receiveSeat(ref room: Lobby, sender: int, cmd: SeatCommand): boolean {
+  if (sender <= 0 || cmd.id != room.id || cmd.version != room.version) return false
+  const i = cmd.seat
+  if (room.phase == LobbyPhase.Playing || i < 0 || i >= room.seats.length) return false
+  if (cmd.voted != (room.seats[i].vote == room.version)) return false
+  if (cmd.action == SeatAction.Sit || cmd.action == SeatAction.Leave) {
+    return changeSeat(room, sender, i, cmd.action == SeatAction.Sit)
+  }
+  if (cmd.voted || room.seats[i].player != sender) return false
+  const ballot = room.phase == LobbyPhase.Waiting ? SeatAction.Ready : SeatAction.Rematch
+  if (cmd.action != ballot) return false
+  room.seats[i].vote = room.version
+  room.votes++
+  if (room.votes == room.seats.length) {
+    room.round++
+    enterPhase(room, LobbyPhase.Playing)
+  }
+  return true
+}
+
+// Only the host ends a round.
+export function finishRound(ref room: Lobby, id: int, round: int): boolean {
+  if (room.id != id || room.round != round || room.phase != LobbyPhase.Playing) return false
+  enterPhase(room, LobbyPhase.Finished)
+  return true
+}
+
+test("seat two players and start when both are ready", () => {
+  let room = openLobby(7, 2)
+  expect(receiveSeat(room, 10, seatCommand(room, 0, SeatAction.Sit)))
+  expect(receiveSeat(room, 20, seatCommand(room, 1, SeatAction.Sit)))
+  const first = seatCommand(room, 0, SeatAction.Ready)
+  const second = seatCommand(room, 1, SeatAction.Ready)
+  expect(receiveSeat(room, 10, first))
+  expect(hasVoted(room, 0) && room.phase == LobbyPhase.Waiting)
+  expect(!receiveSeat(room, 10, first))
+  expect(receiveSeat(room, 20, second))
+  expect(room.phase == LobbyPhase.Playing && room.round == 1)
+  expect(!hasVoted(room, 0))
+  expect(!receiveSeat(room, 10, seatCommand(room, 0, SeatAction.Leave)))
+})
+
+test("a rematch needs fresh votes even with the same players and seats", () => {
+  let room = openLobby(8, 2)
+  for (let i = 0; i < 2; i++) expect(receiveSeat(room, i + 1, seatCommand(room, i, SeatAction.Sit)))
+  for (let i = 0; i < 2; i++) expect(receiveSeat(room, i + 1, seatCommand(room, i, SeatAction.Ready)))
+  expect(finishRound(room, 8, 1))
+  const late = seatCommand(room, 0, SeatAction.Rematch)
+  expect(receiveSeat(room, 1, late))
+  expect(room.phase == LobbyPhase.Finished && room.votes == 1)
+  expect(receiveSeat(room, 2, seatCommand(room, 1, SeatAction.Rematch)))
+  expect(room.round == 2 && room.phase == LobbyPhase.Playing)
+  expect(!finishRound(room, 8, 1))
+  expect(finishRound(room, 8, 2))
+  const before = room
+  expect(!receiveSeat(room, 1, late))
+  expect(!receiveSeat(room, 1, seatCommand(room, 0, SeatAction.Ready)))
+  expect(room).toBe(before)
+  expect(receiveSeat(room, 1, seatCommand(room, 0, SeatAction.Rematch)))
+})
+
+test("a new occupant or roster needs a fresh view", () => {
+  let room = openLobby(2, 2)
+  expect(!receiveSeat(room, 0, seatCommand(room, 0, SeatAction.Sit)))
+  expect(!receiveSeat(room, 9, seatCommand(room, -1, SeatAction.Sit)))
+  expect(!receiveSeat(room, 9, seatCommand(room, 2, SeatAction.Sit)))
+  expect(!receiveSeat(room, 9, seatCommand(openLobby(1, 2), 0, SeatAction.Sit)))
+  expect(receiveSeat(room, 9, seatCommand(room, 0, SeatAction.Sit)))
+  expect(!receiveSeat(room, 9, seatCommand(room, 1, SeatAction.Sit)))
+  expect(!receiveSeat(room, 4, seatCommand(room, 0, SeatAction.Sit)))
+  const leave = seatCommand(room, 0, SeatAction.Leave)
+  expect(!receiveSeat(room, 4, leave))
+  expect(receiveSeat(room, 9, seatCommand(room, 0, SeatAction.Ready)))
+  expect(!receiveSeat(room, 9, leave))
+  expect(receiveSeat(room, 4, seatCommand(room, 1, SeatAction.Sit)))
+  expect(room.votes == 0 && !hasVoted(room, 0))
+  const ready = seatCommand(room, 0, SeatAction.Ready)
+  expect(receiveSeat(room, 9, seatCommand(room, 0, SeatAction.Leave)))
+  expect(receiveSeat(room, 9, seatCommand(room, 0, SeatAction.Sit)))
+  expect(!receiveSeat(room, 9, ready))
+})
+
+test("check every sender, seat and action across three ballots", () => {
+  let room = openLobby(1, 2)
+  for (let i = 0; i < 2; i++) expect(receiveSeat(room, i + 1, seatCommand(room, i, SeatAction.Sit)))
+  for (let round = 1; round <= 3; round++) {
+    const ballot = round == 1 ? SeatAction.Ready : SeatAction.Rematch
+    const first = seatCommand(room, 0, ballot)
+    const second = seatCommand(room, 1, ballot)
+    for (const action of [SeatAction.Sit, SeatAction.Leave, SeatAction.Ready, SeatAction.Rematch]) {
+      for (let seat = -1; seat <= 2; seat++) {
+        const cmd = seatCommand(room, seat, action)
+        for (let sender = 0; sender <= 3; sender++) {
+          let probe = room
+          const owns = seat >= 0 && seat < 2 && sender == seat + 1
+          const accepted = receiveSeat(probe, sender, cmd)
+          expect(accepted == (owns && (action == ballot || action == SeatAction.Leave)))
+          if (!accepted) expect(probe).toBe(room)
+          else if (action == SeatAction.Leave) {
+            expect(probe.seats[seat].player == 0 && probe.phase == LobbyPhase.Waiting)
+            expect(!receiveSeat(probe, 1, first))
+          } else {
+            expect(probe.votes == 1 && hasVoted(probe, seat))
+            expect(!receiveSeat(probe, sender, cmd))
+          }
+        }
+      }
+    }
+    expect(receiveSeat(room, 1, first))
+    expect(receiveSeat(room, 2, second))
+    expect(finishRound(room, 1, round))
+    expect(!receiveSeat(room, 1, first))
+  }
+})

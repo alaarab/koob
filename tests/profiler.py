@@ -153,6 +153,16 @@ function main() uses Console {
 }
 function main() uses Console { console.log(work(parseInt(args()[0]))) }
 """),
+    "a computed comparison uses the line of sort": (30000, """function main() uses Console {
+  const n = parseInt(args()[0])
+  let xs: int[] = []
+  for (let q = 0; q < 60; q++) xs.push(q)
+  for (let i = 0; i < n; i++) { // hot
+    xs.sort((a, b) => (a * 7 + i) % 61 - (b * 7 + i) % 61) // hot
+  }
+  console.log(xs)
+}
+"""),
     # Calls that ended leave their return addresses on the stack, where a later one has room that it hasn't used yet.
     "a sort after deep calls": (2000, LEAVE + MAIN + """  for (let k = 0; k < n; k++) {
     t += leave(20, u, v)
@@ -202,6 +212,25 @@ def places():
         assert (once or good > GOOD and good + release > 80) and bad < 20 and cold < 5, f"{what}: {good:.0f} % on the lines that take the time, {release:.0f} % on `release`, {bad:.0f} % on others\n{report}\n{source}"
         found.append(f"{what}: {good:.1f} % on its lines, {release:.1f} % on release, {bad:.1f} % on others, {count} samples")
     return found
+
+
+def packed():
+    """The vector loop and its scalar tail have the same source line."""
+    path.write_text("""function scale(ref xs: number[]) {
+  for (let i = 0; i < xs.length; i++) xs[i] = xs[i] * 0.999 + 0.25
+}
+function main() uses Console {
+  const n = parseInt(args()[0])
+  let xs: number[] = []
+  for (let i = 0; i < 262145; i++) xs.push(i * 0.5)
+  for (let j = 0; j < n; j++) scale(xs)
+  console.log(hash(xs))
+}
+""")
+    _, report, count = profile(6000, 300, cores=1)
+    row = re.search(r"([\d.]+) %  scale .*   line 2: ([\d.]+) %", report)
+    assert row and float(row[2]) > 80, report
+    return f"packed arithmetic: {row[2]} % on its line, {count} samples"
 
 
 def calls():
@@ -323,5 +352,5 @@ test("later", () => { expect(longest(1000000) >= 0) })
     assert samples(run("test", "--profile", ".")[1]) == 0
     _, short = run("run", "--profile", ".")
     assert samples(short) < 100 and "longer" in short, short
-    found = [failures(), *places(), calls(), shared()]
+    found = [failures(), *places(), calls(), shared(), packed()]
     print(f"{count} samples, shares {shares}, exit code and failed test preserved, and the right lines:", *found, sep="\n      ")

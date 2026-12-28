@@ -1,12 +1,16 @@
 //! Puts a game in a web page. A game is three functions:
 //!
-//!     function start(): World
-//!     function update(world: World, input: Input, seconds: number): World
-//!     function draw(world: World) uses Canvas
+//! ```js
+//! function start(): World
+//! function update(world: World, input: Input, seconds: number): World
+//! function draw(world: World) uses Canvas
+//! ```
 //!
 //! It can have a fourth, which runs after each update:
 //!
-//!     function sound(world: World) uses Sound
+//! ```js
+//! function sound(world: World) uses Sound
+//! ```
 use crate::check::{Program, Ty};
 use crate::project::entry;
 use crate::ir::Locs;
@@ -23,7 +27,7 @@ pub struct Game {
 
 const PAGE: &str = include_str!("page.html");
 const DRAW: &str = include_str!("draw.js");
-const HOST: &str = include_str!("host.js");
+const HOST: &str = concat!(include_str!("host.js"), include_str!("state.js"));
 const APP: &str = include_str!("app.html");
 const DOM: &str = include_str!("dom.js");
 const LIVE_APP: &str = include_str!("live_app.js");
@@ -134,7 +138,20 @@ pub struct Parts {
 
 /// What the game says with a constant, if it has it.
 fn constant(p: &Program, name: &str) -> Option<String> {
-    let c = p.consts.iter().find(|c| p.names.get(c.1.name) == name)?;
+    let i = p.consts.iter().position(|c| p.names.get(c.1.name) == name)?;
+    let c = &p.consts[i];
+    if p.tables.init[i].is_some() {
+        let value = *p.tables.values[i].first()?;
+        return match p.tables.types[i].get()? {
+            Ty::Int => Some(value.to_string()),
+            Ty::Float => Some(f64::from_bits(value as u64).to_string()),
+            Ty::Text => {
+                let obj = &p.tables.objects[value as usize];
+                String::from_utf8(obj.words.iter().flat_map(|w| w.to_ne_bytes()).take(obj.len).collect()).ok()
+            }
+            _ => None,
+        };
+    }
     match &c.1.value.kind {
         Kind::Int(n) => Some(n.to_string()),
         Kind::Float((n, f)) => Some(if p.single { *f as f64 } else { *n }.to_string()),

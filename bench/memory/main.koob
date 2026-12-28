@@ -1,0 +1,77 @@
+// A read-only prediction most ticks, a fork on every 64th. Each unit has an inventory.
+type Unit = { x: int, y: int, hp: int, gear: int[] }
+
+function units(n: int): Unit[] {
+  let all: Unit[] = []
+  for (let i = 0; i < n; i++) all.push({ x: i, y: i * 3, hp: i & 255, gear: [i, i + 1] })
+  return all
+}
+function predict(n: int, ticks: int, slice: boolean): int {
+  const all = units(n)
+  let score = 0
+  for (let t = 0; t < ticks; t++) {
+    let next = slice ? all.slice(0) : all
+    const i = (t * 7919) % n
+    if ((t & 63) == 0) next[i].gear[0] += t
+    score += next[i].gear[0] + all[i].gear[0]
+  }
+  return score
+}
+
+// Collect visible positions, then walk the draw queue in order.
+type Point = { x: int, y: int }
+function visible(n: int, ticks: int): int {
+  let score = 0
+  for (let t = 0; t < ticks; t++) {
+    let queue: Point[] = []
+    for (let i = 0; i < n; i++) {
+      const x = (i * 7919 + t) & 65535
+      if (x < 44000) queue.push({ x, y: i ^ t })
+    }
+    for (const p of queue) score += p.x ^ p.y
+  }
+  return score
+}
+
+// Control for visible when no later pass needs the points.
+function direct(n: int, ticks: int): int {
+  let score = 0
+  for (let t = 0; t < ticks; t++) {
+    for (let i = 0; i < n; i++) {
+      const x = (i * 7919 + t) & 65535
+      if (x < 44000) score += x ^ (i ^ t)
+    }
+  }
+  return score
+}
+
+// Stationary units indexed by id. A compact list is the control for both layouts.
+function damage(n: int, ticks: int, stride: int): int {
+  let hp: Record<int, int> = {}
+  for (let i = 0; i < n; i++) hp[i * stride + 100] = i & 255
+  let score = 0
+  for (let t = 0; t < ticks; t++) score += hp[(t * 7919 % n) * stride + 100]
+  return score
+}
+function scan(n: int, ticks: int, wide: boolean): int {
+  const all = units(n)
+  const hp = all.map(u => u.hp)
+  let score = 0
+  if (wide) {
+    for (let t = 0; t < ticks; t++) score += all[t * 7919 % n].hp
+  } else {
+    for (let t = 0; t < ticks; t++) score += hp[t * 7919 % n]
+  }
+  return score
+}
+
+function main() uses Console {
+  const a = args()
+  const n = parseInt(a[1])
+  const ticks = parseInt(a[2])
+  if (a[0] == "visible") console.log(visible(n, ticks))
+  else if (a[0] == "direct") console.log(direct(n, ticks))
+  else if (a[0] == "dense" || a[0] == "sparse") console.log(damage(n, ticks, a[0] == "dense" ? 1 : 97))
+  else if (a[0] == "wide" || a[0] == "compact") console.log(scan(n, ticks, a[0] == "wide"))
+  else console.log(predict(n, ticks, a[0] == "slice"))
+}

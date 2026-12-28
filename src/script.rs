@@ -1,14 +1,19 @@
 //! Loads code into a program in Rust, such as a game engine, and runs it there.
 //!
-//!     let mut rules = Script::load("rules")?;
-//!     let mut world = rules.call("start", [])?;
-//!     loop {
-//!         world = rules.call("update", [world, (1.0 / 60.0).into()])?;
-//!         let x = world.get("players.0.x")?.float();
-//!         if rules.reload()? {
-//!             world = rules.adopt(&world)?;
-//!         }
+//! ```rust
+//! # fn play() -> Result<(), String> {
+//! use koob::Script;
+//! let mut rules = Script::load("rules")?;
+//! let mut world = rules.call("start", [])?;
+//! loop {
+//!     world = rules.call("update", [world, (1.0 / 60.0).into()])?;
+//!     let x = world.get("players.0.x")?.float();
+//!     if rules.reload()? {
+//!         world = rules.adopt(&world)?;
 //!     }
+//! }
+//! # }
+//! ```
 //!
 //! A state is a plain value, so `world.clone()` is a snapshot. It costs nothing until one of
 //! the two changes, and then only the lists that change are copied.
@@ -33,11 +38,14 @@ use {
     crate::hash,
     crate::jit,
     crate::project::{find, moved, reachable, roomy, settled, Project},
-    crate::syntax::{Names, Sym},
+    crate::syntax::Names,
 };
 
 mod flat;
-pub use flat::{names_of_cases, names_within, Args, Big, Bigs, Engine, Gives, Flat, Part, Quick, Rows, Sink, Source, Takes, UncheckedCase};
+pub(crate) mod save;
+mod rows;
+pub use rows::{RowEntry, RowRule};
+pub use flat::{names_of_cases, names_within, Args, Batch, Big, Bigs, Engine, Gives, Flat, List, Part, Quick, Rows, Sink, Source, Takes, UncheckedCase};
 #[cfg(any(target_family = "wasm", windows))]
 mod host;
 
@@ -83,20 +91,23 @@ impl Report {
 }
 
 extern "C" {
-    fn jit_call(f: Call, steps: i64, given: *const i64, args: *const i64, result: *mut i64, out: *mut Report) -> i32;
+    pub(crate) fn jit_call(f: Call, steps: i64, given: *const i64, args: *const i64, result: *mut i64, out: *mut Report) -> i32;
+    #[cfg(host_jit)]
+    pub(crate) fn jit_heap_limit(heap: *mut Run, bytes: usize);
     fn jit_heap() -> *mut Run;
     fn jit_heap_free(heap: *mut Run);
     fn jit_chars();
     fn jit_enter(heap: *mut Run) -> *mut Run;
     fn jit_text(s: *const u8, len: i64) -> i64;
+    fn jit_list(desc: i64, len: i64) -> i64;
+    fn jit_unique(x: i64, desc: i64) -> i64;
+    fn jit_short() -> i32;
     fn jit_live() -> i64;
     fn jit_sweep();
     fn rt_retain(x: i64);
     fn rt_release(x: i64);
-    fn rt_list(desc: i64, len: i64) -> i64;
     fn rt_find_int(keys: i64, key: i64) -> i64;
     fn rt_find_text(keys: i64, key: i64) -> i64;
-    fn rt_unique(x: i64, desc: i64) -> i64;
     fn rt_text_eq(x: i64, y: i64) -> i64;
     fn jit_list_eq(x: i64, y: i64) -> i64;
     fn rt_hash_int(h: i64, x: i64) -> i64;
@@ -107,9 +118,9 @@ extern "C" {
 
 /// Where all values of a script are. It isn't safe to use from two threads at once, so everything
 /// here that touches it holds its lock. Different scripts have nothing in common.
-struct Heap {
+pub(crate) struct Heap {
     lock: Mutex<()>,
-    run: *mut Run,
+    pub(crate) run: *mut Run,
 }
 unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
@@ -117,7 +128,7 @@ unsafe impl Sync for Heap {}
 static HEAPS: Mutex<Vec<Weak<Heap>>> = Mutex::new(vec![]);
 
 /// The runtime uses this heap on this thread until the end.
-struct Locked<'a> {
+pub(crate) struct Locked<'a> {
     before: *mut Run,
     _lock: Option<MutexGuard<'a, ()>>,
 }
@@ -135,7 +146,7 @@ pub(crate) fn shared() {
     CHARS.call_once(|| unsafe { jit_chars() });
 }
 impl Heap {
-    fn new() -> Result<Arc<Heap>, String> {
+    pub(crate) fn new() -> Result<Arc<Heap>, String> {
         let mut all = locked(&HEAPS);
         shared();
         let run = unsafe { jit_heap() };
@@ -147,7 +158,7 @@ impl Heap {
         all.push(Arc::downgrade(&heap));
         Ok(heap)
     }
-    fn lock(&self) -> Locked<'_> {
+    pub(crate) fn lock(&self) -> Locked<'_> {
         // After a panic in the middle of a call, the values that are dropped on the way out belong to a heap that this thread has locked.
         if std::thread::panicking() {
             let before = unsafe { jit_enter(self.run) };
@@ -174,6 +185,22 @@ unsafe extern "C" fn host_memory(size: usize) -> *mut u8 {
 #[no_mangle]
 unsafe extern "C" fn host_memory_back(at: *mut u8, size: usize) {
     std::alloc::dealloc(at, std::alloc::Layout::from_size_align_unchecked(size, 64));
+}
+
+/// `jit_text` and `jit_list` give an empty one if there is no memory, so that all slots stay valid. This has to come after
+/// them, before the heap is unlocked.
+fn enough() -> Result<(), String> {
+    if unsafe { jit_short() } != 0 { Err("ran out of memory".into()) } else { Ok(()) }
+}
+/// The list, or a copy if something else holds it too. Without memory for that, nothing changes.
+unsafe fn unique(x: i64, desc: i64) -> Result<i64, String> {
+    let x = jit_unique(x, desc);
+    enough().map(|_| x)
+}
+/// `==` and hashes can't give back an error. A panic lets go of all locks on its way.
+fn walked<T>(x: T) -> T {
+    enough().unwrap();
+    x
 }
 
 /// Where an object's slots start, after its header.
@@ -231,6 +258,7 @@ pub(crate) struct Struct {
     /// The file that it is from, if the code comes from files: from its project's folder, and as errors show it, which
     /// built code doesn't know. Two files can have a type of the same name.
     pub home: [String; 2],
+    pub identity: String,
     /// Name, type and first slot.
     pub fields: Vec<(String, Ty, usize)>,
     pub slots: Vec<Slot>,
@@ -238,6 +266,7 @@ pub(crate) struct Struct {
 pub(crate) struct Enum {
     pub name: String,
     pub home: [String; 2],
+    pub identity: String,
     /// Each case's name and the storage type, first slot and boxing of each payload.
     pub cases: Vec<(String, Vec<(Ty, usize, bool)>)>,
     pub slots: Vec<Slot>,
@@ -280,19 +309,74 @@ impl Code {
     }
 }
 
-/// One version of the code. Values keep the version that made them alive.
-struct Version {
-    /// Where the values of this version are, and nothing else.
-    heap: Arc<Heap>,
-    code: Option<Code>,
+/// The same type and layout information drives live scripts and web saves.
+struct Types {
     structs: Vec<Struct>,
     enums: Vec<Enum>,
     lists: Vec<Ty>,
     /// The types of each map's keys and values, and of the lists that hold them.
     maps: Vec<([Ty; 2], [u32; 2])>,
-    functions: HashMap<String, Function>,
-    /// Whether Floats have 32 bits.
     single: bool,
+}
+impl Types {
+    #[cfg(feature = "build")]
+    fn new(p: &crate::check::Program, names: &crate::syntax::Names, files: [&[String]; 2]) -> Self {
+        let name = |s| names.plain(s);
+        Self {
+            single: p.single,
+            structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
+                name: p.shown(s.name, crate::check::Global::Struct(i)),
+                home: files.map(|f| crate::build::home(p, f, Ty::Struct(i))),
+                identity: crate::build::identity(p, files[0], Ty::Struct(i)),
+                fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
+                slots: s.slots.to_vec(),
+            }).collect(),
+            enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
+                name: p.shown(e.name, crate::check::Global::Enum(i)),
+                home: files.map(|f| crate::build::home(p, f, Ty::Enum(i))),
+                identity: crate::build::identity(p, files[0], Ty::Enum(i)),
+                cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
+                slots: e.slots.to_vec(),
+            }).collect(),
+            maps: (0..p.types.map_count()).map(|m| (p.types.map(m).into(), p.types.map_lists(m))).collect(),
+            lists: (0..p.types.list_count()).map(|l| p.types.item(l)).collect(),
+        }
+    }
+    fn slots(&self, t: Ty) -> Cow<'_, [Slot]> {
+        Cow::Borrowed(match t {
+            Ty::Int => &[Slot::Int],
+            Ty::Bool => &[Slot::Byte],
+            Ty::Enum(e) => &self.enums[e as usize].slots,
+            Ty::Float => &[Slot::Float],
+            Ty::Text => &[Slot::Text],
+            Ty::List(l) => return vec![Slot::List(l)].into(),
+            Ty::Map(m) => return self.maps[m as usize].1.map(Slot::List).to_vec().into(),
+            Ty::Struct(s) => &self.structs[s as usize].slots,
+            Ty::Unit | Ty::Never | Ty::Empty => &[],
+        })
+    }
+    fn count(&self, t: Ty) -> usize {
+        match t {
+            Ty::Struct(s) => self.structs[s as usize].slots.len(),
+            Ty::Enum(e) => self.enums[e as usize].slots.len(),
+            Ty::Map(_) => 2,
+            Ty::Unit | Ty::Never | Ty::Empty => 0,
+            _ => 1,
+        }
+    }
+}
+impl std::ops::Deref for Version {
+    type Target = Types;
+    fn deref(&self) -> &Types { &self.types }
+}
+
+/// One version of the code. Values keep the version that made them alive.
+struct Version {
+    /// Where the values of this version are, and nothing else.
+    heap: Arc<Heap>,
+    code: Option<Code>,
+    types: Arc<Types>,
+    functions: HashMap<String, Function>,
     /// The code refers to these by address.
     _engine: Engine,
     /// Code that is a part of this program finds them here.
@@ -314,29 +398,29 @@ impl Drop for Version {
 impl Version {
     fn built(b: Built, engine: &Engine) -> Result<(Version, Vec<String>), String> {
         let a: About = b.about();
+        let mut engine = engine.clone();
+        let types = Arc::new(Types { structs: a.structs, enums: a.enums, lists: a.lists, maps: a.maps, single: a.single });
         let mut given = vec![];
         for w in &a.wanted {
-            given.push(engine.find(w)?.ok_or_else(|| format!("the program around the code has to give it the function `{}`", w.name))?);
+            let ret = a.functions.get(&w.name).and_then(|f| f.gives.first()).copied();
+            given.push(engine.find(w, &types, ret)?.ok_or_else(|| format!("the program around the code has to give it the function `{}`", w.name))?);
         }
         let v = Version {
             heap: Heap::new()?,
             code: Some(Code::Built(b, a.locs)),
-            structs: a.structs,
-            enums: a.enums,
-            lists: a.lists,
-            maps: a.maps,
+            types,
             functions: a.functions,
-            single: a.single,
-            _engine: engine.clone(),
+            _engine: engine,
             given,
         };
         Ok((v, a.files))
     }
     #[cfg(live)]
-    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: [&[String]; 2]) -> Result<Version, String> {
-        let name = |s: Sym| names.plain(s);
+    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: [&[String]; 2], hot: bool) -> Result<Version, String> {
         let heap = Heap::new()?;
-        let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run)?));
+        let mut engine = engine.clone();
+        let types = Arc::new(Types::new(p, names, files));
+        let code = jit::script(p, &all, engine.embed(p, names, heap.run, &types)?, hot);
         let functions = all.iter().enumerate().filter_map(|(k, &i)| {
             let entry = p.entry_name(i)?;
             let s = &p.signatures[i];
@@ -345,42 +429,15 @@ impl Version {
         });
         Ok(Version {
             heap,
-            _engine: engine.clone(),
+            _engine: engine,
             functions: functions.collect(),
-            single: p.single,
+            types,
             code: Some(Code::Jit(code)),
             given: vec![],
-            structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
-                name: p.shown(s.name, crate::check::Global::Struct(i)),
-                home: files.map(|f| crate::build::home(p, f, Ty::Struct(i))),
-                fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
-                slots: s.slots.to_vec(),
-            }).collect(),
-            enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
-                name: p.shown(e.name, crate::check::Global::Enum(i)),
-                home: files.map(|f| crate::build::home(p, f, Ty::Enum(i))),
-                cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
-                slots: e.slots.to_vec(),
-            }).collect(),
-            maps: (0..p.types.map_count()).map(|m| (p.types.map(m).into(), p.types.map_lists(m))).collect(),
-            lists: (0..p.types.list_count()).map(|l| p.types.item(l)).collect(),
         })
     }
     fn code(&self) -> &Code {
         self.code.as_ref().unwrap()
-    }
-    fn slots(&self, t: Ty) -> Cow<'_, [Slot]> {
-        Cow::Borrowed(match t {
-            Ty::Int => &[Slot::Int],
-            Ty::Bool => &[Slot::Byte],
-            Ty::Enum(e) => &self.enums[e as usize].slots,
-            Ty::Float => &[Slot::Float],
-            Ty::Text => &[Slot::Text],
-            Ty::List(l) => return vec![Slot::List(l)].into(),
-            Ty::Map(m) => return self.maps[m as usize].1.map(Slot::List).to_vec().into(),
-            Ty::Struct(s) => &self.structs[s as usize].slots,
-            Ty::Unit | Ty::Never | Ty::Empty => &[],
-        })
     }
     /// What each slot of a type is called.
     fn paths(&self, t: Ty) -> Vec<Name> {
@@ -398,15 +455,6 @@ impl Version {
         let l = layout(&self.slots(item), self.single);
         let cells: Arc<[_]> = l.cells.into();
         move |i| Place { at: ((x as usize + HEADER) as *mut u8).add(i * l.size as usize), cells: cells.clone(), first: 0 }
-    }
-    fn count(&self, t: Ty) -> usize {
-        match t {
-            Ty::Struct(s) => self.structs[s as usize].slots.len(),
-            Ty::Enum(e) => self.enums[e as usize].slots.len(),
-            Ty::Map(_) => 2,
-            Ty::Unit | Ty::Never | Ty::Empty => 0,
-            _ => 1,
-        }
     }
     fn show(&self, t: Ty) -> String {
         match t {
@@ -594,7 +642,7 @@ impl Value {
                                 h = rt_hash_text(h, x);
                             }
                             Slot::List(_) => {
-                                h = jit_hash_list(h, x, left.as_mut().map_or(std::ptr::null_mut(), |n| n));
+                                h = walked(jit_hash_list(h, x, left.as_mut().map_or(std::ptr::null_mut(), |n| n)));
                                 if left.is_some_and(|n| n < 0) {
                                     return None;
                                 }
@@ -623,12 +671,15 @@ unsafe fn release(kinds: &[Slot], slots: &[i64]) {
 /// a call that failed can be cleaned up after. References of the code, and those of the functions
 /// here while they work on something, only count once. Literals have counts below 0 and stay forever.
 const HELD: i64 = 1 << 32;
+#[inline]
 unsafe fn hold(kinds: &[Slot], slots: &[i64]) {
     count_held(kinds, slots, HELD)
 }
+#[inline]
 unsafe fn let_go(kinds: &[Slot], slots: &[i64]) {
     count_held(kinds, slots, -HELD)
 }
+#[inline]
 unsafe fn count_held(kinds: &[Slot], slots: &[i64], by: i64) {
     for (_, &x) in kinds.iter().zip(slots).filter(|(k, _)| k.is_ref()) {
         let count = x as *mut i64;
@@ -733,7 +784,7 @@ impl Lookup<'_> {
                     if f.2 {
                         let Ty::List(l) = ty else { unreachable!() };
                         if access == Access::Write {
-                            at.set(0, rt_unique(at.get(0), v.code().desc(l)));
+                            at.set(0, unique(at.get(0), v.code().desc(l))?);
                         }
                         ty = v.lists[l as usize];
                         at = v.items(at.get(0), ty)(0);
@@ -744,7 +795,7 @@ impl Lookup<'_> {
                     let i = part.parse().ok().filter(|&i: &usize| i < len);
                     let i = i.ok_or_else(|| format!("there is no item `{part}` in a list of {len}"))?;
                     if access == Access::Write {
-                        at.set(0, rt_unique(at.get(0), v.code().desc(l)));
+                        at.set(0, unique(at.get(0), v.code().desc(l))?);
                     }
                     ty = v.lists[l as usize];
                     at = v.items(at.get(0), ty)(i);
@@ -761,6 +812,7 @@ impl Lookup<'_> {
                     let i = match key {
                         Ty::Text => {
                             let t = jit_text(part.as_ptr(), part.len() as i64);
+                            enough()?;
                             let i = rt_find_text(at.get(0), t);
                             rt_release(t);
                             i
@@ -776,7 +828,7 @@ impl Lookup<'_> {
                     }
                     let values = at.part(1);
                     if access == Access::Write {
-                        values.set(0, rt_unique(values.get(0), v.code().desc(lists[1])));
+                        values.set(0, unique(values.get(0), v.code().desc(lists[1]))?);
                     }
                     ty = item;
                     at = v.items(values.get(0), ty)(i as usize);
@@ -808,9 +860,10 @@ impl Object {
             let (ty, _) = Lookup { access: Access::CheckWrite, ..self.lookup() }.find(path)?;
             let new = lower(&version, ty, to, &mut later)?;
             self.change(|o| {
-                let (dest, at) = o.find(path)?;
+                let kinds = o.version.slots(ty);
+                let (dest, at) = o.find(path).inspect_err(|_| release(&kinds, &new))?;
                 assert_eq!(dest, ty);
-                release(&o.version.slots(ty), &at.all(new.len()));
+                release(&kinds, &at.all(new.len()));
                 at.set_all(&new);
                 Ok(())
             })
@@ -832,16 +885,29 @@ unsafe fn read(v: &Arc<Version>, ty: Ty, slots: &[i64]) -> Value {
         }
     }
 }
+/// Numbers and booleans fit in one slot and hold no references.
+fn scalar(v: &Version, ty: Ty, x: &Value) -> Option<i64> {
+    Some(match (ty, x) {
+        (Ty::Int, Value::Int(x)) => *x,
+        (Ty::Bool, Value::Bool(x)) => *x as i64,
+        (Ty::Float, Value::Float(x)) if v.single => (*x as f32 as f64).to_bits() as i64,
+        (Ty::Float, Value::Float(x)) => x.to_bits() as i64,
+        _ => return None,
+    })
+}
 /// Turns a value into slots, which own what they refer to. The heap is locked. Objects from other
 /// heaps, which are a mistake, go to `later`. Dropping them here would wait for their lock.
 unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value, later: &mut Vec<Object>) -> Result<Vec<i64>, String> {
     let wrong = |found: &str| Err(format!("this has to be {}, not {found}", v.show(ty)));
+    if let Some(n) = scalar(v, ty, &x) {
+        return Ok(vec![n]);
+    }
     Ok(vec![match (ty, x) {
-        (Ty::Int, Value::Int(x)) => x,
-        (Ty::Bool, Value::Bool(x)) => x as i64,
-        (Ty::Float, Value::Float(x)) if v.single => (x as f32 as f64).to_bits() as i64,
-        (Ty::Float, Value::Float(x)) => x.to_bits() as i64,
-        (Ty::Text, Value::Text(s)) => jit_text(s.as_ptr(), s.len() as i64),
+        (Ty::Text, Value::Text(s)) => {
+            let t = jit_text(s.as_ptr(), s.len() as i64);
+            enough()?;
+            t
+        }
         (Ty::Enum(_), Value::Text(s)) => return lower(v, ty, Value::Case(s, vec![]), later),
         (Ty::Enum(e), Value::Case(s, mut items)) => {
             let e = &v.enums[e as usize];
@@ -875,7 +941,11 @@ unsafe fn lower(v: &Arc<Version>, ty: Ty, x: Value, later: &mut Vec<Object>) -> 
         }
         (Ty::List(l), Value::List(items)) => {
             let item = v.lists[l as usize];
-            let list = rt_list(v.code().desc(l), items.len() as i64);
+            let list = jit_list(v.code().desc(l), items.len() as i64);
+            if let Err(why) = enough() {
+                items.into_iter().for_each(|x| forget(v, x, later));
+                return Err(why);
+            }
             let at = v.items(list, item);
             let mut wrong = None;
             for (i, x) in items.into_iter().enumerate() {
@@ -964,7 +1034,7 @@ impl PartialEq for Object {
                     Slot::Int | Slot::Byte => a == b,
                     Slot::Float => f64::from_bits(a as u64) == f64::from_bits(b as u64),
                     Slot::Text => rt_text_eq(a, b) != 0,
-                    Slot::List(_) => jit_list_eq(a, b) != 0,
+                    Slot::List(_) => walked(jit_list_eq(a, b)) != 0,
                 }
             })
     }
@@ -1105,11 +1175,9 @@ fn outside(path: &PathBuf, more: &[(PathBuf, [u8; 32])]) -> Result<Vec<Stamp>, S
     Ok(all.filter_map(|s| more.iter().find(|m| m.0 == s.path).map(|m| Stamp { content: Some(m.1), ..s })).collect())
 }
 #[cfg(live)]
-static START: Once = Once::new();
-#[cfg(live)]
 /// The code, and the files that it is from which aren't at `path`.
 fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Version>, Vec<(PathBuf, [u8; 32])>), String> {
-    START.call_once(jit::init_script);
+    jit::init_script();
     roomy(|| {
         let mut p = Project::open(&path.to_string_lossy(), false);
         p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1138,15 +1206,15 @@ fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Ver
                     return;
                 }
             }
-            let all = (0..program.funcs.len()).filter(|&i| !restricted || program.funcs[i].1.uses == 0).collect();
-            version = Some(Version::new(program, program.names, engine, all, [&files[0], &files[1]]));
+            let all = program.runtime_functions().filter(|&i| !restricted || program.funcs[i].1.uses == 0).collect();
+            version = Some(Version::new(program, program.names, engine, all, [&files[0], &files[1]], !restricted));
         })?;
         Ok((Arc::new(version.unwrap()?), p.outside_read()))
     })
 }
 
 /// What `Script::limit` starts as.
-const LIMIT: i64 = 100_000_000;
+pub(crate) const LIMIT: i64 = 100_000_000;
 
 impl Script {
     /// Whether `load` works here. Phones and browsers don't let a program make code while it
@@ -1156,7 +1224,14 @@ impl Script {
     /// Code that `build` made a part of this program. All functions with `declare` have to be in
     /// `engine`.
     ///
-    ///     let mut rules = Script::built(koob::built!("rules"), Engine::default())?;
+    /// ```rust
+    /// // Pass the result of `koob::built!("rules")` to load.
+    /// use koob::{Built, Engine, Script};
+    ///
+    /// fn load(code: Built) -> Result<Script, String> {
+    ///     Script::built(code, Engine::default())
+    /// }
+    /// ```
     pub fn built(code: Built, engine: Engine) -> Result<Script, String> {
         let (version, files) = Version::built(code, &engine)?;
         let stamps = files.into_iter().map(Stamp::fixed).collect();
@@ -1167,13 +1242,13 @@ impl Script {
     /// what they need. This can't be reloaded.
     #[cfg(live)]
     pub(crate) fn part(p: &Project, space: &str) -> Result<Script, String> {
-        START.call_once(|| ());
+        jit::init_script();
         let engine = Engine::default();
         let mut version = None;
         p.checked(|program| {
-            let roots: Vec<usize> = (0..program.funcs.len()).filter(|&i| program.names.get(program.funcs[i].1.name).starts_with(space)).collect();
+            let roots: Vec<usize> = program.runtime_functions().filter(|&i| program.names.get(program.funcs[i].1.name).starts_with(space)).collect();
             let funcs = reachable(&hash::hash(program).func_calls, roots.iter());
-            version = Some(Version::new(program, program.names, &engine, funcs, [&[]; 2]));
+            version = Some(Version::new(program, program.names, &engine, funcs, [&p.inside(), &[]], false));
         })?;
         let stamps = p.file_names().into_iter().skip(1).map(Stamp::fixed).collect();
         Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
@@ -1265,6 +1340,25 @@ impl Script {
             [t] => t,
             _ => return Err(format!("`{name}` gives back {} values, and only `quick` can take more than one", f.gives.len())),
         };
+        // Small calls with no references need neither a vector per argument nor one for the result.
+        // Leave mismatches to lower, which also knows how to dispose of objects from another heap.
+        if N <= 8 && matches!(ret, Ty::Int | Ty::Float | Ty::Bool | Ty::Unit) {
+            let mut slots = [0; N];
+            let fits = args.iter().zip(&f.params).zip(&mut slots).all(|((x, &(ty, _)), slot)| {
+                let Some(n) = scalar(v, ty, x) else { return false };
+                *slot = n;
+                true
+            });
+            if fits {
+                let _heap = v.heap.lock();
+                let mut out = [0];
+                let mut report = Report::empty();
+                if unsafe { jit_call(f.call, self.limit, v.given.as_ptr(), slots.as_ptr(), out.as_mut_ptr(), &mut report) } != 0 {
+                    return Err(failure(v, &self.stamps, report));
+                }
+                return Ok(unsafe { read(v, ret, &out) });
+            }
+        }
         // These go after the lock.
         let mut later = vec![];
         let _heap = v.heap.lock();
@@ -1309,10 +1403,35 @@ impl Script {
         })
     }
 
+    /// A file's own type takes precedence over the prelude. Never choose
+    /// between two program files by the order in which they were loaded.
+    fn type_index<'a>(name: &str, kind: &str, types: impl Iterator<Item = (&'a str, &'a str)>) -> Result<usize, String> {
+        let mut library = None;
+        let mut found = None;
+        for (i, (given, home)) in types.enumerate() {
+            if given != name {
+                continue;
+            }
+            let file = home.trim_end();
+            if file.is_empty() {
+                library = Some(i);
+            } else if let Some((_, first)) = found {
+                return Err(format!("`{name}` is in both {first} and {file}. Give one of them another name"));
+            } else {
+                found = Some((i, file));
+            }
+        }
+        found.map(|f| f.0).or(library).ok_or_else(|| format!("there is no {kind} `{name}`"))
+    }
+
+    fn struct_index(&self, name: &str) -> Result<usize, String> {
+        Self::type_index(name, "struct", self.version.structs.iter().map(|s| (s.name.as_str(), s.home[0].as_str())))
+    }
+
     /// A value of a struct type in which every number is 0, and every text and list empty.
+    /// Two program files that define this name are an error.
     pub fn make(&self, name: &str) -> Result<Value, String> {
-        let i = self.version.structs.iter().position(|s| s.name == name);
-        let ty = Ty::Struct(i.ok_or_else(|| format!("there is no struct `{name}`"))? as u32);
+        let ty = Ty::Struct(self.struct_index(name)? as u32);
         let _heap = self.version.heap.lock();
         Ok(Value::Object(unsafe { Object::with(&self.version, ty, self.version.default_slots(ty)?) }))
     }
@@ -1359,9 +1478,10 @@ impl Script {
         };
         unsafe {
             let dest = Place::new(slots.as_mut_ptr(), slots.len());
-            if !carry(&mut HashMap::new(), from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, dest.clone()) || !to.complete(ty, dest) {
+            let complete = carry(from, o.ty, Place::new(o.slots.as_ptr(), o.slots.len()), to, ty, dest);
+            if let Err(why) = enough().and_then(|_| if complete { Ok(()) } else { Err("a recursive case is missing its child after reload".into()) }) {
                 release(&to.slots(ty), &slots);
-                return Err("a recursive case is missing its child after reload".into());
+                return Err(why);
             }
             Ok(Value::Object(Object::with(&self.version, ty, slots)))
         }
@@ -1437,38 +1557,68 @@ impl Version {
     }
 }
 
+/// Only the fields stored side by side have bounded depth. Every recursive
+/// child is in a list, including a boxed case with its own defaults.
+enum Pending {
+    List(Ty, i64, Ty, i64),
+    Value(Ty, Place, Ty, Place),
+}
+
+unsafe fn carry(a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
+    let mut copied = HashMap::new();
+    let mut pending = vec![Pending::Value(ta, from, tb, to)];
+    let mut complete = true;
+    // Finish even after a missing child. All lists must be initialized before
+    // the destination can be released. Check each item's inline fields once.
+    while let Some(next) = pending.pop() {
+        match next {
+            Pending::Value(x, old, item, new) => {
+                fill(&mut copied, &mut pending, a, x, old, b, item, new.clone());
+                complete &= b.complete(item, new);
+            }
+            Pending::List(x, old, item, new) => {
+                let (old_at, new_at) = (a.items(old, x), b.items(new, item));
+                for i in 0..len_of(old) {
+                    let at = new_at(i);
+                    at.set_all(&b.empty(item));
+                    fill(&mut copied, &mut pending, a, x, old_at(i), b, item, at.clone());
+                    complete &= b.complete(item, at);
+                }
+            }
+        }
+    }
+    complete
+}
+
 /// Fills in what it can at `to`. The first copy of a list or text stays owned by its
 /// destination for the rest of adoption. Later occurrences only need another reference.
-unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) -> bool {
+unsafe fn fill(copied: &mut HashMap<(i64, Ty, i64), i64>, pending: &mut Vec<Pending>, a: &Version, ta: Ty, from: Place, b: &Version, tb: Ty, to: Place) {
     if !a.compatible(ta, b, tb) {
-        return true;
+        return;
     }
     if matches!(tb, Ty::List(_) | Ty::Text) {
         if let Some(&new) = copied.get(&(from.get(0), tb, 0)) {
             rt_retain(new);
             rt_release(to.get(0));
             to.set(0, new);
-            return true;
+            return;
         }
     }
-    let mut complete = true;
     match (ta, tb) {
         (Ty::Struct(x), Ty::Struct(y)) => {
             for (name, t, at) in &b.structs[y as usize].fields {
                 if let Some(f) = a.structs[x as usize].fields.iter().find(|f| f.0 == *name) {
-                    complete &= carry(copied, a, f.1, from.part(f.2), b, *t, to.part(*at));
+                    fill(copied, pending, a, f.1, from.part(f.2), b, *t, to.part(*at));
                 }
             }
         }
         (Ty::List(x), Ty::List(y)) => {
             let (x, item) = (a.lists[x as usize], b.lists[y as usize]);
             let len = len_of(from.get(0));
-            let new = rt_list(b.code().desc(y), len as i64);
-            let (old_at, new_at) = (a.items(from.get(0), x), b.items(new, item));
-            for i in 0..len {
-                new_at(i).set_all(&b.empty(item));
-                complete &= carry(copied, a, x, old_at(i), b, item, new_at(i));
-                complete &= b.complete(item, new_at(i));
+            let new = jit_list(b.code().desc(y), len as i64);
+            // It is also empty if there is no memory for it.
+            if len_of(new) > 0 {
+                pending.push(Pending::List(x, from.get(0), item, new));
             }
             rt_release(to.get(0));
             to.set(0, new);
@@ -1480,13 +1630,13 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
             let cases = |v: &Version, t: Ty| if let Ty::Enum(e) = t { v.enums[e as usize].cases.iter().map(|c| c.0.clone()).collect() } else { vec![] };
             if cases(b, to_key[0]).starts_with(&cases(a, from_key[0])) {
                 for k in 0..2 {
-                    complete &= carry(copied, a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
+                    fill(copied, pending, a, Ty::List(x[k]), from.part(k), b, Ty::List(y[k]), to.part(k));
                 }
             }
         }
         (Ty::Enum(x), Ty::Enum(y)) => {
             let (name, had) = &a.enums[x as usize].cases[from.get(0) as usize];
-            let Some(i) = b.enums[y as usize].find(name) else { return true };
+            let Some(i) = b.enums[y as usize].find(name) else { return };
             // With the same case, what is new in it starts as it already is.
             if to.get(0) != i as i64 {
                 let kinds = b.slots(tb);
@@ -1500,7 +1650,7 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
                     (Ty::List(x), _) if f.2 && !t.2 => {
                         let x = a.lists[x as usize];
                         if len_of(from.get(f.1)) == 1 {
-                            complete &= carry(copied, a, x, a.items(from.get(f.1), x)(0), b, t.0, to.part(t.1));
+                            fill(copied, pending, a, x, a.items(from.get(f.1), x)(0), b, t.0, to.part(t.1));
                         }
                     }
                     (_, Ty::List(y)) if t.2 && (!f.2 || len_of(from.get(f.1)) == 1 && len_of(to.get(t.1)) == 1) => {
@@ -1517,7 +1667,10 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
                             to.set(t.1, new);
                             continue;
                         }
-                        let new = rt_list(b.code().desc(y), 1);
+                        let new = jit_list(b.code().desc(y), 1);
+                        if len_of(new) == 0 {
+                            return;
+                        }
                         let at = b.items(new, item)(0);
                         if len_of(to.get(t.1)) == 1 {
                             let (kinds, base) = (b.slots(item), b.items(to.get(t.1), item)(0));
@@ -1527,15 +1680,14 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
                         } else {
                             at.set_all(&b.empty(item));
                         }
-                        complete &= carry(copied, a, old, old_at, b, item, at.clone());
-                        complete &= b.complete(item, at);
+                        pending.push(Pending::Value(old, old_at, item, at));
                         if let Some(key) = key {
                             copied.insert(key, new);
                         }
                         rt_release(to.get(t.1));
                         to.set(t.1, new);
                     }
-                    _ => complete &= carry(copied, a, f.0, from.part(f.1), b, t.0, to.part(t.1)),
+                    _ => fill(copied, pending, a, f.0, from.part(f.1), b, t.0, to.part(t.1)),
                 }
             }
         }
@@ -1551,5 +1703,170 @@ unsafe fn carry(copied: &mut HashMap<(i64, Ty, i64), i64>, a: &Version, ta: Ty, 
         (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Float, Ty::Float) => to.set(0, from.get(0)),
         _ => {}
     }
-    complete
+}
+
+#[cfg(all(live, test, target_os = "linux"))]
+#[test]
+fn hot_loop_survives_an_unrelated_save() {
+    use std::time::{Duration, Instant};
+    let file = std::env::temp_dir().join(format!("hot-{}.{}", std::process::id(), crate::NAME));
+    let source = "function double(n: int): int { return n * 2 }
+function sum(n: int): int {
+  let result = 0
+  for (let i = 0; i < 100; i++) result += double(i)
+  return result % n
+}\n";
+    let promoted = |s: &Script| match s.version.code() {
+        Code::Jit(code) => code.promoted(),
+        _ => unreachable!(),
+    };
+    std::fs::write(&file, source).unwrap();
+    let mut s = Script::load(&file).unwrap();
+    let bound = s.quick::<i64, i64>("sum").unwrap();
+    assert_eq!(bound.call(10001).unwrap(), 9900);
+    let steps = s.taken();
+    let error = bound.call(0).unwrap_err();
+    assert!(error.contains(":5:"), "{error}");
+    assert_eq!(promoted(&s), None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for _ in 0..64 {
+        assert_eq!(bound.call(10001).unwrap(), 9900);
+    }
+    while promoted(&s).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let entry = promoted(&s).expect("the repeated loop should be compiled in the background");
+    assert_eq!(bound.call(10001).unwrap(), 9900);
+    assert_eq!(s.taken(), steps);
+    assert_eq!(bound.call(0).unwrap_err(), error);
+    s.limit = steps - 1;
+    assert!(s.call("sum", [10001.into()]).is_err());
+    s.limit = steps;
+    assert_eq!(s.call("sum", [10001.into()]).unwrap().int(), 9900);
+
+    std::fs::write(&file, format!("\n{source}function other(): int {{ return 1 }}\n")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(promoted(&s), Some(entry));
+    assert!(s.call("sum", [0.into()]).unwrap_err().contains(":6:"));
+    // New locations before the loop should not change its generated code.
+    std::fs::write(&file, format!("function other(n: int): int {{\n  return n + 1\n}}\n{source}")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(promoted(&s), Some(entry));
+    assert!(s.call("sum", [0.into()]).unwrap_err().contains(":8:"));
+    std::fs::write(&file, source.replace("n * 2", "n * 3")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(promoted(&s), None);
+    assert_eq!(s.call("sum", [20001.into()]).unwrap().int(), 14850);
+    assert_eq!(bound.call(20001).unwrap(), 9900);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[cfg(all(live, test, target_os = "linux"))]
+#[test]
+fn promoted_lists_and_literals_outlive_their_code_changes() {
+    use std::time::{Duration, Instant};
+    let file = std::env::temp_dir().join(format!("hot-values-{}.{}", std::process::id(), crate::NAME));
+    let source = r#"
+const FLOAT_BITS = 32
+type Row = { label: string, values: int[] }
+type State = { rows: Row[], x: number }
+function start(): State { return { rows: [{ label: "base", values: [1] }], x: 0.1 } }
+function update(ref s: State, amount: number): number {
+  for (let i = 0; i < 12; i++) {
+    s.rows.push({ label: "added", values: [i] })
+    s.rows[0].values[0] += 1
+    s.x += amount
+  }
+  return s.x
+}
+"#;
+    std::fs::write(&file, source).unwrap();
+    let mut script = Script::load(&file).unwrap();
+    let base = script.call("start", []).unwrap();
+    let update = script.quick::<(Value, f64), (f64, Value)>("update").unwrap();
+    let (cold, first) = update.call((base.clone(), 0.1)).unwrap();
+    let steps = script.taken();
+    let Code::Jit(code) = script.version.code() else { unreachable!() };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while code.promoted().is_none() && Instant::now() < deadline {
+        let (n, _) = update.call((base.clone(), 0.1)).unwrap();
+        assert_eq!(n.to_bits(), cold.to_bits());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(code.promoted().is_some());
+    let (hot, next) = update.call((base.clone(), 0.1)).unwrap();
+    assert_eq!(steps, script.taken());
+    assert_eq!(hot.to_bits(), cold.to_bits());
+    assert_eq!(format!("{first:?}"), format!("{next:?}"));
+    assert_eq!(base.get("rows.0.values.0").unwrap().int(), 1);
+    assert_eq!(next.get("rows.0.values.0").unwrap().int(), 13);
+    drop((first, base, update));
+    std::fs::write(&file, source.replace("added", "other")).unwrap();
+    assert!(script.reload_with(|_| Err::<(), _>("reject".into())).is_err());
+    assert!(script.reload().unwrap());
+    let adopted = script.adopt(&next).unwrap();
+    drop(script);
+    // Only the values now own their respective versions.
+    assert_eq!(next.get("rows.12.label").unwrap().text(), "added");
+    drop(next);
+    assert_eq!(adopted.get("rows.12.label").unwrap().text(), "added");
+    assert_eq!(adopted.get("rows.12.values.0").unwrap().int(), 11);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[cfg(all(live, test, target_os = "linux"))]
+#[test]
+fn promote_a_loop_with_a_separate_command_handler() {
+    use std::time::{Duration, Instant};
+    let file = std::env::temp_dir().join(format!("hot-call-{}.{}", std::process::id(), crate::NAME));
+    // Both sides can return early, so the handler remains a separate call.
+    let source = "function handle(ref count: int, step: int): boolean {
+  if (step > 0) {
+    if (step == 4) return false
+  } else {
+    if (step == 0) return false
+  }
+  count += step
+  return true
+}
+function apply(n: int): int {
+  let count = n
+  for (let i = 0; i < 10; i++) handle(count, i)
+  return count
+}\n";
+    std::fs::write(&file, source).unwrap();
+    let mut s = Script::load(&file).unwrap();
+    let apply = s.quick::<i64, i64>("apply").unwrap();
+    assert_eq!(apply.call(1).unwrap(), 42);
+    let steps = s.taken();
+    let overflow = apply.call(i64::MAX).unwrap_err();
+    assert!(overflow.contains(":7:"), "{overflow}");
+    let budget = s.limit;
+    s.limit = 2;
+    let limited = s.call("apply", [1.into()]).unwrap_err();
+    s.limit = budget;
+    let Code::Jit(code) = s.version.code() else { unreachable!() };
+    for _ in 0..32 { assert_eq!(apply.call(1).unwrap(), 42); }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while code.promoted().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let entry = code.promoted().expect("handler should compile with its caller");
+    assert_eq!(apply.call(1).unwrap(), 42);
+    assert_eq!(s.taken(), steps);
+    assert_eq!(apply.call(i64::MAX).unwrap_err(), overflow);
+    s.limit = 2;
+    assert_eq!(s.call("apply", [1.into()]).unwrap_err(), limited);
+    std::fs::write(&file, format!("function earlier(): int {{ return 1 }}\n{source}")).unwrap();
+    assert!(s.reload().unwrap());
+    let Code::Jit(code) = s.version.code() else { unreachable!() };
+    assert_eq!(code.promoted(), Some(entry));
+    assert!(s.call("apply", [i64::MAX.into()]).unwrap_err().contains("too long"));
+    s.limit = steps;
+    assert!(s.call("apply", [i64::MAX.into()]).unwrap_err().contains(":8:"));
+    std::fs::write(&file, source.replace("step == 4", "step == 3")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(s.call("apply", [1.into()]).unwrap().int(), 43);
+    assert_eq!(apply.call(1).unwrap(), 42);
+    std::fs::remove_file(file).unwrap();
 }

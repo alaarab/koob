@@ -1,0 +1,75 @@
+import { roll } from "./matches"
+
+type Volley = { shots: int, perHit: int }
+enum Exposure { AllHits, Dodged(int), AssumeHits(int) }
+
+function volley(revised: boolean): Volley {
+  return { shots: 6, perHit: revised ? 5 : 4 }
+}
+
+function damage(v: Volley, exposure: Exposure): int {
+  const hits = match (exposure) {
+    AllHits => v.shots
+    Dodged(n) => v.shots - n
+    AssumeHits(n) => n
+  }
+  return Math.max(0, Math.min(hits, v.shots)) * v.perHit
+}
+
+function tooltip(v: Volley): string {
+  return `${v.shots} shots, up to ${damage(v, Exposure.AllHits)} damage`
+}
+
+export function analysis(revised: boolean): string {
+  const v = volley(revised)
+  const hits = 3
+  return `${tooltip(v)}. Assuming ${hits} hits, ${damage(v, Exposure.AssumeHits(hits))} damage.`
+}
+
+// More agile opponents dodge more shots but deal less damage in return.
+// The last turn includes overkill. Its margin is the score of the match.
+function fight(seed: int, opponent: int, v: Volley, record: (dealt: int, margin: int) => void): int {
+  let rng = seed
+  let player = 180
+  let rival = 180
+  while (player > 0 && rival > 0) {
+    const dodged = opponent + roll(rng, 4)
+    const dealt = damage(v, Exposure.Dodged(dodged))
+    rival -= dealt
+    if (rival > 0) player -= 11 + roll(rng, 13) - opponent
+    record(dealt, player - rival)
+  }
+  return player - rival
+}
+
+export function play(seed: int, opponent: int, revised: boolean): int {
+  return fight(seed, opponent, volley(revised), (dealt, margin) => {})
+}
+
+function trace(seed: int, opponent: int, revised: boolean): string {
+  let turns: string[] = []
+  fight(seed, opponent, volley(revised), (dealt, margin) => turns.push(`${dealt}/${margin}`))
+  return "damage/margin " + turns.join(" ")
+}
+
+export function replay(seed: int, opponent: int): string {
+  return `old ${trace(seed, opponent, false)}\nnew ${trace(seed, opponent, true)}`
+}
+
+test("the tooltip and each exposure follow the same volley", () => {
+  expect(analysis(false)).toBe("6 shots, up to 24 damage. Assuming 3 hits, 12 damage.")
+  expect(analysis(true)).toBe("6 shots, up to 30 damage. Assuming 3 hits, 15 damage.")
+  const short: Volley = { shots: 2, perHit: 7 }
+  expect(tooltip(short)).toBe("2 shots, up to 14 damage")
+  expect(damage(short, Exposure.Dodged(1))).toBe(7)
+  expect(damage(short, Exposure.Dodged(3))).toBe(0)
+  expect(damage(short, Exposure.AssumeHits(3))).toBe(14)
+})
+
+test("the stronger volley ends the fight a turn earlier", () => {
+  expect(play(206, 0, false)).toBe(-14)
+  expect(play(206, 0, true)).toBe(51)
+  const old = "old damage/margin 16/-6 12/-12 20/-15 24/-12 24/-6 24/1 20/1 12/-7 16/-14"
+  const revised = "new damage/margin 20/-2 15/-5 25/-3 30/6 30/18 30/31 25/36 15/51"
+  expect(replay(206, 0)).toBe(old + "\n" + revised)
+})

@@ -46,8 +46,13 @@ impl Sink<'_> {
 ///
 /// # Safety
 /// What `parts`, `take`, `give` and `memory` say has to fit together, and `memory` has to name every byte of the type that isn't padding:
-/// values are made and read by it alone. So only the macros should write this.
+/// values are made and read by it alone. For numeric cells the indicated Rust fields must
+/// accept every bit pattern. Only the macros should write this.
 pub unsafe trait Flat: Sized {
+    #[doc(hidden)]
+    fn declare(_: &mut crate::Declarations) -> Result<&'static str, String> {
+        Err(format!("{} has no named declaration. Use fields! or cases!", std::any::type_name::<Self>()))
+    }
     #[doc(hidden)]
     fn parts(out: &mut Vec<Part>);
     /// What each part is called, or nothing where Rust has no name for it.
@@ -178,6 +183,28 @@ unsafe impl<T: Flat + 'static> Gives for Vec<T> {
         unsafe { rows.read(from.next()) }
     }
 }
+/// Lend a resident value to a quick call. The root stays in Rust even on failure.
+/// Only the slots cross the boundary. The rule gets its own copy on first change.
+unsafe impl Args for &Value {
+    type With<'a> = &'a Value;
+    fn takes(out: &mut Takes) {
+        Value::takes(out);
+    }
+    #[inline]
+    fn wrong(with: &&Value, bigs: &mut Bigs) -> bool {
+        Value::wrong(with, bigs)
+    }
+    #[inline]
+    fn fill(with: &Value, bigs: &mut Bigs, to: &mut Sink) {
+        let (Some(Big(Kind::Value(_, _, kinds))), Value::Object(o)) = (bigs.next.next(), with) else { unreachable!() };
+        // The call releases these references exactly as for a moved Value. Keep
+        // the outside count intact so a failed call can find the original.
+        unsafe { retain(kinds, &o.slots) };
+        let (slots, rest) = std::mem::take(&mut to.0).into_slice().split_at_mut(kinds.len());
+        slots.copy_from_slice(&o.slots);
+        to.0 = rest.iter_mut();
+    }
+}
 /// The state of a game goes in here and comes out again without a copy. If something else holds a part of it, such as a clone,
 /// that part is copied before it changes. A call that fails takes the state with it, so keep a clone if that can happen.
 unsafe impl Args for Value {
@@ -185,14 +212,19 @@ unsafe impl Args for Value {
     fn takes(out: &mut Takes) {
         out.big(None);
     }
+    #[inline]
     fn wrong(with: &Value, bigs: &mut Bigs) -> bool {
         let Some(Big(Kind::Value(version, ty, _))) = bigs.next.next() else { unreachable!() };
         !matches!(with, Value::Object(o) if o.ty == *ty && Arc::ptr_eq(&o.version, version))
     }
+    #[inline]
     fn fill(with: Value, bigs: &mut Bigs, to: &mut Sink) {
         let (Some(Big(Kind::Value(_, _, kinds))), Value::Object(mut o)) = (bigs.next.next(), with) else { unreachable!() };
+        let (slots, rest) = std::mem::take(&mut to.0).into_slice().split_at_mut(kinds.len());
+        slots.copy_from_slice(&o.slots);
+        to.0 = rest.iter_mut();
         unsafe { let_go(kinds, &o.slots) };
-        o.slots.drain(..).for_each(|x| to.next(x));
+        o.slots.clear();
         bigs.spare = Some(o);
     }
 }
@@ -200,21 +232,27 @@ unsafe impl Gives for Value {
     fn gives(out: &mut Takes) {
         out.big(None);
     }
+    #[inline]
     fn get(from: &mut Source, bigs: &mut Bigs) -> Value {
         let Some(Big(Kind::Value(version, ty, kinds))) = bigs.next.next() else { unreachable!() };
         let same = |o: &Object| o.ty == *ty && Arc::ptr_eq(&o.version, version);
         let mut o = bigs.spare.take().filter(same).unwrap_or_else(|| Object { version: version.clone(), ty: *ty, slots: vec![] });
-        o.slots.extend(kinds.iter().map(|_| from.next()));
+        let (slots, rest) = from.0.as_slice().split_at(kinds.len());
+        o.slots.extend_from_slice(slots);
+        from.0 = rest.iter();
         unsafe { hold(kinds, &o.slots) };
         Value::Object(o)
     }
 }
 macro_rules! number {
-    ($t:ty, $part:ident, $cell:expr, $take:expr, $give:expr $(, $names:expr)?) => {
+    ($t:ty $(=> $label:literal)?, $part:ident, $cell:expr, $take:expr, $give:expr $(, $names:expr)?) => {
         unsafe impl Flat for $t {
             fn parts(out: &mut Vec<Part>) {
                 out.push(Part::$part);
             }
+            $(fn declare(_: &mut crate::Declarations) -> Result<&'static str, String> {
+                Ok($label)
+            })?
             $(fn names(out: &mut Vec<Name>) {
                 $names(out)
             })?
@@ -231,15 +269,15 @@ macro_rules! number {
         args!($t);
     };
 }
-number!(i64, Int, Some(Cell::Int), |x| x, |x: &i64| *x);
-number!(f64, Float, Some(Cell::Float), |x| f64::from_bits(x as u64), |x: &f64| x.to_bits() as i64);
-number!(f32, Float, Some(Cell::Single), |x| f64::from_bits(x as u64) as f32, |x: &f32| (*x as f64).to_bits() as i64);
-number!(bool, Byte, Some(Cell::Byte), |x| x != 0, |x: &bool| *x as i64);
+number!(i64 => "int", Int, Some(Cell::Int), |x| x, |x: &i64| *x);
+number!(f64 => "number", Float, Some(Cell::Float), |x| f64::from_bits(x as u64), |x: &f64| x.to_bits() as i64);
+number!(f32 => "number", Float, Some(Cell::Single), |x| f64::from_bits(x as u64) as f32, |x: &f32| (*x as f64).to_bits() as i64);
+number!(bool => "boolean", Byte, Some(Cell::Byte), |x| x != 0, |x: &bool| *x as i64);
 // These run while the heap is locked.
-number!(String, Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
+number!(String => "string", Text, None, |x| unsafe { text_of(x) }, |x: &String| unsafe { jit_text(x.as_ptr(), x.len() as i64) });
 
 /// The number of an enum's case, counted from 0, for a program that doesn't know the code's enums. **Nothing notices when two
-/// cases change places in the code**, or whether there is a case with this number. `cases!` compares the names.
+/// cases change places in the code**. `quick`, `write` and Rust callback returns check the range. `cases!` compares the names too.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct UncheckedCase(pub u8);
@@ -321,11 +359,16 @@ tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 /// Makes structs whose fields go to and from the code by order, as with a tuple, but where the
 /// names have to be the same as well. So nothing can take the place of a field with the same type:
 ///
-///     koob::fields! {
-///         #[derive(Clone, Copy)]
-///         pub struct Taken { pub taken: i64, pub left: i64 }
-///     }
-///     let take = rules.quick::<i64, Taken>("take")?;
+/// ```rust
+/// # fn example(rules: &koob::Script) -> Result<(), String> {
+/// koob::fields! {
+///     #[derive(Clone, Copy)]
+///     pub struct Taken { pub taken: i64, pub left: i64 }
+/// }
+/// let take = rules.quick::<i64, Taken>("take")?;
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// A field can be another such struct. One in Rust can also be a part of one in the code.
 #[macro_export]
@@ -335,6 +378,11 @@ macro_rules! fields {
         unsafe impl $crate::Flat for $name {
             fn parts(out: &mut Vec<$crate::Part>) {
                 $(<$t as $crate::Flat>::parts(out);)+
+            }
+            fn declare(types: &mut $crate::Declarations) -> ::std::result::Result<&'static str, ::std::string::String> {
+                let name = stringify!($name).trim_start_matches("r#");
+                let fields = [$(format!("{}: {}", stringify!($field).trim_start_matches("r#"), <$t as $crate::Flat>::declare(types)?)),+];
+                types.define(name, format!("type {name} = {{ {} }}\n", fields.join(", ")))
             }
             fn names(out: &mut Vec<$crate::Name>) {
                 $($crate::names_within::<$t>(stringify!($field), out);)+
@@ -370,6 +418,11 @@ macro_rules! cases {
         unsafe impl $crate::Flat for $name {
             fn parts(out: &mut Vec<$crate::Part>) {
                 <$crate::UncheckedCase as $crate::Flat>::parts(out);
+            }
+            fn declare(types: &mut $crate::Declarations) -> ::std::result::Result<&'static str, ::std::string::String> {
+                let name = stringify!($name).trim_start_matches("r#");
+                let cases = [$(stringify!($case).trim_start_matches("r#")),+];
+                types.define(name, format!("enum {name} {{ {} }}\n", cases.join(", ")))
             }
             fn names(out: &mut Vec<$crate::Name>) {
                 $crate::names_of_cases(&[$(stringify!($case)),+], out);
@@ -455,8 +508,18 @@ fn parts<T: Flat>() -> Vec<Part> {
 
 // ---- Functions in Rust ----
 
-type Run = Box<dyn Fn(&[i64], &mut [i64]) + Send + Sync>;
+type Run = Arc<dyn Fn(&[i64], &mut [i64]) + Send + Sync>;
+#[derive(Clone)]
+// An explicit tag lets the usual case skip validation with a single comparison.
+#[repr(u8)]
+enum CaseCheck {
+    None,
+    Single(usize),
+    Nested(Arc<Types>, Ty),
+}
+#[derive(Clone)]
 struct Given {
+    check: CaseCheck,
     name: String,
     params: Vec<Part>,
     ret: Vec<Part>,
@@ -467,7 +530,9 @@ struct Given {
 /// Functions in Rust for the code to call. Each takes the place of one that the code has
 /// under the same name with `declare` in front, as in
 ///
-///     declare function raycast(from: Vec3, direction: Vec3): number { return -1 }
+/// ```js
+/// declare function raycast(from: Vec3, direction: Vec3): number { return -1 }
+/// ```
 ///
 /// Tests, and everything else that runs without the Rust program, use what is written there.
 #[derive(Clone, Default)]
@@ -479,14 +544,14 @@ impl Engine {
     /// there, because that isn't done with them. Scripts on several threads can call it at the same time. One that uses
     /// a `Value` of another script waits for that one, so two that do this with each other's can wait forever.
     pub fn give<A: Flat, R: Flat>(&mut self, name: &str, f: impl Fn(A) -> R + Send + Sync + 'static) {
-        let run: Run = Box::new(move |args, out| f(A::take(&mut Source(args.iter()))).give(&mut Sink(out.iter_mut())));
+        let run: Run = Arc::new(move |args, out| f(A::take(&mut Source(args.iter()))).give(&mut Sink(out.iter_mut())));
         self.0.retain(|g| g.name != name);
-        self.0.push(Arc::new(Given { name: name.into(), params: parts::<A>(), ret: parts::<R>(), names: [names::<A>(), names::<R>()], run }));
+        self.0.push(Arc::new(Given { check: CaseCheck::None, name: name.into(), params: parts::<A>(), ret: parts::<R>(), names: [names::<A>(), names::<R>()], run }));
     }
 
     /// The address of the function that takes this one's place, if there is one.
-    pub(super) fn find(&self, w: &Wanted) -> Result<Option<i64>, String> {
-        let Some(g) = self.0.iter().find(|g| g.name == w.name) else { return Ok(None) };
+    pub(super) fn find(&mut self, w: &Wanted, types: &Arc<Types>, ret: Option<Ty>) -> Result<Option<i64>, String> {
+        let Some(g) = self.0.iter_mut().find(|g| g.name == w.name) else { return Ok(None) };
         let all = |s: &[Slot]| s.iter().map(|&s| part(s)).collect::<Vec<_>>();
         for (what, code, rust, k) in [("takes", all(&w.params), &g.params, 0), ("returns", all(&w.ret), &g.ret, 1)] {
             if code != *rust {
@@ -501,28 +566,47 @@ impl Engine {
                 return Err(format!("line {}: `{}` {what} {other}", w.line, g.name));
             }
         }
+        // This script's declaration determines the valid cases. A reload can change them
+        // while the previous version is still callable through a Quick.
+        if g.names[1].iter().any(|n| n.number) {
+            Arc::make_mut(g).check = if let [one] = w.names[1].as_slice() {
+                // A single slot has no surrounding case that can change its meaning.
+                CaseCheck::Single(one.cases.len())
+            } else {
+                let ty = ret.ok_or_else(|| format!("line {}: missing return type for `{}`", w.line, w.name))?;
+                CaseCheck::Nested(types.clone(), ty)
+            };
+        }
         Ok(Some(&**g as *const Given as usize as i64))
     }
     /// The addresses of all that take another's place, by its number.
     #[cfg(live)]
-    pub(super) fn embed(&self, p: &Program, names: &Names, run: *mut super::Run) -> Result<jit::Embed, String> {
+    pub(super) fn embed(&mut self, p: &Program, names: &Names, run: *mut super::Run, types: &Arc<Types>) -> Result<jit::Embed, String> {
         let mut given = HashMap::new();
         for (i, w) in crate::ir::wanted(p, names) {
-            if let Some(at) = self.find(&w)? {
+            if let Some(at) = self.find(&w, types, Some(p.signatures[i].ret))? {
                 given.insert(i, at);
             }
         }
-        Ok(jit::Embed { run, given })
+        Ok(jit::Embed { run, given, kernel: None })
     }
 }
 
-/// Returns whether the function failed. A panic can't go through the code that called it.
+/// rt_given expects 0 on success, 1 for a panic and 2 for an invalid enum case.
+/// A panic can't go through the code that called it.
 #[no_mangle]
 unsafe extern "C" fn given_call(f: i64, args: *const i64, result: *mut i64) -> i64 {
     let f = &*(f as usize as *const Given);
     let args = std::slice::from_raw_parts(args, f.params.len());
     let result = std::slice::from_raw_parts_mut(result, f.ret.len());
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (f.run)(args, result))).is_err() as i64
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (f.run)(args, result);
+        match &f.check {
+            CaseCheck::Single(n) if result[0] as usize >= *n => 2,
+            CaseCheck::Nested(types, ty) if !types.cases_fit(*ty, 0, &|i| result[i]) => 2,
+            _ => 0,
+        }
+    })).unwrap_or(1)
 }
 
 // ---- Whole lists ----
@@ -550,6 +634,7 @@ fn runs<T: Flat>(cells: &[(u32, Cell)]) -> Option<Vec<Same>> {
 /// The items of a list type, to make lists out of many `T`.
 #[doc(hidden)]
 pub struct Rows {
+    raw_cases: bool,
     desc: i64,
     kinds: Vec<Slot>,
     cells: Arc<[(u32, Cell)]>,
@@ -560,10 +645,10 @@ pub struct Rows {
 impl Rows {
     fn new<T: Flat>(v: &Version, list: u32) -> Result<Rows, String> {
         let item = v.lists[list as usize];
-        v.fits::<T>(item)?;
+        let raw_cases = v.fits::<T>(item)?;
         let kinds = v.slots(item);
         let l = layout(&kinds, v.single);
-        Ok(Rows { desc: v.code().desc(list), runs: runs::<T>(&l.cells), kinds: kinds.into_owned(), cells: l.cells.into(), step: l.size as usize })
+        Ok(Rows { raw_cases, desc: v.code().desc(list), runs: runs::<T>(&l.cells), kinds: kinds.into_owned(), cells: l.cells.into(), step: l.size as usize })
     }
     /// The items of a list at `x`. This is for the `T` that `new` had.
     unsafe fn read<T: Flat>(&self, x: i64) -> Vec<T> {
@@ -573,12 +658,13 @@ impl Rows {
         let at = Place { at: (x as usize + HEADER) as *mut u8, cells: self.cells.clone(), first: 0 };
         Column { at, kinds: &self.kinds, len: len_of(x), step: self.step, runs: self.runs.as_deref() }.read()
     }
-    /// A new list. This is for the `T` that `new` had.
+    /// A new list, or a part of one if `enough` says that there is no memory. This is for the `T` that `new` had.
     unsafe fn list<T: Flat>(&self, items: &[T]) -> i64 {
-        let x = rt_list(self.desc, items.len() as i64);
-        if !items.is_empty() {
+        let x = jit_list(self.desc, items.len() as i64);
+        // It is also empty if there is no memory for it.
+        if len_of(x) > 0 {
             let at = Place { at: (x as usize + HEADER) as *mut u8, cells: self.cells.clone(), first: 0 };
-            Column { at, kinds: &self.kinds, len: items.len(), step: self.step, runs: self.runs.as_deref() }.fill(items, false);
+            Column { at, kinds: &self.kinds, len: items.len(), step: self.step, runs: self.runs.as_deref() }.fill(items);
         }
         x
     }
@@ -625,35 +711,84 @@ impl Column<'_> {
         });
         out
     }
-    /// Writes an item to each place, and lets go of what was there if there was something.
-    unsafe fn fill<T: Flat>(mut self, items: &[T], old: bool) {
+    /// Writes an item to each place, where nothing was before.
+    unsafe fn fill<T: Flat>(mut self, items: &[T]) {
         if let Some(runs) = self.runs {
             return self.copy(runs, items.as_ptr() as *mut u8, size_of::<T>(), false);
         }
-        let (count, old) = (self.kinds.len(), old && self.kinds.iter().any(|k| k.is_ref()));
-        with_slots::<64, _>(count, |slots| {
+        with_slots::<64, _>(self.kinds.len(), |slots| {
             for x in items {
                 x.give(&mut Sink(slots.iter_mut()));
-                if old {
-                    release(self.kinds, &self.at.all(count));
-                }
                 self.at.set_all(slots);
                 self.at.at = self.at.at.wrapping_add(self.step);
             }
         });
     }
+    /// Writes an item to each place, and lets go of what was there. Without memory for all of them, nothing changes.
+    unsafe fn replace<T: Flat>(mut self, items: &[T]) -> Result<(), String> {
+        if !self.kinds.iter().any(|k| k.is_ref()) {
+            self.fill(items);
+            return Ok(());
+        }
+        let count = self.kinds.len();
+        let mut new = vec![0; count * items.len()];
+        items.iter().zip(new.chunks_mut(count)).for_each(|(x, slots)| x.give(&mut Sink(slots.iter_mut())));
+        if let Err(why) = enough() {
+            new.chunks(count).for_each(|slots| release(self.kinds, slots));
+            return Err(why);
+        }
+        for slots in new.chunks(count) {
+            release(self.kinds, &self.at.all(count));
+            self.at.set_all(slots);
+            self.at.at = self.at.at.wrapping_add(self.step);
+        }
+        Ok(())
+    }
+}
+
+impl Types {
+    // Only inspect the active case. The same slot can describe different
+    // enums, or no enum at all, depending on the enclosing case.
+    fn cases_fit(&self, ty: Ty, at: usize, get: &dyn Fn(usize) -> i64) -> bool {
+        match ty {
+            // A raw case number can occupy the same byte as a boolean
+            // in another variant. Check the active type before storing it.
+            Ty::Bool => matches!(get(at), 0 | 1),
+            Ty::Struct(s) => self.structs[s as usize].fields.iter().all(|f| self.cases_fit(f.1, at + f.2, get)),
+            Ty::Enum(e) => self.enums[e as usize].cases.get(get(at) as usize).is_some_and(|case|
+                case.1.iter().all(|f| self.cases_fit(f.0, at + f.1, get))),
+            _ => true,
+        }
+    }
 }
 
 impl Version {
-    /// Checks that a `T` can stand for a value of a type.
-    fn fits<T: Flat>(&self, ty: Ty) -> Result<(), String> {
+    // Validate the whole column before replacing any of its old items.
+    unsafe fn check_cases<T: Flat>(&self, ty: Ty, items: &[T]) -> Result<(), String> {
+        let kinds = self.slots(ty);
+        with_slots::<64, _>(kinds.len(), |slots| {
+            for item in items {
+                item.give(&mut Sink(slots.iter_mut()));
+                let valid = self.cases_fit(ty, 0, &|i| slots[i]);
+                release(&kinds, slots);
+                enough()?;
+                if !valid {
+                    return Err(BAD_CASE.into());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Checks that a `T` fits and says whether it gives raw case numbers.
+    fn fits<T: Flat>(&self, ty: Ty) -> Result<bool, String> {
         let (code, rust) = (self.slots(ty).iter().map(|&s| part(s)).collect::<Vec<_>>(), parts::<T>());
         let (here, there) = (self.paths(ty), names::<T>());
         if code != rust {
             let other = other_type((&code, &here), (&rust, &there)).map(|other| format!("{} has {other}", self.show(ty)));
             return Err(other.unwrap_or_else(|| format!("{} is {code:?}, not {rust:?}", self.show(ty))));
         }
-        other_name(&here, &there).map_or(Ok(()), |other| Err(format!("{} has {other}", self.show(ty))))
+        other_name(&here, &there).map_or(Ok(there.iter().any(|n| n.number)), |other| Err(format!("{} has {other}", self.show(ty))))
     }
     /// For each slot of a type the type of the items, if the slot is a list and not a part of a map.
     fn lists_in(&self, t: Ty) -> Vec<Option<u32>> {
@@ -675,15 +810,34 @@ impl Lookup<'_> {
         let (ty, at) = self.find(path)?;
         if let Ty::List(l) = ty { Ok((l, at)) } else { Err(format!("{} is {}, not a list", place(path), self.version.show(ty))) }
     }
-    /// Reaches a field of a list's items. `field` can be "" for whole items.
-    unsafe fn column<T: Flat, R>(&self, list: &str, field: &str, f: impl FnOnce(Column) -> Result<R, String>) -> Result<R, String> {
-        let (l, at) = self.list(list)?;
+    /// A write needs the list itself to be unique as well as its ancestors.
+    unsafe fn items_for_access(&self, path: &str) -> Result<(Ty, i64), String> {
+        let (l, at) = self.list(path)?;
         let v = self.version;
         if self.access == Access::Write {
-            at.set(0, rt_unique(at.get(0), v.code().desc(l)));
+            at.set(0, unique(at.get(0), v.code().desc(l))?);
         }
+        Ok((v.lists[l as usize], at.get(0)))
+    }
+    /// Only a complete, contiguous match can be borrowed. In particular, a
+    /// bool or enum in Rust cannot represent every possible byte in a list.
+    unsafe fn numeric<T: Flat + Copy>(&self, path: &str) -> Result<(*mut T, usize), String> {
+        let (list, at) = self.list(path)?;
+        let rows = Rows::new::<T>(self.version, list)?;
         let x = at.get(0);
-        let mut ty = v.lists[l as usize];
+        let (size, len) = (size_of::<T>(), len_of(x));
+        let data = (x as usize + HEADER) as *mut T;
+        if size == 0 || rows.step != size || rows.runs.as_deref() != Some(&[(0, 0, size)])
+            || rows.kinds.iter().any(|s| !matches!(s, Slot::Int | Slot::Float))
+            || len > isize::MAX as usize / size || !data.is_aligned() || align_of::<T>() > 8 {
+            return Err(format!("{} needs matching numeric fields without padding to borrow as a slice", place(path)));
+        }
+        Ok((data, len))
+    }
+    /// Reaches a field of a list's items. `field` can be "" for whole items.
+    unsafe fn column<T: Flat, R>(&self, list: &str, field: &str, f: impl FnOnce(Option<Ty>, Column) -> Result<R, String>) -> Result<R, String> {
+        let v = self.version;
+        let (mut ty, x) = self.items_for_access(list)?;
         let step = layout(&v.slots(ty), v.single).size as usize;
         let mut at = v.items(x, ty)(0);
         for name in field.split('.').filter(|n| !n.is_empty()) {
@@ -691,16 +845,127 @@ impl Lookup<'_> {
             let f = s.iter().find(|f| f.0 == name).ok_or_else(|| format!("{} has no `{name}`", v.show(ty)))?;
             (ty, at) = (f.1, at.part(f.2));
         }
-        v.fits::<T>(ty)?;
+        let raw_cases = v.fits::<T>(ty)?;
         let kinds = v.slots(ty);
         let runs = runs::<T>(&at.cells[at.first..][..kinds.len()]);
-        f(Column { at, kinds: &kinds, len: len_of(x), step, runs: runs.as_deref() })
+        f(raw_cases.then_some(ty), Column { at, kinds: &kinds, len: len_of(x), step, runs: runs.as_deref() })
+    }
+}
+
+/// A resident numeric list. Its Rust layout was checked once. Borrow its
+/// items from Rust or pass `list.value()` to a quick function taking `&Value`.
+pub struct List<T> {
+    value: Value,
+    item: std::marker::PhantomData<T>,
+}
+
+impl<T: Flat + Copy> List<T> {
+    /// The underlying value, also for snapshots and adoption after reload.
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// The list cannot be replaced through the shared reference returned by
+    /// `value`. Its length and layout stay fixed for the life of this wrapper.
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        let Value::Object(o) = &self.value else { unreachable!() };
+        let x = o.slots[0];
+        // into_list checked every cell, stride, alignment and byte count.
+        unsafe { std::slice::from_raw_parts((x as usize + HEADER) as *const T, len_of(x)) }
+    }
+
+    /// Write in place unless a snapshot or another value shares these items.
+    pub fn as_mut_slice(&mut self) -> Result<&mut [T], String> {
+        let Value::Object(o) = &self.value else { unreachable!() };
+        {
+            let _heap = o.version.heap.lock();
+            let x = o.slots[0];
+            // One live reference, held by this wrapper alone. No other
+            // value can acquire a reference during this exclusive borrow.
+            unsafe {
+                if *(x as *const i64) == HELD + 1 {
+                    return Ok(std::slice::from_raw_parts_mut((x as usize + HEADER) as *mut T, len_of(x)));
+                }
+            }
+        }
+        self.value.slice_mut("")
+    }
+}
+
+impl Script {
+    /// Copy Rust numbers or named numeric records in once. Later calls borrow
+    /// the same storage. The module must use exactly one matching list type.
+    pub fn list<T: Flat + Copy>(&self, items: &[T]) -> Result<List<T>, String> {
+        let name = T::declare(&mut crate::Declarations::default())?;
+        let v = &self.version;
+        let mut lists = v.lists.iter().enumerate().filter(|(_, &ty)| matches!(ty, Ty::Int | Ty::Float | Ty::Struct(_)) && v.show(ty) == name);
+        let (l, _) = lists.next().ok_or_else(|| format!("there is no list of `{name}`"))?;
+        if lists.next().is_some() {
+            return Err(format!("more than one list type is named `{name}[]`"));
+        }
+        let l = l as u32;
+        let rows = Rows::new::<T>(v, l)?;
+        let value = {
+            let _heap = v.heap.lock();
+            unsafe {
+                let x = rows.list(items);
+                enough().inspect_err(|_| rt_release(x))?;
+                if len_of(x) != items.len() {
+                    rt_release(x);
+                    return Err("not enough memory for this list".into());
+                }
+                Value::Object(Object::with(v, Ty::List(l), vec![x]))
+            }
+        };
+        value.into_list()
+    }
+}
+
+impl Value {
+    /// Check a whole numeric list once for repeated use from Rust.
+    pub fn into_list<T: Flat + Copy>(self) -> Result<List<T>, String> {
+        self.slice::<T>("")?;
+        Ok(List { value: self, item: std::marker::PhantomData })
     }
 }
 
 impl Value {
     fn list(&self) -> Result<&Object, String> {
         if let Value::Object(o) = self { Ok(o) } else { Err(format!("{self:?} holds no lists")) }
+    }
+    /// Borrows a list of numbers or numeric records in place. Use `""` for a list
+    /// that is the value itself. Rust and the code must have identical layouts,
+    /// including precision and field order. Use `read` when conversion is needed.
+    pub fn slice<T: Flat + Copy>(&self, path: &str) -> Result<&[T], String> {
+        let o = self.list()?;
+        let _heap = o.version.heap.lock();
+        unsafe {
+            let (at, len) = o.lookup().numeric::<T>(path)?;
+            // The borrowed root keeps every item alive and prevents writes through
+            // any other value. The heap never moves a live allocation.
+            Ok(std::slice::from_raw_parts(at, len))
+        }
+    }
+
+    /// Borrows items for writing. A snapshot keeps its old items. Only the lists
+    /// shared on the way to this one need copying. The length cannot change.
+    pub fn slice_mut<T: Flat + Copy>(&mut self, path: &str) -> Result<&mut [T], String> {
+        let Value::Object(o) = self else { return Err("this value holds no lists".into()) };
+        let version = o.version.clone();
+        let _heap = version.heap.lock();
+        unsafe {
+            // Check before detaching anything, including read-only map keys.
+            let (_, len) = Lookup { access: Access::CheckWrite, ..o.lookup() }.numeric::<T>(path)?;
+            if len == 0 {
+                return Ok(&mut []);
+            }
+            let (_, x) = o.change(|lookup| lookup.items_for_access(path))?;
+            let at = (x as usize + HEADER) as *mut T;
+            // change restored the outside count. The exclusive root borrow and
+            // uniqueness along the whole path exclude all other item accesses.
+            Ok(std::slice::from_raw_parts_mut(at, len))
+        }
     }
     /// How many items the list or map at a path has.
     pub fn len_at(&self, path: &str) -> Result<usize, String> {
@@ -716,7 +981,7 @@ impl Value {
     pub fn read<T: Flat>(&self, list: &str, field: &str) -> Result<Vec<T>, String> {
         let o = self.list()?;
         let _heap = o.version.heap.lock();
-        unsafe { o.lookup().column::<T, _>(list, field, |c| Ok(c.read())) }
+        unsafe { o.lookup().column::<T, _>(list, field, |_, c| Ok(c.read())) }
     }
     /// Changes one field of all items of a list. If the field's name is empty, the items take
     /// the place of what the list had. Otherwise there has to be one for each item.
@@ -729,17 +994,24 @@ impl Value {
         unsafe { o.change(|o| {
             if field.is_empty() {
                 let (l, at) = o.list(list)?;
-                let new = Rows::new::<T>(&version, l)?.list(&items);
+                let rows = Rows::new::<T>(&version, l)?;
+                if rows.raw_cases {
+                    version.check_cases(version.lists[l as usize], &items)?;
+                }
+                let new = rows.list(&items);
+                enough().inspect_err(|_| rt_release(new))?;
                 rt_release(at.get(0));
                 at.set(0, new);
                 return Ok(());
             }
-            o.column::<T, _>(list, field, |c| {
+            o.column::<T, _>(list, field, |ty, c| {
                 if c.len != items.len() {
                     return Err(format!("{} has {} items, not {}", place(list), c.len, items.len()));
                 }
-                c.fill(&items, true);
-                Ok(())
+                if let Some(ty) = ty {
+                    version.check_cases(ty, &items)?;
+                }
+                c.replace(&items)
             })
         }) }
     }
@@ -757,7 +1029,8 @@ impl Value {
                 return Err(format!("there is no item `{i}` in a list of {}", len_of(old)));
             }
             let empty = if rows.contains(&None) { v.default_slots(item)? } else { vec![] };
-            let new = rt_list(v.code().desc(l), rows.len() as i64);
+            let new = jit_list(v.code().desc(l), rows.len() as i64);
+            enough()?;
             let (from, to, kinds) = (v.items(old, item), v.items(new, item), v.slots(item));
             for (k, row) in rows.iter().enumerate() {
                 let slots = match row {
@@ -780,7 +1053,7 @@ impl Value {
 impl Script {
     /// The names and types of a struct's fields.
     pub fn fields(&self, name: &str) -> Option<Vec<(String, String)>> {
-        let s = self.version.structs.iter().find(|s| s.name == name)?;
+        let s = &self.version.structs[self.struct_index(name).ok()?];
         Some(s.fields.iter().map(|f| (f.0.clone(), self.version.show(f.1))).collect())
     }
     /// Whether the code has `const FLOAT_BITS = 32`.
@@ -789,7 +1062,8 @@ impl Script {
     }
     /// The names of an enum's cases.
     pub fn cases(&self, name: &str) -> Option<Vec<String>> {
-        let e = self.version.enums.iter().find(|e| e.name == name)?;
+        let i = Self::type_index(name, "enum", self.version.enums.iter().map(|e| (e.name.as_str(), e.home[0].as_str()))).ok()?;
+        let e = &self.version.enums[i];
         Some(e.cases.iter().map(|c| c.0.clone()).collect())
     }
     /// The types of a function's parameters, and what it returns. The new values of `ref` parameters come after that.
@@ -811,6 +1085,8 @@ fn with_slots<const N: usize, R>(n: usize, f: impl FnOnce(&mut [i64]) -> R) -> R
     f(zeros(&mut local[..n]))
 }
 
+const BAD_CASE: &str = "this enum has no case with that number. Use `cases!` to match the names";
+
 /// A function whose types were compared with Rust's once, so that a call only copies numbers.
 /// It stays the function of the code that it came from, also after a reload.
 pub struct Quick<A, R> {
@@ -820,6 +1096,9 @@ pub struct Quick<A, R> {
     held: Vec<usize>,
     /// Which argument slots need rounding before the call, even without optimization.
     singles: Vec<usize>,
+    /// Only arguments supplied through UncheckedCase need a range check.
+    checks: Vec<(usize, Ty)>,
+    refs: Vec<usize>,
     params: usize,
     gives: usize,
     /// The arguments that are lists or whole values, in order, and the same for the results.
@@ -836,20 +1115,46 @@ pub struct Quick<A, R> {
 impl Script {
     /// Finds a function to call often. Parameters come as one value, or as a tuple.
     ///
-    ///     let step = rules.quick::<([f32; 3], f64), [f32; 3]>("step")?;
-    ///     at = step.call((at, 1.0 / 60.0))?;
+    /// ```rust
+    /// # fn example(rules: &koob::Script) -> Result<(), String> {
+    /// # let mut at = [0.0; 3];
+    /// let step = rules.quick::<([f32; 3], f64), [f32; 3]>("step")?;
+    /// at = step.call((at, 1.0 / 60.0))?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// A slice stands for a list. The types of its items are only compared here as well:
     ///
-    ///     let pick = rules.quick::<(&[Item], i64), i64>("pick")?;
-    ///     let best = pick.call((&near, had))?;
+    /// ```rust
+    /// # fn example(rules: &koob::Script) -> Result<(), String> {
+    /// # type Item = i64;
+    /// # let near = vec![1_i64, 3];
+    /// # let had = 0;
+    /// let pick = rules.quick::<(&[Item], i64), i64>("pick")?;
+    /// let best = pick.call((&near, had))?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// A `Value` stands for a whole struct, such as the state of a game with all of its lists, and a `Vec` for a list that
     /// comes back. What the function returns comes first, and then its `ref` parameters. With
     /// `function step(ref world: World, events: Event[]): Hit[]` in the code:
     ///
-    ///     let step = rules.quick::<(Value, &[Event]), (Vec<Hit>, Value)>("step")?;
-    ///     let (hits, world) = step.call((world, &events))?;
+    /// ```rust
+    /// # fn example(rules: &koob::Script, world: koob::Value) -> Result<(), String> {
+    /// # use koob::Value;
+    /// # type Event = i64;
+    /// # type Hit = i64;
+    /// # let events = vec![1_i64];
+    /// let step = rules.quick::<(Value, &[Event]), (Vec<Hit>, Value)>("step")?;
+    /// let (hits, world) = step.call((world, &events))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Pass `&Value` to keep the original even if a call fails. The rule shares lists until
+    /// it changes them. For an in-place update, move the `Value` instead.
     ///
     /// Two fields of the same type, or two cases of an enum, that change places in the code go unnoticed here, unless Rust
     /// has names for them too, see `fields!` and `cases!`.
@@ -870,16 +1175,19 @@ impl Script {
         A::takes(&mut a);
         R::gives(&mut r);
         let params: Vec<_> = f.params.iter().map(|p| p.0).collect();
-        let (takes, _, _) = v.matching(&params, a).map_err(|why| format!("`{name}` takes {why}"))?;
-        let (gives, ret, whole) = v.matching(&f.gives, r).map_err(|why| format!("`{name}` returns {why}"))?;
+        let mut checks = vec![];
+        let (takes, mut refs, owned) = v.matching(&params, a, &mut checks).map_err(|why| format!("`{name}` takes {why}"))?;
+        let (gives, ret, whole) = v.matching(&f.gives, r, &mut vec![]).map_err(|why| format!("`{name}` returns {why}"))?;
+        // If a check fails, the call has yet to take ownership of any argument.
+        refs.extend(owned);
         let [params, all] = [&params, &f.gives].map(|types| types.iter().map(|&t| v.count(t)).sum());
-        Ok(Quick { version: v.clone(), call: f.call, held, singles, params, gives: all, bigs: [takes, gives], ret, whole, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
+        Ok(Quick { version: v.clone(), call: f.call, held, singles, checks, refs, params, gives: all, bigs: [takes, gives], ret, whole, limit: self.limit, stamps: self.stamps.clone(), types: std::marker::PhantomData })
     }
 }
 impl Version {
     /// Compares what the code has with what Rust has. Gives the lists and whole values among it, and which of the slots are
     /// texts and lists outside of whole values.
-    fn matching(self: &Arc<Self>, types: &[Ty], rust: Takes) -> Result<(Vec<Big>, Vec<usize>, Vec<usize>), String> {
+    fn matching(self: &Arc<Self>, types: &[Ty], rust: Takes, checks: &mut Vec<(usize, Ty)>) -> Result<(Vec<Big>, Vec<usize>, Vec<usize>), String> {
         let kinds: Vec<Slot> = types.iter().flat_map(|&t| self.slots(t).into_owned()).collect();
         let code: Vec<Part> = kinds.iter().map(|&s| part(s)).collect();
         let here: Vec<Name> = types.iter().flat_map(|&t| self.paths(t)).collect();
@@ -918,17 +1226,37 @@ impl Version {
         if let Some(other) = other_name(&here, &names) {
             return Err(other);
         }
+        let mut start = 0;
+        for &ty in types {
+            let end = start + self.count(ty);
+            if names[start..end].iter().any(|n| n.number) {
+                checks.push((start, ty));
+            }
+            start = end;
+        }
         let items: Vec<_> = types.iter().flat_map(|&t| self.lists_in(t)).collect();
         let bigs = bigs.into_iter().map(|(at, big)| Ok(match big {
             Err(ty) => Big(Kind::Value(self.clone(), ty, self.slots(ty).into_owned())),
-            Ok(fitting) => Big(Kind::List(fitting(self, items[at].ok_or("a map, not a list")?).map_err(|why| format!("a list: {why}"))?)),
+            Ok(fitting) => {
+                let list = items[at].ok_or("a map, not a list")?;
+                let rows = fitting(self, list).map_err(|why| format!("a list: {why}"))?;
+                if rows.raw_cases {
+                    checks.push((at, Ty::List(list)));
+                }
+                Big(Kind::List(rows))
+            }
         })).collect::<Result<_, String>>()?;
         let (whole, ret) = (0..kinds.len()).filter(|&k| kinds[k].is_ref()).partition(|k| whole.contains(k));
         Ok((bigs, ret, whole))
     }
 }
+#[inline]
 fn zeros(room: &mut [MaybeUninit<i64>]) -> &mut [i64] {
-    room.fill(MaybeUninit::new(0));
+    if let [one] = room {
+        one.write(0);
+    } else {
+        room.fill(MaybeUninit::new(0));
+    }
     // Each of them has a value now.
     unsafe { &mut *(room as *mut [MaybeUninit<i64>] as *mut [i64]) }
 }
@@ -947,6 +1275,35 @@ impl<A: Args, R: Gives> Quick<A, R> {
         let _heap = self.version.heap.lock();
         let mut bigs = Bigs { next: self.bigs[0].iter(), spare: None };
         A::fill(args, &mut bigs, &mut Sink(from.iter_mut()));
+        // Until the call, the arguments that the heap has still belong to this function.
+        let give_up = |from: &[i64], why| {
+            self.refs.iter().for_each(|&i| unsafe { rt_release(from[i]) });
+            Err(why)
+        };
+        if !self.refs.is_empty() {
+            if let Err(why) = enough() {
+                return give_up(from, why);
+            }
+        }
+        for &(at, ty) in &self.checks {
+            let v = &self.version;
+            let valid = if let Ty::List(l) = ty {
+                let item = v.lists[l as usize];
+                let list = from[at];
+                unsafe {
+                    let row = v.items(list, item);
+                    (0..len_of(list)).all(|i| {
+                        let p = row(i);
+                        v.cases_fit(item, 0, &|j| p.get(j))
+                    })
+                }
+            } else {
+                v.cases_fit(ty, at, &|i| from[i])
+            };
+            if !valid {
+                return give_up(from, BAD_CASE.into());
+            }
+        }
         for &k in &self.singles {
             from[k] = (f64::from_bits(from[k] as u64) as f32 as f64).to_bits() as i64;
         }
@@ -960,12 +1317,93 @@ impl<A: Args, R: Gives> Quick<A, R> {
         // Also if reading the result panics. Then no `Value` has what comes after that place.
         struct Done<'a>(&'a [usize], &'a [usize], &'a [i64], Source<'a>);
         impl Drop for Done<'_> {
+            #[inline]
             fn drop(&mut self) {
+                for &k in self.0 {
+                    unsafe { rt_release(self.2[k]) }
+                }
+                // A whole value already read owns all its slots.
                 let read = self.2.len() - self.3.0.len();
-                self.0.iter().chain(self.1.iter().filter(|&&k| k >= read)).for_each(|&k| unsafe { rt_release(self.2[k]) });
+                for &k in self.1 {
+                    if k >= read {
+                        unsafe { rt_release(self.2[k]) }
+                    }
+                }
             }
         }
         let mut done = Done(&self.ret, &self.whole, to, Source(to.iter()));
         Ok(R::get(&mut done.3, &mut bigs))
+    }
+}
+
+
+/// A numeric rule applied to many independent inputs in order. Obtained from
+/// `Script::batch`. Binding and reloading work as for `Quick`.
+pub struct Batch<A, R>(Quick<A, R>);
+
+impl Script {
+    /// Bind one rule for a slice of calls. Each row must consist entirely of
+    /// 64-bit numbers, in slot order, without padding or conversions. For
+    /// example, two integer arguments fit `[i64; 2]`. Use `quick` for other types.
+    pub fn batch<A: Flat + Args + Copy, R: Flat + Gives + Copy>(&self, name: &str) -> Result<Batch<A, R>, String> {
+        let quick = self.quick::<A, R>(name)?;
+        let v = &self.version;
+        let f = &v.functions[name];
+        // The normal signature check includes names. Check actual storage
+        // against the code as well: this path never calls Flat::give or take.
+        fn direct<T: Flat>(v: &Version, types: impl Iterator<Item = Ty>) -> bool {
+            let mut memory = vec![];
+            T::memory(0, &mut memory);
+            let slots = types.flat_map(|t| v.slots(t).into_owned());
+            let mut count = 0;
+            for slot in slots {
+                let cell = match slot {
+                    Slot::Int => Cell::Int,
+                    Slot::Float if !v.single => Cell::Float,
+                    _ => return false,
+                };
+                if memory.get(count) != Some(&(count * 8, Some(cell))) {
+                    return false;
+                }
+                count += 1;
+            }
+            count > 0 && memory.len() == count && size_of::<T>() == count * 8 && align_of::<T>() >= align_of::<i64>()
+        }
+        if !direct::<A>(v, f.params.iter().map(|p| p.0)) || !direct::<R>(v, f.gives.iter().copied()) {
+            return Err(format!("`{name}` needs contiguous 64-bit numbers for a batch. Use quick for conversions"));
+        }
+        Ok(Batch(quick))
+    }
+}
+
+impl<A, R> Batch<A, R> {
+    /// Fill one output per input. Stops at the first error and reports its
+    /// zero-based index. Only earlier rows have complete results. Later rows
+    /// stay untouched. Each call gets the script's step limit at binding.
+    pub fn call(&self, input: &[A], output: &mut [R]) -> Result<(), String> {
+        extern "C" {
+            fn jit_batch(call: Call, steps: i64, given: *const i64, input: *const u8, output: *mut u8,
+                         len: usize, in_bytes: usize, out_bytes: usize, index: *mut usize, report: *mut Report) -> i32;
+        }
+        if input.len() != output.len() {
+            return Err(format!("{} batch inputs need as many outputs, got {}", input.len(), output.len()));
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        let q = &self.0;
+        let _heap = q.version.heap.lock();
+        let mut report = Report::empty();
+        let mut index = 0;
+        // Binding verified complete numeric rows. The slices cannot overlap,
+        // and every result bit pattern is valid even if the call stops early.
+        let error = unsafe {
+            jit_batch(q.call, q.limit, q.version.given.as_ptr(), input.as_ptr().cast(), output.as_mut_ptr().cast(),
+                      input.len(), size_of::<A>(), size_of::<R>(), &mut index, &mut report)
+        };
+        if error != 0 {
+            return Err(format!("batch item {index}: {}", failure(&q.version, &q.stamps, report)));
+        }
+        Ok(())
     }
 }

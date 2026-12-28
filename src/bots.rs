@@ -51,6 +51,9 @@ pub struct Game {
     at: (usize, u32),
     pub size: (f32, f32),
     pub draws: bool,
+    pub result: bool,
+    /// Reconstructing the input and printing the states must repeat this start.
+    random_start: bool,
     /// Whether drawing uses chance.
     chance: bool,
     /// Whether there is a `bot`, and whether it takes a number for chance.
@@ -71,11 +74,14 @@ pub struct Game {
 
 impl Game {
     pub fn of(p: &Program) -> Result<Game, String> {
+        Self::with_hashes(p, &hash::hash(p))
+    }
+    fn with_hashes(p: &Program, h: &hash::Hashes) -> Result<Game, String> {
         let start = entry(p, "start").ok_or("a game needs a function `start`, which returns its first state")?;
         let world = p.signatures[start].ret;
         let show = p.show(world);
-        if !p.signatures[start].params.is_empty() || p.funcs[start].1.uses != 0 || world == Ty::Unit {
-            return Err("`start` takes no parameters, has no side effects, and returns the game's first state".into());
+        if !p.signatures[start].params.is_empty() || p.funcs[start].1.uses & !RANDOM != 0 || world == Ty::Unit {
+            return Err("`start` takes no parameters, may use only Random, and returns the game's first state".into());
         }
         let types = |f: usize| p.signatures[f].params.iter().map(|q| q.1).collect::<Vec<_>>();
         let step = ["update", "step"].into_iter().find_map(|n| Some((n, entry(p, n)?)));
@@ -111,7 +117,6 @@ impl Game {
             }).collect(),
             _ => vec![],
         };
-        let h = hash::hash(p);
         let mut all = blake3::Hasher::new();
         let size = web::size(p);
         // Generated finger movements use these even when no game function does.
@@ -142,11 +147,13 @@ impl Game {
             at: (p.funcs[func].0, p.funcs[func].1.line),
             size,
             draws: entry(p, "draw").is_some_and(|f| types(f) == [world] && p.signatures[f].gives() == Some(Ty::Unit)),
+            result: crate::replay::result(p, world).is_some(),
             bot,
             parts,
             fields,
             whole: coder.code(input, "input"),
             coders: coder.made.iter().map(|m| &*m.1).collect(),
+            random_start: p.funcs[start].1.uses & RANDOM != 0,
             chance: entry(p, "draw").is_some_and(|f| p.funcs[f].1.uses & RANDOM != 0),
             rules,
             own_no_input: !matches!(p.names.find("noInput").and_then(|n| p.by_name.get(&n)), Some(&Global::Func(i)) if p.funcs[i].0 == 0),
@@ -199,7 +206,8 @@ impl Game {
         let first = if self.keys { format!("let input = {no_input}()\n") } else { String::new() };
         let turn = if self.keys { format!("input = {call}") } else { format!("const input = {call}") };
         let end = if self.draws { "draw(world)" } else { "" };
-        let uses = if self.draws { " uses Console, Canvas, Clock, Random" } else { "" };
+        let start_uses = if self.random_start { " uses Random" } else { "" };
+        let uses = if self.draws { " uses Console, Canvas, Clock, Random" } else { start_uses };
         let mut simpler = String::new();
         let mut zeros = String::new();
         let mut zeros_alike = String::new();
@@ -235,7 +243,8 @@ function {MADE}.run(game: int, steps: int): int{uses} {{
   {end}
   return 0
 }}
-function {MADE}.inputs(game: int, steps: int): {input}[] {{
+function {MADE}.inputs(game: int, steps: int): {input}[]{start_uses} {{
+  Play.game(game)
   let world = start()
   let all: {input}[] = []
   {first}for (let step = 0; step < steps; step++) {{
@@ -304,7 +313,8 @@ function {MADE}.show(inputs: {input}[], i: int): string {{
   const input = inputs[i]
 {shown}
 }}
-function {MADE}.states(inputs: {input}[]): string[] {{
+function {MADE}.states(inputs: {input}[], game: int): string[]{start_uses} {{
+  Play.game(game)
   let world = start()
   let before = world
   for (const input of inputs) {{
@@ -580,7 +590,7 @@ impl Player<'_> {
     fn script(&mut self, fault: &Fault, inputs: &Value, number: i64) -> String {
         let mut out = String::new();
         let draws = matches!(fault, Fault::Crash(..)) && self.game.draws;
-        if draws && self.game.chance {
+        if self.game.random_start || draws && self.game.chance {
             writeln!(out, "chance {number}").unwrap();
         }
         let time = |step: i64| format!("{:.2}", step as f64 / STEPS);
@@ -653,7 +663,11 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
             Err(e) => {
                 // Reconstructing the moves calls start and the bot again. Report the original failure.
                 let Fault::Crash(at, why) = &fault else { return Err(e) };
-                out.found = Some(crash(at, why, count, None));
+                let mut found = crash(at, why, count, None);
+                // The seed is what such a bot can be called with again, in a test.
+                let seed = if game.bot == Some(true) { format!(", with the seed {}", out.games * 1000003 + (count - 1) * 64) } else { String::new() };
+                found.text = format!("{why}, on turn {count} of game {}{seed}", out.games);
+                out.found = Some(found);
                 break;
             }
         };
@@ -681,7 +695,7 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
             Fault::Rule(r) => {
                 let r = &game.rules[*r];
                 let mut text = format!("this was true after {}", after(count));
-                if let Ok(states) = player.call("states", [inputs]) {
+                if let Ok(states) = player.call("states", [inputs, out.games.into()]) {
                     let states: Vec<String> = states.object().items().into_iter().map(Value::text).collect();
                     if states.iter().all(|s| s.len() < 400) {
                         text += &format!("\n    before: {}\n    after:  {}", states[0], states[1]);
@@ -699,12 +713,46 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
 /// What `test` has to say about the rules.
 #[derive(Default)]
 pub struct Tried {
-    pub failed: Vec<(Option<(usize, u32)>, String, String)>,
+    pub failed: Vec<Failure>,
     pub passed: usize,
     pub cached: usize,
     /// How many games the bots played now, and how long.
     pub games: i64,
     pub seconds: f64,
+}
+
+type Failure = (Option<(usize, u32)>, String, String);
+
+/// What a test run needs after the checked program and its hashes go away.
+pub struct Games {
+    game: Game,
+    replays: Vec<PathBuf>,
+    all: Hash,
+}
+
+impl Games {
+    pub fn prepare(p: &Program, h: &hash::Hashes, paths: Result<Vec<PathBuf>, String>) -> Result<Option<Self>, Failure> {
+        let replays = paths.map_err(|e| (None, e, "could not list recordings".into()))?;
+        if replays.is_empty() && p.rules.is_empty() {
+            return Ok(None);
+        }
+        let game = Game::with_hashes(p, h).map_err(|e| match p.rules.first() {
+            Some((file, rule)) => (Some((*file, rule.line)), format!("never \"{}\"", rule.title), e),
+            None => (None, replays[0].display().to_string(), e),
+        })?;
+        // A recording can use anything in the program, including a function
+        // neither the game nor its rules call. Only its own text varies later.
+        let all = if replays.is_empty() { [0; 32] } else { hash::everything(p, h) };
+        Ok(Some(Self { game, replays, all }))
+    }
+}
+
+/// Reading a pipe as a recording could wait forever.
+pub(crate) fn read_recording(path: &std::path::Path) -> std::io::Result<String> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("expected a recording file"));
+    }
+    std::fs::read_to_string(path)
 }
 
 impl Project {
@@ -713,64 +761,57 @@ impl Project {
         dir.join(FOLDER)
     }
 
-    pub(crate) fn replay_paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<_> = std::fs::read_dir(self.replays()).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        paths.retain(|p| p.extension().is_some_and(|x| x == END));
+    pub(crate) fn replay_paths(&self) -> Result<Vec<PathBuf>, String> {
+        let dir = self.replays();
+        let error = |e| format!("{}: {e}", dir.display());
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.is_symlink() => return Ok(vec![]),
+            Err(e) => return Err(error(e)),
+        };
+        let mut paths = vec![];
+        for entry in entries {
+            let path = entry.map_err(error)?.path();
+            if path.extension().is_some_and(|x| x == END) {
+                paths.push(path);
+            }
+        }
         paths.sort();
-        paths
+        Ok(paths)
     }
 
     /// Watch the contents too, since a quick edit can keep both the size and timestamp.
-    pub fn replay_hashes(&self) -> Vec<(PathBuf, Result<blake3::Hash, std::io::ErrorKind>)> {
-        self.replay_paths().into_iter().map(|path| {
-            let hash = std::fs::read(&path).map(|bytes| blake3::hash(&bytes)).map_err(|e| e.kind());
+    pub fn replay_hashes(&self) -> Result<Vec<(PathBuf, Result<blake3::Hash, std::io::ErrorKind>)>, String> {
+        Ok(self.replay_paths()?.into_iter().map(|path| {
+            let hash = read_recording(&path).map(|text| blake3::hash(text.as_bytes())).map_err(|e| e.kind());
             (path, hash)
-        }).collect()
+        }).collect())
     }
 
     /// Plays the saved replays, and then lets the bots look for something new. A new replay
     /// is only saved if `save` says so.
-    pub fn try_rules(&mut self, work: i64, cached: bool, save: bool) -> Result<Tried, String> {
+    pub fn try_rules(&mut self, prepared: Result<Option<Games>, Failure>, work: i64, cached: bool, save: bool) -> Tried {
         let mut out = Tried::default();
-        let mut game = None;
-        let mut first = None;
-        let replays = self.replay_paths();
-        self.checked(|p| {
-            first = p.rules.first().map(|r| (r.0, r.1.line, r.1.title.clone()));
-            // What is saved is played also after the last rule is gone.
-            if first.is_some() || !replays.is_empty() {
-                game = Some(Game::of(p));
-            }
-        })?;
-        if game.is_none() {
-            return Ok(out);
-        }
-        let wrong = |e: String| match &first {
-            Some((file, line, title)) => (Some((*file, *line)), format!("never \"{title}\""), e),
-            None => (None, replays[0].display().to_string(), e),
-        };
-        let game = match game.unwrap() {
-            Ok(g) => g,
+        let Games { game, replays, all } = match prepared {
+            Ok(None) => return out,
+            Ok(Some(games)) => games,
             Err(e) => {
-                out.failed.push(wrong(e));
-                return Ok(out);
+                out.failed.push(e);
+                return out;
             }
         };
         let mut new = vec![];
         for path in &replays {
             let name = path.display().to_string();
-            let text = match std::fs::read_to_string(path) {
+            let text = match read_recording(path) {
                 Ok(t) => t,
                 Err(e) => {
                     out.failed.push((None, name, e.to_string()));
                     continue;
                 }
             };
-            // A replay can use anything in the program, so any change plays it again.
             let mut key = blake3::Hasher::new();
             key.update(&game.hash).update(text.as_bytes());
-            let mut all = [0; 32];
-            self.checked(|p| all = hash::everything(p))?;
             let key = *key.update(&all).finalize().as_bytes();
             if cached && self.passed.contains(&key) {
                 out.cached += 1;
@@ -785,7 +826,7 @@ impl Project {
             }
         }
         if game.rules.is_empty() {
-            return Ok(self.keep(out, new, cached, save));
+            return self.keep(out, new, cached, save);
         }
         let mut key = blake3::Hasher::new();
         let key = *key.update(&game.hash).update(&work.to_le_bytes()).finalize().as_bytes();
@@ -793,7 +834,10 @@ impl Project {
             out.cached += game.rules.len();
         } else if out.failed.is_empty() {
             match search(self, &game, &[], GAMES, 60.0, work) {
-                Err(e) => out.failed.push(wrong(e)),
+                Err(e) => {
+                    let rule = &game.rules[0];
+                    out.failed.push((Some((rule.file, rule.line)), format!("never \"{}\"", rule.title), e));
+                }
                 Ok(s) => {
                     (out.games, out.seconds) = (s.games, s.seconds);
                     match s.found {
@@ -811,7 +855,7 @@ impl Project {
                             }
                             if let Some(script) = script.as_ref().filter(|_| save) {
                                 let path = self.free_name(&f.title);
-                                let script = format!("# {}\n# `{NAME} test` found this, and plays it again each time.\n{}", f.title, script);
+                                let script = format!("# recording\n# Failure {:?}\n# `{NAME} test` found this, and plays it again each time.\n{}# end recording\n", f.title, script);
                                 let made = std::fs::create_dir_all(self.replays()).and_then(|_| std::fs::write(&path, script));
                                 text += &match made {
                                     Ok(()) => format!("\n  To see it again: {NAME} drive {} {}", self.dir.display(), path.display()),
@@ -827,7 +871,7 @@ impl Project {
                 }
             }
         }
-        Ok(self.keep(out, new, cached, save))
+        self.keep(out, new, cached, save)
     }
     /// Remembers what passed.
     fn keep(&mut self, out: Tried, new: Vec<Hash>, cached: bool, save: bool) -> Tried {

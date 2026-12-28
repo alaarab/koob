@@ -42,6 +42,49 @@ fn folder(name: &str, code: &str) -> PathBuf {
     d
 }
 
+#[test]
+fn a_callback_cannot_make_match_choose_a_nonexistent_case() {
+    let dir = folder("callback-case", "enum Side { Left, Right }
+declare function side(n: int): Side { return Side.Left }
+function choose(n: int): int uses Engine {
+  return match (side(n)) { Left => 11, Right => 22 }
+}");
+    let mut engine = Engine::default();
+    engine.give("side", |n: i64| UncheckedCase(n as u8));
+    let script = Script::load_with(&dir, engine).unwrap();
+    let choose = script.quick::<i64, i64>("choose").unwrap();
+    assert_eq!(choose.call(0).unwrap(), 11);
+    let error = choose.call(200).unwrap_err();
+    assert!(error.contains("enum case"), "{error}");
+    assert!(error.contains(&format!("rules.{NAME}:4:")), "{error}");
+    assert_eq!(choose.call(1).unwrap(), 22);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn callbacks_check_only_the_active_payload_in_each_version() {
+    let code = "enum Side { Left, Right }
+enum Color { Red, Green, Blue }
+enum Pick { Turn(Side), Paint(Color), Wait }
+type Order = { id: int, pick: Pick }
+declare function order(n: int): Order { return { id: n, pick: Pick.Wait } }
+function next(n: int): Order uses Engine { return order(n) }";
+    let dir = folder("callback-payload", code);
+    let mut engine = Engine::default();
+    engine.give("order", |n: i64| (7_i64, UncheckedCase(n as u8), UncheckedCase(2)));
+    let mut script = Script::load_with(&dir, engine).unwrap();
+    type Order = (i64, UncheckedCase, UncheckedCase);
+    let old = script.quick::<i64, Order>("next").unwrap();
+    assert!(old.call(0).unwrap_err().contains("enum case"));
+    assert_eq!(old.call(1).unwrap(), (7, UncheckedCase(1), UncheckedCase(2)));
+    assert_eq!(old.call(2).unwrap().1, UncheckedCase(2));
+    std::fs::write(dir.join(format!("rules.{NAME}")), code.replace("Left, Right", "Left, Right, Back")).unwrap();
+    assert!(script.reload().unwrap());
+    assert_eq!(script.quick::<i64, Order>("next").unwrap().call(0).unwrap().2, UncheckedCase(2));
+    assert!(old.call(0).unwrap_err().contains("enum case"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn check(code: &str) {
     let dir = folder("a", code);
     let calls = Arc::new(Mutex::new(vec![]));
@@ -143,4 +186,15 @@ fn engine() {
         assert!(e.contains(why), "{e}");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_host_call_names_the_line_that_called_it() {
+    let dir = folder("host-line", "declare function host(): int { return 0 }\nfunction add(): int uses Engine {\n  return 1 + host()\n}");
+    let mut e = Engine::default();
+    e.give("host", |(): ()| -> i64 { panic!("on purpose") });
+    let s = Script::load_with(&dir, e).unwrap();
+    let error = s.call("add", []).unwrap_err();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(error.contains(&format!("rules.{NAME}:3:")), "{error}");
 }

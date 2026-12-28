@@ -107,6 +107,31 @@ test("calls that change variables", () => {
   expect(false && grow(xs, 1) > 0 || xs.length == 9)
 })
 
+test("a conditional write can meet a shared list again in the same loop", () => {
+  let rows = [[1, 2], [3, 4]]
+  const start = rows
+  let saved = rows
+  for (let i = 0; i < 8; i++) {
+    if (i == 4) saved = rows
+    if ((i & 3) != 0) rows[i & 1][0] += i
+  }
+  expect(start == [[1, 2], [3, 4]])
+  expect(saved == [[3, 2], [7, 4]])
+  expect(rows == [[9, 2], [19, 4]])
+})
+
+test("the last index follows a list as it grows and is copied", () => {
+  let queue: int[] = []
+  for (let i = 0; i < 1024; i++) {
+    if (i % 3 != 0) queue.push(i)
+  }
+  const saved = queue
+  const tail = queue.pop()
+  queue.push(-1)
+  expect(tail == 1022 && saved[saved.length - 1] == tail)
+  expect(queue[queue.length - 1] == -1 && saved.length == 682)
+})
+
 type Enemy = { hp: int, tags: string[], kids: Kid[] }
 type Kid = { hp: int }
 type Camp = { es: Enemy[], n: int }
@@ -616,4 +641,79 @@ function returnsLater(n: int): int[] {
 test("a variable keeps its value if a loop goes on in the middle of an assignment or a return", () => {
   expect(goesOn(3)).toBe([[3], [2]])
   expect(returnsLater(4)).toBe([4, 4, 3])
+})
+
+function countedKey(x: int, ref calls: int): int { calls++; return x }
+
+test("a comparison runs only for pairs and reads both keys", () => {
+  let calls = 0
+  expect([1].sort((a, b) => countedKey(a, calls) - countedKey(b, calls)) == [1])
+  expect(calls == 0)
+  expect([1, 2, 3].sort((a, b) => countedKey(a, calls) - countedKey(b, calls)) == [1, 2, 3])
+  expect(calls > 0 && calls % 2 == 0)
+  const empty: int[] = []
+  expect([empty].sort((a, b) => a[0] - b[0]) == [empty])
+})
+
+test("a descending comparison never negates the smallest int", () => {
+  const low = -9223372036854775808
+  expect([low, low + 1].sort((a, b) => b - a) == [low + 1, low])
+  expect([low, 0, low].sort((a, b) => b - a || a - b) == [0, low, low])
+})
+
+test("integer key positions across the lookup cache threshold", () => {
+  let counts: Record<int, int> = {}
+  for (let i = 0; i < 67; i++) {
+    const key = i * 37 % 67 - 33
+    counts[key] = i
+    for (let j = 0; j <= i; j++) expect(counts[j * 37 % 67 - 33] == j)
+  }
+  counts[-9223372036854775807 - 1] = 68
+  counts[9223372036854775807] = 69
+  for (let i = -32; i < 33; i += 2) delete counts[i]
+  expect(counts.length == 36 && counts[-9223372036854775807 - 1] == 68)
+  expect(counts[9223372036854775807] == 69 && !(0 in counts))
+})
+
+function checkedTerm(ref seen: int, n: int, answer: boolean): boolean {
+  seen = seen * 10 + n
+  return answer
+}
+test("a condition skips later changes after the answer is known", () => {
+  for (let stop = 0; stop < 4; stop++) {
+    let some = 0
+    if (checkedTerm(some, 1, stop == 1) || checkedTerm(some, 2, stop == 2) || checkedTerm(some, 3, stop == 3)) some = -some
+    let all = 0
+    if (checkedTerm(all, 1, stop != 1) && checkedTerm(all, 2, stop != 2) && checkedTerm(all, 3, stop != 3)) all = -all
+    const visited = stop == 1 ? 1 : stop == 2 ? 12 : 123
+    expect(some == (stop == 0 ? visited : -visited))
+    expect(all == -some)
+  }
+})
+
+test("a saved short-circuit result is still available after the branch", () => {
+  for (let stop = 0; stop < 5; stop++) {
+    let seen = 0
+    const early = checkedTerm(seen, 1, stop == 1) || checkedTerm(seen, 2, stop == 2)
+    const full = early || checkedTerm(seen, 3, stop == 3) || checkedTerm(seen, 4, stop == 4)
+    if (full) seen = -seen
+    expect(early == (stop == 1 || stop == 2))
+    expect(full == (stop != 0))
+    expect(seen == (stop == 0 ? 1234 : stop == 1 ? -1 : stop == 2 ? -12 : stop == 3 ? -123 : -1234))
+  }
+})
+
+// fuzz_opt seed 419146, program 981. The loop sees each new length.
+test("a spread grows the loop bound until the list reaches its limit", () => {
+  let xs = [0]
+  let visits = 0
+  for (let i = 0; i < xs.length; i++) {
+    const sorted = xs.sort()
+    xs = xs.length < 40 ? [...xs, xs.length] : xs
+    expect(sorted.length == i + 1)
+    expect(sorted[i] == i)
+    visits++
+  }
+  expect(visits == 40)
+  expect(xs.length == 40)
 })

@@ -1,0 +1,5 @@
+function read(samples: Sample[], indices: int[], i: int): int {
+  const s = samples[indices[i]]
+  if (s.active && s.weight > 1.25) return s.id
+  return -1
+}

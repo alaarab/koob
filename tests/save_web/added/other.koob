@@ -1,0 +1,2 @@
+type Item = { id: int }
+export function increment(): int { const x: Item = { id: 1 }; return x.id }

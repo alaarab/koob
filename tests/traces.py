@@ -303,6 +303,12 @@ test("calls", () => { fill(fill => 1 % (fill - 501), 1) })
             "  in callback, called from FILE:4", "  in fill, called from FILE:2", "  in fill, called from FILE:7"]
     check("shared callback", program, want, "test", MAX_CORES="4", SHARE_ALL="1", SHOW_CODE="1")
     check("shared callback unoptimized", program, want, "test", SKIP_OPTIMIZER="1")
+    # Also exercise workers independently of the heap space available
+    # for reserving a whole list. The callback and its callers stay put.
+    indexed = program.replace("int[] = []", "int[] = [" + ", ".join(["0"] * 1000) + "]")
+    indexed = indexed.replace("ys.push(f(i))", "ys[i] = f(i)")
+    check("shared indexed callback", indexed, want, "test", MAX_CORES="4", SHARE_ALL="1", SHOW_CODE="1")
+    check("indexed callback unoptimized", indexed, want, "test", SKIP_OPTIMIZER="1")
 
     rng = random.Random(76291)
     for i in range(64):

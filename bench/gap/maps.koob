@@ -1,0 +1,17 @@
+// Stack loot by item id and track the distinct rare finds in this run.
+// Both inventory and discovery feed are exported in id order.
+function run(seed: int): int {
+  let counts: Record<int, int> = {}
+  let rare: Record<int, boolean> = {}
+  let draw = seed
+  for (let drop = 0; drop < 4096; drop++) {
+    draw = draw * 48271 % 2147483647
+    const id = draw % 1024
+    counts[id] = (counts[id] ?? 0) + 1
+    if ((draw & 4096) != 0 && (id & 3) == 0) rare[id] = true
+  }
+  let result = 0
+  for (const id of Object.keys(counts)) result = (result * 31 + id * 100 + counts[id]) & 0xffffffff
+  for (const id of Object.keys(rare)) result = (result * 31 + id) & 0xffffffff
+  return result
+}

@@ -140,7 +140,7 @@ pub fn effect_names(e: Effects) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Op { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or, BitAnd, BitOr, BitXor, Left, Right }
+pub enum Op { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or, BitAnd, BitOr, BitXor, Left, Right, AddWrap, SubWrap, MulWrap }
 
 impl Op {
     pub fn compares(self) -> bool {
@@ -149,6 +149,10 @@ impl Op {
     /// Whether this works on the bits of an int.
     pub fn bits(self) -> bool {
         matches!(self, Op::BitAnd | Op::BitOr | Op::BitXor | Op::Left | Op::Right)
+    }
+    /// Whether this keeps the lowest 64 bits of a result that is too big.
+    pub fn wraps(self) -> bool {
+        matches!(self, Op::AddWrap | Op::SubWrap | Op::MulWrap)
     }
 }
 
@@ -2217,7 +2221,8 @@ impl<'a> Parser<'a, '_> {
     fn simple(&mut self, line: u32) -> Res<(StmtKind, bool)> {
         let e = self.expr()?;
         let assign = [("=", None), ("+=", Some(Op::Add)), ("-=", Some(Op::Sub)), ("*=", Some(Op::Mul)), ("/=", Some(Op::Div)), ("%=", Some(Op::Rem)),
-            ("&=", Some(Op::BitAnd)), ("|=", Some(Op::BitOr)), ("^=", Some(Op::BitXor)), ("<<=", Some(Op::Left))];
+            ("&=", Some(Op::BitAnd)), ("|=", Some(Op::BitOr)), ("^=", Some(Op::BitXor)), ("<<=", Some(Op::Left)),
+            ("+%=", Some(Op::AddWrap)), ("-%=", Some(Op::SubWrap)), ("*%=", Some(Op::MulWrap))];
         if let Some(&(_, op)) = assign.iter().find(|a| self.at(a.0)) {
             self.pos += 1;
             let v = self.expr()?;
@@ -2502,6 +2507,9 @@ impl<'a> Parser<'a, '_> {
                     "*" => (Some(Op::Mul), 10),
                     "/" => (Some(Op::Div), 10),
                     "%" => (Some(Op::Rem), 10),
+                    "+%" => (Some(Op::AddWrap), 9),
+                    "-%" => (Some(Op::SubWrap), 9),
+                    "*%" => (Some(Op::MulWrap), 10),
                     "**" => (None, 11),
                     _ => return Ok(left),
                 },

@@ -29,7 +29,7 @@ Put `let` and actions inside functions or tests. A test needs no main. Write `te
 
 ## Values and calls
 
-- `0` is signed 64-bit `int`, overflow stops. `0.0` and `a / b` are floating `number`. Use `Math.trunc(a / b)` for integer division, `%` for remainder. Keep IDs as ints.
+- `0` is signed 64-bit `int`, overflow stops. `+% -% *%` wrap around, for hashes and random numbers. `0.0` and `a / b` are floating `number`. Use `Math.trunc(a / b)` for integer division, `%` for remainder. Keep IDs as ints.
 - `boolean` conditions, `true`, `false`, `!`, `&&`, `||`, `ok ? a : b`. `==` and `===` compare contents. Every assignment and ordinary argument copies, even nested lists. Shared memory lasts until a write.
 - `const` freezes deeply. Use `let` for changes. To edit the caller's variable or field, declare `ref` only on the parameter. `u.hit(2)` means `hit(u, 2)`. To edit a private copy, start with `let copy = u`.
 - Define `function inc(x: int): int { return x + 1 }`. Omit the result type for no value. Pass functions as parameters (`f: (x: int) => int`) or inline (`xs.map(x => x + 1)`). You cannot store them. Top-level constants are computed once.

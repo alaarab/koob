@@ -811,6 +811,7 @@ impl<'a> Out<'a> {
                     Bin::Distance => format!("r{r} = r{x} > r{y} ? (int64_t)((uint64_t)r{x} - (uint64_t)r{y}) : 0;"),
                     Bin::AddWrap => format!("r{r} = (int64_t)((uint64_t)r{x} + (uint64_t)r{y});"),
                     Bin::SubWrap => format!("r{r} = (int64_t)((uint64_t)r{x} - (uint64_t)r{y});"),
+                    Bin::MulWrap => format!("r{r} = (int64_t)((uint64_t)r{x} * (uint64_t)r{y});"),
                     Bin::MulFast => plain("*"),
                     Bin::DivFast => plain("/"),
                     Bin::RemFast => plain("%"),

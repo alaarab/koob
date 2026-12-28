@@ -120,6 +120,7 @@ test("reading in order", () => {
 `/` returns number. `1 / 0` gives `Infinity`, `-1 / 0` gives `-Infinity`, `0 / 0` gives `NaN`.
 `Math.trunc(a / b)` and `Math.floor(a / b)` give exact integer quotients of ints. `%` follows the dividend's sign.
 Integer overflow and integer division by zero stop execution. `& | ^ ~ << >>` operate on 64 bits. Mask for 32.
+`+% -% *%` keep the lowest 64 bits instead of stopping, for hashes and random numbers: `h = (h ^ byte) *% 0x100000001b3`. Also `+%= -%= *%=`.
 
 ```js
 const FLOAT_BITS = 32

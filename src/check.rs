@@ -2004,7 +2004,7 @@ impl<'p, 'a> Checker<'p, 'a> {
     fn arithmetic(&self, op: Op, t: Ty, line: u32) -> Res<Ty> {
         match (op, t) {
             (_, Ty::Int) | (Op::Add, Ty::Text) => Ok(t),
-            (_, Ty::Float) if !op.bits() => Ok(t),
+            (_, Ty::Float) if !op.bits() && !op.wraps() => Ok(t),
             (_, Ty::Float) => err(line, format!("{} doesn't work on number. Use `int(x)` to drop the fractional part first", symbol(op))),
             (_, Ty::Bool) if op.bits() => err(line, format!("{} works on ints. For booleans there are `&&`, `||` and `!=`", symbol(op))),
             _ => err(line, format!("{} doesn't work on {}{}", symbol(op), self.p.show(t), self.open(t))),
@@ -3067,7 +3067,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 match op {
                     Op::Eq | Op::Ne if !matches!(ta, Ty::Unit | Ty::Never | Ty::Empty) => Ty::Bool,
                     Op::Lt | Op::Le | Op::Gt | Op::Ge if matches!(ta, Ty::Int | Ty::Float | Ty::Text) => Ty::Bool,
-                    Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::BitAnd | Op::BitOr | Op::BitXor | Op::Left | Op::Right => self.arithmetic(*op, ta, e.line)?,
+                    Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::BitAnd | Op::BitOr | Op::BitXor | Op::Left | Op::Right | Op::AddWrap | Op::SubWrap | Op::MulWrap => self.arithmetic(*op, ta, e.line)?,
                     _ => return err(e.line, format!("{} doesn't work on {}{}", symbol(*op), p.show(ta), self.open(ta))),
                 }
             }
@@ -3429,5 +3429,5 @@ fn values(n: usize) -> String {
 }
 
 fn symbol(op: Op) -> &'static str {
-    ["`+`", "`-`", "`*`", "`/`", "`%`", "`==`", "`!=`", "`<`", "`<=`", "`>`", "`>=`", "`&&`", "`||`", "`&`", "`|`", "`^`", "`<<`", "`>>`"][op as usize]
+    ["`+`", "`-`", "`*`", "`/`", "`%`", "`==`", "`!=`", "`<`", "`<=`", "`>`", "`>=`", "`&&`", "`||`", "`&`", "`|`", "`^`", "`<<`", "`>>`", "`+%`", "`-%`", "`*%`"][op as usize]
 }

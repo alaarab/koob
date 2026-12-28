@@ -21,7 +21,9 @@ pub enum Bin {
     // These are for numbers that are known to be fine.
     AddFast, SubFast, MulFast, DivFast, RemFast,
     /// A loop's unsigned trip count (end minus start, or zero) and its wrapping index offsets.
-    Distance, AddWrap, SubWrap,
+    Distance,
+    /// The lowest 64 bits of the result.
+    AddWrap, SubWrap, MulWrap,
     /// On all 64 bits. A shift is by 0 to 63, and to the right it keeps the sign.
     And, Or, Xor, Left, Right,
     Eq, Ne, Lt, Le, Gt, Ge,
@@ -1759,7 +1761,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                         }
                     }
                 }
-                if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem) || op.bits() {
+                if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem) || op.bits() || op.wraps() {
                     let r = self.arithmetic(*op, &v[0], &v[1], e.line);
                     return self.val(v[0].ty, r);
                 }
@@ -1995,6 +1997,9 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn arithmetic(&mut self, op: Op, a: &Val, b: &Val, line: u32) -> R {
         let i = op as usize;
+        if op.wraps() {
+            return self.bin([Bin::AddWrap, Bin::SubWrap, Bin::MulWrap][i - Op::AddWrap as usize], a.regs[0], b.regs[0], 0);
+        }
         if op.bits() {
             let mut b = b.regs[0];
             if matches!(op, Op::Left | Op::Right) {

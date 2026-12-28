@@ -70,6 +70,15 @@ never("x", (ref w: W) => w.n > 3)
 function f(a: int): boolean { return a & 1 == 0 }
 => 1: `==` comes first here, before `&`, as in JavaScript. Write `(a & b)` with parentheses
 ---
+function f(a: number): number { return a *% 2.0 }
+=> 1: `*%` doesn't work on number. Use `int(x)` to drop the fractional part first
+---
+function f(a: string): string { return a +% "x" }
+=> 1: `+%` doesn't work on string
+---
+function f(a: boolean, b: boolean): boolean { return a -% b }
+=> 1: `-%` doesn't work on boolean
+---
 function f(a: int): int { return a >>> 1 }
 => 1: there is no `>>>`, because an int has 64 bits. For a 32-bit number, write `(x & 0xffffffff) >> n`
 ---

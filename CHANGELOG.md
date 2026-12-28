@@ -1,5 +1,14 @@
 # Changes
 
+## Next
+
+- `a +% b`, `a -% b` and `a *% b` keep the lowest 64 bits of an int instead of stopping on overflow, for hashes, checksums and
+  random numbers. `+%=`, `-%=` and `*%=` change a place.
+- Appending to a text deep in a state, as in `s.docs[0].sections[0].body += line`, only takes steps for what is added
+  when the same call made the text and nothing else holds it. A text that a list, a variable or an older state still
+  holds counts as a copy, also after `push`, `filter`, `slice` and `ref`. Some scripts did much more work than their limit said.
+- The editor renames a parameter of an exported function without checking other programs, unless a tag in some file could name it.
+
 ## 0.1.6
 
 - Renaming a shared name checks every affected program in the workspace before offering edits.

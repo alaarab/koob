@@ -1391,7 +1391,7 @@ impl Gen<'_, '_, '_> {
             }
             AddFast | AddWrap => return i.iadd(a, b),
             SubFast | SubWrap => return i.isub(a, b),
-            MulFast => return i.imul(a, b),
+            MulFast | MulWrap => return i.imul(a, b),
             And => return i.band(a, b),
             Or => return i.bor(a, b),
             Xor => return i.bxor(a, b),

@@ -1103,6 +1103,23 @@ impl<'p, 'a> Opt<'p, 'a> {
                 let fast = if op == Bin::Div { Bin::DivFast } else { Bin::RemFast };
                 (op, if safe { fast } else { op }, range)
             }
+            Bin::AddWrap if (al, ah) == (0, 0) => return same(self, out, b, y),
+            Bin::AddWrap | Bin::SubWrap if (bl, bh) == (0, 0) => return same(self, out, a, x),
+            Bin::MulWrap if (bl, bh) == (1, 1) => return same(self, out, a, x),
+            Bin::MulWrap if (al, ah) == (1, 1) => return same(self, out, b, y),
+            Bin::AddWrap | Bin::SubWrap | Bin::MulWrap => {
+                let (range, fast, one): (_, _, fn(i64, i64) -> i64) = match op {
+                    Bin::AddWrap => (wide(|a, b| a + b), Bin::AddFast, i64::wrapping_add),
+                    Bin::SubWrap => (wide(|a, b| a - b), Bin::SubFast, i64::wrapping_sub),
+                    _ => (wide(|a, b| a * b), Bin::MulFast, i64::wrapping_mul),
+                };
+                match range {
+                    // Where every result fits, what is known about ordinary sums helps here too.
+                    Some(range) => (op, fast, range),
+                    None if (al, bl) == (ah, bh) => (op, op, (one(al, bl), one(al, bl))),
+                    None => (op, op, ANY),
+                }
+            }
             Bin::And if (bl, bh) == (-1, -1) || al >= 0 && bl == bh && bl.count_ones() == bl.trailing_ones() && ah <= bl => return same(self, out, a, x),
             Bin::Or | Bin::Xor | Bin::Left | Bin::Right if (bl, bh) == (0, 0) => return same(self, out, a, x),
             Bin::Or | Bin::Xor if (al, ah) == (0, 0) => return same(self, out, b, y),
@@ -1128,7 +1145,7 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             op => (op, op, ANY),
         };
-        let (k1, k2) = if matches!(key, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor) && x > y { (y, x) } else { (x, y) };
+        let (k1, k2) = if matches!(key, Bin::Add | Bin::Mul | Bin::AddWrap | Bin::MulWrap | Bin::And | Bin::Or | Bin::Xor) && x > y { (y, x) } else { (x, y) };
         let v = self.number(Key::Bin(key, k1, k2));
         self.narrow(v, range.0, range.1);
         if self.held(v).is_none() && matches!(fast, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem) {

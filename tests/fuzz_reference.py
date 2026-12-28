@@ -166,7 +166,8 @@ class Gen:
             return rnd.choice([(f"({a[0]} % {b[0]})", f"rem({a[1]}, {b[1]}, @)"), (f"Math.trunc({a[0]} / {b[0]})", f"div({a[1]}, {b[1]}, @)")])
         if r < 0.7:
             op, n = rnd.choice("&|^"), rnd.choice([0, 1, 3])
-            return rnd.choice([(f"({a[0]} {op} {b[0]})", f"({a[1]} {op} {b[1]})"), (f"({a[0]} << {n})", f"wrap({a[1]} << {n})"), (f"({a[0]} >> {n})", f"({a[1]} >> {n})")])
+            return rnd.choice([(f"({a[0]} {op} {b[0]})", f"({a[1]} {op} {b[1]})"), (f"({a[0]} << {n})", f"wrap({a[1]} << {n})"), (f"({a[0]} >> {n})", f"({a[1]} >> {n})"),
+                               *[(f"({a[0]} {o}% {b[0]})", f"wrap({a[1]} {o} {b[1]})") for o in "+-*"]])
         if r < 0.78:
             c = self.expr("bool", d - 1)
             return f"({c[0]} ? {a[0]} : {b[0]})", f"({a[1]} if {c[1]} else {b[1]})"

@@ -507,3 +507,34 @@ fn a_nested_text_that_stays_in_place_costs_what_is_added() {
         assert_eq!(s.call("goOn", [alone, 100.into()]).is_ok(), limit == cost);
     }
 }
+
+#[test]
+fn a_choice_without_checks_takes_the_same_steps() {
+    let path = std::env::temp_dir().join(format!("{NAME}-choice-steps-{}.{NAME}", std::process::id()));
+    let code = |odd: &str| format!("function steps(n: int, rounds: int): int {{
+        let last = 0
+        for (let r = 0; r < rounds; r++) {{
+            let x = n + r
+            for (let i = 0; i < 100; i++) x = x % 2 == 0 ? Math.trunc(x / 2) : {odd}
+            last += x
+        }}
+        return last
+    }}");
+    let rust = |odd: fn(i64) -> i64| (0..20).map(|r| (0..100).fold(100 + r, |x: i64, _| if x % 2 == 0 { x / 2 } else { odd(x) })).sum::<i64>();
+    std::fs::write(&path, code("3 * x + 1")).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    let cost = 1 + 21 + 20 * 101;
+    let edits: [(&str, fn(i64) -> i64); 4] = [("3 * x + 1", |x| 3 * x + 1), ("x + 1", |x| x + 1), ("3 * x + 5", |x| 3 * x + 5), ("3 * x + 1", |x| 3 * x + 1)];
+    // `x + 1` has only one check, so nothing guards it. The same script goes on with each edit.
+    for (odd, same) in edits {
+        std::fs::write(&path, code(odd)).unwrap();
+        s.reload().unwrap();
+        assert_eq!(least(&mut s), cost, "with {odd}");
+        s.limit = cost;
+        assert_eq!(s.call("steps", [100.into(), 20.into()]).unwrap().int(), rust(same), "{odd}");
+        // This number is outside of the range, and the loop stops where the check fails.
+        let why = s.call("steps", [i64::MAX.into(), 20.into()]).unwrap_err();
+        assert!(why.contains(":5: integer overflow"), "{why}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}

@@ -1148,6 +1148,7 @@ jobs["own functions with the library's names"] = lambda: run(sys.executable, "te
 jobs[f"ref arguments and callbacks {seed}"] = lambda: run(sys.executable, "tests/fuzz_calls.py", compiler, seed, seconds).strip()
 jobs[f"match and loops in each other {seed}"] = lambda: run(sys.executable, "tests/fuzz_match.py", compiler, seed, seconds).strip()
 jobs[f"programs split into files {seed}"] = lambda: run(sys.executable, "tests/fuzz_modules.py", compiler, seed, seconds).strip()
+jobs[f"saved values in changed code {seed}"] = lambda: run(sys.executable, "tests/fuzz_save.py", seed, seconds).strip()
 jobs[f"watch {seed}"] = lambda: run(sys.executable, "tests/fuzz_watch.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
     jobs[f"copies stay copies {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_copies.py", compiler, s, seconds).splitlines()[0]

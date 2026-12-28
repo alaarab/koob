@@ -1,5 +1,5 @@
 //! Small integer choices in native loops. A single range test can cover
-//! several overflow checks and let clang use a conditional move.
+//! several overflow checks, and then a conditional move takes one result.
 use super::{Bin, Body, Inst, Out, R};
 use crate::opt::{each, registers};
 use std::collections::HashMap;
@@ -12,10 +12,10 @@ struct Uses {
     literal: Option<i64>,
 }
 
-pub(super) struct Facts(Vec<Uses>);
+pub(crate) struct Facts(Vec<Uses>);
 
 impl Facts {
-    pub(super) fn new(b: &Body) -> Option<Self> {
+    pub(crate) fn new(b: &Body) -> Option<Self> {
         let mut any = false;
         each(&b.code, &mut |i| any |= matches!(i, Inst::Loop(..)));
         if !any { return None; }
@@ -118,20 +118,49 @@ impl Guard {
     }
 }
 
+/// A choice whose arms can both run without checks while `x` is from `low` to `high`.
+pub(crate) struct Choice {
+    pub x: R,
+    pub low: i64,
+    pub high: i64,
+    /// The work of both arms. It cannot fail in that range, and writes only temporaries that nothing else reads.
+    pub fast: Vec<Inst>,
+    pub test: R,
+    pub dst: R,
+    pub yes: R,
+    pub no: R,
+}
+
+/// Whether this can be a choice at all. Most branches aren't, and then nobody needs the facts about the function.
+pub(crate) fn likely(i: &Inst) -> bool {
+    let Inst::If(_, yes, no) = i else { return false };
+    let checked = |i: &&Inst| matches!(i, Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..));
+    yes.len() + no.len() <= 12
+        && matches!((yes.last(), no.last()), (Some(Inst::Copy(a, _)), Some(Inst::Copy(b, _))) if a == b)
+        && yes.iter().chain(no).filter(checked).count() > 1
+}
+
+impl Facts {
+    pub(crate) fn choice(&self, i: &Inst) -> Option<Choice> {
+        let Inst::If(test, yes, no) = i else { return None };
+        if !likely(i) { return None; }
+        let (mut guard, mut fast) = (Guard::default(), vec![]);
+        let (dst, yes) = self.arm(yes, &mut guard, &mut fast)?;
+        let (other, no) = self.arm(no, &mut guard, &mut fast)?;
+        if dst != other || guard.checks < 2 { return None; }
+        let (x, low, high) = guard.range?;
+        Some(Choice { x, low, high, fast, test: *test, dst, yes, no })
+    }
+}
+
 impl Out<'_> {
     pub(super) fn guarded(&mut self, i: &Inst, body: &Body) -> bool {
-        let (Some(facts), Inst::If(c, yes, no)) = (&self.choices, i) else { return false };
-        if yes.is_empty() || no.is_empty() || yes.len() + no.len() > 12 { return false; }
-        let (mut guard, mut fast) = (Guard::default(), vec![]);
-        let Some((dst, a)) = facts.arm(yes, &mut guard, &mut fast) else { return false };
-        let Some((other, b)) = facts.arm(no, &mut guard, &mut fast) else { return false };
-        if dst != other || guard.checks < 2 { return false; }
-        let (x, low, high) = guard.range.unwrap();
+        let Some(Choice { x, low, high, fast, test, dst, yes, no }) = self.choices.as_ref().and_then(|f| f.choice(i)) else { return false };
         // Unsigned subtraction also handles intervals crossing zero.
         let (start, width) = (low as u64, high.abs_diff(low));
         writeln!(self.code, "if (__builtin_expect((uint64_t)r{x} - UINT64_C({start}) <= UINT64_C({width}), 1)) {{").unwrap();
         self.block(&fast, body, false);
-        writeln!(self.code, "r{dst} = __builtin_unpredictable(r{c}) ? r{a} : r{b};\n}} else {{").unwrap();
+        writeln!(self.code, "r{dst} = __builtin_unpredictable(r{test}) ? r{yes} : r{no};\n}} else {{").unwrap();
         // Outside the interval only the chosen arm runs, with its original
         // checks in source order and its original failure locations.
         self.block(std::slice::from_ref(i), body, false);

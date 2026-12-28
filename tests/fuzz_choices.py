@@ -1,5 +1,5 @@
 """Random small choices in a loop, such as `n % 2 == 0 ? n / 2 : 3 * n + 1`, with numbers where they just fit or just fail.
-Executables check the range of the number first and leave the other checks out, so only they are tried here. Python knows the results.
+Executables and `run` check the range of the number first and leave the other checks out. Python knows the results.
 Usage: python3 tests/fuzz_choices.py COMPILER SEED SECONDS"""
 import os, pathlib, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -131,8 +131,9 @@ with tempfile.TemporaryDirectory() as d, ThreadPoolExecutor(os.cpu_count()) as p
                 line = 6 if side == "left" else 9
                 bad = line if not LEAST <= x <= MOST else line + 1 if not LEAST <= y <= MOST else None
                 want = f"{path}:{bad}: integer overflow, or division by zero" if bad else str(y)
-                r = subprocess.run([exe, str(start), side, "1"], capture_output=True, text=True, timeout=30)
-                assert r.returncode == int(bool(bad)) and (r.stdout + r.stderr).splitlines()[:1] == [want], (side, start, want, r)
+                for way in ([exe], [compiler, "run", path]):
+                    r = subprocess.run([*way, str(start), side, "1"], capture_output=True, text=True, timeout=30)
+                    assert r.returncode == int(bool(bad)) and (r.stdout + r.stderr).splitlines()[:1] == [want], (way, side, start, want, r)
     while enough.more(programs=programs):
         choices = [Choice(k) for k in range(40)]
         code, first = "", []
@@ -150,8 +151,10 @@ with tempfile.TemporaryDirectory() as d, ThreadPoolExecutor(os.cpu_count()) as p
             edges = c.edges()
             for n in rnd.sample(edges, min(8, len(edges))):
                 calls.append((c, n, rnd.choice([0, 1, MOST, LEAST]), rnd.choice([1, 1, 2, 9])))
-        outputs = pool.map(lambda c: subprocess.run([exe, *map(str, (c[0].k, *c[1:]))], capture_output=True, text=True, timeout=30), calls)
-        for (c, n, y, rounds), r in zip(calls, outputs):
+        ways = {"built": [exe], "live": [compiler, "run", path]}
+        calls = [(way, *c) for c in calls for way in ways]
+        outputs = pool.map(lambda c: subprocess.run([*ways[c[0]], *map(str, (c[1].k, *c[2:]))], capture_output=True, text=True, timeout=30), calls)
+        for (way, c, n, y, rounds), r in zip(calls, outputs):
             want = c.run(n, y, rounds)
             if want in (0, 1):
                 failures += 1
@@ -160,6 +163,6 @@ with tempfile.TemporaryDirectory() as d, ThreadPoolExecutor(os.cpu_count()) as p
             if (r.stdout + r.stderr).splitlines()[:1] != [want]:
                 keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_choices_{seed}_{programs}.{compiler.name}"
                 keep.write_text(code)
-                sys.exit(f"{keep} with {c.k} {n} {y} {rounds}\n{c.write()}expected:\n{want}\nbut it was:\n{(r.stdout + r.stderr)[-600:]}")
+                sys.exit(f"{keep} {way} with {c.k} {n} {y} {rounds}\n{c.write()}expected:\n{want}\nbut it was:\n{(r.stdout + r.stderr)[-600:]}")
 print(f"seed {seed}: {count} calls of {programs * 40} choices did as in Python, and {failures} of them failed on the right line {enough}")
 assert failures > count / 10

@@ -9,7 +9,7 @@ use crate::web::Game;
 use std::rc::Rc;
 
 #[path = "choices.rs"]
-mod choices;
+pub(crate) mod choices;
 
 pub const RUNTIME: &str = include_str!("runtime.c");
 /// What a `Part` uses of the runtime that the program around it has. Its functions follow.
@@ -502,8 +502,6 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
             heads.insert(k);
             heads.extend(called(k));
             let start = o.code.len();
-            // Only clang can select the result without a branch. The live
-            // compiler would keep the branch and pay extra for the guard.
             if optimize { o.choices = choices::Facts::new(&bodies[k]); }
             o.func(funcs[k], &bodies[k]);
             if seen(k) {

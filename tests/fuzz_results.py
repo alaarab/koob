@@ -73,8 +73,37 @@ function sumTiles(): string {{
     return code, "sumTiles()", str(sum(i * step if i // 2 % 2 else [7, 11][i % 2] + i for i in range(n)))
 
 
+def wrapping(rng):
+    """Sums that wrap around, and the places of bits. The texts reach the program at run time."""
+    low = -(1 << 63)
+    wrap = lambda n: (n - low) % (1 << 64) + low
+    edges = [low, low + 1, -1, 0, 1, 2, 1 << 32, -low - 1]
+    pairs = [[rng.choice(edges) if rng.random() < 0.4 else rng.randint(low, -low - 1) >> rng.randrange(64) for _ in "ab"] for _ in range(40)]
+    code = f"""
+function wrapping(): string {{
+  const xs = "{" ".join(str(x) for pair in pairs for x in pair)}".words().map(x => parseInt(x))
+  let out: int[] = []
+  let h = 0
+  for (let i = 0; i < xs.length; i += 2) {{
+    const a = xs[i]
+    const b = xs[i + 1]
+    h = (h ^ a) *% 0x100000001b3 -% b
+    out = [...out, a +% b, a -% b, a *% b, Math.lowestBit(a), Math.highestBit(a), Math.countBits(a)]
+  }}
+  out.push(h)
+  return out.map(x => String(x)).join()
+}}
+"""
+    want, h = [], 0
+    for a, b in pairs:
+        h = wrap((h ^ a) * 0x100000001b3 - b)
+        bits = f"{a % (1 << 64):064b}"
+        want += [wrap(a + b), wrap(a - b), wrap(a * b), (bits[::-1] + "1").index("1"), 63 - (bits + "1").index("1"), bits.count("1")]
+    return code, "wrapping()", ",".join(map(str, want + [h]))
+
+
 def program(rng, bits):
-    parts = [changes(rng, k) for k in range(5)] + [rounds(rng), numbers(rng, bits)]
+    parts = [changes(rng, k) for k in range(5)] + [rounds(rng), numbers(rng, bits), wrapping(rng)]
     bodies, calls, want = zip(*parts)
     source = f"""const FLOAT_BITS = {bits}
 function visit(ref x: int, n: int, f: (ref v: int, i: int) => int): int {{

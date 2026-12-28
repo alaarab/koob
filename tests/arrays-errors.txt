@@ -82,3 +82,11 @@ function bad(i: int): Empty {
 }
 const BAD = bad(3)
 => 4: while computing `BAD`: there is no item 3 in an array of 2
+---
+function recur<T>(x: T) { let y: T[1] = [x]; recur(y) }
+function main() { recur(1) }
+=> 1: `recur` leads to itself with another type each time, so there is no end to the types it needs
+---
+enum Maybe { None, Many(Wide[32768]) }
+type Wide = { x: int, y: int }
+=> 1: this array needs more than 65535 values

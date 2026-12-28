@@ -728,6 +728,7 @@ impl<'a> Program<'a> {
     /// How many types are inside of each other in the names of what `types` are made for.
     fn depth(&self, types: &[Ty]) -> usize {
         let one = |&t: &Ty| match t {
+            Ty::Array(a) => 1 + self.depth(&[self.types.array(a).item]),
             Ty::List(l) => 1 + self.depth(&[self.types.item(l)]),
             Ty::Map(m) => 1 + self.depth(&[self.types.map(m).0, self.types.map(m).1]),
             Ty::Struct(s) => match self.given.borrow().get(&s) {
@@ -1061,6 +1062,9 @@ impl<'a> Program<'a> {
                     t = self.types.list_of(t);
                 }
                 self.layout_inner(t)?;
+                if matches!(t, Ty::Array(_)) {
+                    check_width(e.line, self.array_width(t), "this array")?;
+                }
                 let own = self.types.slots(t);
                 used.resize(slots.len(), false);
                 let free = |at: &usize| slots[*at..].starts_with(&own) && !used[*at..*at + own.len()].contains(&true);

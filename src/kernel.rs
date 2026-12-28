@@ -2,7 +2,7 @@
 //! may see its address. Prove this on the lowered rule, then again on the
 //! exact registers sent to both backends after inlining and optimization.
 use crate::check::{Program, Ty};
-use crate::ir::{Body, Inst, Locs, Lower, R, Spot};
+use crate::ir::{Bin, Body, Inst, Locs, Lower, R};
 use crate::project::Project;
 use crate::{opt, Cell, Declarations, Row};
 use std::path::Path;
@@ -13,7 +13,7 @@ pub(crate) struct Kernel {
     pub locs: Locs,
 }
 
-pub(crate) fn compile<T: Row, U>(path: &Path, name: &str, emit: impl FnOnce(&Program, Kernel) -> U) -> Result<U, String> {
+pub(crate) fn compile<T: Row, U>(path: &Path, name: &str, width: usize, emit: impl FnOnce(&Program, Kernel) -> U) -> Result<U, String> {
     let mut project = Project::open(&path.to_string_lossy(), false);
     let mut types = Declarations::default();
     types.row::<T>()?;
@@ -21,12 +21,12 @@ pub(crate) fn compile<T: Row, U>(path: &Path, name: &str, emit: impl FnOnce(&Pro
     project.add(&path.to_string_lossy(), &(source + "\n" + &types.source()));
     let mut result = None;
     project.checked(|p| {
-        result = Some(prepare::<T>(p, name).map(|k| emit(p, k)));
+        result = Some(prepare::<T>(p, name, width).map(|k| emit(p, k)));
     })?;
     result.unwrap()
 }
 
-fn prepare<T: Row>(p: &Program, name: &str) -> Result<Kernel, String> {
+fn prepare<T: Row>(p: &Program, name: &str, width: usize) -> Result<Kernel, String> {
     let entry = (0..p.funcs.len()).find(|&i| p.entry_name(i) == Some(name))
         .ok_or_else(|| format!("missing row rule `{name}`"))?;
     let sig = &p.signatures[entry];
@@ -94,7 +94,9 @@ fn prepare<T: Row>(p: &Program, name: &str) -> Result<Kernel, String> {
                 }
                 Inst::Len(to, list) if matches!(kind(list), Some(Kind::Slice(_))) => {
                     plain(to)?;
-                    if emit { *inst = Inst::Load(to, list, Spot { list: rows, from: 8, cell: Cell::Int }); }
+                    if emit {
+                        *inst = Inst::Copy(to, if kind(list) == Some(Kind::Slice(rows)) { 3 } else { 4 });
+                    }
                 }
                 Inst::Item(to, list, index, ..) | Inst::KnownItem(to, list, index, _) if kind(list).is_some() => {
                     let Some(Kind::Slice(l)) = kind(list) else { return Err(bad()) };
@@ -102,7 +104,8 @@ fn prepare<T: Row>(p: &Program, name: &str) -> Result<Kernel, String> {
                     uses.mark(to, Kind::Item(l))?;
                     if emit {
                         let loc = if let Inst::Item(_, _, _, _, loc) = *inst { loc } else { 0 };
-                        *inst = Inst::Row(to, list, index, if l == rows { stride as u32 } else { 8 }, loc);
+                        *inst = if l == rows { Inst::Row(to, 0, index, 3, stride as u32, loc) }
+                                else { Inst::Row(to, 1, index, 4, 8, loc) };
                     }
                 }
                 Inst::Load(to, from, ref mut spot) if kind(from).is_some() => {
@@ -128,7 +131,25 @@ fn prepare<T: Row>(p: &Program, name: &str) -> Result<Kernel, String> {
     };
     check(&mut bodies[0], false)?;
     let (mut bodies, funcs) = opt::program(p, &mut locs, &funcs, bodies, &mut [], |i| i == entry, false);
-    check(&mut bodies[0], true)?;
+    // Keep both addresses and lengths in registers across the loop. The
+    // caller also passes the per-window budget for the counted fast path.
+    let b = &mut bodies[0];
+    fn shift(code: &mut [Inst]) {
+        for i in code {
+            opt::registers(i, &mut |r, _| if *r >= 3 { *r += 3 });
+            match i {
+                Inst::If(_, yes, no) => { shift(yes); shift(no); }
+                Inst::Loop(body) => shift(body),
+                _ => {}
+            }
+        }
+    }
+    shift(&mut b.code);
+    b.params += 3;
+    b.regs.splice(3..3, [false; 3]);
+    if !b.single.is_empty() { b.single.splice(3..3, [false; 3]); }
+    check(b, true)?;
+    if std::env::var_os("SKIP_OPTIMIZER").is_none() { count_window(b, width); }
     Ok(Kernel { funcs, bodies, locs })
 }
 
@@ -159,4 +180,57 @@ impl Uses {
         }
         Ok(())
     }
+}
+
+// A single for-of over the index window needs one step per element, one
+// final loop test and one entry step. Keep the original loop when the
+// budget could run out, so a bad index can still fail first.
+fn count_window(b: &mut Body, width: usize) {
+    let mut loops = 0;
+    let mut leaf = true;
+    opt::each(&b.code, &mut |inst| match inst {
+        Inst::Loop(_) => loops += 1,
+        Inst::Call(..) | Inst::Runtime(..) | Inst::Rounds(..) | Inst::Cores { .. } | Inst::Given(..) => leaf = false,
+        _ => {}
+    });
+    if !leaf || loops != 1 { return }
+    let Some(at) = b.code.iter().position(|i| matches!(i, Inst::Loop(_))) else { return };
+    let Inst::Loop(body) = &b.code[at] else { return };
+    if opt::size(body) > 120 { return }
+    let Some((i, end)) = crate::cores::window(b, body) else { return };
+    let extra = b.regs.len() as R;
+    let again = b.code[at].clone();
+    let mut fast = vec![Inst::Rounds(i, end), again.clone()];
+    if (1..=32).contains(&width) && width * opt::size(body) <= 640 {
+        if let Some(unrolled) = unroll(&body[2..], width) {
+            // Nothing else in this leaf can consume a step. Only enter
+            // the straight-line code with the exact width and full budget.
+            fast = vec![
+                Inst::Int(extra + 3, width as i64),
+                Inst::Bin(Bin::Eq, extra + 4, end, extra + 3, 0),
+                Inst::If(extra + 4, unrolled, fast),
+            ];
+        }
+    }
+    b.regs.extend([false; 5]);
+    b.code.splice(at..=at, [
+        Inst::Int(extra, 2),
+        Inst::Bin(Bin::SubFast, extra + 1, 5, extra, 0),
+        Inst::Bin(Bin::Le, extra + 2, end, extra + 1, 0),
+        Inst::If(extra + 2, fast, vec![again]),
+    ]);
+}
+
+// Fold a single early continue into the opposite arm. Every Row in every
+// copy still has its original unsigned bounds check.
+fn unroll(body: &[Inst], width: usize) -> Option<Vec<Inst>> {
+    let mut one = body.to_vec();
+    if let Some(k) = body.iter().position(|x| matches!(x, Inst::If(_, yes, no) if matches!(yes[..], [Inst::Continue]) && no.is_empty())) {
+        let Inst::If(c, ..) = body[k] else { unreachable!() };
+        one.truncate(k);
+        one.push(Inst::If(c, vec![], body[k + 1..].to_vec()));
+    }
+    let mut straight = true;
+    opt::each(&one, &mut |x| straight &= !matches!(x, Inst::Break | Inst::Continue | Inst::Return(_)));
+    straight.then(|| (0..width).flat_map(|_| one.iter().cloned()).collect())
 }

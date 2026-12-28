@@ -39,13 +39,18 @@ impl<T: Row> RowRule<T> {
     /// Compile a trusted rule file with the declaration derived from T.
     /// Recompile after a save and replace the previous handle on success.
     pub fn load(path: impl AsRef<Path>, name: &str) -> Result<Self, String> {
+        Self::load_for::<0>(path, name)
+    }
+
+    /// Hint that most calls have K indices per window. Other widths still work.
+    pub fn load_for<const K: usize>(path: impl AsRef<Path>, name: &str) -> Result<Self, String> {
         #[cfg(live)]
         {
             START.call_once(jit::init_script);
             let path = path.as_ref();
             roomy(|| {
                 let heap = Heap::new()?;
-                crate::kernel::compile::<T, _>(path, name, |p, kernel| {
+                crate::kernel::compile::<T, _>(path, name, K, |p, kernel| {
                     let embed = jit::Embed { run: heap.run, given: HashMap::new(), kernel: Some(kernel) };
                     let code = jit::compile(p, &[], &[], true, Some(embed));
                     let call = code.call(0);
@@ -92,7 +97,7 @@ impl<T: Row> RowRule<T> {
         // code can only read checked fields. jit_borrow is synchronous and
         // builds its descriptors on the C stack inside the failure guard.
         let error = unsafe {
-            jit_borrow(self.call, self.limit, rows.as_ptr().cast(), rows.len(), indices.as_ptr(), width,
+            jit_borrow(self.call, self.limit.max(0), rows.as_ptr().cast(), rows.len(), indices.as_ptr(), width,
                        first, out.as_mut_ptr(), out.len(), &mut item, &mut report)
         };
         if error == 0 { return Ok(()) }

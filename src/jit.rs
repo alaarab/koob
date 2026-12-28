@@ -906,10 +906,10 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().load(I64, flags, a, 8);
                 self.set(*r, v);
             }
-            Inst::Item(r, list, index, slots, loc) | Inst::Row(r, list, index, slots, loc) => {
-                let borrowed = matches!(i, Inst::Row(..));
+            Inst::Item(r, list, index, slots, loc) | Inst::Row(r, list, index, _, slots, loc) => {
+                let borrowed = if let Inst::Row(_, _, _, len, ..) = i { Some(self.get(*len)) } else { None };
                 let (list, i) = (self.get(*list), self.get(*index));
-                let len = self.b.ins().load(I64, flags, list, 8);
+                let len = borrowed.unwrap_or_else(|| self.b.ins().load(I64, flags, list, 8));
                 let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
                 let (bad, after) = (self.b.create_block(), self.b.create_block());
                 self.b.set_cold_block(bad);
@@ -921,10 +921,9 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(SourceLoc::default());
                 self.b.ins().trap(TrapCode::unwrap_user(1));
                 self.b.switch_to_block(after);
-                let v = if borrowed {
-                    let data = self.b.ins().load(I64, flags, list, 0);
+                let v = if borrowed.is_some() {
                     let offset = self.b.ins().imul_imm_s(i, *slots as i64);
-                    self.b.ins().iadd(data, offset)
+                    self.b.ins().iadd(list, offset)
                 } else {
                     self.item(list, i, *slots)
                 };

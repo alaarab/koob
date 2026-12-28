@@ -173,11 +173,17 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String], inside: &
 /// struct in the build script and the program. The target compiler checks
 /// every offset, including after cross compilation.
 pub fn rows<T: crate::Row>(name: &str, file: impl AsRef<Path>) -> Result<(), String> {
+    rows_for::<T, 0>(name, file)
+}
+
+/// Like `rows`, with a hint about the usual number of indices in each
+/// window. Other widths still work and take the general path.
+pub fn rows_for<T: crate::Row, const K: usize>(name: &str, file: impl AsRef<Path>) -> Result<(), String> {
     let file = file.as_ref();
     println!("cargo:rerun-if-changed={}", file.display());
     println!("cargo:rerun-if-env-changed=SKIP_OPTIMIZER");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("build::rows needs a Cargo build script")?);
-    let (mut code, entry, lines) = roomy(|| crate::kernel::compile::<T, _>(file, name, |p, kernel| {
+    let (mut code, entry, lines) = roomy(|| crate::kernel::compile::<T, _>(file, name, K, |p, kernel| {
         let entry = kernel.funcs[0];
         let (code, locs) = cgen::emit(p, cgen::Target::Part(vec![]), kernel);
         (code, entry, locs.0.iter().map(|l| l.1).collect::<Vec<_>>())
@@ -194,7 +200,7 @@ pub fn rows<T: crate::Row>(name: &str, file: impl AsRef<Path>) -> Result<(), Str
     let ty = T::NAME;
     let file = file.file_name().unwrap_or_default().to_string_lossy();
     let binding = format!(r#"{{
-        const _: () = assert!(BoundRule::matches({ty:?}, {stride}, &{fields:?}), "Rust row layout differs from the rule build");
+        const _: () = ::core::assert!(BoundRule::matches({ty:?}, {stride}, &{fields:?}), "Rust row layout differs from the rule build");
         #[link(name = "{id}", kind = "static")]
         unsafe extern "C" {{ static {id}: BoundEntry; }}
         unsafe {{ BoundRule::built(&{id}, {file:?}, &{lines:?}) }}

@@ -3393,7 +3393,7 @@ int jit_batch(Call call, int64_t steps, const int64_t *given, const uint8_t *inp
     return jit_call(call_rows, steps, given, (const int64_t *)&rows, (int64_t *)output, out);
 }
 
-// A borrowed slice is two words on this stack. It is never an Obj, never
+// The pointer and length of each slice stay on this stack. They are never
 // registered with the heap and never stored in Run, even on a longjmp.
 typedef struct {
     Call call;
@@ -3403,10 +3403,10 @@ typedef struct {
 } Borrow;
 static void borrow(const int64_t *args, int64_t *result, Run *run) {
     const Borrow *b = (const Borrow *)args;
-    const int64_t rows[] = {b->data, b->len};
+    int64_t input[] = {b->data, 0, 0, b->len, b->width, b->steps};
     for (size_t i = 0; i < b->count; i++) {
-        const int64_t window[] = {VAL(b->indices + i * b->width), b->width};
-        const int64_t input[] = {VAL(rows), VAL(window), b->first + (int64_t)i};
+        input[1] = VAL(b->width ? b->indices + i * b->width : b->indices);
+        input[2] = b->first + (int64_t)i;
         *b->item = i;
         run->steps = b->steps;
         b->call(input, result + i, run);

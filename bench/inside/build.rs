@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 #[path = "src/model.rs"]
 mod model;
 
@@ -12,6 +13,6 @@ fn main() -> Result<(), String> {
     let file = std::path::Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("damage.koob");
     std::fs::write(&file, rules).map_err(|e| e.to_string())?;
     koob::build::folder("rules", file).unwrap_or_else(|e| koob::build::stop(&e));
-    koob::build::rows::<model::Unit>("pick", "rules/pick.koob")?;
+    koob::build::rows_for::<model::Unit, 12>("pick", "rules/pick.koob")?;
     Ok(())
 }

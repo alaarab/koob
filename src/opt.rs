@@ -165,9 +165,15 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             f(a, false);
             f(r, true);
         }
-        Inst::Bin(_, r, a, b, _) | Inst::Item(r, a, b, ..) | Inst::Row(r, a, b, ..) | Inst::KnownItem(r, a, b, _) => {
+        Inst::Bin(_, r, a, b, _) | Inst::Item(r, a, b, ..) | Inst::KnownItem(r, a, b, _) => {
             f(a, false);
             f(b, false);
+            f(r, true);
+        }
+        Inst::Row(r, data, index, len, ..) => {
+            f(data, false);
+            f(index, false);
+            f(len, false);
             f(r, true);
         }
         Inst::Store(a, _, b) => {
@@ -1496,7 +1502,7 @@ pub fn written(code: &[Inst]) -> Vec<R> {
     let mut v = vec![];
     each(code, &mut |i| match i {
         Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
-        | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
+        | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::Row(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
         Inst::Call(outs, ..) | Inst::Given(outs, ..) => v.extend(outs),
         _ => {}
     });

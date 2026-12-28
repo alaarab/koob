@@ -141,7 +141,7 @@ fn main() -> Result<(), String> {
     let compiled = koob::built_rows!("pick", Unit)?;
     let batch = |units: &[Unit], near: &Near, out: &mut Targets| compiled.call(units, near, out);
     rules.push(("built rows", &batch));
-    let loaded = Script::LIVE.then(|| koob::RowRule::<Unit>::load(PICK, "pick")).transpose()?;
+    let loaded = Script::LIVE.then(|| koob::RowRule::<Unit>::load_for::<K>(PICK, "pick")).transpose()?;
     let live_batch = |units: &[Unit], near: &Near, out: &mut Targets| loaded.as_ref().unwrap().call(units, near, out);
     if loaded.is_some() { rules.push(("live rows", &live_batch)); }
     bench(&rules)
@@ -171,7 +171,7 @@ const PICK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/rules/pick.koob");
 #[test]
 fn bounds_and_recovery() {
     let mut rules = vec![koob::built_rows!("pick", Unit).unwrap()];
-    if Script::LIVE { rules.push(koob::RowRule::load(PICK, "pick").unwrap()); }
+    if Script::LIVE { rules.push(koob::RowRule::load_for::<K>(PICK, "pick").unwrap()); }
     for mut rule in rules {
         let mut wave = start(1);
         for bad in [i64::MIN, -1, N as i64, i64::MAX] {
@@ -188,6 +188,23 @@ fn bounds_and_recovery() {
         assert_eq!((out[0], out[2]), (1, 77));
         rule.limit = 0;
         assert!(rule.one(&wave.units, &[1], 0).is_err());
+        // The hint is only an optimization. Check the two loops and
+        // the straight-line path, including which error happens first.
+        for width in 1..=2 * K {
+            let mut ids = vec![1; width];
+            rule.limit = width as i64 + 1;
+            assert!(rule.one(&wave.units, &ids, 0).is_err());
+            ids[0] = -1;
+            assert!(rule.one(&wave.units, &ids, 0).unwrap_err().contains("there is no item"));
+            rule.limit += 1;
+            ids[0] = 1;
+            assert_eq!(rule.one(&wave.units, &ids, 0).unwrap(), 1);
+            for k in 0..width {
+                ids[k] = i64::MAX;
+                assert!(rule.one(&wave.units, &ids, 0).unwrap_err().contains("there is no item"));
+                ids[k] = 1;
+            }
+        }
         rule.limit = 100;
         wave.units[1].id = 42;
         assert_eq!(rule.one(&wave.units, &[1], 0).unwrap(), 42);

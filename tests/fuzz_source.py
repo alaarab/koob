@@ -2,7 +2,7 @@
 a line or with the results of the tests, and never crash or hang.
 
 usage: fuzz_source.py COMPILER SEED SECONDS"""
-import concurrent.futures, pathlib, random, re, subprocess, sys, tempfile, threading, time
+import concurrent.futures, os, pathlib, random, re, subprocess, sys, tempfile, threading, time
 from enough import Enough
 
 compiler, seed, seconds = pathlib.Path(sys.argv[1]).resolve(), int(sys.argv[2]), float(sys.argv[3])
@@ -37,6 +37,8 @@ def nest():
     if k < 0.9:
         a, b = rnd.choice(BLOCKS)
         return f'test("a", () => {{\n{a * n}\n{b * n}\n}})\n'
+    if k < 0.91:
+        return "function f(row: int" + "[1]" * n + rnd.choice(["[", "[1", "[Bad", ""]) + ") {}\n"
     if k < 0.92:
         return f"type G<T> = {{ x: T }}\nfunction f(x: {'G<' * n}int{'>' * n}) {{}}\n"
     if k < 0.93:
@@ -87,10 +89,10 @@ def make():
     return bytes(rnd.randrange(256) for _ in range(rnd.randrange(1, 60)))
 
 
-def wrong(source, path):
+def wrong(source, path, env):
     path.write_bytes(source)
     try:
-        r = subprocess.run([compiler, "test", path, "--no-cache"], capture_output=True, timeout=20)
+        r = subprocess.run([compiler, "test", path, "--no-cache"], capture_output=True, timeout=20, env=env)
     except subprocess.TimeoutExpired:
         return "it hangs"
     out = (r.stdout + r.stderr).decode(errors="replace")
@@ -110,19 +112,24 @@ lock, count = threading.Lock(), 0
 def work(k):
     global count
     path = pathlib.Path(d) / f"{k}.{name}"
-    while enough.more(programs=count):
+    while True:
         with lock:
+            # Enough changes PIECE for each example. A concurrent exec needs
+            # its own snapshot, even when the next example is ready already.
+            if not enough.more(programs=count):
+                return
+            env = enough.env.copy()
             source = make()
             count += 1
             n = count
-        why = wrong(source, path)
+        why = wrong(source, path, env)
         if why:
             keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_source_{seed}_{n}.{name}"
             keep.write_bytes(source)
             return f"{keep}: {why}"
 
 
-enough = Enough(seconds, programs=300)
+enough = Enough(seconds, programs=300, env=dict(os.environ))
 with tempfile.TemporaryDirectory() as d, concurrent.futures.ThreadPoolExecutor(2) as pool:
     bad = [b for b in pool.map(work, range(2)) if b]
 if bad:

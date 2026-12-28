@@ -12,7 +12,7 @@ name = compiler.stem
 rnd = random.Random(seed)
 made = collections.Counter()
 # How deep each kind of source can be today. Up to here it has to work, and only deeper than this may the compiler refuse it.
-DEEPEST = {"brackets": 97, "calls": 97, "choices": 195, "else": 197, "enums": 97, "functions": 65, "ifs": 197, "lists": 98, "loops": 197,
+DEEPEST = {"arrays": 97, "brackets": 97, "calls": 97, "choices": 195, "else": 197, "enums": 97, "functions": 65, "ifs": 197, "lists": 98, "loops": 197,
     "maps": 98, "matches": 97, "minus": 65, "objects": 98, "sums": 999, "texts": 97, "types": 13}
 TOO_DEEP = r"nested too deeply|expression is too long|no end to the types"
 
@@ -35,6 +35,7 @@ def deep_source():
     x = rnd.randrange(1, 100)
     types = "enum E { End(int), More(E) }\ntype G<T> = { x: T }\nfunction same(n: int): int { return n }\nfunction ask(f: () => int): int { return f() + 1 }\n"
     kinds = {
+        "arrays": (say(f"let a: int{'[1]' * n} = {'[' * n}{x}{']' * n}", f"console.log(a{'[0]' * n})"), x),
         "brackets": (say(f"console.log({'(' * n}{x}{')' * n})"), x),
         "lists": (say(f"const l = {'[' * n}{x}{']' * n}", f"console.log(l{'[0]' * n})"), x),
         "objects": (say(f"const o = {'{ x: ' * n}{x}{' }' * n}", f"console.log(o{'.x' * n})", before="".join(f"type T{i} = {{ x: {f'T{i + 1}' if i + 1 < n else 'int'} }}\n" for i in range(n))).replace("const o =", "const o: T0 ="), x),
@@ -226,6 +227,23 @@ def large_source():
 
 # ---- Long ----
 
+def arrays():
+    """Update both kinds of fixed array, checking every slot and a saved copy against Python."""
+    n = rnd.choice([2, 3, 7, 15, 33, 65])
+    old = [rnd.randrange(1000) for _ in range(n)]
+    rows = old[:]
+    turns = [0, 0]
+    lines = [f"let a: int[{n}] = [{', '.join(map(str, rows))}]", "const old = a", "let b: int[Side] = fill(0)", "let i = 0"]
+    for _ in range(12):
+        i, k, by = rnd.randrange(n), rnd.randrange(2), rnd.randrange(1, 10)
+        lines += [f"i = {i}", f"a[i] += {by}", f"b[Side.{'Left' if k == 0 else 'Right'}] += a[i]"]
+        rows[i] += by
+        turns[k] += rows[i]
+    lines += ["console.log(a, b, old, a.sum())"]
+    want = f"{rows} {turns} {old} {sum(rows)}\n"
+    return "arrays", say(*lines, before="enum Side { Left, Right }\n"), want, False
+
+
 def long_run():
     """A state with lists inside of lists that a rule changes for many steps, with older states kept, against the same in Python."""
     units, steps, keep = rnd.choice([3, 20, 200]), rnd.choice([1000, 20_000]), rnd.choice([0, 1, 5])
@@ -340,6 +358,8 @@ function main() uses Console {
 """
 # What replaces what, how many lines further down that shows, and what the compiler or the program says there.
 MISTAKES = [
+    ("function total(", "const XS: int[2] = [1]\nfunction total(", 0, "int[2] needs 2 items"),
+    ("function total(", "const XS: int[2] = [1, 2]\nconst X = XS[2]\nfunction total(", 1, "index 2 is outside int[2]"),
     ("function total(", "const A = B + 1\nconst B = A\nfunction total(", 0, "the value of `A` depends on itself"),
     ("function total(", "const RATE = [3][1]\nfunction total(", 0, "while computing `RATE`"),
     ("function total(", "const TABLE = [1]\nfunction edit() { TABLE[0]++ }\nfunction total(", 1, "`TABLE` is a constant"),
@@ -396,7 +416,7 @@ def wrong():
     return "wrong", code, (at, about), False
 
 
-KINDS = {"deep": [deep_source, deep_source, deep_values], "large": [large_values, large_source], "long": [long_run], "wrong": [wrong, wrong, wrong]}
+KINDS = {"arrays": [arrays], "deep": [deep_source, deep_source, deep_values], "large": [large_values, large_source], "long": [long_run], "wrong": [wrong, wrong, wrong]}
 
 
 def run(*cmd):

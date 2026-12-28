@@ -20,3 +20,15 @@ pub struct Unit {
     #[row(skip)]
     pub velocity: f64,
 }
+
+/// The two visible scalars after the private allocation do not share
+/// Koob's ordinary list layout.
+#[repr(C, align(32))]
+#[derive(rows::Row)]
+pub struct Sample {
+    pub active: bool,
+    #[row(skip)]
+    pub label: String,
+    pub weight: f32,
+    pub id: i64,
+}

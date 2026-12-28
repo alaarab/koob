@@ -14,5 +14,6 @@ fn main() -> Result<(), String> {
     std::fs::write(&file, rules).map_err(|e| e.to_string())?;
     koob::build::folder("rules", file).unwrap_or_else(|e| koob::build::stop(&e));
     koob::build::rows_for::<model::Unit, 12>("pick", "rules/pick.koob")?;
+    koob::build::rows::<model::Sample>("read", "rules/read.koob")?;
     Ok(())
 }

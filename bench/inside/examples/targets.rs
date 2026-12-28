@@ -268,3 +268,55 @@ fn rejected_while_compiling_the_rule() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn both_slices_and_mixed_fields() {
+    use inside::model::Sample;
+    let mut rules = vec![koob::built_rows!("read", Sample).unwrap()];
+    if Script::LIVE {
+        rules.push(koob::RowRule::load(concat!(env!("CARGO_MANIFEST_DIR"), "/rules/read.koob"), "read").unwrap());
+    }
+    for rule in rules {
+        let sample = |active, weight, id| Sample { active, label: format!("label {id}"), weight, id };
+        for n in 1..64 {
+            let rows = [
+                sample(false, 9.5, 1),
+                sample(true, 1.25, 2),
+                sample(true, 1.5, n),
+            ];
+            let ids = [2, 0, 1];
+            let mut out = [-9; 3];
+            rule.call(&rows, &[ids; 3], &mut out).unwrap();
+            assert_eq!(out, [n, -1, -1]);
+            for bad in [i64::MIN, -1, 3, i64::MAX] {
+                assert!(rule.one(&rows, &ids, bad).unwrap_err().contains("read.koob:2"));
+                assert!(rule.one(&rows, &[bad], 0).unwrap_err().contains("read.koob:2"));
+            }
+            assert!(rule.one(&rows, &[], 0).is_err());
+            assert_eq!(rule.one(&rows, &ids, 0).unwrap(), n);
+            assert_eq!(rows[2].label, format!("label {n}"));
+        }
+    }
+}
+
+#[test]
+fn concurrent_batches_have_independent_inputs_and_errors() {
+    let mut rules = vec![koob::built_rows!("pick", Unit).unwrap()];
+    if Script::LIVE { rules.push(koob::RowRule::load_for::<K>(PICK, "pick").unwrap()); }
+    for rule in &rules {
+        std::thread::scope(|scope| {
+            for seed in 1..=4 {
+                scope.spawn(move || {
+                    let mut expected = start(seed);
+                    let mut actual = start(seed);
+                    for tick in 0..50 {
+                        assert!(rule.one(&actual.units, &[-1], 0).is_err());
+                        let want = expected.tick(&rust).unwrap();
+                        let got = actual.tick(&|units, near, out| rule.call(units, near, out)).unwrap();
+                        assert_eq!(got, want, "seed {seed}, tick {tick}");
+                    }
+                });
+            }
+        });
+    }
+}

@@ -350,7 +350,9 @@ replays/tap.play: first difference at tick 26, different final state
 The line points to an edited definition. The comparison can't tell which edit caused the
 difference or what would happen after a move that no replay tried.
 Tick 0 is the result of `start()`. Impact compares the actual values there, after each step
-(60 per second) and after each `set`. It matches fields and enum cases by name. It also
+(60 per second) and after each `set`. It matches fields and enum cases by name.
+It compares map keys in the order returned by `Object.keys`. Reordering enum cases
+can change that order even when each key still has the same value. Impact also
 compares a pure `result(world)` function when present, the canvas size and commands from
 `draw(world)`, and console output such as `show`. Automatic draws leave the clock and random
 sequence alone. The report gives the first differing path and values for each recording.

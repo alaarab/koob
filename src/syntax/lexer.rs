@@ -337,17 +337,32 @@ pub(crate) fn member_source(src: &str, line: usize, col: usize) -> Option<(usize
     let start = word.as_ptr() as usize - probe.as_ptr() as usize;
     if start + word.len() != probe.len() { return None; }
     let mut close = Vec::new();
-    let mut control = false;
-    for (token, _) in before {
+    // Supply the missing parts of the enclosing expressions in the
+    // temporary source. Only semicolons in the loop header count here.
+    let mut previous = Tok::End;
+    for &(token, _) in before {
         match token {
-            Tok::P("(") => close.push(if control { ") {}" } else { ")" }),
+            Tok::P("(") => close.push(match previous {
+                Tok::Ident("if" | "while") => ") {}",
+                Tok::Ident("for") => ";;) {}",
+                Tok::Ident("match") => ") { _ => 0 }",
+                _ => ")",
+            }),
+            Tok::Ident("of") if close.last() == Some(&";;) {}") => *close.last_mut()? = ") {}",
+            Tok::P(";") => {
+                if let Some(end) = close.last_mut() {
+                    if let Some(rest) = end.strip_prefix(';') { *end = rest; }
+                }
+            }
+            Tok::P("?") => close.push(": 0"),
+            Tok::P(":") if close.last() == Some(&": 0") => { close.pop(); }
             Tok::P("[") => close.push("]"),
             Tok::P("{") => close.push("}"),
             Tok::Tick => close.push("`"),
             Tok::P(")" | "]" | "}") | Tok::Tock => { close.pop()?; }
             _ => {}
         }
-        control = matches!(token, Tok::Ident("if" | "while" | "for"));
+        previous = token;
     }
     let mut prefix = format!("{}length", &src[..start]);
     while src.as_bytes().get(at).is_some_and(|&b| IN_NAME[b as usize]) { at += 1; }

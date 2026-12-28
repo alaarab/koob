@@ -858,7 +858,14 @@ impl<'p, 'a> Opt<'p, 'a> {
 
     fn block(&mut self, code: Vec<Inst>) -> Vec<Inst> {
         let mut out = Vec::with_capacity(code.len());
-        for i in code {
+        let mut known_unique = false;
+        for mut i in code {
+            // An indexed += follows the unique check for its innermost
+            // list. When we can omit that check, omit its copy cost too.
+            if let Inst::Runtime(_, name, args, _) = &mut i {
+                if *name == "unique" { known_unique = self.is_unique(self.get(args[0])); }
+                if *name == "concat_item" && known_unique { *name = "concat"; }
+            }
             self.inst(i, &mut out);
             if leaves(&out) {
                 break;

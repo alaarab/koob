@@ -30,6 +30,10 @@ function edit(names: string[], counts: Record<string, int>, rows: Row[]) {
         assert records <= got and not (lists - records) & got, (expr, got)
     for expr in ("if (names.", "while (names.", "for (const n of names.", "if ((saved.", "const line = `a ${names."):
         assert lists <= labels(expr), expr
+    for tail in ("", ")", "; i++) {} }"):
+        assert lists <= labels("for (let i = 0; i < names.", tail), tail
+    assert lists <= labels("const n = true ? names.")
+    assert records <= labels("match (counts.")
     assert records <= labels("const line = `a ${counts.", "}` }")
     assert labels("const line = `a ${rows[0].") == {"tags"}
     assert labels("rows[0].") == {"tags"}

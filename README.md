@@ -441,14 +441,14 @@ its subfolders. Koob checks your changes while you type, using unsaved edits in 
 
 - Hover over a name for its type or signature. Jump to the definition, list uses, or rename
   across files. Renaming an import alias keeps the exported name. Renaming an export keeps
-  existing aliases. The editor checks the program before and after the proposed change.
-  Choose a name unused in the workspace and the library. The editor points to conflicts.
-  If a file to edit has a link, a source file is unreadable, another program imports the name
-  or a replay may use it, the editor explains why it stopped.
-  Open a folder that includes all callers. The search skips version control folders,
-  `node_modules`, `target`, `out` and `dist`. Check callers outside the search before applying edits.
+  existing aliases. Open a folder that includes all callers. The editor checks each program
+  that reads a changed file before and after the proposed edits. A local variable can have
+  the same name as an unrelated field. If a name would refer to a different definition,
+  a caller would break or a link or unreadable file prevents a safe check, the editor stops
+  and tells you where. Review callers outside the workspace separately.
 - Type a dot to see list operations, map members or the fields of a record. For example,
   `names.` on a list of strings offers `join`, and `counts.` on a map offers `keys` and `values`.
+  Suggestions work inside `${...}` and while writing a loop condition such as `for (let i = 0; i < names.`
 - Use Quick Fix on a marked mistake. Where the compiler can identify the edit, it can fix
   a typo, add an import or a missing effect, change `const` to `let`, or add `ref`.
 - Turn on inlay hints to see **passed** or **failed** next to a test. A failure also marks
@@ -483,6 +483,11 @@ text search, text concatenation, list comparison and sorting. Comparing equal li
 same after a save and restore. Parsing an integer, moving map entries and copying a shared list on
 a write can still take time without using steps. A call that runs out of steps reports `took too long`.
 The next call starts with the full budget.
+
+Appending text costs one step for each 64-byte boundary the result crosses. Joining many small
+pieces counts the same bytes as appending them in order. Keeping a second copy of a text costs
+one step per 64 bytes to cover a later change. An append to an item can also pay this cost when
+the compiler cannot tell whether its list is shared.
 
 A shared tree can have many more paths than nodes. Adoption copies each shared list once.
 Formatting writes each occurrence and counts eight steps per 64 bytes of output.

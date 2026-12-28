@@ -103,7 +103,7 @@ fn equal_values_cost_the_same_after_copying_or_restoring() {
         assert_eq!(w.hash(), copy.hash());
         for (name, cost) in [
             ("lists", 4001), ("nested", 8003), ("repeated", 16003),
-            ("words", 2003), ("texts", 1001), ("order", 1001), ("append", 2001),
+            ("words", 2503), ("texts", 1001), ("order", 1001), ("append", 126),
         ] {
             s.limit = cost - 1;
             let why = s.call(name, [copy.clone()]).err();
@@ -111,5 +111,74 @@ fn equal_values_cost_the_same_after_copying_or_restoring() {
             s.limit = cost;
             s.call(name, [copy.clone()]).unwrap_or_else(|e| panic!("{name}, copy {i} took too many steps: {e}"));
         }
+    }
+}
+
+#[test]
+fn text_growth_is_linear_unless_an_old_copy_is_kept() {
+    let path = std::env::temp_dir().join(format!("{NAME}-growth-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, r#"
+        function append(n: int): int {
+            let s = ""
+            for (let i = 0; i < n; i++) s += "x"
+            return s.length
+        }
+        function template(n: int): int {
+            let s = ""
+            for (let i = 0; i < n; i++) s = `${s}x`
+            return s.length
+        }
+        function lines(n: int): int {
+            let s = ""
+            for (let i = 0; i < n; i++) s += `this is a line ${i}...\n`
+            return s.length
+        }
+        function joined(n: int): int {
+            let xs: string[] = []
+            for (let i = 0; i < n; i++) xs.push(`this is a line ${i}...\n`)
+            return xs.join("").length
+        }
+        function appendItem(n: int): int {
+            let xs = [""]
+            for (let i = 0; i < n; i++) xs[0] += "x"
+            return xs[0].length
+        }
+        function heldList(n: int): int {
+            let xs = [""]
+            let old = xs
+            for (let i = 0; i < n; i++) {
+                old = xs
+                xs[0] += "x"
+                if (old[0].length != i) return -1
+            }
+            return xs[0].length
+        }
+        function kept(n: int): int {
+            let s = ""
+            let old = ""
+            for (let i = 0; i < n; i++) {
+                old = s
+                s += "x"
+                if (old.length != i) return -1
+            }
+            return s.length
+        }
+    "#).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for (name, n, len) in [
+        ("append", 20_000, 20_000), ("append", 40_000, 40_000),
+        ("append", 100_000, 100_000), ("template", 100_000, 100_000), ("appendItem", 100_000, 100_000),
+        ("lines", 5_000, 113_890), ("lines", 10_000, 228_890), ("joined", 10_000, 228_890),
+    ] {
+        s.limit = if name == "joined" { 2 * n } else { n };
+        s.limit += len / 32;
+        let got = s.call(name, [n.into()]).unwrap_or_else(|e| panic!("{name}({n}): {e}"));
+        assert_eq!(got.int(), len);
+    }
+    // Each iteration has to preserve a different prefix.
+    s.limit = 100_000;
+    for name in ["kept", "heldList"] {
+        assert!(s.call(name, [10_000.into()]).unwrap_err().contains("took too long"), "{name}");
     }
 }

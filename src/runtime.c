@@ -962,13 +962,20 @@ static int64_t text_from(const char *s, int64_t len) {
     memcpy(BYTES(o), s, len);
     return VAL(o);
 }
+// Count one step per 64 bytes. Growing a text doubles its space, so the
+// bytes added pay for growth. Keeping a copy pays for a later split, at
+// the point where the program makes the copy, even after a restore.
+static inline void text_blocks(int64_t n) {
+    if (!n) return;
+    int64_t *left = script_steps();
+    if (left && (*left -= n) < 0) rt_fail(TIMEOUT, -1);
+}
+RT void rt_share_text(int64_t x) { text_blocks(OBJ(x)->len / 64); }
 // Uses up `a`, and grows it in place if nothing else holds it.
 RT int64_t rt_concat(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
-    // The same values must cost the same after a save loses sharing and spare room.
-    work(a->len / 8);
-    work(b->len / 8);
     int64_t len = a->len + b->len;
+    text_blocks(len / 64 - a->len / 64);
     if (a->count != 1 || len > a->cap) {
         Obj *o = text_new(len + (a->count == 1 ? a->len : 0));
         o->len = len;
@@ -980,6 +987,10 @@ RT int64_t rt_concat(int64_t x, int64_t y) {
     memcpy(BYTES(a) + a->len, BYTES(b), b->len);
     a->len = len;
     return x;
+}
+RT int64_t rt_concat_item(int64_t x, int64_t y) {
+    rt_share_text(x);
+    return rt_concat(x, y);
 }
 RT int64_t jit_text_eq(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
@@ -3850,7 +3861,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
-    F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
+    F(share_text), F(concat), F(concat_item), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(read_line), F(args), F(read_file), F(write_file),

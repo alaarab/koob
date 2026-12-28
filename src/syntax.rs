@@ -2955,8 +2955,9 @@ impl<'a> Parser<'a, '_> {
                 };
                 if let Some(n) = name {
                     let short = !self.at(":");
-                    if short { self.used(n, false, true); }
+                    // Record the key before the value in both {x} and {x: x}.
                     key.site = self.field(self.pos - 1, n, short);
+                    if short { self.used(n, false, true); }
                 }
                 let value = match name {
                     Some(n) if !self.at(":") => Expr::new(line, Kind::Var(n)),

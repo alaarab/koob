@@ -158,7 +158,7 @@ impl Locs {
 }
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 47] = [
+const INTERNAL: [(&str, &str, &str); 49] = [
     ("slice", "iii", "i"),
     ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
@@ -176,6 +176,7 @@ const INTERNAL: [(&str, &str, &str); 47] = [
     ("find_text", "ii", "i"),
     ("known", "ii", "i"),
     ("insert", "iii", "i"),
+    ("share_text", "i", ""),
     ("retain", "i", ""),
     ("release", "i", ""),
     ("list", "ii", "i"),
@@ -190,6 +191,7 @@ const INTERNAL: [(&str, &str, &str); 47] = [
     ("fail", "ii", ""),
     ("last", "i", "i"),
     ("concat", "ii", "i"),
+    ("concat_item", "ii", "i"),
     ("text_eq", "ii", "i"),
     ("text_cmp", "ii", "i"),
     ("int_text", "i", "i"),
@@ -607,8 +609,13 @@ impl<'p, 'a> Lower<'p, 'a> {
         (0..s.len()).filter(|&i| s[i].is_ref()).collect()
     }
     fn retain(&mut self, v: &Val) {
-        for i in self.refs(v.ty) {
-            self.run("retain", vec![v.regs[i]]);
+        for (i, slot) in self.p.types.slots(v.ty).iter().enumerate() {
+            if matches!(slot, Slot::Text) {
+                self.run("share_text", vec![v.regs[i]]);
+            }
+            if slot.is_ref() {
+                self.run("retain", vec![v.regs[i]]);
+            }
         }
     }
     fn own(&mut self, mut v: Val) -> Val {
@@ -1374,7 +1381,11 @@ impl<'p, 'a> Lower<'p, 'a> {
             self.done_all(&indices);
             let old = self.read(&home, ty);
             let new = if ty == Ty::Text {
-                self.runtime("concat", vec![old.regs[0], v.regs[0]], false)
+                // Copying an enclosing list can share this text without
+                // a separate retain of the item. Its last unique check
+                // and the append are in the same straight run of code.
+                let op = if matches!(home, Home::Memory(..)) { "concat_item" } else { "concat" };
+                self.runtime(op, vec![old.regs[0], v.regs[0]], false)
             } else {
                 self.arithmetic(op, &old, &v, line)
             };
@@ -1725,6 +1736,11 @@ impl<'p, 'a> Lower<'p, 'a> {
                 self.val(Ty::Bool, out)
             }
             Kind::Bin(Op::Add, a, b) if a.ty.get() == Ty::Text => {
+                // A template starting with an expression begins with "" + value.
+                // A text can move straight into the result and grow in place.
+                if matches!(&a.kind, Kind::Text(s) if s.is_empty()) && b.ty.get() == Ty::Text {
+                    return self.owned(b, Ty::Text);
+                }
                 let v = self.all_with(&[a, b], &[Ty::Text, Ty::Text], |i| i == 0);
                 let r = self.runtime("concat", vec![v[0].regs[0], v[1].regs[0]], false);
                 self.done(&v[1]);

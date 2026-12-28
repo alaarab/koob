@@ -65,7 +65,8 @@ impl<'a> View<'a> {
         let col = u32::try_from(pos["character"].as_u64()?).ok()?;
         let doc = self.docs.iter().position(|d| d.path == path)?;
         let index = self.docs[doc].sites.all.iter().enumerate().position(|(index, s)| {
-            s.line == line && s.column <= col && col - s.column <= self.spelling(Place { doc, index }).len() as u32
+            // In {x}, select the value. The field can be renamed at its definition.
+            !(s.shorthand && s.role == Role::Field) && s.line == line && s.column <= col && col - s.column <= self.spelling(Place { doc, index }).len() as u32
         })?;
         Some(Place { doc, index })
     }
@@ -215,36 +216,42 @@ impl<'a> View<'a> {
             return Err(format!("`{new}` isn't a valid name"));
         }
         let def = self.site(symbol.definition);
-        // A call in a file without edits can silently change meaning even
-        // when the proposed program still passes the type check.
-        let project = &self.program.project;
-        let saved = self.docs.iter().filter(|d| !project.open.contains_key(d.path)).map(|d| (d.path, d.text));
-        for (path, text) in project.open.iter().map(|(p, t)| (p.as_path(), t.as_str())).chain(saved) {
-            let line = if path.extension().is_some_and(|x| x == "play") {
-                text.lines().position(|l| !l.trim_start().starts_with('#') && syntax::sites::name_line(l, new).is_some())
-                    .map(|i| i as u32 + 1)
-            } else {
-                syntax::sites::name_line(text, new)
-            };
-            if let Some(line) = line {
-                return Err(format!("{}:{line} already uses `{new}`", path.display()));
+        let home = &self.docs[symbol.definition.doc];
+        let name = self.spelling(symbol.definition);
+        if symbol.alias.is_none() && def.role == Role::Definition {
+            if matches!(name, "main" | "start" | "update" | "draw" | "step" | "view" | "result")
+                || home.file.funcs.iter().any(|f| f.name == def.name && f.declared) {
+                return Err(format!("{}:{}: other code can call `{name}` by name. Rename it by hand", home.path.display(), def.line));
+            }
+            if let Some(line) = self.program.project.library_line(new) {
+                for doc in &self.docs {
+                    if let Some(at) = syntax::sites::name_line(doc.text, new) {
+                        return Err(format!("{}:{at} already uses `{new}`", doc.path.display()));
+                    }
+                }
+                return Err(format!("prelude:{line} defines the library function `{new}`"));
+            }
+            if check::builtin_type(new) || check::BUILTINS.iter().any(|b| b.0 == new)
+                || check::SPECIALS.iter().any(|&(n, s)| n == new && !s.replaceable()) {
+                return Err(format!("{}:{}: {}", home.path.display(), def.line, check::belongs(new)));
             }
         }
-        if let Some(line) = project.library_line(new) {
-            return Err(format!("prelude:{line} defines the library function `{new}`"));
+        if symbol.alias.is_none() && !matches!(def.role, Role::Local(_)) {
+            for (path, text) in &self.program.project.open {
+                if path.extension().is_some_and(|x| x == "play") {
+                    if let Some(i) = text.lines().position(|l| !l.trim_start().starts_with('#') && syntax::sites::mentions(l, name) != Some(false)) {
+                        return Err(format!("The replay {}:{} may use `{name}`. Rename it by hand", path.display(), i + 1));
+                    }
+                }
+            }
         }
-        if check::builtin_type(new) || check::BUILTINS.iter().any(|b| b.0 == new)
-            || check::SPECIALS.iter().any(|&(n, s)| n == new && !s.replaceable()) {
-            let home = self.docs[symbol.definition.doc].path;
-            return Err(format!("{}:{}: {}", home.display(), def.line, check::belongs(new)));
-        }
-        self.check_callers(symbol)?;
         let mut changes = json!({});
         let mut replacements = Vec::new();
         for place in self.occurrences(symbol, true) {
             let doc = &self.docs[place.doc];
             if matches!(def.role, Role::FieldDefinition(_)) && self.field_targets(place).nth(1).is_some() {
-                return Err("This field is shared by several types in generic code. Renaming only one would break the others".into());
+                return Err(format!("{}:{}: this field is shared by several types in generic code. Renaming only one would break the others",
+                    doc.path.display(), self.site(place).line));
             }
             let old = self.spelling(place);
             let site = self.site(place);
@@ -346,72 +353,154 @@ impl Program {
     }
 }
 
-/// Use a fresh snapshot. A closed file can change without a notification,
-/// and an imported file can be open in a different program.
-impl Server {
-    pub(super) fn rename(&mut self, path: &Path, q: &Value) -> Result<Value, String> {
-        let root = self.program(path).ok_or("Open the program folder first")?.project.dir.clone();
-        let top = self.top.as_deref().filter(|t| path.starts_with(t)).ok_or("Open the workspace folder before renaming")?;
-        let mut p = Program::new(&root, false);
-        for program in self.programs.values() {
-            p.project.open.extend(program.project.open.clone());
+// A rename can move columns, but the files and the order of their name
+// sites stay the same. Even {x} already has two sites, one for each role.
+#[derive(PartialEq, Eq)]
+enum Binding {
+    Defined(Place),
+    Fields(Vec<Place>),
+    Other(String),
+}
+
+impl View<'_> {
+    fn binding(&self, place: Place) -> Binding {
+        let site = self.site(place);
+        if matches!(site.role, Role::Field | Role::Method(_) | Role::Pattern(_) | Role::Constraint(_)) {
+            let fields: Vec<_> = self.field_targets(place).collect();
+            if !fields.is_empty() { return Binding::Fields(fields); }
         }
-        let mut links = Vec::new();
-        let mut dirs = vec![top.to_owned()];
-        while let Some(dir) = dirs.pop() {
-            let unread = |e| format!("Can't read {}: {e}", dir.display());
-            for entry in std::fs::read_dir(&dir).map_err(unread)? {
-                let entry = entry.map_err(unread)?;
-                let file = entry.path();
-                if matches!(entry.file_name().to_str(), Some(".git" | ".hg" | ".svn" | "node_modules" | "target" | "dist" | "out")) {
-                    continue;
-                }
-                let meta = entry.metadata().map_err(unread)?;
-                let source = file.extension().is_some_and(|x| x == NAME || x == "play");
-                let meta = if meta.is_symlink() {
-                    // Never walk a directory twice. A link to a source file
-                    // can itself be a caller, so read it under its own name.
-                    links.push(file.clone());
-                    if !source { continue; }
-                    match std::fs::metadata(&file) {
-                        Ok(m) if m.is_dir() => continue,
-                        Ok(m) => m,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(e) => return Err(format!("Can't read link {}: {e}", file.display())),
-                    }
-                } else { meta };
-                if meta.is_dir() {
-                    dirs.push(file);
-                } else if source {
-                    #[cfg(unix)]
-                    if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
-                        links.push(file.clone());
-                    }
-                    if !meta.is_file() || file.to_str().is_none() {
-                        return Err(format!("Can't read {} as a source file", file.display()));
-                    }
-                    if !p.project.open.contains_key(&file) {
-                        let text = std::fs::read_to_string(&file).map_err(|e| format!("Can't read {}: {e}", file.display()))?;
-                        p.project.open.insert(file, text);
-                    }
+        match self.resolve(place) {
+            Some(s) => Binding::Defined(s.definition),
+            None => Binding::Other(self.names.plain(site.name)),
+        }
+    }
+    fn bindings(&self) -> Vec<(PathBuf, Vec<Binding>)> {
+        self.docs.iter().enumerate().map(|(doc, d)| {
+            let sites = (0..d.sites.all.len()).map(|index| self.binding(Place { doc, index })).collect();
+            (d.path.to_owned(), sites)
+        }).collect()
+    }
+}
+
+impl Program {
+    fn check_names(&mut self) -> Result<(), String> {
+        self.fields.clear();
+        self.project.checked(|checked| record_fields(checked, &self.project.names, &mut self.fields))?;
+        self.checked = true;
+        Ok(())
+    }
+    fn prove_rename(&mut self, paths: &[PathBuf], edits: &HashMap<PathBuf, String>) -> Result<(), String> {
+        let before = View::new(self).bindings();
+        let mut original = Vec::new();
+        for (path, text) in edits {
+            let old = self.project.open.insert(path.clone(), text.clone()).ok_or_else(|| format!("Can't check {}", path.display()))?;
+            original.push((path.clone(), old));
+        }
+        self.project.refresh_files(paths.to_vec()).map_err(|e| e.to_string())?;
+        self.check_names()?;
+        let after = View::new(self);
+        if before.len() != after.docs.len() { return Err("The set of files changed".into()); }
+        for (doc, (path, sites)) in before.iter().enumerate() {
+            let d = &after.docs[doc];
+            if path != d.path || sites.len() != d.sites.all.len() {
+                return Err(format!("The names in {} no longer line up", path.display()));
+            }
+            for (index, old) in sites.iter().enumerate() {
+                if old != &after.binding(Place { doc, index }) {
+                    let s = &d.sites.all[index];
+                    return Err(format!("{}:{}: `{}` would refer to a different definition", path.display(), s.line, after.names.plain(s.name)));
                 }
             }
         }
-        let mut paths: Vec<_> = p.project.open.keys().filter(|f| f.starts_with(&root) && f.extension().is_some_and(|x| x == NAME)).cloned().collect();
+        self.project.open.extend(original);
+        Ok(())
+    }
+}
+
+impl Server {
+    pub(super) fn rename(&mut self, path: &Path, q: &Value) -> Result<Value, String> {
+        let top = self.top.as_deref().filter(|t| path.starts_with(t)).ok_or("Open the workspace folder before renaming")?;
+        let mut files = HashMap::new();
+        for program in self.programs.values() {
+            files.extend(program.project.open.clone());
+        }
+        // Keep logical paths for relative imports. Discover linked folders
+        // separately, since opening a parent program does not include them.
+        let mut pending = vec![top.to_owned()];
+        let mut visited = HashMap::new();
+        let mut links = Vec::new();
+        let mut sources = Vec::new();
+        let mut replays = Vec::new();
+        while let Some(dir) = pending.pop() {
+            let unread = |e| format!("Can't read {}: {e}", dir.display());
+            let target = dir.canonicalize().map_err(unread)?;
+            // The same relative import can mean different things through
+            // two directory links. Never silently skip the second caller.
+            match visited.get(&target) {
+                Some(true) => return Err(format!("{} is another link to a source folder. Check its imports by hand", dir.display())),
+                Some(false) => continue,
+                None => {}
+            }
+            let before = (sources.len(), pending.len(), replays.len());
+            crate::project::find_with(&dir, &mut sources, &mut |file, kind| {
+                if kind.is_symlink() {
+                    links.push(file.to_owned());
+                    match std::fs::metadata(file) {
+                        Ok(m) if m.is_dir() => pending.push(file.to_owned()),
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(std::io::Error::new(e.kind(), format!("{}: {e}", file.display())));
+                        }
+                        _ => {}
+                    }
+                }
+                if file.extension().is_some_and(|x| x == "play") { replays.push(file.to_owned()); }
+                Ok(())
+            }).map_err(unread)?;
+            visited.insert(target, before != (sources.len(), pending.len(), replays.len()));
+        }
+        for file in sources.into_iter().chain(replays) {
+            let unread = |e| format!("Can't read {}: {e}", file.display());
+            let meta = std::fs::metadata(&file).map_err(unread)?;
+            if !meta.is_file() || file.to_str().is_none() {
+                return Err(format!("Can't read {} as a source file", file.display()));
+            }
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 { links.push(file.clone()); }
+            if !files.contains_key(&file) {
+                let text = std::fs::read_to_string(&file).map_err(unread)?;
+                files.insert(file, text);
+            }
+        }
+
+        // As when opening a file, the highest folder holding code is the
+        // program root. A directory link starts a separate search.
+        let code = || files.keys().filter(|f| f.starts_with(top) && f.extension().is_some_and(|x| x == NAME));
+        let dirs: HashSet<_> = code().filter_map(|f| f.parent()).collect();
+        let roots: HashSet<_> = links.iter().map(|p| p.as_path()).collect();
+        let mut programs: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        for file in code() {
+            let mut root = file.parent().unwrap();
+            for dir in root.ancestors() {
+                if dirs.contains(dir) { root = dir; }
+                if dir == top || roots.contains(dir) { break; }
+            }
+            programs.entry(root.to_owned()).or_default().push(file.clone());
+        }
+        let root = programs.iter().find(|(_, files)| files.iter().any(|p| p == path))
+            .map(|(dir, _)| dir.clone()).ok_or_else(|| format!("Can't find {}", path.display()))?;
+        let mut paths = programs.remove(&root).unwrap();
         paths.sort();
-        p.project.refresh_files(paths.clone()).map_err(|e| format!("Can't read the program: {e}"))?;
+        let mut p = Program::new(&root, false);
+        p.project.open = files;
+        p.project.refresh_files(paths.clone()).map_err(|e| format!("Can't read {}: {e}", root.display()))?;
         if let Some((file, _)) = p.project.source_hashes().find(|(f, _)| !f.starts_with(top)) {
             return Err(format!("{} is outside the workspace. Open a folder containing both programs", file.display()));
         }
-        p.project.checked(|checked| record_fields(checked, &p.project.names, &mut p.fields))
-            .map_err(|e| format!("Fix the program before renaming: {e}"))?;
-        p.checked = true;
+        p.check_names().map_err(|e| format!("Fix the program before renaming: {e}"))?;
         let view = View::new(&p);
         let symbol = view.at(path, &q["position"]).and_then(|at| view.resolve(at)).ok_or("Can't find the definition here")?;
         let mut preview = HashMap::new();
         let edits = view.rename(symbol, q["newName"].as_str().unwrap_or(""), &mut preview)?;
-        // Check both the path being edited and any other name for it.
-        // A directory link may be part of an explicit import.
         if !links.is_empty() {
             let real: Vec<_> = preview.keys().filter_map(|p| p.canonicalize().ok()).collect();
             for link in links {
@@ -421,53 +510,22 @@ impl Server {
                 }
             }
         }
-        p.project.open.extend(preview);
-        p.project.refresh_files(paths).map_err(|e| format!("Can't check the rename: {e}"))?;
-        p.project.checked(|_| {}).map_err(|e| format!("This rename would break the program: {e}"))?;
+        p.prove_rename(&paths, &preview).map_err(|e| format!("This rename would change the program: {e}"))?;
+        // Imports can reach the edited files indirectly. Let the compiler
+        // load them before deciding which other programs need both checks.
+        let mut files = p.project.open;
+        for (dir, mut paths) in programs {
+            paths.sort();
+            let mut other = Program::new(&dir, false);
+            other.project.open = files;
+            other.project.refresh_files(paths.clone()).map_err(|e| format!("Can't read {}: {e}", dir.display()))?;
+            if other.project.source_hashes().any(|(f, _)| preview.contains_key(&f))
+                || other.project.documents().count() != other.project.source_hashes().count() {
+                other.check_names().and_then(|_| other.prove_rename(&paths, &preview))
+                    .map_err(|e| format!("Can't rename safely in another program at {}: {e}", dir.display()))?;
+            }
+            files = other.project.open;
+        }
         Ok(edits)
-    }
-}
-
-impl View<'_> {
-    fn check_callers(&self, symbol: Symbol) -> Result<(), String> {
-        let def = symbol.definition;
-        let site = self.site(def);
-        let home = &self.docs[def.doc];
-        if symbol.alias.is_some() { return Ok(()); }
-        let name = self.spelling(def);
-        if site.role == Role::Definition && (matches!(name, "main" | "start" | "update" | "draw" | "step" | "view" | "result")
-            || home.file.funcs.iter().any(|f| f.name == site.name && f.declared)) {
-            return Err(format!("Other code can call `{name}` by name. Rename it by hand"));
-        }
-        // A component's parameter can also occur as an attribute in a caller.
-        if matches!(site.role, Role::Local(_)) && !home.file.funcs.iter().any(|f|
-            self.names.get(f.name).starts_with(|c: char| c.is_ascii_uppercase()) && f.params.iter().any(|p| p.name == site.name)
-        ) { return Ok(()); }
-        let files: HashSet<_> = self.docs.iter().map(|d| d.path).collect();
-        for (path, text) in &self.program.project.open {
-            if files.contains(path.as_path()) { continue; }
-            if path.extension().is_some_and(|x| x == "play") {
-                if text.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| syntax::sites::mentions(l, name) != Some(false)) {
-                    return Err(format!("The replay {} may use `{name}`. Rename it by hand", path.display()));
-                }
-                continue;
-            }
-            let mut names = Names::default();
-            let (_, file) = syntax::parse(text, &mut names, &Default::default());
-            let file = file.map_err(|e| format!("Can't read {} at line {}: {}", path.display(), e.line, e.msg))?;
-            let imported = file.imports.iter().any(|i| {
-                let to = modules::target(path, &i.from);
-                if site.role != Role::Definition || self.names.get(site.name).contains('.') {
-                    files.contains(to.as_path())
-                } else {
-                    to == home.path && i.names.iter().any(|&(n, _)| names.get(n) == name)
-                }
-            });
-            if imported || file.imports.is_empty() && path.starts_with(home.path.parent().unwrap())
-                && syntax::sites::mentions(text, name) != Some(false) {
-                return Err(format!("{} belongs to another program that may use `{name}`. Rename it by hand", path.display()));
-            }
-        }
-        Ok(())
     }
 }

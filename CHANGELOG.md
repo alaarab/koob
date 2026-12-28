@@ -2,11 +2,14 @@
 
 ## 0.1.6
 
-- Rename checks the proposed edits and points to names already used in the workspace or library.
-  The editor stops if another program imports the name, a file to edit has a link or a source file cannot be read.
-- Type a dot after a list, map or record to see its members, even inside a text expression or an unfinished loop.
-- A script can now run out of steps while formatting a large value, searching or copying text, comparing lists or sorting.
-  Comparing equal values costs the same number of steps before and after a save and restore.
+- Rename checks every affected program in the workspace before offering edits. If a call would
+  break or a name would point somewhere else, the editor explains where it stopped.
+- Type a dot after a list, map or record to see its members. This also works in text expressions,
+  conditions and loop headers while you type.
+- A script can run out of steps while formatting a large value, searching or copying text, comparing lists or sorting.
+  Building text a piece at a time counts the bytes added. Keeping old copies costs extra.
+- Comparing equal values takes the same number of steps before and after a save and restore.
+  Comparing a large state with itself can take longer because nested lists and texts count too.
 - Random tests now cover jumps inside loops over characters, including characters that take several bytes.
 
 ## 0.1.5

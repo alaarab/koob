@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as folder:
     b.write_text(uses + "/*")
     refused(rename(a), b.name)
     b.write_text("function result() {\n  const taken = 1\n}")
-    refused(rename(a, "taken"), f"{b.name}:2")
+    assert len(rename(a, "taken")["result"]["changes"]) == 2
     # Unsaved code takes precedence over the saved copy, also in another program.
     b.write_text("function result() {}")
     e.tell("textDocument/didOpen", {"textDocument": {"uri": b.as_uri(), "version": 1, "text": uses}})
@@ -79,12 +79,10 @@ with tempfile.TemporaryDirectory() as folder:
         assert len(local["changes"][a.as_uri()]) == 2, local
         a.write_text(uses)
         link.unlink()
-    for ignored in ("node_modules/.bin", ".git", "dist", "target", "out"):
-        folder = root / ignored
-        folder.mkdir(parents=True)
-        (folder / f"bad.{ext}").write_bytes(b"\xff")
-        if sys.platform != "win32":
-            (folder / "link").symlink_to(shared)
+    folder = root / "node_modules/.bin"
+    folder.mkdir(parents=True)
+    if sys.platform != "win32":
+        (folder / "link").symlink_to(root / "missing")
     assert len(rename(a)["result"]["changes"]) == 2
     replay = root / "first/replays/example.play"
     replay.parent.mkdir()
@@ -113,8 +111,71 @@ with tempfile.TemporaryDirectory() as folder:
     for name in ("trim", "rgb", "remainder"):
         refused(change(name), "prelude:")
     main.write_text('function other(): string {\n  const used = "free"\n  return used // free\n}')
-    refused(change("used"), f"{main.name}:2")
+    assert len(change("used")["result"]["changes"]) == 2
     assert len(change("free")["result"]["changes"]) == 2
     e.tell("exit", None)
     assert e.p.wait(5) == 0
+# Source discovery agrees with the compiler, even under output folders.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    code = root / f"a.{ext}"
+    code.write_text("function mine(n: int): int { return n }")
+    e = Editor(compiler, root)
+    paths = [code]
+    for name in ("target", "out", "dist", "node_modules"):
+        path = root / name / f"c.{ext}"
+        path.parent.mkdir()
+        path.write_text(f"function call{name}(): int {{ return mine(1) }}")
+        paths.append(path)
+    changes = change("dbl")["result"]["changes"]
+    assert set(changes) == {p.as_uri() for p in paths}, changes
+    use = e.ask("textDocument/rename", {"textDocument": {"uri": paths[1].as_uri()},
+                "position": {"line": 0, "character": 36}, "newName": "dbl"})
+    assert use["changes"] == changes, use
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0
+
+# A linked folder is a program under the path used by its relative imports.
+if sys.platform != "win32":
+    with tempfile.TemporaryDirectory() as folder:
+        base = pathlib.Path(folder).resolve()
+        root = base / "workspace"
+        code = root / "shared" / f"main.{ext}"
+        first = root / "first" / code.name
+        second = base / "outside" / code.name
+        for path in (code, first, second):
+            path.parent.mkdir(parents=True)
+        code.write_text("export function twice(n: int): int { return n * 2 }")
+        first.write_text(uses)
+        second.write_text(uses)
+        (root / "second").symlink_to(second.parent)
+        e = Editor(compiler, root)
+        refused(rename(first), "second")
+        e.tell("exit", None)
+        assert e.p.wait(5) == 0
+
+# A local can have the same name as an unrelated field. Capturing a use
+# of an outer variable in an inner block must still fail the check.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    code = root / f"a.{ext}"
+    code.write_text("function f(i: int): int { return i }")
+    (root / f"row.{ext}").write_text("type Row = { x: int, name: string }")
+    e = Editor(compiler, root)
+
+    def local_change(name, line=0, col=11):
+        return e.request("textDocument/rename", {"textDocument": {"uri": code.as_uri()},
+                         "position": {"line": line, "character": col}, "newName": name})
+
+    for name in ("x", "name"):
+        assert len(local_change(name)["result"]["changes"][code.as_uri()]) == 2
+    code.write_text('function make(x: int): Row { return { x, name: "a" } }')
+    short = local_change("value", 0, code.read_text().index("x, name"))
+    changes = short["result"]["changes"][code.as_uri()]
+    assert [edit["newText"] for edit in changes] == ["value", "x: value"], changes
+    code.write_text("function f(i: int): int {\n  if (i > 0) { const x = 1; return i + x }\n  return i\n}")
+    refused(local_change("x"), f"{code.name}:2")
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0
+
 print("Shared rename checks passed")

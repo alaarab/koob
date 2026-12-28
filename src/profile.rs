@@ -222,6 +222,7 @@ impl Profile {
     pub(super) fn location(&mut self, i: &Inst, body: &Body) -> Option<u32> {
         if let Inst::Runtime(_, name, _, site) = i {
             if *name != "retain" {
+                let name = match *name { "concat_copy" | "concat_item" => "concat", n => n };
                 self.operations.push((name, place(i, body).unwrap_or(0), *site));
                 return Some(self.first_call + self.operations.len() as u32 - 1);
             }

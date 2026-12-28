@@ -428,7 +428,7 @@ impl Program {
     }
 }
 
-/// Whether a source file in the folder could name the parameter `name` in a component's tag. Its
+/// Whether an open file or one in the folder could name the parameter `name` in a component's tag. Its
 /// tokens tell, so an unfinished program is no obstacle. A file that can't be read or has no
 /// tokens could.
 fn tagged(top: &Path, open: &HashMap<PathBuf, String>, name: &str) -> bool {
@@ -442,10 +442,10 @@ fn tagged(top: &Path, open: &HashMap<PathBuf, String>, name: &str) -> bool {
         });
         if found.is_err() { return true; }
     }
-    sources.iter().any(|file| {
-        let read = || std::fs::read_to_string(file).ok();
-        open.get(file).cloned().or_else(read).is_none_or(|text| syntax::sites::tag_names(&text, name))
-    })
+    // A file can be open in the editor before it is on disk.
+    let names = |text: &str| syntax::sites::tag_names(text, name);
+    open.values().any(|text| names(text)) || sources.iter().filter(|file| !open.contains_key(*file))
+        .any(|file| std::fs::read_to_string(file).map_or(true, |text| names(&text)))
 }
 
 impl Server {

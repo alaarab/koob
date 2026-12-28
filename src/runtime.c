@@ -989,7 +989,8 @@ static inline void charge(Heap *h, int64_t n) {
 }
 // Most pieces are short, and a call of memcpy takes longer than copying them.
 static inline void copy_piece(char *to, const char *from, int64_t n) {
-    if (n > 32) memcpy(to, from, n);
+    if (n == 1) *to = *from;
+    else if (n > 32) memcpy(to, from, n);
     else if (n >= 16) memcpy(to, from, 16), memcpy(to + n - 16, from + n - 16, 16);
     else if (n >= 8) memcpy(to, from, 8), memcpy(to + n - 8, from + n - 8, 8);
     else if (n >= 4) memcpy(to, from, 4), memcpy(to + n - 4, from + n - 4, 4);

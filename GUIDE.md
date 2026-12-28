@@ -98,17 +98,19 @@ Reading an item copies nothing, whatever its size. Rough machine instructions pe
 
 | In the loop | Cost |
 | --- | ---: |
-| `xs[i].a`, `const e = xs[i]`, `total(xs[i])`, `for (const e of xs)` | 13 to 25 |
-| `xs[i].a++`, `hit(xs[i])` with `ref`, `xs[i] = { ...e, a: 1 }` | 11 to 20 |
+| `xs[i].a`, `const e = xs[i]`, `total(xs[i])`, `for (const e of xs)` | 7 to 34, by how many fields are used |
+| `xs[i].a++`, `hit(xs[i])` with `ref`, `xs[i] = { ...e, a: 1 }` | 9 to 27 |
 | `xs[i].path[0]++` | 17 |
 | `let e = xs[i]`, `e.path[0]++`, `xs[i] = e` | 150, copies `path` |
-| `out.push(x)`, `text += "x"` | 2 to 42 |
-| `m[key]` in a map | 220, a list with int keys takes 7 |
+| `out.push(x)`, `text += "x"` | 2 to 48 |
+| `let sums = [0, 0, 0, 0]`, then two changes and two reads | 24 |
+| `m[key]` in a map | 34 to 55 with int keys, 150 to 220 with text keys. An item of a list takes 7 |
 | `out.shift()`, `text = "x" + text` | grows with the length |
 | `const old = world`, then `world.xs[i].a++` | 31,000, copies all of `xs` |
 
 - A small list that stays in the function costs no memory from the heap: `let sums = [0, 0, 0, 0]` in a loop, a copy of it, or a list that grows
   to a few items. Its items have to be numbers, booleans or records of those, up to 512 bytes in all. It may go to functions that only read it.
+  One that grows starts with room for 256 bytes, and all of them in one function together get 2 KB.
   One that is returned, stored in a record or list, or used in a function that calls itself is an ordinary list.
 - Change the place itself, or pass it to a `ref` parameter. A list or text that something else still holds is copied at the first change.
   Take an old state once before the loop. After that first copy, changes are cheap again.

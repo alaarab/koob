@@ -1,0 +1,62 @@
+type Walker = { x: int, y: int, home: boolean }
+
+const SIDE = 48
+
+// Walkers cross a maze of loose blocks to one gate. Every cell knows its
+// distance to the gate, and one walker at a time fits in a cell.
+function run(seed: int): int {
+  let rng = seed
+  let steps: int[] = []
+  for (let i = 0; i < SIDE * SIDE; i++) {
+    rng = (rng * 48271) % 2147483647
+    const x = i % SIDE
+    const y = Math.trunc(i / SIDE)
+    const edge = x == 0 || y == 0 || x == SIDE - 1 || y == SIDE - 1
+    steps.push(edge || (rng >> 12) % 4 == 0 ? -2 : -1)
+  }
+  const gate = SIDE + 1
+  steps[gate] = 0
+  let queue = [gate]
+  for (let head = 0; head < queue.length; head++) {
+    const at = queue[head]
+    for (const by of [1, -1, SIDE, -SIDE]) {
+      if (steps[at + by] != -1) continue
+      steps[at + by] = steps[at] + 1
+      queue.push(at + by)
+    }
+  }
+  let taken = steps.map(s => false)
+  let crowd: Walker[] = []
+  for (let i = queue.length - 1; i > 0 && crowd.length < 300; i -= 3) {
+    crowd.push({ x: queue[i] % SIDE, y: Math.trunc(queue[i] / SIDE), home: false })
+    taken[queue[i]] = true
+  }
+  let waited = 0
+  let result = 0
+  for (let tick = 1; tick <= 200; tick++) {
+    for (const w of crowd) {
+      if (w.home) continue
+      const at = w.y * SIDE + w.x
+      let best = at
+      for (const by of [1, -1, SIDE, -SIDE]) {
+        const next = at + by
+        if (steps[next] >= 0 && steps[next] < steps[best] && !taken[next]) best = next
+      }
+      if (best == at) {
+        waited++
+        continue
+      }
+      taken[at] = false
+      if (best == gate) {
+        w.home = true
+        result = (result * 31 + tick) % 1000000007
+        continue
+      }
+      taken[best] = true
+      w.x = best % SIDE
+      w.y = Math.trunc(best / SIDE)
+    }
+  }
+  for (const w of crowd) result = (result * 31 + w.x * SIDE + w.y) % 1000000007
+  return result * 100000 + waited
+}

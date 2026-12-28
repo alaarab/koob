@@ -141,7 +141,7 @@ static inline int let_go_one_of_many(Obj *o) {
 
 // What compiled code inside a program in Rust uses of its heap.
 typedef struct {
-    // Steps left for calls, loop rounds and list hashing in a script.
+    // Steps left for calls, loop rounds and work inside the runtime.
     int64_t steps;
     // A function that calls others stops when its stack is below this.
     uintptr_t stack_end;
@@ -787,6 +787,24 @@ static inline void keep_items(const char *items, const Desc *d, int64_t len) {
             for (int64_t i = 0; i < len; i++) keep_one_of_many(OBJ(*(const int64_t *)(first + i * size)));
         }
 }
+// Only calls from a script have a step budget. The command uses a timer,
+// and the host can inspect values between calls, even without a heap.
+static inline int64_t *script_steps(void) {
+#ifdef HOSTED
+#ifdef JIT
+    if (HEAP == &first) return NULL;
+#endif
+    return &HEAP->run.steps;
+#else
+    return NULL;
+#endif
+}
+static inline void work(int64_t n) {
+    if (!n) return;
+    int64_t *left = script_steps();
+    if (left && (*left -= n) < 0) rt_fail(TIMEOUT, -1);
+}
+
 static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
     int64_t unit = d->size;
     Obj *n = list_alloc(d, o->len + room);
@@ -899,6 +917,7 @@ RT int64_t rt_append(int64_t x, int64_t desc, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
     int64_t n = b->len;
     if (n == 0) return x;
+    work(n);
     if (a->count != 1 || a->len + n > a->cap) a = list_copy(a, d, n);
     copy_items(a, b, d, 0, n);
     return VAL(a);
@@ -909,6 +928,7 @@ RT int64_t rt_slice_list(int64_t x, int64_t desc, int64_t from, int64_t to) {
     Obj *o = OBJ(x);
     from = place(from, o->len), to = place(to, o->len);
     if (from >= to) return VAL(&rt_empty);
+    work(to - from);
     Obj *n = list_alloc(d, to - from);
     copy_items(n, o, d, from, to - from);
     return VAL(n);
@@ -916,6 +936,7 @@ RT int64_t rt_slice_list(int64_t x, int64_t desc, int64_t from, int64_t to) {
 RT int64_t rt_reverse(int64_t x, int64_t desc) {
     const Desc *d = (const Desc *)(uintptr_t)desc;
     if (OBJ(x)->len < 2) return x;
+    work(OBJ(x)->len);
     x = rt_unique(x, desc);
     char *a = BYTES(OBJ(x)), *b = ITEM(OBJ(x), d, OBJ(x)->len - 1);
     for (; a < b; a += d->size, b -= d->size)
@@ -943,8 +964,10 @@ static int64_t text_from(const char *s, int64_t len) {
 // Uses up `a`, and grows it in place if nothing else holds it.
 RT int64_t rt_concat(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
+    work(b->len / 8);
     int64_t len = a->len + b->len;
     if (a->count != 1 || len > a->cap) {
+        work(a->len / 8);
         Obj *o = text_new(len + (a->count == 1 ? a->len : 0));
         o->len = len;
         memcpy(BYTES(o), BYTES(a), a->len);
@@ -956,14 +979,23 @@ RT int64_t rt_concat(int64_t x, int64_t y) {
     a->len = len;
     return x;
 }
-RT int64_t rt_text_eq(int64_t x, int64_t y) {
+RT int64_t jit_text_eq(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
     return a == b || (a->len == b->len && memcmp(BYTES(a), BYTES(b), a->len) == 0);
 }
-RT int64_t rt_text_cmp(int64_t x, int64_t y) {
+RT int64_t rt_text_eq(int64_t x, int64_t y) {
+    if (x != y && OBJ(x)->len == OBJ(y)->len) work(OBJ(x)->len / 8);
+    return jit_text_eq(x, y);
+}
+static inline int64_t compare_text(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
     int c = memcmp(BYTES(a), BYTES(b), a->len < b->len ? a->len : b->len);
     return c ? (c < 0 ? -1 : 1) : (a->len > b->len) - (a->len < b->len);
+}
+RT int64_t rt_text_cmp(int64_t x, int64_t y) {
+    if (x == y) return 0;
+    work((OBJ(x)->len < OBJ(y)->len ? OBJ(x)->len : OBJ(y)->len) / 8);
+    return compare_text(x, y);
 }
 // As in JavaScript, a position below 0 counts from the end, and one too far is the end.
 static inline int64_t place(int64_t i, int64_t len) {
@@ -979,6 +1011,7 @@ static int64_t text_place(int64_t i, const Obj *o) {
 RT int64_t rt_slice(int64_t x, int64_t from, int64_t to) {
     Obj *o = OBJ(x);
     from = text_place(from, o), to = text_place(to, o);
+    if (from < to) work((to - from) / 8);
     return from < to ? text_from(BYTES(o) + from, to - from) : VAL(&rt_empty);
 }
 RT int64_t rt_slice_eq(int64_t x, int64_t from, int64_t to, int64_t y) {
@@ -1013,11 +1046,16 @@ RT int64_t rt_find(int64_t x, int64_t y, int64_t from) {
     const uint8_t *s = (const uint8_t *)BYTES(a), *t = (const uint8_t *)BYTES(b);
     int64_t n = b->len, last = a->len - n;
     if (from > last) return -1;
+    // Charge the distance searched, not the entire suffix on every hit.
+    int64_t paid = from;
     if (n <= 16) {
-        for (int64_t i = from; i <= last; i++)
+        for (int64_t i = from; i <= last; i++) {
+            if (i - paid >= 64) { work(8); paid = i; }
             if (s[i] == t[0] && !memcmp(s + i, t, n)) return i;
+        }
         return -1;
     }
+    work(n / 8);
     int64_t p, q, cut = suffix(t, n, 0, &p), other = suffix(t, n, 1, &q);
     if (other > cut) cut = other, p = q;
     // If the period extends across the split, a shift by p preserves n-p matched bytes.
@@ -1025,6 +1063,7 @@ RT int64_t rt_find(int64_t x, int64_t y, int64_t from) {
     if (!memcmp(t, t + p, cut)) kept = n - p;
     else p = (cut - 1 > n - cut ? cut - 1 : n - cut) + 1;
     while (from <= last) {
+        if (from - paid >= 64) { work((from - paid) / 8); paid = from; }
         int64_t k = cut > known ? cut : known;
         while (k < n && s[from + k] == t[k]) k++;
         if (k < n) {
@@ -1296,6 +1335,8 @@ RT double rt_checked_float(int64_t x, int64_t loc) {
 typedef struct { int64_t out; const char *shape; } Show;
 static void show_bytes(Show *s, const char *b, int64_t n) {
     Obj *o = OBJ(s->out);
+    // Count output as it is written. One shared child can appear many times.
+    work(((o->len + n) / 64 - o->len / 64) * 8);
     if (o->len + n > o->cap) {
         Obj *new = text_new(2 * o->len + n + 64);
         memcpy(BYTES(new), BYTES(o), o->len);
@@ -1470,7 +1511,7 @@ RT int64_t rt_hash_int(int64_t h, int64_t x) { return hash_word(h, x); }
 RT int64_t rt_hash_float(int64_t h, double x) {
     return rt_hash_int(h, x == 0 ? 0 : x != x ? 0x7ff8000000000000 : from_float(x));
 }
-RT int64_t rt_hash_text(int64_t h, int64_t x) {
+RT int64_t jit_hash_text(int64_t h, int64_t x) {
     Obj *o = OBJ(x);
     h = rt_hash_int(h, o->len);
     for (int64_t i = 0; i < o->len; i += 8) {
@@ -1479,6 +1520,10 @@ RT int64_t rt_hash_text(int64_t h, int64_t x) {
         h = rt_hash_int(h, w);
     }
     return h;
+}
+RT int64_t rt_hash_text(int64_t h, int64_t x) {
+    work(OBJ(x)->len / 8);
+    return jit_hash_text(h, x);
 }
 // Rust can compare or hash snapshots on any thread without holding a heap lock. In a
 // running program use its own blocks, so a failure also reclaims the traversal stack.
@@ -1523,12 +1568,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
     Visit local[16], *stack = local;
     size_t depth = 1, room = 16, count = 0, cap = 0;
     Equal *seen = NULL;
-#ifdef HOSTED
-    if (!outside) left = &HEAP->run.steps;
-#ifdef JIT
-    if (!outside && HEAP == &first) left = NULL;
-#endif
-#endif
+    if (!outside) left = script_steps();
     stack[0] = (Visit){a, b, 0, 0};
     int exact = b && h == EXACT;
     if (b) h = 1;
@@ -1541,6 +1581,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
                 if (exact ? a == b : same_list(a, b)) { depth--; continue; }
                 if (a->len != b->len) { h = 0; break; }
                 if (!a->len || (cap && equal_slot(seen, cap, a, b)->a)) { depth--; continue; }
+                if (left && (*left -= a->len) < 0) goto over;
                 if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) {
                     if (memcmp(BYTES(a), BYTES(b), a->len * d->size)) { h = 0; break; }
                     v->i = a->len;
@@ -1588,10 +1629,10 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
             }
             stack[depth++] = (Visit){OBJ(p), OBJ(q), 0, 0};
         } else if (b) {
-            if (kind == 2 ? !rt_text_eq(p, q) : IS_FLOAT(kind) && !exact ? as_float(p) != as_float(q) : p != q) { h = 0; break; }
+            if (kind == 2 ? !(outside ? jit_text_eq(p, q) : rt_text_eq(p, q)) : IS_FLOAT(kind) && !exact ? as_float(p) != as_float(q) : p != q) { h = 0; break; }
         } else {
             if (left && kind == 2 && (*left -= OBJ(p)->len / 8) < 0) goto over;
-            h = kind == 2 ? rt_hash_text(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p)) : rt_hash_int(h, p);
+            h = kind == 2 ? jit_hash_text(h, p) : IS_FLOAT(kind) ? rt_hash_float(h, as_float(p)) : rt_hash_int(h, p);
         }
     }
     if (0) {
@@ -1691,6 +1732,7 @@ enum { FEW = 256 };
 RT int64_t rt_sort_by(int64_t x, int64_t desc, int64_t keys) {
     int64_t n = OBJ(x)->len;
     if (n < 2) return x;
+    work(n);
     const Desc *d = (const Desc *)(uintptr_t)desc, *kd = OBJ(keys)->desc;
     int64_t kind = kd->kinds[0].kind;
     Obj *o = OBJ(x), *temp = rt_alloc(n * 2 * sizeof(Pair), NULL, 1);
@@ -1717,6 +1759,7 @@ RT int64_t rt_sort(int64_t x) {
     int64_t n = o->len;
     if (n < 2) return x;
     if (o->desc->kinds[0].kind || n < FEW) return rt_sort_by(x, VAL(o->desc), x);
+    work(n);
     x = rt_unique(x, VAL(o->desc));
     Obj *spare = rt_alloc(n * 8, NULL, 1);
     uint64_t *a = (uint64_t *)SLOTS(OBJ(x));
@@ -1997,14 +2040,14 @@ RT int64_t rt_find_text(int64_t keys, int64_t key) {
     if (b >= GUESS_FROM) {
         g = guess(keys, quick_hash(OBJ(key)));
         uint32_t first = pair ? *g & 65535 : *g;
-        if (first < b && rt_text_eq(k[first], key)) return first;
+        if (first < b && jit_text_eq(k[first], key)) return first;
         uint32_t second = *g >> 16;
-        if (pair && second < b && rt_text_eq(k[second], key)) return second;
+        if (pair && second < b && jit_text_eq(k[second], key)) return second;
         // Keys that come in order go at the end.
-        if (rt_text_cmp(k[b - 1], key) < 0) return -1 - b;
+        if (compare_text(k[b - 1], key) < 0) return -1 - b;
     }
     while (a < b) {
-        int64_t m = (a + b) >> 1, c = rt_text_cmp(k[m], key);
+        int64_t m = (a + b) >> 1, c = compare_text(k[m], key);
         if (c == 0) {
             if (g) *g = pair ? (*g << 16) | (uint32_t)m : (uint32_t)m;
             return m;

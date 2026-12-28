@@ -563,6 +563,10 @@ def program():
             env["TABLE"] = copy.deepcopy(x)
         main.do(f"let {v}: {types.text(t)} = {source}", lambda e: e.__setitem__(v, x))
         main.vars.append(Place(v, (v,), t))
+    # Keep the same nested value in two slots, then change one through a computed index.
+    shapes["shared: fixed array"] += 1
+    main.line(f"let fixed: {types.text(t)}[2] = fill(a)")
+    env["saved"] = copy.deepcopy(env["a"])
     for _ in range(rnd.randrange(2, 5)):
         # A function gets one variable to change, and a copy of another one that it may keep and change as well.
         f = main.name()
@@ -576,6 +580,10 @@ def program():
         body.say(Place("q", ("q",), t))
         code += [f"function {f}(ref p: {types.text(t)}, q0: {types.text(t)}, given: int[]) uses Console {{"] + body.lines + ["}"]
         main.line(f"{f}(a, b, given)")
+        main.line("fixed[given[1]] = a")
+        main.say(Place("fixed[given[0]]", ("saved",), t))
+        env["latest"] = copy.deepcopy(inner["p"])
+        main.say(Place("fixed[given[1]]", ("latest",), t))
         env["a"] = inner["p"]
         main.say(Place("b", ("b",), t))
         if rnd.random() < 0.5:
@@ -654,7 +662,7 @@ def main():
     assert count < 50 or not rare, f"these shapes got rare: {rare}"
 
 
-ALL = ["shared: " + s for s in ("constant table", "assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "among a map's values", "looked up", "in a list and out", "from the end", "reduced",
+ALL = ["shared: " + s for s in ("constant table", "fixed array", "assigned", "returned", "matched", "chosen", "through a function that changes the other one", "from a function in a call", "among a map's values", "looked up", "in a list and out", "from the end", "reduced",
     "slice", "spread", "filter", "map", "sort", "sortBy", "pushed one by one", "appended to nothing", "joined", "object spread", "into a part of something", "with a function that changes its own",
     "given back through ref", "into a new variable")] + ["changed: " + s for s in ("in place", "through ref", "to another part", "to something new", "in a loop over it", "push", "insert",
     "pop or splice", "key deleted", "key set", "the first one", "the copy", "inside of a part that is shared")] + ["changed three deep or more", "shared in loops", "a list of its own that goes into another one",

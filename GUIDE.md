@@ -124,6 +124,34 @@ function example(): number { return area(Shape.Group([Shape.Dot, Shape.Box(2, 3)
 - `match` also takes an `int` or a string: `match (word) { "a" | "b" => 1` then `_ => 0 }`. It covers every case, or has `_`. No patterns inside patterns. A name in a
   pattern fits every value, so one that is also a case of the enum, such as `win =>` with a case `win`, is an error. Write `Outcome.win`.
 
+## Fixed arrays
+
+Write `int[3]` for exactly three integers stored together, including inside an object or another array.
+A size can be a positive whole-number constant. `int[]` keeps its usual meaning of a growable list.
+As in TypeScript, a plain `[1, 2]` without a type stays a list. Use a type annotation when the size matters.
+
+```js
+enum Axis { X, Y }
+const STEPS: int[Axis] = { Y: 5, X: 3 }
+function pair(): int[2] { return fill(0) }
+test("indexed by a case", () => {
+  let p = pair()
+  p[0] += STEPS[Axis.X]
+  expect(p.toList()).toBe([3, 0])
+  expect(STEPS.map(n => n * 2)[Axis.Y]).toBe(10)
+})
+```
+
+An enum index needs cases without payloads. Give every case once, like the keys of a TypeScript
+`Record`. Iteration and `toList()` follow declaration order. `map` keeps the same indexes so a
+result still accepts `Axis.Y`. Arrays also have `length`, `some`, `every`, `sum`, `for ... of`,
+`==` and `hash`. `fill(x)` evaluates `x` once and gives each slot a copy. Use `a.toList()` for
+a growable copy or to pass any length to a function taking a list.
+
+Numbered indexes start at zero. A constant out of range is a compile error. Other bad indexes
+stop the program at the access. In Rust, use `[T; N]` with `quick`, or an index such as `"scores.0"`
+or `"steps.Y"` with `get` and `set`. On reload, enum indexes keep their values by case name.
+
 ## Generics and modules
 
 ```js

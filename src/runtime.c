@@ -864,17 +864,27 @@ RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
     o->len += n;
     return VAL(o);
 }
+// A unique list with a checked last item and no references to release.
+RT int64_t rt_shorten(int64_t x, int64_t last) {
+    OBJ(x)->len = last;
+    return x;
+}
 // Takes out item i. The list is unique.
 RT int64_t rt_remove(int64_t x, int64_t i, int64_t loc) {
     Obj *o = OBJ(x);
     if ((uint64_t)i >= (uint64_t)o->len) rt_fail_index(i, o->len, loc);
     const Desc *d = o->desc;
-    char *at = ITEM(o, d, i);
-    if (d->refs)
+    // Popping a plain item changes only the length.
+    if (d->refs) {
+        char *at = ITEM(o, d, i);
         for (int64_t k = 0; k < d->slots; k++)
             if (IS_REF(d->kinds[k].kind)) rt_release(REF(at, d->kinds[k]));
+    }
     o->len--;
-    memmove(at, at + d->size, (o->len - i) * d->size);
+    if (i < o->len) {
+        char *at = ITEM(o, d, i);
+        memmove(at, at + d->size, (o->len - i) * d->size);
+    }
     return x;
 }
 static void copy_items(Obj *to, const Obj *from, const Desc *d, int64_t at, int64_t n) {
@@ -1961,11 +1971,16 @@ RT int64_t rt_find_int(int64_t keys, int64_t key) {
 #endif
     uint32_t *g = b >= GUESS_FROM ? guess(keys, key) : NULL;
     if (g && *g < b && k[*g] == key) return *g;
-    // The key isn't after the last one. This has no branches that could be predicted wrong.
+    // The key isn't after the last one. Clang otherwise turns the selection
+    // back into a branch on the key at each step of the binary search.
     const int64_t *at = k;
     for (int64_t n = b; n > 1;) {
         int64_t half = n >> 1;
+#ifdef __clang__
+        at = __builtin_unpredictable(at[half - 1] < key) ? at + half : at;
+#else
         at = at[half - 1] < key ? at + half : at;
+#endif
         n -= half;
     }
     a = at - k;
@@ -3632,7 +3647,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(last),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),

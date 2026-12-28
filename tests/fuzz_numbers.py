@@ -13,15 +13,70 @@ def literal(n):
     return "(-9223372036854775807 - 1)" if n == low else str(n)
 
 
+def trail(bits):
+    """Independent updates can run in lanes. The last update needs the preceding element."""
+    def number(x):
+        return struct.unpack("f", struct.pack("f", x))[0] if bits == 32 else x
+
+    start, n = rnd.randrange(3), rnd.randrange(24)
+    xs = [number(rnd.uniform(-10, 10)) for _ in range(n)]
+    a, b = number(rnd.uniform(-2, 2)), number(rnd.uniform(-2, 2))
+    want = xs.copy()
+    for i in range(start, n):
+        want[i] = number(number(want[i] * a) + b)
+    for i in range(1, n):
+        want[i] = number(want[i] - want[i - 1])
+    return f"""  let trail: number[] = {xs}
+  const before = trail
+  for (let i = {start}; i < trail.length; i++) trail[i] = trail[i] * {a} + {b}
+  for (let i = 1; i < trail.length; i++) trail[i] -= trail[i - 1]
+  console.log(before == {xs}, trail == {want})"""
+
+
+def motion():
+    """Two adjacent lanes can share work. A read of the previous result cannot."""
+    n, steps = rnd.randrange(1, 35), rnd.randrange(1, 14)
+    items = [[rnd.randrange(-40, 41) for _ in range(4)] for _ in range(n)]
+    start = ", ".join(f"{{ x: {x}.0, y: {y}.0, vx: {vx}.0, vy: {vy}.0 }}" for x, y, vx, vy in items)
+    wind = rnd.randrange(-8, 9) / 8
+    result = []
+    for x, y, vx, vy in items:
+        for _ in range(steps):
+            vx += wind
+            vy += 0.25
+            x += vx
+            y += vy
+            x -= vx
+            y -= x
+        result.append(f"{{ x: {x}, y: {y}, vx: {vx}, vy: {vy} }}")
+    return f"""  let units: Unit[] = [{start}]
+  const saved = units
+  for (let tick = 0; tick < {steps}; tick++) {{
+    for (const u of units) {{
+      u.vx += {wind}
+      u.vy += 0.25
+      u.x += u.vx
+      u.y += u.vy
+    }}
+    for (const u of units) {{
+      u.x -= u.vx
+      u.y -= u.x
+    }}
+  }}
+  console.log(saved == [{start}], units == [{", ".join(result)}])"""
+
+
 def program(bits):
     # x goes all the way from subnormal to near the largest finite number.
     first, last = (-149, 127) if bits == 32 else (-1074, 1023)
     source = [f"""const FLOAT_BITS = {bits}
+type Unit = {{ x: number, y: number, vx: number, vy: number }}
 function show(a: int, b: int, x: number) uses Console {{
   let v = [a, a]
   v[0] <<= b
   v[1] >>= b
-  console.log(v[0], v[1], remainder(a, b | 1), Math.floor(a / 64), a % 64)
+  const divisor = b == 0 || (b == -1 && a == -9223372036854775807 - 1) ? 1 : b
+  console.log(v[0], v[1], remainder(a, b | 1), Math.floor(a / 64), a % 64, a % divisor)
   console.log(Math.sin(x), Math.cos(x), Math.hypot(x, 0), parseFloat(String(x)) == x)
 }}
 function main() uses Console {{
@@ -38,12 +93,17 @@ function main() uses Console {{
         left = ((a << (b & 63)) - low) % (1 << 64) + low
         right = a >> (b & 63)
         rem = abs(a) % 64 * (-1 if a < 0 else 1)
-        want.append(f"{left} {right} {a % abs(b | 1)} {a // 64} {rem}")
+        signed = abs(a) % abs(b or 1) * (-1 if a < 0 else 1)
+        want.append(f"{left} {right} {a % abs(b | 1)} {a // 64} {rem} {signed}")
         want.append((math.sin(x), math.cos(x), abs(x)))
     for n in rnd.sample(range(len(lines)), 6):
         a, b, x = lines[n].split()
         source.append(f"  show({literal(int(a))}, {literal(int(b))}, {x})")
         want.extend(want[2 * n:2 * n + 2])
+    source.append(motion())
+    want.append("true true")
+    source.append(trail(bits))
+    want.append("true true")
     return "\n".join(source) + "\n}\n", "\n".join(lines), want
 
 
@@ -72,6 +132,19 @@ count = built = 0
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / ("numbers." + pathlib.Path(compiler).name)
     exe = pathlib.Path(d) / "built"
+    # Remainder must still fail on the overflowing division, even though
+    # the mathematical remainder would be zero.
+    path.write_text("""function main() uses Console {
+  const words = readInput().words()
+  console.log(parseInt(words[0]) % parseInt(words[1]))
+}
+""")
+    run(compiler, "build", path, "-o", exe)
+    for cmd in ([compiler, "run", path], [exe]):
+        for a, b in [(low, -1), (low, 0), (17, 0), (0, 0)]:
+            p = subprocess.run(cmd, input=f"{a} {b}", text=True, capture_output=True, timeout=20)
+            assert p.returncode and ":3: integer overflow" in p.stderr + p.stdout, (seed, a, b, p)
+
     while enough.more(programs=count, built=built):
         bits = 32 if count % 2 else 64
         source, data, want = program(bits)

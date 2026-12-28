@@ -660,3 +660,45 @@ test("a descending comparison never negates the smallest int", () => {
   expect([low, low + 1].sort((a, b) => b - a) == [low + 1, low])
   expect([low, 0, low].sort((a, b) => b - a || a - b) == [0, low, low])
 })
+
+test("integer key positions across the lookup cache threshold", () => {
+  let counts: Record<int, int> = {}
+  for (let i = 0; i < 67; i++) {
+    const key = i * 37 % 67 - 33
+    counts[key] = i
+    for (let j = 0; j <= i; j++) expect(counts[j * 37 % 67 - 33] == j)
+  }
+  counts[-9223372036854775807 - 1] = 68
+  counts[9223372036854775807] = 69
+  for (let i = -32; i < 33; i += 2) delete counts[i]
+  expect(counts.length == 36 && counts[-9223372036854775807 - 1] == 68)
+  expect(counts[9223372036854775807] == 69 && !(0 in counts))
+})
+
+function checkedTerm(ref seen: int, n: int, answer: boolean): boolean {
+  seen = seen * 10 + n
+  return answer
+}
+test("a condition skips later changes after the answer is known", () => {
+  for (let stop = 0; stop < 4; stop++) {
+    let some = 0
+    if (checkedTerm(some, 1, stop == 1) || checkedTerm(some, 2, stop == 2) || checkedTerm(some, 3, stop == 3)) some = -some
+    let all = 0
+    if (checkedTerm(all, 1, stop != 1) && checkedTerm(all, 2, stop != 2) && checkedTerm(all, 3, stop != 3)) all = -all
+    const visited = stop == 1 ? 1 : stop == 2 ? 12 : 123
+    expect(some == (stop == 0 ? visited : -visited))
+    expect(all == -some)
+  }
+})
+
+test("a saved short-circuit result is still available after the branch", () => {
+  for (let stop = 0; stop < 5; stop++) {
+    let seen = 0
+    const early = checkedTerm(seen, 1, stop == 1) || checkedTerm(seen, 2, stop == 2)
+    const full = early || checkedTerm(seen, 3, stop == 3) || checkedTerm(seen, 4, stop == 4)
+    if (full) seen = -seen
+    expect(early == (stop == 1 || stop == 2))
+    expect(full == (stop != 0))
+    expect(seen == (stop == 0 ? 1234 : stop == 1 ? -1 : stop == 2 ? -12 : stop == 3 ? -123 : -1234))
+  }
+})

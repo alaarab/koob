@@ -1,0 +1,15 @@
+// A fading trail. Each frame adds fresh light to the surviving brightness.
+function run(seed: int): int {
+  const n = 4096 + seed % 7
+  let light: number[] = []
+  for (let i = 0; i < n; i++) light.push((seed + i * 37) % 256 / 256)
+  for (let tick = 0; tick < 192; tick++) {
+    const glow = (seed + tick) % 32 / 2048
+    for (let i = 0; i < light.length; i++) {
+      light[i] = light[i] * 0.984375 + glow
+    }
+  }
+  let sum = 0
+  for (const x of light) sum += int(x * 1048576)
+  return sum
+}

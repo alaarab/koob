@@ -8,13 +8,16 @@ use crate::ir::{Bin, Body, Inst, Packed, Spot, Un, R};
 use crate::opt::{each, registers, written};
 use std::collections::{HashMap, HashSet};
 
+#[path = "tally.rs"]
+mod tally;
+
 /// Runtime functions that only compute something.
 const PLAIN: [&str; 19] = [
     "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "fmod", "to_int", "text_eq", "text_cmp", "find_int", "find_text", "known",
     "is_int", "parse_int_or", "is_float", "fail", "slice_eq",
 ];
 /// Those that give back their first list, changed.
-const SAME_LIST: [&str; 11] = ["unique", "reuse", "cut", "push", "insert", "remove", "sort", "sort_by", "append", "reverse", "extend"];
+const SAME_LIST: [&str; 12] = ["unique", "reuse", "cut", "push", "insert", "remove", "shorten", "sort", "sort_by", "append", "reverse", "extend"];
 /// The work that a loop needs before it's worth asking the runtime, in simple instructions.
 const ENOUGH: u64 = 8000;
 /// Sums must stay below this, which is far enough from overflow for rounding not to matter.
@@ -126,20 +129,23 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
     let code = std::mem::take(&mut b.code);
     let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code);
     let mut fallback = HashMap::new();
-    let code = room(&mut f, code, plain, &mut fallback);
+    // Both changes in room (reserving space and counting matches)
+    // allocate registers. If neither applied, all of the original read
+    // counts and definitions are still valid.
+    let before = f.regs.len();
+    let code = room(&mut f, code, plain, &mut fallback, first.is_some());
+    if f.regs.len() != before {
+        f = Func::new(f.regs, b.params, &code);
+    }
     b.code = match first {
         Some(first) => {
-            f = Func::new(f.regs, b.params, &code);
             let groups = groups(&f, &code);
             f.origins = std::mem::take(&mut b.origins);
             let code = share(&mut f, code, plain, &groups, first, chunks);
             b.origins = std::mem::take(&mut f.origins);
             code
         }
-        None => {
-            f = Func::new(f.regs, b.params, &code);
-            rounds(&mut f, code)
-        }
+        None => rounds(&mut f, code),
     };
     if !fallback.is_empty() {
         restore_loops(&mut b.code, &mut fallback);
@@ -347,21 +353,27 @@ fn restore_loops(code: &mut [Inst], fallback: &mut HashMap<R, Inst>) {
     }
 }
 
-fn room(f: &mut Func, code: Vec<Inst>, plain: &Plain, fallback: &mut HashMap<R, Inst>) -> Vec<Inst> {
+fn room(f: &mut Func, code: Vec<Inst>, plain: &Plain, fallback: &mut HashMap<R, Inst>, counts: bool) -> Vec<Inst> {
     let mut out = Vec::with_capacity(code.len());
     for i in code {
         match i {
             Inst::If(c, x, y) => {
-                let x = room(f, x, plain, fallback);
-                out.push(Inst::If(c, x, room(f, y, plain, fallback)));
+                let x = room(f, x, plain, fallback, counts);
+                out.push(Inst::If(c, x, room(f, y, plain, fallback, counts)));
             }
             Inst::Loop(x, at) => {
-                let mut x = room(f, x, plain, fallback);
+                let mut x = room(f, x, plain, fallback, counts);
                 let mut guard = None;
+                let mut finish = None;
                 if let Some(l) = counted(f, &x, true) {
+                    // Script step limits can fail before the count does.
+                    if counts {
+                        finish = tally::count(f, &mut x, &l, &mut out);
+                    }
                     let safe = can_reserve(&x, plain);
                     if !safe && !can_try(&x, plain) {
                         out.push(Inst::Loop(x, at));
+                        if let Some(finish) = finish { out.extend(finish); }
                         continue;
                     }
                     let mut end = None;
@@ -395,6 +407,9 @@ fn room(f: &mut Func, code: Vec<Inst>, plain: &Plain, fallback: &mut HashMap<R, 
                 if let Some((fits, start)) = guard {
                     let fast = out.split_off(start);
                     out.push(Inst::If(fits, fast, vec![]));
+                }
+                if let Some(finish) = finish {
+                    out.extend(finish);
                 }
             }
             i => out.push(i),

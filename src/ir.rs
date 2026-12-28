@@ -156,7 +156,7 @@ impl Locs {
 }
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 46] = [
+const INTERNAL: [(&str, &str, &str); 47] = [
     ("slice", "iii", "i"),
     ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
@@ -184,6 +184,7 @@ const INTERNAL: [(&str, &str, &str); 46] = [
     ("unique", "ii", "i"),
     ("push", "ii", "i"),
     ("remove", "iii", "i"),
+    ("shorten", "ii", "i"),
     ("fail", "ii", ""),
     ("last", "i", "i"),
     ("concat", "ii", "i"),
@@ -959,12 +960,24 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Method::Pop | Method::Remove | Method::Delete => {
                         let new = self.runtime("unique", vec![old, d], false);
                         self.write(&home, &[new]);
-                        let i = match arg {
-                            Some(v) => v.regs[0],
-                            None => self.runtime("last", vec![new], false),
+                        let new = if arg.is_none() && self.refs(item).is_empty() {
+                            // The last item has no references to release. Use the
+                            // ordinary checked index, often already read by pop.
+                            let len = self.reg(false);
+                            self.emit(Inst::Len(len, new));
+                            let one = self.int(1);
+                            let last = self.bin(Bin::Sub, len, one, loc);
+                            let at = self.reg(false);
+                            self.emit(Inst::Item(at, new, last, self.p.layout(l).size, loc));
+                            self.runtime("shorten", vec![new, last], false)
+                        } else {
+                            let i = match arg {
+                                Some(v) => v.regs[0],
+                                None => self.runtime("last", vec![new], false),
+                            };
+                            let loc = self.int(loc as i64);
+                            self.runtime("remove", vec![new, i, loc], false)
                         };
-                        let loc = self.int(loc as i64);
-                        let new = self.runtime("remove", vec![new, i, loc], false);
                         self.write(&home, &[new]);
                     }
                 }

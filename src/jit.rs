@@ -24,6 +24,10 @@ mod pairs;
 #[path = "profile.rs"]
 pub(crate) mod profile;
 use profile::Profile;
+#[path = "wide.rs"]
+mod wide;
+#[path = "conditions.rs"]
+mod conditions;
 
 pub type Entry = extern "C" fn() -> i64;
 
@@ -564,7 +568,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
-            let mut g = Gen { b, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -655,6 +659,8 @@ struct Gen<'x, 'p, 'a> {
     vars: Vec<Variable>,
     pairs: Option<pairs::Uses>,
     body: &'x Body,
+    literals: Option<Vec<Option<i64>>>,
+    reads: Option<Vec<usize>>,
     /// Where `continue` and `break` go.
     loops: Vec<(Block, Block)>,
     /// The location of the function, if its steps count.
@@ -676,6 +682,9 @@ enum Watch {
     Count,
     Look,
 }
+
+#[path = "scan.rs"]
+mod scan;
 
 const HEADER: i32 = 32;
 
@@ -807,6 +816,10 @@ impl Gen<'_, '_, '_> {
         self.b.switch_to_block(after);
     }
     fn item(&mut self, list: Value, i: Value, size: u32) -> Value {
+        #[cfg(test)]
+        if self.loops.is_empty() {
+            scan::OUTSIDE.set(scan::OUTSIDE.get() + 1);
+        }
         let offset = self.b.ins().imul_imm_s(i, size as i64);
         let at = self.b.ins().iadd(list, offset);
         self.b.ins().iadd_imm_s(at, HEADER as i64)
@@ -820,19 +833,23 @@ impl Gen<'_, '_, '_> {
         self.code(code);
     }
     fn code(&mut self, mut code: &[Inst]) {
-        while let Some((i, rest)) = code.split_first() {
+        while !code.is_empty() {
             if let Some(n) = self.pairs.as_ref().and_then(|uses| uses.width(code)) {
                 self.pair(&code[..n]);
                 code = &code[2 * n..];
             } else {
-                self.inst(i);
-                code = rest;
+                let mut n = if self.profile.is_some() { 0 } else { conditions::prefix(code) };
+                if n > 2 && !self.temporary_conditions(&code[..n]) {
+                    n = 0;
+                }
+                self.inst(&code[n], &code[..n]);
+                code = &code[n + 1..];
             }
         }
     }
     /// Run complete groups of vectors. A worker can start at an odd index,
     /// so even an aligned list needs unaligned vector loads and stores.
-    fn wide(&mut self, index: R, end: R, cell: Cell, ops: &[ir::Packed]) {
+    fn packed_loop(&mut self, index: R, end: R, cell: Cell, ops: &[ir::Packed]) {
         use ir::Packed::*;
         let flags = MemFlagsData::new().with_notrap();
         let vector = if cell == Cell::Single { F32X4 } else { F64X2 };
@@ -890,7 +907,7 @@ impl Gen<'_, '_, '_> {
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(after);
     }
-    fn inst(&mut self, i: &Inst) {
+    fn inst(&mut self, i: &Inst, prefix: &[Inst]) {
         if let Some(pr) = &mut self.profile {
             if let Some(loc) = pr.location(i, self.body) {
                 self.b.set_srcloc(SourceLoc::new(loc));
@@ -1081,6 +1098,11 @@ impl Gen<'_, '_, '_> {
                     self.set(r, last);
                     return;
                 }
+                if *name == "shorten" {
+                    self.b.ins().store(flags, args[1], args[0], 8);
+                    self.set(out.unwrap(), args[0]);
+                    return;
+                }
                 if *name == "retain" {
                     let n = self.b.ins().load(I64, flags, args[0], 0);
                     // Threads share some literals, which have counts below 0.
@@ -1125,10 +1147,11 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(previous);
             }
             Inst::If(c, a, z) => {
-                let c = self.get(*c);
                 let (x, y, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 // What comes after it runs as often as what came before, and an arm perhaps never.
                 let place = self.b.srcloc();
+                self.conditions(prefix, x, y);
+                let c = self.get(*c);
                 self.b.ins().brif(c, x, &[], y, &[]);
                 self.b.switch_to_block(x);
                 self.part(a);
@@ -1140,7 +1163,7 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(place);
                 self.b.switch_to_block(after);
             }
-            Inst::Wide { i, end, cell, ops } => self.wide(*i, *end, *cell, ops),
+            Inst::Wide { i, end, cell, ops } => self.packed_loop(*i, *end, *cell, ops),
             Inst::Rounds(i, end) => {
                 if self.watch == Watch::Count {
                     self.counted = true;
@@ -1149,6 +1172,9 @@ impl Gen<'_, '_, '_> {
                 }
             }
             Inst::Loop(code, at) => {
+                if self.profile.is_none() && !self.scan(code) {
+                    self.wide(code);
+                }
                 let (head, after) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
@@ -1179,11 +1205,15 @@ impl Gen<'_, '_, '_> {
             }
         }
     }
+    fn constant(&self, v: Value) -> Option<i64> {
+        let dfg = &self.b.func.dfg;
+        let made_by = dfg.value_def(dfg.resolve_aliases(v)).inst()?;
+        let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = dfg.insts[made_by] else { return None };
+        Some(imm.bits())
+    }
     /// k, if `v` is known to be 2^k and k isn't 0.
     fn power(&self, v: Value) -> Option<u32> {
-        let made_by = self.b.func.dfg.value_def(v).inst()?;
-        let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = self.b.func.dfg.insts[made_by] else { return None };
-        let n = imm.bits();
+        let n = self.constant(v)?;
         (n > 1 && n.count_ones() == 1).then(|| n.trailing_zeros())
     }
     fn bin(&mut self, op: ir::Bin, a: Value, b: Value) -> Value {
@@ -1228,12 +1258,11 @@ impl Gen<'_, '_, '_> {
             Right => return i.sshr(a, b),
             Div | DivFast => return i.sdiv(a, b),
             Rem => {
-                // Signed remainder alone gives zero for the overflowing division.
-                let min = i.icmp_imm_s(IntCC::Equal, a, i64::MIN);
-                let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
-                let over = self.b.ins().band(min, minus_one);
-                self.b.ins().trapnz(over, TrapCode::INTEGER_OVERFLOW);
-                return self.b.ins().srem(a, b);
+                // Signed remainder alone accepts MIN % -1. Division traps
+                // there and at zero, and the product fits whenever it succeeds.
+                let quotient = i.sdiv(a, b);
+                let whole = self.b.ins().imul(quotient, b);
+                return self.b.ins().isub(a, whole);
             }
             RemFast => return i.srem(a, b),
             FAdd => return i.fadd(a, b),

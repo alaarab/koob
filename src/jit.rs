@@ -1397,6 +1397,14 @@ impl Gen<'_, '_, '_> {
     fn bin(&mut self, op: ir::Bin, a: Value, b: Value) -> Value {
         use ir::Bin::*;
         let power = self.power(b);
+        if op == MulFast {
+            // One addition of x and x * 2, 4 or 8 is faster than a multiplication, and wraps to the same bits.
+            for (x, n) in [(a, b), (b, a)] {
+                let Some(n @ (3 | 5 | 9)) = self.constant(n) else { continue };
+                let more = self.b.ins().ishl_imm_u(x, (n - 1).trailing_zeros() as i64);
+                return self.b.ins().iadd(x, more);
+            }
+        }
         let i = self.b.ins();
         let v = match op {
             Add | Sub | Mul => {

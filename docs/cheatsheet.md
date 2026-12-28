@@ -19,8 +19,8 @@ test("damage stops at zero", () => {
 })
 ```
 
-Save as `main.koob`. Try each block separately. A folder includes every .koob file below it.
-At file scope use only types, enums, functions, constants, imports and tests or rules.
+Save as `main.koob`. Try each block separately. A folder includes every `.koob` file below it.
+At file scope use `type`, `enum`, `function`, `const`, `test`, `never` or module declarations.
 Put `let` and actions inside functions or tests. A test needs no main. Write `test("name", () => { expect(condition) })`.
 
 - `koob new app` starts a project. Run commands inside its folder. `koob run .` calls main (above prints `Red 3`).
@@ -32,7 +32,8 @@ Put `let` and actions inside functions or tests. A test needs no main. Write `te
 - `0` is signed 64-bit `int`, overflow stops. `0.0` and `a / b` are floating `number`. Use `Math.trunc(a / b)` for integer division, `%` for remainder. Keep IDs as ints.
 - `boolean` conditions, `true`, `false`, `!`, `&&`, `||`, `ok ? a : b`. `==` and `===` compare contents. Every assignment and ordinary argument copies, even nested lists. Shared memory lasts until a write.
 - `const` freezes deeply. Use `let` for changes. To edit the caller's variable or field, declare `ref` only on the parameter. `u.hit(2)` means `hit(u, 2)`. To edit a private copy, start with `let copy = u`.
-- Give parameters and results types. Omit the result for no value. Top-level constants are computed once. Effects follow the result type and propagate to callers, e.g. `function read(): string uses Console { return readInput() }`.
+- Define `function inc(x: int): int { return x + 1 }`. Omit the result type for no value. Pass functions as parameters (`f: (x: int) => int`) or inline (`xs.map(x => x + 1)`). You cannot store them. Top-level constants are computed once.
+- Declare effects after the result type, e.g. `function read(): string uses Console { return readInput() }`. Callers must declare them too. Combine as `uses Console, Files`.
 
 ## Choices and collections
 
@@ -94,12 +95,13 @@ function view(app: App): Html {
 }
 test("add", () => {
   let app = Page.type(start(), "Item", "Tea")
+  expect(!Page.text(view(app)).includes("Tea"))
   app = Page.click(app, "Add")
   expect(Page.text(view(app)).includes("Tea"))
 })
 ```
 
-Handlers update state. Page tests need no browser. For a canvas, update at 60 Hz and draw with Canvas.
+Handlers update state. Page tests need no browser. For a canvas, update at 60 Hz. Use `koob web . -o site` to build either page.
 
 ```js
 type World = { x: number }

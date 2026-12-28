@@ -2,11 +2,11 @@
 
 ## 0.1.6
 
-- Rename checks the proposed edits before offering them. If another program in the workspace imports the name,
-  or a file or link prevents a safe check, the editor explains why it stopped.
-- Type a dot after a list, map or record to see its members.
+- Rename checks the proposed edits and points to names already used in the workspace or library.
+  The editor stops if another program imports the name, a file to edit has a link or a source file cannot be read.
+- Type a dot after a list, map or record to see its members, even inside a text expression or an unfinished loop.
 - A script can now run out of steps while formatting a large value, searching or copying text, comparing lists or sorting.
-  A small tree with shared branches can produce a very long string.
+  Comparing equal values costs the same number of steps before and after a save and restore.
 - Random tests now cover jumps inside loops over characters, including characters that take several bytes.
 
 ## 0.1.5

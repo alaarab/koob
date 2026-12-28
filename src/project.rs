@@ -172,6 +172,11 @@ impl Project {
         Project { dir, names, prelude, files: vec![], missed: false, imported: HashSet::new(), open: HashMap::new(), passed, references: false }
     }
 
+    #[cfg(live)]
+    pub(crate) fn library_line(&self, name: &str) -> Option<u32> {
+        self.prelude.funcs.iter().find(|f| self.names.get(f.name) == name).map(|f| f.line)
+    }
+
     /// Reads the files that changed since the last call, and those that they import. Returns whether
     /// any did.
     pub fn refresh(&mut self) -> std::io::Result<bool> {

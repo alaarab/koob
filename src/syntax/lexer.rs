@@ -50,7 +50,7 @@ const DEEPEST: u32 = 100;
 
 /// Each token, and the line that it is on. A text in quotes ends on the line where it starts.
 pub(super) fn lex(src: &str) -> Res<Vec<(Tok<'_>, u32)>> {
-    let mut l = Lexer { src, at: 0, line: 1, out: Vec::with_capacity(src.len() / 4), depth: 0 };
+    let mut l = Lexer::new(src);
     l.code(None)?;
     l.push(Tok::End);
     Ok(l.out)
@@ -67,6 +67,10 @@ pub(super) struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, at: 0, line: 1, out: Vec::with_capacity(src.len() / 4), depth: 0 }
+    }
+
     // ---- The characters ----
 
     /// The next character, which stays. The bytes of one that isn't ASCII are never equal to an
@@ -325,19 +329,25 @@ pub(crate) fn member_source(src: &str, line: usize, col: usize) -> Option<(usize
     }
     if units != col { return None; }
     let probe = format!("{}_member", &src[..at]);
-    let tokens = lex(&probe).ok()?;
-    let [before @ .., (Tok::P("."), _), (Tok::Ident(word), _), (Tok::End, _)] = tokens.as_slice() else { return None };
+    // An open template reports an error at the end. Only keep the tokens
+    // if the lexer got all the way to the probe and read it as a name.
+    let mut lexer = Lexer::new(&probe);
+    let _ = lexer.code(None);
+    let [before @ .., (Tok::P("."), _), (Tok::Ident(word), _)] = lexer.out.as_slice() else { return None };
     let start = word.as_ptr() as usize - probe.as_ptr() as usize;
     if start + word.len() != probe.len() { return None; }
     let mut close = Vec::new();
+    let mut control = false;
     for (token, _) in before {
         match token {
-            Tok::P("(") => close.push(')'),
-            Tok::P("[") => close.push(']'),
-            Tok::P("{") => close.push('}'),
-            Tok::P(")" | "]" | "}") => { close.pop()?; }
+            Tok::P("(") => close.push(if control { ") {}" } else { ")" }),
+            Tok::P("[") => close.push("]"),
+            Tok::P("{") => close.push("}"),
+            Tok::Tick => close.push("`"),
+            Tok::P(")" | "]" | "}") | Tok::Tock => { close.pop()?; }
             _ => {}
         }
+        control = matches!(token, Tok::Ident("if" | "while" | "for"));
     }
     let mut prefix = format!("{}length", &src[..start]);
     while src.as_bytes().get(at).is_some_and(|&b| IN_NAME[b as usize]) { at += 1; }

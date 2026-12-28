@@ -28,10 +28,14 @@ function edit(names: string[], counts: Record<string, int>, rows: Row[]) {
     for expr in ("counts.", "counts.va", "if (true) { const names = counts; names."):
         got = labels(expr, " }" if expr == "counts.va" else "")
         assert records <= got and not (lists - records) & got, (expr, got)
+    for expr in ("if (names.", "while (names.", "for (const n of names.", "if ((saved.", "const line = `a ${names."):
+        assert lists <= labels(expr), expr
+    assert records <= labels("const line = `a ${counts.", "}` }")
+    assert labels("const line = `a ${rows[0].") == {"tags"}
     assert labels("rows[0].") == {"tags"}
     assert "join" not in labels("rows.")
     assert lists <= labels("names.", "map(n => n) }")
-    for expr in ("// names.", 'const s = "names.', "/* names.", "missing.", "counts.length."):
+    for expr in ("// names.", "const s = `names.", 'const s = "names.', "/* names.", "missing.", "counts.length."):
         assert not labels(expr), expr
     assert "." in e.capabilities["completionProvider"]["triggerCharacters"]
     e.tell("exit", None)

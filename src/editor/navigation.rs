@@ -215,18 +215,31 @@ impl<'a> View<'a> {
             return Err(format!("`{new}` isn't a valid name"));
         }
         let def = self.site(symbol.definition);
-        let local = matches!(def.role, Role::Local(_));
-        // Module linking allows a file to give a library function a private
-        // meaning. Without imports the whole program has one namespace.
-        if def.role == Role::Definition && !self.names.get(def.name).contains('.')
-            && (check::builtin_type(new) || !self.modules && (
-                check::BUILTINS.iter().any(|b| b.0 == new) ||
-                check::SPECIALS.iter().any(|&(n, s)| n == new && !s.replaceable())
-            )) {
-            return Err(check::belongs(new));
+        // A call in a file without edits can silently change meaning even
+        // when the proposed program still passes the type check.
+        let project = &self.program.project;
+        let saved = self.docs.iter().filter(|d| !project.open.contains_key(d.path)).map(|d| (d.path, d.text));
+        for (path, text) in project.open.iter().map(|(p, t)| (p.as_path(), t.as_str())).chain(saved) {
+            let line = if path.extension().is_some_and(|x| x == "play") {
+                text.lines().position(|l| !l.trim_start().starts_with('#') && syntax::sites::name_line(l, new).is_some())
+                    .map(|i| i as u32 + 1)
+            } else {
+                syntax::sites::name_line(text, new)
+            };
+            if let Some(line) = line {
+                return Err(format!("{}:{line} already uses `{new}`", path.display()));
+            }
         }
+        if let Some(line) = project.library_line(new) {
+            return Err(format!("prelude:{line} defines the library function `{new}`"));
+        }
+        if check::builtin_type(new) || check::BUILTINS.iter().any(|b| b.0 == new)
+            || check::SPECIALS.iter().any(|&(n, s)| n == new && !s.replaceable()) {
+            let home = self.docs[symbol.definition.doc].path;
+            return Err(format!("{}:{}: {}", home.display(), def.line, check::belongs(new)));
+        }
+        self.check_callers(symbol)?;
         let mut changes = json!({});
-        let mut visited = HashSet::new();
         let mut replacements = Vec::new();
         for place in self.occurrences(symbol, true) {
             let doc = &self.docs[place.doc];
@@ -234,17 +247,6 @@ impl<'a> View<'a> {
                 return Err("This field is shared by several types in generic code. Renaming only one would break the others".into());
             }
             let old = self.spelling(place);
-            if old != new && visited.insert(place.doc) {
-                if let Some(n) = self.names.find(new) {
-                    let conflict = doc.sites.named.get(&n).into_iter().flatten().any(|&i| {
-                        let s = &doc.sites.all[i];
-                        !local || s.owner == def.owner
-                    });
-                    if conflict || !local && self.global(place.doc, n).is_some() {
-                        return Err(format!("`{new}` is already used here"));
-                    }
-                }
-            }
             let site = self.site(place);
             if matches!(site.role, Role::Component | Role::Pattern(_)) && !new.starts_with(|c: char| c.is_ascii_uppercase()) {
                 return Err("This name needs to start with an uppercase letter here".into());
@@ -354,22 +356,36 @@ impl Server {
         for program in self.programs.values() {
             p.project.open.extend(program.project.open.clone());
         }
+        let mut links = Vec::new();
         let mut dirs = vec![top.to_owned()];
         while let Some(dir) = dirs.pop() {
             let unread = |e| format!("Can't read {}: {e}", dir.display());
             for entry in std::fs::read_dir(&dir).map_err(unread)? {
                 let entry = entry.map_err(unread)?;
                 let file = entry.path();
-                let meta = entry.metadata().map_err(unread)?;
-                if meta.is_symlink() {
-                    return Err(format!("{} is a link. Rename by hand to cover every path", file.display()));
+                if matches!(entry.file_name().to_str(), Some(".git" | ".hg" | ".svn" | "node_modules" | "target" | "dist" | "out")) {
+                    continue;
                 }
+                let meta = entry.metadata().map_err(unread)?;
+                let source = file.extension().is_some_and(|x| x == NAME || x == "play");
+                let meta = if meta.is_symlink() {
+                    // Never walk a directory twice. A link to a source file
+                    // can itself be a caller, so read it under its own name.
+                    links.push(file.clone());
+                    if !source { continue; }
+                    match std::fs::metadata(&file) {
+                        Ok(m) if m.is_dir() => continue,
+                        Ok(m) => m,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(format!("Can't read link {}: {e}", file.display())),
+                    }
+                } else { meta };
                 if meta.is_dir() {
                     dirs.push(file);
-                } else if file.extension().is_some_and(|x| x == NAME || x == "play") {
+                } else if source {
                     #[cfg(unix)]
                     if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
-                        return Err(format!("{} has hard links. Rename by hand to cover every path", file.display()));
+                        links.push(file.clone());
                     }
                     if !meta.is_file() || file.to_str().is_none() {
                         return Err(format!("Can't read {} as a source file", file.display()));
@@ -392,9 +408,19 @@ impl Server {
         p.checked = true;
         let view = View::new(&p);
         let symbol = view.at(path, &q["position"]).and_then(|at| view.resolve(at)).ok_or("Can't find the definition here")?;
-        view.check_callers(symbol)?;
         let mut preview = HashMap::new();
         let edits = view.rename(symbol, q["newName"].as_str().unwrap_or(""), &mut preview)?;
+        // Check both the path being edited and any other name for it.
+        // A directory link may be part of an explicit import.
+        if !links.is_empty() {
+            let real: Vec<_> = preview.keys().filter_map(|p| p.canonicalize().ok()).collect();
+            for link in links {
+                if preview.keys().any(|p| p.starts_with(&link))
+                    || link.canonicalize().is_ok_and(|to| real.iter().any(|p| p.starts_with(&to))) {
+                    return Err(format!("{} is a link to code that would change. Rename by hand to cover every path", link.display()));
+                }
+            }
+        }
         p.project.open.extend(preview);
         p.project.refresh_files(paths).map_err(|e| format!("Can't check the rename: {e}"))?;
         p.project.checked(|_| {}).map_err(|e| format!("This rename would break the program: {e}"))?;

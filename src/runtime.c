@@ -965,10 +965,11 @@ static int64_t text_from(const char *s, int64_t len) {
 // Uses up `a`, and grows it in place if nothing else holds it.
 RT int64_t rt_concat(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
+    // The same values must cost the same after a save loses sharing and spare room.
+    work(a->len / 8);
     work(b->len / 8);
     int64_t len = a->len + b->len;
     if (a->count != 1 || len > a->cap) {
-        work(a->len / 8);
         Obj *o = text_new(len + (a->count == 1 ? a->len : 0));
         o->len = len;
         memcpy(BYTES(o), BYTES(a), a->len);
@@ -985,7 +986,7 @@ RT int64_t jit_text_eq(int64_t x, int64_t y) {
     return a == b || (a->len == b->len && memcmp(BYTES(a), BYTES(b), a->len) == 0);
 }
 RT int64_t rt_text_eq(int64_t x, int64_t y) {
-    if (x != y && OBJ(x)->len == OBJ(y)->len) work(OBJ(x)->len / 8);
+    if (OBJ(x)->len == OBJ(y)->len) work(OBJ(x)->len / 8);
     return jit_text_eq(x, y);
 }
 static inline int64_t compare_text(int64_t x, int64_t y) {
@@ -994,8 +995,8 @@ static inline int64_t compare_text(int64_t x, int64_t y) {
     return c ? (c < 0 ? -1 : 1) : (a->len > b->len) - (a->len < b->len);
 }
 RT int64_t rt_text_cmp(int64_t x, int64_t y) {
-    if (x == y) return 0;
     work((OBJ(x)->len < OBJ(y)->len ? OBJ(x)->len : OBJ(y)->len) / 8);
+    if (x == y) return 0;
     return compare_text(x, y);
 }
 // As in JavaScript, a position below 0 counts from the end, and one too far is the end.
@@ -1542,7 +1543,9 @@ static void walk_free(int outside, void *p, size_t size) {
     rt_put((Obj *)p - 1);
 }
 
-typedef struct { Obj *a, *b; } Equal;
+// Remember the cost as well as the result. Another visit to the same pair
+// costs as much as comparing two separate copies of those values.
+typedef struct { Obj *a, *b; int64_t cost; } Equal;
 static Equal *equal_slot(Equal *table, size_t cap, Obj *a, Obj *b) {
     size_t k = rt_hash_int((uint64_t)VAL(a) * 31, VAL(b)) & (cap - 1);
     while (table[k].a && (table[k].a != a || table[k].b != b)) k = (k + 1) & (cap - 1);
@@ -1562,7 +1565,7 @@ static int dense_ints(const Desc *d) {
 // A shared subtree compares just once per pair. Its hash depends on everything that
 // preceded it, so count each visit instead: against the script's steps, or against what
 // Rust allows in `left`, which is below zero afterwards if that wasn't enough.
-typedef struct { Obj *a, *b; int64_t i, k; } Visit;
+typedef struct { Obj *a, *b; int64_t i, k, before; } Visit;
 // Given as the `h` of a comparison, numbers have to be the same bits.
 enum { EXACT = 2 };
 static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left) {
@@ -1570,7 +1573,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
     size_t depth = 1, room = 16, count = 0, cap = 0;
     Equal *seen = NULL;
     if (!outside) left = script_steps();
-    stack[0] = (Visit){a, b, 0, 0};
+    stack[0] = (Visit){a, b, 0, 0, 0};
     int exact = b && h == EXACT;
     if (b) h = 1;
     while (depth) {
@@ -1579,10 +1582,22 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
         const Desc *d = a->desc;
         if (!v->i && !v->k) {
             if (b) {
-                if (exact ? a == b : same_list(a, b)) { depth--; continue; }
                 if (a->len != b->len) { h = 0; break; }
-                if (!a->len || (cap && equal_slot(seen, cap, a, b)->a)) { depth--; continue; }
-                if (left && (*left -= a->len) < 0) goto over;
+                if (!a->len) { depth--; continue; }
+                Equal *pair = cap ? equal_slot(seen, cap, a, b) : NULL;
+                if (pair && pair->a) {
+                    if (left && (*left -= pair->cost) < 0) goto over;
+                    depth--;
+                    continue;
+                }
+                if (left) {
+                    v->before = *left;
+                    // Tiny nested lists are covered by their parent. A shared
+                    // binary tree can have many more paths than nodes.
+                    if ((depth == 1 || a->len >= 8) && (*left -= a->len) < 0) goto over;
+                }
+                // Even identical lists may contain long texts or lists to count.
+                if ((!left || !d->refs) && (exact ? a == b : same_list(a, b))) { depth--; continue; }
                 if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) {
                     if (memcmp(BYTES(a), BYTES(b), a->len * d->size)) { h = 0; break; }
                     v->i = a->len;
@@ -1611,7 +1626,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
                 if (cap) walk_free(outside, seen, cap * sizeof(Equal));
                 seen = more, cap = n;
             }
-            *equal_slot(seen, cap, a, b) = (Equal){a, b};
+            *equal_slot(seen, cap, a, b) = (Equal){a, b, left ? v->before - *left : 0};
             count++;
             continue;
         }
@@ -1628,7 +1643,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
                 if (stack != local) walk_free(outside, stack, room * sizeof(Visit));
                 stack = more, room *= 2;
             }
-            stack[depth++] = (Visit){OBJ(p), OBJ(q), 0, 0};
+            stack[depth++] = (Visit){OBJ(p), OBJ(q), 0, 0, 0};
         } else if (b) {
             if (kind == 2 ? !(outside ? jit_text_eq(p, q) : rt_text_eq(p, q)) : IS_FLOAT(kind) && !exact ? as_float(p) != as_float(q) : p != q) { h = 0; break; }
         } else {
@@ -1651,10 +1666,10 @@ full:
     if (cap) walk_free(outside, seen, cap * sizeof(Equal));
     return h;
 }
-RT int64_t rt_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 0, NULL); }
+RT int64_t rt_list_eq(int64_t x, int64_t y) { return (!script_steps() && same_list(OBJ(x), OBJ(y))) || walk_lists(OBJ(x), OBJ(y), 0, 0, NULL); }
 // Whether nobody can tell them apart. `==` can't say that of numbers: 1 / x is another one for each of the two zeros.
 RT int64_t rt_list_same(int64_t x, int64_t y) {
-    return x == y || walk_lists(OBJ(x), OBJ(y), EXACT, 0, NULL);
+    return (!script_steps() && x == y) || walk_lists(OBJ(x), OBJ(y), EXACT, 0, NULL);
 }
 RT int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0, NULL); }
 #ifdef HOSTED

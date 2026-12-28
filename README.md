@@ -442,9 +442,11 @@ its subfolders. Koob checks your changes while you type, using unsaved edits in 
 - Hover over a name for its type or signature. Jump to the definition, list uses, or rename
   across files. Renaming an import alias keeps the exported name. Renaming an export keeps
   existing aliases. The editor checks the program before and after the proposed change.
-  Open a folder that includes all callers. If another program there imports the name, a replay
-  may use it, or a link or unreadable file prevents a full check, the editor explains why it stopped.
-  Review the edits before applying them. Callers outside the workspace are beyond this check.
+  Choose a name unused in the workspace and the library. The editor points to conflicts.
+  If a file to edit has a link, a source file is unreadable, another program imports the name
+  or a replay may use it, the editor explains why it stopped.
+  Open a folder that includes all callers. The search skips version control folders,
+  `node_modules`, `target`, `out` and `dist`. Check callers outside the search before applying edits.
 - Type a dot to see list operations, map members or the fields of a record. For example,
   `names.` on a list of strings offers `join`, and `counts.` on a map offers `keys` and `values`.
 - Use Quick Fix on a marked mistake. Where the compiler can identify the edit, it can fix
@@ -476,9 +478,11 @@ steps on every machine. `save` turns a value into bytes for a file or another co
 after the code has changed. Each `Script` has memory of its own, so a server can run one for each match, all
 at once on several threads.
 
-Calls and loop rounds count against `limit`. So does work inside a single operation, including
-formatting, searching and copying text, comparing lists and sorting. If a call runs out of steps,
-it reports `took too long`. The next call starts with the full budget.
+Calls and loop rounds count against `limit`. Some long operations count too, including formatting,
+text search, text concatenation, list comparison and sorting. Comparing equal lists or texts costs the
+same after a save and restore. Parsing an integer, moving map entries and copying a shared list on
+a write can still take time without using steps. A call that runs out of steps reports `took too long`.
+The next call starts with the full budget.
 
 A shared tree can have many more paths than nodes. Adoption copies each shared list once.
 Formatting writes each occurrence and counts eight steps per 64 bytes of output.

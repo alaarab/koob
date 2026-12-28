@@ -162,6 +162,15 @@ pub fn valid_name(name: &str) -> bool {
         && matches!(lex(name).as_deref(), Ok([(Tok::Ident(s), _), (Tok::End, _)]) if *s == name)
 }
 
+/// Include uses in templates and tags, but skip comments and ordinary text.
+#[cfg(live)]
+pub fn name_line(src: &str, name: &str) -> Option<u32> {
+    lex(src).ok()?.into_iter().find_map(|(tok, line)| match tok {
+        Tok::Ident(n) | Tok::Open(n) | Tok::Attr(n) | Tok::Close(n) if n == name => Some(line),
+        _ => None,
+    })
+}
+
 /// Before the first full check, a plain top-level definition can only be
 /// in a file with this identifier. Imports can change that, even in a third
 /// file, so defer those projects to the ordinary check.

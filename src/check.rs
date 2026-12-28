@@ -1559,6 +1559,10 @@ impl<'p, 'a> Checker<'p, 'a> {
                 if (want, t) == (Ty::Int, Ty::Float) && divides(e) {
                     return err(e.line, "a division gives a number, and this is an int. Round it, as in `Math.floor(a / b)`".into());
                 }
+                // These take only ints, so another type for the variable would not help.
+                if let Some(op) = op.filter(|op| t == Ty::Float && (op.bits() || op.wraps())) {
+                    self.arithmetic(op, t, e.line)?;
+                }
                 if let (Kind::Var(n), Ty::Int, Ty::Float) = (&place.kind, want, t) {
                     let n = self.p.names.get(*n);
                     return err(s.line, format!("`{n}` is an int, because it starts as one, and this is a number. Declare it with `let {n}: number`"));

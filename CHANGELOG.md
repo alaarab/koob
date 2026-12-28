@@ -5,12 +5,14 @@
 - `a +% b`, `a -% b` and `a *% b` keep the lowest 64 bits of an int instead of stopping on overflow, for hashes, checksums and
   random numbers. `+%=`, `-%=` and `*%=` change a place.
 - `Math.lowestBit`, `Math.highestBit` and `Math.countBits` look at the bits of an int, for sets of units or cells.
+  These names belong to the language now. A program that declares a function or constant with one of them has to rename it.
 - The guide says what a hot loop costs: which ways to read and change an item are cheap, and which copy a list each round.
 - `xs[at++]` says that `++` is a statement, and `[...ints, 1].join()` names the list of strings that it needs.
 - Small choices in a loop, such as those in Collatz, run without a branch in live code too, about 40 percent faster there.
-- Appending to a text deep in a state, as in `s.docs[0].sections[0].body += line`, only takes steps for what is added
-  when the same call made the text and nothing else holds it. A text that a list, a variable or an older state still
-  holds counts as a copy, also after `push`, `filter`, `slice` and `ref`. Some scripts did much more work than their limit said.
+- An append takes steps for the added bytes only if an earlier append in the same call made the text and nothing else holds it,
+  also deep in a state, as in `s.docs[0].sections[0].body += line`. Every other append counts the whole text, including the first one
+  to a text from `slice`. **For a host with a fixed step limit:** a call that really copies large texts many times can now run out where
+  0.1.6 finished. With the default limit that takes about 25 GB of copies, such as 25,600 appends to separate copies of a million bytes.
 - The editor renames a parameter of an exported function without checking other programs, unless a tag in some file could name it.
 
 ## 0.1.6

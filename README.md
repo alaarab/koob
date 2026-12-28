@@ -489,11 +489,11 @@ same after a save and restore. Parsing an integer, moving map entries and copyin
 a write can still take time without using steps. A call that runs out of steps reports `took too long`.
 The next call starts with the full budget.
 
-Passing, returning or storing a text costs no extra steps. Appending to a text that the same call made,
-and that nothing else holds, costs one step for every 256 bytes added, also deep in a state, as in
-`s.docs[0].sections[0].body += line`. Otherwise it counts both parts and rounds down to whole blocks of 256 bytes.
-So the first change in each call pays for the whole text once, and so does a change after another
-variable, list or older state got the same text. Putting a piece in front, returning `s + x`
+Passing, returning or storing a text costs no extra steps. An append makes a text. Appending to that one again
+in the same call, while nothing else holds it, costs one step for every 256 bytes added, also deep in a state, as in
+`s.docs[0].sections[0].body += line`. Every other append counts both parts and rounds down to whole blocks of 256 bytes.
+So the first append in each call pays for the whole text once. That includes a text that `slice`, `join` or
+another function just made, and one that another variable, list or older state holds too. Putting a piece in front, returning `s + x`
 from a function, writing `xs[0] = xs[0] + x` and returning `{ ...b, out: b.out + x }` from a
 function all copy the growing text. In a long loop, use `s += x` or gather the pieces and join once.
 

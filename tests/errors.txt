@@ -73,6 +73,12 @@ function f(a: int): boolean { return a & 1 == 0 }
 function f(a: number): number { return a *% 2.0 }
 => 1: `*%` doesn't work on number. Use `int(x)` to drop the fractional part first
 ---
+function f(): int { let a = 1; let b = 2.0; a *%= b; return a }
+=> 1: `*%` doesn't work on number. Use `int(x)` to drop the fractional part first
+---
+function f(): int { let a = 1; let b = 2.0; a &= b; return a }
+=> 1: `&` doesn't work on number. Use `int(x)` to drop the fractional part first
+---
 function f(a: string): string { return a +% "x" }
 => 1: `+%` doesn't work on string
 ---

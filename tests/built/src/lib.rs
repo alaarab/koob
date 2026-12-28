@@ -105,6 +105,9 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
         let text = "x".repeat(len);
         assert_eq!(steps(s, "shareRounds", || [text.as_str().into(), 80.into()]), 82);
         assert_eq!(steps(s, "copyRounds", || [text.as_str().into(), 80.into()]), 82 + 80 * ((len as i64 + 1) / 256));
+        assert_eq!(steps(s, "nestedRounds", || [text.as_str().into(), 80.into(), false.into()]), 82 + (len as i64 + 80) / 256);
+        let copies: i64 = (1..=80).map(|k| (len as i64 + k) / 256).sum();
+        assert_eq!(steps(s, "nestedRounds", || [text.as_str().into(), 80.into(), true.into()]), 82 + copies);
     }
     wide(s)?;
     assert!(s.call("unknownNumber", [])?.float().is_nan());

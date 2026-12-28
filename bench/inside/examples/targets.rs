@@ -1,10 +1,8 @@
 //! cargo run --release --manifest-path bench/inside/Cargo.toml --features live --example targets
 #[path = "../src/count.rs"]
 mod count;
-#[path = "../src/model.rs"]
-mod model;
 use koob::{Engine, Script};
-use model::{Candidate, Unit};
+use inside::{model::{Candidate, Unit}, replay};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -134,6 +132,30 @@ fn bench(rules: &[(&str, &Rule)]) -> Result<(), String> {
 }
 
 fn main() -> Result<(), String> {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some() {
+        let mut path = std::path::PathBuf::from(PICK);
+        let mut built = !Script::LIVE;
+        let mut options = vec![];
+        for flag in args {
+            match flag.as_str() {
+                "--built" => built = true,
+                "--check" => {}
+                "--help" => {
+                    println!("Without arguments, benchmark. Use --check, --built or --rule=FILE to replay.");
+                    options.push(flag);
+                }
+                _ if flag.starts_with("--rule=") => path = flag[7..].into(),
+                _ => options.push(flag),
+            }
+        }
+        if built && (options.iter().any(|s| s == "--watch") || path != std::path::Path::new(PICK)) {
+            return Err("watching or replacing a rule requires --features live and no --built".into());
+        }
+        return replay::run(&path, &options, start, |s| s.tick(&rust).unwrap(),
+            |path| if built { koob::built_rows!("pick", Unit) } else { koob::RowRule::load_for::<K>(path, "pick") },
+            |rule, state| state.tick(&|units, near, out| rule.call(units, near, out)));
+    }
     let built = packed(&Script::built(koob::built!("rules"), Engine::default())?)?;
     let live = Script::LIVE.then(|| packed(&Script::load(concat!(env!("OUT_DIR"), "/damage.koob"))?)).transpose()?;
     let mut rules: Vec<(&str, &Rule)> = vec![("Rust", &rust), ("built packed", &*built)];

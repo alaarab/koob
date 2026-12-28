@@ -891,6 +891,24 @@ def play(game):
         return run("node", "tests/play.cjs", compiler, d).strip().replace("\n", "\n      ")
 
 
+def borrowed_rows():
+    """Rust compile failures, both backends, and replay across a changed rule."""
+    host = ("-q", "--release", "--manifest-path", "bench/inside/Cargo.toml", "--features", "live")
+    run("cargo", "test", *host, "--lib", "--example", "targets")
+    run("cargo", "test", *host, "--doc")
+    check = ("cargo", "run", *host, "--example", "targets", "--")
+    with tempfile.TemporaryDirectory() as folder:
+        trace = pathlib.Path(folder) / "wave"
+        assert "matched 100 ticks" in run(*check, "--seed", seed, "--record", trace)
+        assert "matched 100 ticks" in run(*check, "--built", "--replay", trace)
+        wrong = trace.with_suffix("." + name)
+        wrong.write_text("function pick(a: Unit[], b: int[], i: int): int { return -2 }")
+        p = start((*check, "--replay", trace, "--rule=" + str(wrong)))
+        out, err = finish(p)
+        assert p.returncode == 1 and "tick 0, unit 0" in err and "got -2" in err, out + err
+    return "checked layouts, borrowed bounds, recovery and first difference"
+
+
 def built_in():
     """Also without the optimizer, in a folder of its own, so that nothing has to be built twice."""
     built = ("cargo", "run", "-q", "--release", "--manifest-path", "tests/built/Cargo.toml", "--bin", "check")
@@ -1013,6 +1031,7 @@ jobs["runtime work"] = runtime_work
 if shutil.which("node"):
     jobs["numbers as text"] = lambda: run("node", "tests/numbers.mjs", compiler, name).strip()
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
+jobs["borrowed rows"] = borrowed_rows
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
 jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border").strip().splitlines()[-1]

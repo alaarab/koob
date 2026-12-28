@@ -952,7 +952,9 @@ impl Gen<'_, '_, '_> {
         self.stop_if(over, "out_of_steps", at.map(i64::from).or(self.line).unwrap_or(-1));
     }
     fn set_steps(&mut self, n: Value) {
-        if let Some(r) = self.left { return self.set(r, n); }
+        if let Some(r) = self.left { self.set(r, n) } else { self.keep_steps(n) }
+    }
+    fn keep_steps(&mut self, n: Value) {
         let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
         self.b.ins().store(MemFlagsData::trusted(), n, at, 0);
     }
@@ -990,6 +992,11 @@ impl Gen<'_, '_, '_> {
         self.b.set_cold_block(bad);
         self.b.ins().brif(over, bad, &[], after, &[]);
         self.b.switch_to_block(bad);
+        if how == "out_of_steps" && self.left.is_some() {
+            // Whoever called this can ask how many steps it took, and that is all of them.
+            let none = self.b.ins().iconst(I64, -1);
+            self.keep_steps(none);
+        }
         let line = self.b.ins().iconst(I64, line);
         self.call(self.ids.runtime[how], &[line], &[]);
         self.b.ins().trap(TrapCode::unwrap_user(1));
@@ -1477,9 +1484,7 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Settle(r) => {
                 let v = self.get(*r);
-                let held = self.left.take();
-                self.set_steps(v);
-                self.left = held;
+                self.keep_steps(v);
             }
             Inst::Loop(code, at) => {
                 let until = std::mem::take(&mut self.until);

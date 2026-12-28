@@ -1956,3 +1956,25 @@ function change(w: W, rounds: int): W {{
     }
     std::fs::remove_file(file).unwrap();
 }
+
+/// Loops that count their steps in a register say so too when none are left. What plays games by itself asks.
+#[cfg(live)]
+#[test]
+fn a_loop_that_never_ends_took_every_step() {
+    let file = std::env::temp_dir().join(format!("{}-endless-{}.{}", crate::NAME, std::process::id(), crate::NAME));
+    std::fs::write(&file, "function one(n: int): int { let x = n; while (x != 0) x = x *% 3; return x }
+function two(n: int): int { let x = n; while (x != 0) { let y = x; while (y != 0) y = y >> 1; x = x *% 3 }; return x }").unwrap();
+    let mut s = Script::load(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    // The later rounds run what the background compiler made.
+    for _ in 0..4 {
+        for limit in [100, 101, 1000].repeat(30) {
+            s.limit = limit;
+            for name in ["one", "two"] {
+                assert!(s.call(name, [1.into()]).unwrap_err().contains("too long"));
+                assert_eq!(s.taken(), limit + 1, "{name}");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}

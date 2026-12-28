@@ -969,7 +969,7 @@ impl<'a> Out<'a> {
             }
             Inst::Spent(first, i, limit, _) => {
                 let steps = self.steps();
-                let over = if *limit { format!(" if (__builtin_expect({steps} < 0, 0)) rt_out_of_steps({});", self.line) } else { String::new() };
+                let over = if *limit { format!(" if (__builtin_expect({steps} < 0, 0)) {{ run->steps = -1; rt_out_of_steps({}); }}", self.line) } else { String::new() };
                 format!("{steps} -= r{i} - r{first} + 1;{over}")
             }
             Inst::Borrow(r) => {
@@ -1006,7 +1006,7 @@ impl<'a> Out<'a> {
                 self.code.push_str("for (;;) {\n");
                 if self.part && !counted && !until {
                     match self.left {
-                        Some(r) => writeln!(self.code, "if (__builtin_expect(--r{r} < 0, 0)) rt_out_of_steps({});", self.line).unwrap(),
+                        Some(r) => writeln!(self.code, "if (__builtin_expect(--r{r} < 0, 0)) {{ run->steps = -1; rt_out_of_steps({}); }}", self.line).unwrap(),
                         None => writeln!(self.code, "COUNT_STEP({})", self.line).unwrap(),
                     }
                 }

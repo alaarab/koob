@@ -2918,7 +2918,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                             Ty::Empty => empty.push((x, l)),
                             Ty::List(l) if item == Ty::Unit => item = p.types.item(l),
                             Ty::List(l) if p.types.item(l) == item => {}
-                            t => return err(x.line, format!("`...` needs a list of the same type, not {}", p.show(t))),
+                            t => return err(x.line, format!("`...` needs {} here, not {}", p.show(p.types.list_of(item)), p.show(t))),
                         }
                         x.ty.set(l.ty.get());
                         continue;

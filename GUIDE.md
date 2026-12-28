@@ -92,6 +92,29 @@ function main() uses Console {
   without effects and use constants declared later. A cycle or a failed calculation stops the build.
   To change a copy, write `let colors = COLORS`. Saving an edit changes what the running game reads
   from `COLORS`. Copies already in the state keep their old values.
+## What a hot loop costs
+
+Reading an item copies nothing, whatever its size. Rough machine instructions per round, from a built program with 1,000 records:
+
+| In the loop | Cost |
+| --- | ---: |
+| `xs[i].a`, `const e = xs[i]`, `total(xs[i])`, `for (const e of xs)` | 13 to 25 |
+| `xs[i].a++`, `hit(xs[i])` with `ref`, `xs[i] = { ...e, a: 1 }` | 11 to 20 |
+| `xs[i].path[0]++` | 17 |
+| `let e = xs[i]`, `e.path[0]++`, `xs[i] = e` | 150, copies `path` |
+| `out.push(x)`, `text += "x"` | 2 to 42 |
+| `m[key]` in a map | 220, a list with int keys takes 7 |
+| `out.shift()`, `text = "x" + text` | grows with the length |
+| `const old = world`, then `world.xs[i].a++` | 31,000, copies all of `xs` |
+
+- Change the place itself, or pass it to a `ref` parameter. A list or text that something else still holds is copied at the first change.
+  Take an old state once before the loop. After that first copy, changes are cheap again.
+- `let e = xs[i]` is a copy of its own. `xs[i] = e` at the end also undoes what a function wrote to `xs[i]` in between.
+- For the least of a list, loop once or use `minIndexBy`. `sortBy(...)[0]` sorts everything.
+- For a queue, keep `let head = 0` and read `queue[head]`. `head++` is a statement of its own.
+- In pair loops, first test what is cheap and rules out most. Sort into cells or keep sets in an int when lists get long.
+- `koob test --profile` and `koob run --profile` show the time by function and line.
+
 ## Evaluation order
 
 A call to a function you define evaluates its arguments once each, from left to right. In `a.f(b)`, `a` comes first.
@@ -206,6 +229,7 @@ Keep entry points in one file that nobody imports.
 - Lists have `length`, `push(x)`, `pop()`, `shift()`, `splice(i,count,...items)` (statement), `slice(from,to)`, `at(-1)`.
   Negative positions in splice, slice and at count from the end. `indexOf(x)` and `findIndex(x => ...)` return -1 on miss.
   `minIndexBy(x => x.steps)` gives the first least numeric key’s index or -1 for an empty list.
+  For n equal values, `push` in a loop: `let seen: boolean[] = []`, `for (let i = 0; i < n; i++) seen.push(false)`.
   `includes` finds NaN. `map filter some every sum forEach` take one item per call, no index. `reduce((a,x) => ...,start)`, `join(",")`.
 - `sort()`, `sortBy(x => -x.score)` and `reverse()` change the list as statements, give copies as expressions.
   Stable sorts accept numeric or string keys, or `sort((a,b) => b.score - a.score || a.name.localeCompare(b.name))`.

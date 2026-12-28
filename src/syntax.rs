@@ -561,7 +561,7 @@ const KEYWORDS: [&str; 21] = [
 ];
 
 /// What to write instead of the parts of JavaScript that aren't here.
-const INSTEAD: [(&str, &str); 19] = [
+const INSTEAD: [(&str, &str); 21] = [
     ("var", "use `let`"),
     ("switch", "use `match (x) { \"a\" => ..., _ => ... }`"),
     ("class", "use `type Name = { ... }` for the data, and functions for the rest"),
@@ -581,6 +581,8 @@ const INSTEAD: [(&str, &str); 19] = [
     ("unknown", "say which type it is"),
     ("fn", "use `function`"),
     ("struct", "use `type Name = { ... }`"),
+    ("++", "it gives no value. Write `i++` as a statement of its own, before or after this one"),
+    ("--", "it gives no value. Write `i--` as a statement of its own, before or after this one"),
 ];
 
 /// Names in front of a dot that aren't values.

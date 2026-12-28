@@ -20,10 +20,11 @@ test("damage stops at zero", () => {
 ```
 
 Save as `main.koob`. Try each block separately. A folder includes every .koob file below it.
-Put tests beside functions. Call `test("name", () => { expect(condition) })` even for a single check. Tests need no main.
+At file scope use only types, enums, functions, constants, imports and tests or rules.
+Put `let` and actions inside functions or tests. A test needs no main. Write `test("name", () => { expect(condition) })`.
 
 - `koob new app` starts a project. Run commands inside its folder. `koob run .` calls main (above prints `Red 3`).
-- `koob check .` checks types. `koob test .` runs affected tests, `koob test . --no-cache` runs all, `koob watch .` retests on save.
+- `koob check .` checks types. `koob test .` runs affected tests, `koob test . --no-cache` runs all, `koob watch .` retests on save. Run tests after each edit.
 - `koob map .` shows entry points. `koob map . hit --tests` finds affected tests. `koob guide` prints the longer reference.
 
 ## Values and calls
@@ -56,7 +57,7 @@ test("scores", () => {
 - Cover every case or finish with `_ => value`. Also match strings or ints. Use an enum for missing data. No null or exceptions.
 - Map keys are strings or ints. `Object.keys(m)` and `Object.values(m)` follow ascending keys. Missing keys and bad indices stop execution. Guard reads with `in` or use `??` for a missing key.
 - `for (const u of team) u.hp++` writes through to a mutable list. `xs.push(x)`, `xs.pop()`, `xs.splice(i, count)` change it. `slice(i, end)`, `filter`, `map`, `sort()`, `sortBy(x => -x.hp)` give new lists. `findIndex(x => x.id == id)` returns -1 on a miss. Also `some`, `every`, `includes`, `sum(x => x.hp)`, `join(",")`.
-- `string` length and indices count UTF-8 bytes. `for (const c of s)` reads characters. Use `s.lines()`, `words()`, `split(",")`, `trim()`, `startsWith`, `includes`, `slice`. Guard `parseInt(s)` with `isInt(s)` or supply a fallback below.
+- `string` length and indices count UTF-8 bytes. `for (const c of s)` reads characters. Use `s.lines()`, `words()`, `split(",")`, `trim()`, `startsWith`, `includes`, `slice`. Guard `parseInt(s)` with `isInt(s)`. `Number.parseIntOr(s, 0)` returns 0 on invalid text or overflow.
 
 ## Seeds and saves
 

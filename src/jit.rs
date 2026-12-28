@@ -454,6 +454,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         }
     }
     let called = funcs;
+    let rows = kernel.is_some();
     let (bodies, kept) = if let Some(kernel) = kernel {
         locs = kernel.locs;
         (kernel.bodies, kernel.funcs)
@@ -476,7 +477,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     }
     let signature = |m: &JITModule, b: &Body| sig(m, &b.regs[..b.params], &b.returns);
     for (&i, b) in funcs.iter().zip(&bodies) {
-        let s = signature(&module, b);
+        let s = if rows && i == funcs[0] { sig(&module, &[false; 3], &[]) } else { signature(&module, b) };
         ids.funcs.insert(i, module.declare_function(&format!("f{i}"), Linkage::Local, &s).unwrap());
     }
     let mut test_ids = vec![];
@@ -536,21 +537,28 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         };
         for (k, ((&id, body), &line)) in all.iter().zip(bodies.iter().chain(&test_bodies)).zip(&lines).enumerate() {
             let mut cx = context();
-            cx.func.signature = signature(&module, body);
+            // Only Rust can call a borrowed entry. Generate its final ABI
+            // directly, avoiding a second frame and call for every window.
+            let row = rows && k == 0;
+            cx.func.signature = if row { sig(&module, &[false; 3], &[]) } else { signature(&module, body) };
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
             let vars: Vec<Variable> = (0..body.regs.len()).map(|k| b.declare_var(if body.is_single(k as R) { F32 } else if body.regs[k] { F64 } else { I64 })).collect();
+            let output = row.then(|| b.block_params(entry)[1]);
             for k in 0..body.params {
-                let v = b.block_params(entry)[k];
+                let v = if row {
+                    let from = b.block_params(entry)[0];
+                    b.ins().load(I64, MemFlagsData::trusted(), from, k as i32 * 8)
+                } else { b.block_params(entry)[k] };
                 let v = if body.is_single(k as R) { b.ins().fdemote(F32, v) } else { v };
                 b.def_var(vars[k], v);
             }
             // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
-            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, output, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -563,7 +571,8 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             g.b.finalize(config);
             submit(id, cx);
         }
-        for (&i, body) in funcs.iter().zip(&bodies).filter(|_| callable) {
+        if rows { calls.push(ids.funcs[&funcs[0]]); }
+        for (&i, body) in funcs.iter().zip(&bodies).filter(|_| callable && !rows) {
             let mut cx = context();
             cx.func.signature = sig(&module, &[false; 3], &[]);
             let mut b = FunctionBuilder::new(&mut cx.func, &mut fcx);
@@ -632,6 +641,7 @@ struct Ids {
 
 struct Gen<'x, 'p, 'a> {
     b: FunctionBuilder<'x>,
+    output: Option<Value>,
     module: &'x mut JITModule,
     p: &'p Program<'a>,
     ids: &'x Ids,
@@ -1026,7 +1036,12 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Return(rs) => {
                 let v: Vec<Value> = rs.iter().map(|&r| self.get(r)).collect();
-                self.b.ins().return_(&v);
+                if let Some(out) = self.output {
+                    self.b.ins().store(flags, v[0], out, 0);
+                    self.b.ins().return_(&[]);
+                } else {
+                    self.b.ins().return_(&v);
+                }
                 self.dead();
             }
         }

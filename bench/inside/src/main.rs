@@ -5,8 +5,7 @@ use koob::{Engine, Script, Value};
 use std::hint::black_box;
 use std::time::Instant;
 
-mod model;
-use model::Source;
+use inside::model::Source;
 
 fn damage(all: &[Source], x: f64, y: f64) -> f64 {
     all.iter().map(|s| {

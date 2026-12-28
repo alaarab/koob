@@ -202,12 +202,15 @@ fn count_window(b: &mut Body, width: usize) {
     let again = b.code[at].clone();
     let mut fast = vec![Inst::Rounds(i, end), again.clone()];
     if (1..=32).contains(&width) && width * opt::size(body) <= 640 {
-        if let Some(unrolled) = unroll(&body[2..], width) {
+        if let Some(mut unrolled) = unroll(&body[2..], width) {
             // Nothing else in this leaf can consume a step. Only enter
             // the straight-line code with the exact width and full budget.
+            // Tell both backends the result of the guard. Repeating the
+            // same width as a constant lets them fold the window checks.
+            unrolled.insert(0, Inst::Int(4, width as i64));
             fast = vec![
                 Inst::Int(extra + 3, width as i64),
-                Inst::Bin(Bin::Eq, extra + 4, end, extra + 3, 0),
+                Inst::Bin(Bin::Eq, extra + 4, 4, extra + 3, 0),
                 Inst::If(extra + 4, unrolled, fast),
             ];
         }

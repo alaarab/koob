@@ -112,21 +112,30 @@ fn bench(rules: &[(&str, &Rule)]) -> Result<(), String> {
                 }
                 wave = start(1);
             }
+            let cpu = count::cpu_ns();
             let before = count::read(&perf);
             let clock = Instant::now();
             for _ in 0..TICKS { black_box(wave.tick(rule)?); }
             let ns = clock.elapsed().as_nanos() as f64 / TICKS as f64;
             let ins = count::read(&perf).zip(before).map(|(a, b)| (a - b) / TICKS as u64);
-            results[i].push((ns, ins));
+            let cpu = count::cpu_ns().zip(cpu).map(|(a, b)| (a - b) as f64 / TICKS as f64);
+            results[i].push((ns, ins, cpu));
         }
     }
-    let mut base = 0.;
+    let (mut base, mut cpu_base) = (0., None);
     for ((label, _), times) in rules.iter().zip(&mut results) {
         times.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (ns, ins) = times[3];
-        if base == 0. { base = ns; }
-        println!("{label:14} {ns:8.0} ns/tick  {:.3}x  {} instructions/tick", ns / base,
-                 ins.map_or_else(|| "n/a".into(), |n| n.to_string()));
+        let ns = times[3].0;
+        times.sort_by_key(|t| t.1);
+        let ins = times[3].1;
+        times.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+        let cpu = times[3].2;
+        if base == 0. { base = ns; cpu_base = cpu; }
+        print!("{label:14} {ns:8.0} ns/tick  {:.3}x", ns / base);
+        if let (Some(ns), Some(base)) = (cpu, cpu_base) {
+            print!("  {ns:8.0} CPU ns/tick  {:.3}x", ns / base);
+        }
+        println!("  {} instructions/tick", ins.map_or_else(|| "n/a".into(), |n| n.to_string()));
     }
     Ok(())
 }

@@ -33,3 +33,14 @@ pub fn read(file: &Option<File>) -> Option<u64> {
     file.as_ref()?.read_exact(&mut bytes).unwrap();
     Some(u64::from_ne_bytes(bytes))
 }
+
+/// The elapsed clock includes time a busy machine gives to other processes.
+#[cfg(target_os = "linux")]
+pub fn cpu_ns() -> Option<u64> {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    (result == 0).then(|| t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cpu_ns() -> Option<u64> { None }

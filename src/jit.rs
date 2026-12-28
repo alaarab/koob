@@ -11,7 +11,7 @@ use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc};
-use crate::cgen::choices::Facts;
+use crate::cgen::choices::{self, Facts};
 use crate::opt;
 pub(crate) use crate::script::Call;
 use crate::script::{Report, Run};
@@ -684,8 +684,8 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
-            let choices = if optimize && profile.is_none() { Facts::new(body) } else { None };
-            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, choices, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let guards = optimize && profile.is_none();
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -786,6 +786,8 @@ struct Gen<'x, 'p, 'a> {
     body: &'x Body,
     literals: Option<Vec<Option<i64>>>,
     reads: Option<Vec<usize>>,
+    /// Whether small choices may run without a branch, and what that needs to know, once there is one.
+    guards: bool,
     choices: Option<Facts>,
     /// Where `continue` and `break` go.
     loops: Vec<(Block, Block)>,
@@ -1354,15 +1356,16 @@ impl Gen<'_, '_, '_> {
     /// A small choice in a loop does the work of both arms and selects one result, if one test of its number
     /// shows that neither arm can fail. Otherwise only the chosen arm runs, with its checks where they were.
     fn guarded(&mut self, i: &Inst) -> bool {
-        if self.loops.is_empty() {
+        if self.loops.is_empty() || !self.guards || !choices::likely(i) {
             return false;
+        }
+        if self.choices.is_none() {
+            self.choices = Facts::new(self.body);
         }
         let Some(choice) = self.choices.as_ref().and_then(|f| f.choice(i)) else { return false };
         if self.body.regs[choice.dst as usize] {
             return false;
         }
-        // The slow way writes the same instructions again. This time they are not a choice to look at.
-        let facts = self.choices.take();
         let (fast, slow, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         let (x, low) = (self.get(choice.x), self.b.ins().iconst(I64, choice.low));
         let from = self.b.ins().isub(x, low);
@@ -1377,10 +1380,12 @@ impl Gen<'_, '_, '_> {
         self.set(choice.dst, one);
         self.b.ins().jump(after, &[]);
         self.b.switch_to_block(slow);
+        // The same instructions again, this time with the branch and all checks.
+        self.guards = false;
         self.inst(i, &[]);
+        self.guards = true;
         self.b.ins().jump(after, &[]);
         self.b.switch_to_block(after);
-        self.choices = facts;
         true
     }
     fn constant(&self, v: Value) -> Option<i64> {

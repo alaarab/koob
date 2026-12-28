@@ -131,10 +131,19 @@ pub(crate) struct Choice {
     pub no: R,
 }
 
+/// Whether this can be a choice at all. Most branches aren't, and then nobody needs the facts about the function.
+pub(crate) fn likely(i: &Inst) -> bool {
+    let Inst::If(_, yes, no) = i else { return false };
+    let checked = |i: &&Inst| matches!(i, Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..));
+    yes.len() + no.len() <= 12
+        && matches!((yes.last(), no.last()), (Some(Inst::Copy(a, _)), Some(Inst::Copy(b, _))) if a == b)
+        && yes.iter().chain(no).filter(checked).count() > 1
+}
+
 impl Facts {
     pub(crate) fn choice(&self, i: &Inst) -> Option<Choice> {
         let Inst::If(test, yes, no) = i else { return None };
-        if yes.is_empty() || no.is_empty() || yes.len() + no.len() > 12 { return None; }
+        if !likely(i) { return None; }
         let (mut guard, mut fast) = (Guard::default(), vec![]);
         let (dst, yes) = self.arm(yes, &mut guard, &mut fast)?;
         let (other, no) = self.arm(no, &mut guard, &mut fast)?;

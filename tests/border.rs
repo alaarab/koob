@@ -716,7 +716,7 @@ fn long_operations_respect_work_limits() {
         function same(xs: int[], ys: int[]): boolean { return xs == ys }
     "#);
     let mut s = rules.load();
-    let text = "a".repeat(32_000);
+    let text = "a".repeat(256_000);
     let items = || Value::List((0..4096).rev().map(Value::Int).collect());
     s.limit = 1000;
     for name in ["twice", "search", "digest"] {

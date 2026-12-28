@@ -93,3 +93,15 @@ function hashRounds(n: int, rounds: int): int {
   for (let i = 0; i < rounds; i++) total ^= hash(xs)
   return total
 }
+
+function shareRounds(text: string, n: int): int {
+  let xs: string[] = []
+  for (let i = 0; i < n; i++) xs.push(text)
+  return xs.length
+}
+
+function copyRounds(text: string, n: int): int {
+  let size = 0
+  for (let i = 0; i < n; i++) size += (text + "x").length
+  return size
+}

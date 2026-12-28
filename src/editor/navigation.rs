@@ -181,6 +181,16 @@ impl<'a> View<'a> {
         d.text.lines().nth((site.line - 1) as usize).unwrap_or("").trim().to_string()
     }
 
+    // A component parameter can be named as an attribute in another file,
+    // even through an import alias.
+    fn local(&self, at: Place) -> bool {
+        let Role::Local(index) = self.site(at).role else { return false };
+        let doc = &self.docs[at.doc];
+        let def = &doc.sites.all[index];
+        !doc.sites.annotations.contains_key(&index) || !doc.file.exports.iter().any(|n| {
+            doc.sites.definitions.get(n).is_some_and(|&i| doc.sites.all[i].owner == def.owner)
+        })
+    }
     /// Only look through occurrences of the source spelling and its local aliases.
     fn occurrences(&self, symbol: Symbol, rename: bool) -> Vec<Place> {
         let def = symbol.definition;
@@ -419,11 +429,22 @@ impl Program {
 
 impl Server {
     pub(super) fn rename(&mut self, path: &Path, q: &Value) -> Result<Value, String> {
-        let top = self.top.as_deref().filter(|t| path.starts_with(t)).ok_or("Open the workspace folder before renaming")?;
+        let workspace = self.top.clone().filter(|t| path.starts_with(t)).ok_or("Open the workspace folder before renaming")?;
         let mut files = HashMap::new();
         for program in self.programs.values() {
             files.extend(program.project.open.clone());
         }
+        // Check a local in its own program. A broken file or a link in
+        // another program cannot affect the names in this scope.
+        let mut probe = Program::new(path, false);
+        probe.project.open = files;
+        probe.project.refresh_files(vec![path.to_owned()]).map_err(|e| format!("Can't read {}: {e}", path.display()))?;
+        let view = View::new(&probe);
+        let local = view.at(path, &q["position"]).is_some_and(|at| view.local(at));
+        let mut files = probe.project.open;
+        let top = if local {
+            &self.program(path).ok_or("Can't find this program")?.project.dir
+        } else { &workspace };
         // Keep logical paths for relative imports. Discover linked folders
         // separately, since opening a parent program does not include them.
         let mut pending = vec![top.to_owned()];
@@ -443,6 +464,7 @@ impl Server {
             }
             let before = (sources.len(), pending.len(), replays.len());
             crate::project::find_with(&dir, &mut sources, &mut |file, kind| {
+                if local { return Ok(()); }
                 if kind.is_symlink() {
                     links.push(file.to_owned());
                     match std::fs::metadata(file) {
@@ -493,12 +515,14 @@ impl Server {
         let mut p = Program::new(&root, false);
         p.project.open = files;
         p.project.refresh_files(paths.clone()).map_err(|e| format!("Can't read {}: {e}", root.display()))?;
-        if let Some((file, _)) = p.project.source_hashes().find(|(f, _)| !f.starts_with(top)) {
+        if let Some((file, _)) = p.project.source_hashes().find(|(f, _)| !f.starts_with(&workspace)) {
             return Err(format!("{} is outside the workspace. Open a folder containing both programs", file.display()));
         }
         p.check_names().map_err(|e| format!("Fix the program before renaming: {e}"))?;
         let view = View::new(&p);
-        let symbol = view.at(path, &q["position"]).and_then(|at| view.resolve(at)).ok_or("Can't find the definition here")?;
+        let at = view.at(path, &q["position"]).ok_or("Can't find the name here")?;
+        if local && !view.local(at) { return Err("The file changed. Try again".into()); }
+        let symbol = view.resolve(at).ok_or("Can't find the definition here")?;
         let mut preview = HashMap::new();
         let edits = view.rename(symbol, q["newName"].as_str().unwrap_or(""), &mut preview)?;
         if !links.is_empty() {

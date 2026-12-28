@@ -101,6 +101,11 @@ fn wide(s: &Script) -> Result<(), String> {
 
 fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     assert_eq!(steps(s, "hashRounds", || [100.into(), 20.into()]), 1 + 101 + 21 + 20 * 101);
+    for len in [254, 255, 256, 6400] {
+        let text = "x".repeat(len);
+        assert_eq!(steps(s, "shareRounds", || [text.as_str().into(), 80.into()]), 82);
+        assert_eq!(steps(s, "copyRounds", || [text.as_str().into(), 80.into()]), 82 + 80 * ((len as i64 + 1) / 256));
+    }
     wide(s)?;
     assert!(s.call("unknownNumber", [])?.float().is_nan());
     let rows = s.call("samples", [])?;

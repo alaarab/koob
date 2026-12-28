@@ -655,7 +655,13 @@ struct Opt<'p, 'a> {
     descs: Map<V, u32>,
     /// Pairs where the first is known to be less than the second.
     less: HashSet<(V, V), BuildHasherDefault<Mix>>,
-    /// Lists that only one register holds.
+    /// A list made unique by copying it can still share its items.
+    copied: HashSet<V, BuildHasherDefault<Mix>>,
+    /// A literal shorter than one step has no prefix cost on the first append.
+    short_text: HashSet<V, BuildHasherDefault<Mix>>,
+    /// Text registers that the enclosing loops only extend.
+    growing: Vec<R>,
+    /// Lists or texts that only one register holds.
     mine: HashSet<V, BuildHasherDefault<Mix>>,
     /// Lists that only one item of another list holds, as long as `shares` is still the same.
     unique: Map<V, u32>,
@@ -681,6 +687,7 @@ enum Def {
     Less(R, R, bool),
     Len,
     Unique(R),
+    Concat,
     Remove(R),
     Load,
     Other,
@@ -697,7 +704,8 @@ impl<'p, 'a> Opt<'p, 'a> {
     fn new(p: &'p Program<'a>, regs: Vec<bool>, params: usize) -> Self {
         let mut o = Opt {
             p, now: vec![0; regs.len()], regs, changed: vec![], made: Map::default(), holder: vec![], range: vec![], says: vec![],
-            descs: Map::default(), less: HashSet::default(), mine: HashSet::default(), unique: Map::default(), shares: 0,
+            descs: Map::default(), less: HashSet::default(), copied: HashSet::default(), short_text: HashSet::default(),
+            growing: vec![], mine: HashSet::default(), unique: Map::default(), shares: 0,
             facts: vec![], memory: Map::default(), states: 0, fields: fields::Fields::default(),
         };
         // The first value stands for a register that holds nothing yet.
@@ -860,11 +868,14 @@ impl<'p, 'a> Opt<'p, 'a> {
         let mut out = Vec::with_capacity(code.len());
         let mut known_unique = false;
         for mut i in code {
-            // An indexed += follows the unique check for its innermost
-            // list. When we can omit that check, omit its copy cost too.
+            // Copying a list can share its texts. Even an earlier write
+            // to a different item can leave this one shared.
             if let Inst::Runtime(_, name, args, _) = &mut i {
-                if *name == "unique" { known_unique = self.is_unique(self.get(args[0])); }
-                if *name == "concat_item" && known_unique { *name = "concat"; }
+                if *name == "unique" {
+                    let list = self.get(args[0]);
+                    known_unique = self.is_unique(list) && !self.copied.contains(&list);
+                }
+                if *name == "concat_item" { *name = if known_unique { "concat" } else { "concat_copy" }; }
             }
             self.inst(i, &mut out);
             if leaves(&out) {
@@ -902,6 +913,7 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             Inst::Text(r, ref s) => {
                 let v = self.number(Key::Text(s.clone()));
+                if s.len() < 256 { self.short_text.insert(v); }
                 self.give(out, r, v, i);
             }
             Inst::Desc(r, l) => {
@@ -1166,6 +1178,9 @@ impl<'p, 'a> Opt<'p, 'a> {
     fn runtime(&mut self, out: &mut Vec<Inst>, r: Option<R>, name: &'static str, args: Vec<R>, site: u32) {
         let vals: Vec<V> = args.iter().map(|&a| self.get(a)).collect();
         let args: Vec<R> = args.iter().map(|&a| self.best(a)).collect();
+        let name = if name == "concat_copy" && (self.growing.contains(&args[0]) || self.is_unique(vals[0])) {
+            "concat"
+        } else { name };
         if name == "unique" && self.is_unique(vals[0]) {
             let r = r.unwrap();
             return self.inst(Inst::Copy(r, args[0]), out);
@@ -1191,6 +1206,7 @@ impl<'p, 'a> Opt<'p, 'a> {
         let v = self.value();
         match name {
             "unique" => {
+                self.copied.insert(v);
                 let len = self.len(vals[0]);
                 self.made.insert(Key::Len(v), len);
                 self.make_unique(v);
@@ -1208,7 +1224,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 self.made.insert(Key::Len(v), vals[1]);
                 self.make_unique(v);
             }
-            "push" | "insert" | "remove" | "cut" => self.make_unique(v),
+            "push" | "insert" | "remove" | "cut" | "concat" | "concat_copy" | "concat_item" => self.make_unique(v),
             "last" => self.narrow(v, -1, LONGEST),
             _ => {}
         }
@@ -1347,6 +1363,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 Inst::Bin(Bin::Le, r, a, b, _) | Inst::Bin(Bin::Ge, r, b, a, _) => (r, Def::Less(a, b, true)),
                 Inst::Len(r, _) => (r, Def::Len),
                 Inst::Load(r, ..) => (r, Def::Load),
+                Inst::Runtime(Some(r), "concat" | "concat_copy", ..) => (r, Def::Concat),
                 Inst::Runtime(Some(r), "unique", ref v, _) => (r, Def::Unique(v[0])),
                 Inst::Runtime(Some(r), "remove" | "shorten", ref v, _) => (r, Def::Remove(v[0])),
                 Inst::Store(_, s, _) => {
@@ -1364,6 +1381,7 @@ impl<'p, 'a> Opt<'p, 'a> {
 
         // A list that is only changed in place stays the same list, once nothing else holds it.
         let mut stable: Vec<R> = vec![];
+        let mut growing = vec![];
         let mut shorter = vec![];
         for &r in &watch {
             if self.get(r) == 0 {
@@ -1373,14 +1391,29 @@ impl<'p, 'a> Opt<'p, 'a> {
             let owned = |u| matches!(one(u), Some(Def::Unique(l)) if l == r);
             let same = |d: &Def| matches!(d, Def::Copy(u) if owned(*u));
             let remove = |d: &Def| matches!(d, Def::Copy(t) if matches!(one(*t), Some(Def::Remove(u)) if owned(u)));
-            if in_loop(&defs[&r]).all(same) {
+            // Every append produces a fresh text. Follow copies, including
+            // inlined calls. If nothing keeps it, the next round may reuse it.
+            let fresh = |d: &Def| {
+                let mut next = Some(*d);
+                for _ in 0..16 {
+                    match next {
+                        Some(Def::Copy(u)) => next = one(u),
+                        _ => return matches!(next, Some(Def::Concat)),
+                    }
+                }
+                false
+            };
+            let v = self.get(r);
+            if (self.is_unique(v) || self.short_text.contains(&v)) && in_loop(&defs[&r]).all(fresh) {
+                growing.push(r);
+            } else if in_loop(&defs[&r]).all(same) {
                 stable.push(r);
             } else if in_loop(&defs[&r]).all(|d| same(d) || remove(d)) && self.shortens(&code, r, &defs) {
                 stable.push(r);
                 shorter.push(r);
             }
         }
-        let shares = self.sharing(&code, &defs, &mut stable);
+        let shares = self.sharing(&code, &defs, &mut stable, &mut growing);
         // Those that hold other lists come first, since copying one shares what is in it.
         let order = |r: &R| !first_unique(&code, *r).is_some_and(|d| self.desc_of(d, &defs).is_none_or(|l| self.holds_refs(l)));
         stable.sort_by_key(order);
@@ -1442,7 +1475,11 @@ impl<'p, 'a> Opt<'p, 'a> {
                     for &r in &guarded {
                         o.make_unique(o.get(r));
                     }
-                    o.neighbors(code, at)
+                    let saved = o.growing.len();
+                    o.growing.extend(&growing);
+                    let body = o.neighbors(code, at);
+                    o.growing.truncate(saved);
+                    body
                 });
                 out.extend(code);
             }
@@ -1473,7 +1510,7 @@ impl<'p, 'a> Opt<'p, 'a> {
     }
     /// Forgets that lists are unique if a loop shares them, and takes them out of `stable`.
     /// Returns whether it could share a list that is an item of another one.
-    fn sharing(&mut self, code: &[Inst], defs: &Map<R, Vec<Def>>, stable: &mut Vec<R>) -> bool {
+    fn sharing(&mut self, code: &[Inst], defs: &Map<R, Vec<Def>>, stable: &mut Vec<R>, growing: &mut Vec<R>) -> bool {
         let mut shares = false;
         let mut held = vec![];
         each(code, &mut |i| match i {
@@ -1502,6 +1539,7 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             if !matches!(defs.get(&r).map(|d| &d[..]), Some([Def::Load])) {
                 stable.retain(|&s| s != r);
+                growing.retain(|&s| s != r);
                 self.mine.remove(&self.get(r));
             }
         }

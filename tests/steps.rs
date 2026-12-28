@@ -76,6 +76,11 @@ fn equal_values_cost_the_same_after_copying_or_restoring() {
         function texts(v: World): boolean { return v.a == v.b }
         function order(v: World): boolean { return v.a <= v.b }
         function append(v: World): string { return (v.a + "a") + "b" }
+        function prefix(v: World): string {
+            let s = v.a
+            for (let i = 0; i < 1; i++) s += "a"
+            return s
+        }
     "#).unwrap();
     let mut s = Script::load(&path).unwrap();
     let other = Script::load(&path).unwrap();
@@ -103,7 +108,7 @@ fn equal_values_cost_the_same_after_copying_or_restoring() {
         assert_eq!(w.hash(), copy.hash());
         for (name, cost) in [
             ("lists", 4001), ("nested", 8003), ("repeated", 16003),
-            ("words", 2503), ("texts", 1001), ("order", 1001), ("append", 126),
+            ("words", 2003), ("texts", 1001), ("order", 1001), ("append", 32), ("prefix", 34),
         ] {
             s.limit = cost - 1;
             let why = s.call(name, [copy.clone()]).err();
@@ -128,6 +133,16 @@ fn text_growth_is_linear_unless_an_old_copy_is_kept() {
             for (let i = 0; i < n; i++) s = `${s}x`
             return s.length
         }
+        function manyParts(n: int): int {
+            let s = ""
+            for (let i = 0; i < n; i++) s = `${s}ab${i}`
+            return s.length
+        }
+        function seeded(n: int): int {
+            let s = "a"
+            for (let i = 0; i < n; i++) s += "x"
+            return s.length
+        }
         function lines(n: int): int {
             let s = ""
             for (let i = 0; i < n; i++) s += `this is a line ${i}...\n`
@@ -143,6 +158,12 @@ fn text_growth_is_linear_unless_an_old_copy_is_kept() {
             for (let i = 0; i < n; i++) xs[0] += "x"
             return xs[0].length
         }
+        function extend(ref s: string) { s += "x" }
+        function byRef(n: int): int {
+            let s = ""
+            for (let i = 0; i < n; i++) extend(s)
+            return s.length
+        }
         function heldList(n: int): int {
             let xs = [""]
             let old = xs
@@ -152,6 +173,28 @@ fn text_growth_is_linear_unless_an_old_copy_is_kept() {
                 if (old[0].length != i) return -1
             }
             return xs[0].length
+        }
+        function heldSibling(n: int): int {
+            let xs = ["", ""]
+            let old = xs
+            for (let i = 0; i < n; i++) {
+                old = xs
+                xs[0] = ""
+                xs[1] += "x"
+                if (old[1].length != i) return -1
+            }
+            return xs[1].length
+        }
+        function heldItems(n: int): int {
+            let xs = ["", ""]
+            let old = xs
+            for (let i = 0; i < n; i++) {
+                old = xs
+                xs[0] = ""
+                for (const x of xs) x += "x"
+                if (old[1].length != i) return -1
+            }
+            return xs[1].length
         }
         function kept(n: int): int {
             let s = ""
@@ -169,6 +212,7 @@ fn text_growth_is_linear_unless_an_old_copy_is_kept() {
     for (name, n, len) in [
         ("append", 20_000, 20_000), ("append", 40_000, 40_000),
         ("append", 100_000, 100_000), ("template", 100_000, 100_000), ("appendItem", 100_000, 100_000),
+        ("byRef", 80_000, 80_000), ("seeded", 10_000, 10_001), ("manyParts", 10_000, 58_890),
         ("lines", 5_000, 113_890), ("lines", 10_000, 228_890), ("joined", 10_000, 228_890),
     ] {
         s.limit = if name == "joined" { 2 * n } else { n };
@@ -178,7 +222,112 @@ fn text_growth_is_linear_unless_an_old_copy_is_kept() {
     }
     // Each iteration has to preserve a different prefix.
     s.limit = 100_000;
-    for name in ["kept", "heldList"] {
+    for name in ["kept", "heldList", "heldSibling", "heldItems"] {
         assert!(s.call(name, [10_000.into()]).unwrap_err().contains("took too long"), "{name}");
+    }
+}
+
+#[test]
+fn passing_text_is_free_and_copying_bytes_counts() {
+    let path = std::env::temp_dir().join(format!("{NAME}-passing-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, r#"
+        type P = { src: string, pos: int }
+        function adv(p: P): P { return { ...p, pos: p.pos + 1 } }
+        function source(n: int): string {
+            let s = ""
+            for (let i = 0; i + 12 <= n; i += 12) s += "abc def ghi "
+            return s + "abc def ghi ".slice(0, n - s.length)
+        }
+        function parser(n: int): int {
+            let p: P = { src: source(n), pos: 0 }
+            while (p.pos < p.src.length) p = adv(p)
+            return p.pos
+        }
+        type W = { log: string, x: int }
+        function ticks(n: int): int {
+            let w: W = { log: source(80000), x: 0 }
+            for (let i = 0; i < n; i++) w = { ...w, x: w.x + 1 }
+            return w.x
+        }
+        function grid(n: int): int {
+            let g = [["", ""]]
+            for (let i = 0; i < n; i++) g[0][1] += "x"
+            return g[0][1].length
+        }
+        function temp(n: int): int {
+            let s = ""
+            for (let i = 0; i < n; i++) {
+                const t = s + "x"
+                s = t
+            }
+            return s.length
+        }
+        function entries(n: int): int {
+            let m: Record<string, string> = {}
+            for (let i = 0; i < n; i++) m["a"] = (m["a"] ?? "") + "x"
+            return m["a"].length
+        }
+        type Word = { p: P, word: string }
+        function readWord(p: P): Word {
+            const start = p.pos
+            while (p.pos < p.src.length && p.src.charAt(p.pos) != " ") p = adv(p)
+            const word = p.src.slice(start, p.pos)
+            return { p: adv(p), word }
+        }
+        function words(n: int): int {
+            let p: P = { src: source(n), pos: 0 }
+            let total = 0
+            while (p.pos < p.src.length) {
+                const next = readWord(p)
+                total += next.word.length + 1
+                p = next.p
+            }
+            return total
+        }
+        function front(n: int): int {
+            let s = ""
+            for (let i = 0; i < n; i++) s = "x" + s
+            return s.length
+        }
+        function add(s: string): string { return s + "x" }
+        function returned(n: int): int {
+            let s = ""
+            for (let i = 0; i < n; i++) s = add(s)
+            return s.length
+        }
+        function item(n: int): int {
+            let xs = [""]
+            for (let i = 0; i < n; i++) xs[0] = xs[0] + "x"
+            return xs[0].length
+        }
+        type Buffer = { out: string }
+        function grow(b: Buffer): Buffer { return { ...b, out: b.out + "x" } }
+        function record(n: int): int {
+            let b: Buffer = { out: "" }
+            for (let i = 0; i < n; i++) b = grow(b)
+            return b.out.length
+        }
+    "#).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for (name, n, limit) in [
+        ("parser", 80_000, 90_000), ("ticks", 100_000, 110_000),
+        ("grid", 120_000, 100_000_000), ("temp", 80_000, 100_000_000),
+        ("entries", 120_000, 100_000_000), ("words", 400_000, 100_000_000),
+    ] {
+        s.limit = limit;
+        let got = s.call(name, [n.into()]).unwrap_or_else(|e| panic!("{name}({n}): {e}"));
+        assert_eq!(got.int(), n);
+    }
+    for name in ["front", "returned", "item", "record"] {
+        for n in [20_000_i64, 80_000] {
+            // The prefix grows by one byte each time. Count complete blocks only.
+            let cost = 2 + n + (1..=n).map(|len| len / 256).sum::<i64>();
+            s.limit = cost - 1;
+            assert!(s.call(name, [n.into()]).unwrap_err().contains("too long"), "{name}");
+            s.limit = cost;
+            let got = s.call(name, [n.into()]).unwrap_or_else(|e| panic!("{name}({n}): {e}"));
+            assert_eq!(got.int(), n);
+        }
     }
 }

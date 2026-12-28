@@ -441,11 +441,12 @@ its subfolders. Koob checks your changes while you type, using unsaved edits in 
 
 - Hover over a name for its type or signature. Jump to the definition, list uses, or rename
   across files. Renaming an import alias keeps the exported name. Renaming an export keeps
-  existing aliases. Open a folder that includes all callers. The editor checks each program
-  that reads a changed file before and after the proposed edits. A local variable can have
-  the same name as an unrelated field. If a name would refer to a different definition,
-  a caller would break or a link or unreadable file prevents a safe check, the editor stops
-  and tells you where. Review callers outside the workspace separately.
+  existing aliases. Open a folder that includes all callers. For a shared name, the editor
+  checks each program that reads a changed file before and after the proposed edits. For a local
+  variable, it checks just that program. A local can have the same name as an unrelated field.
+  If a name would refer to a different definition, a caller would break or a link or unreadable
+  file prevents a safe check, the editor stops and tells you where. Review callers outside the
+  workspace separately.
 - Type a dot to see list operations, map members or the fields of a record. For example,
   `names.` on a list of strings offers `join`, and `counts.` on a map offers `keys` and `values`.
   Suggestions work inside `${...}` and while writing a loop condition such as `for (let i = 0; i < names.`
@@ -484,10 +485,11 @@ same after a save and restore. Parsing an integer, moving map entries and copyin
 a write can still take time without using steps. A call that runs out of steps reports `took too long`.
 The next call starts with the full budget.
 
-Appending text costs one step for each 64-byte boundary the result crosses. Joining many small
-pieces counts the same bytes as appending them in order. Keeping a second copy of a text costs
-one step per 64 bytes to cover a later change. An append to an item can also pay this cost when
-the compiler cannot tell whether its list is shared.
+Passing, returning or storing a text costs no extra steps. When the compiler can reuse a text,
+appending to it costs one step for every 256 bytes added. Otherwise it counts both parts and
+rounds down to whole blocks of 256 bytes. Putting a piece in front, returning `s + x`
+from a function, writing `xs[0] = xs[0] + x` and returning `{ ...b, out: b.out + x }` from a
+function all copy the growing text. In a long loop, use `s += x` or gather the pieces and join once.
 
 A shared tree can have many more paths than nodes. Adoption copies each shared list once.
 Formatting writes each occurrence and counts eight steps per 64 bytes of output.

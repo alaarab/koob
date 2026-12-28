@@ -962,20 +962,17 @@ static int64_t text_from(const char *s, int64_t len) {
     memcpy(BYTES(o), s, len);
     return VAL(o);
 }
-// Count one step per 64 bytes. Growing a text doubles its space, so the
-// bytes added pay for growth. Keeping a copy pays for a later split, at
-// the point where the program makes the copy, even after a restore.
-static inline void text_blocks(int64_t n) {
-    if (!n) return;
-    int64_t *left = script_steps();
-    if (left && (*left -= n) < 0) rt_fail(TIMEOUT, -1);
-}
-RT void rt_share_text(int64_t x) { text_blocks(OBJ(x)->len / 64); }
-// Uses up `a`, and grows it in place if nothing else holds it.
-RT int64_t rt_concat(int64_t x, int64_t y) {
+// A script pays for complete blocks of 256 bytes. Count the prefix
+// too unless the compiler can reuse it. Never depend on spare room
+// or on whether a save and restore has separated two equal texts.
+static inline int64_t concat(int64_t x, int64_t y, int copy) {
     Obj *a = OBJ(x), *b = OBJ(y);
     int64_t len = a->len + b->len;
-    text_blocks(len / 64 - a->len / 64);
+    int64_t n = (uint64_t)len / 256 - (copy ? 0 : (uint64_t)a->len / 256);
+    if (n) {
+        int64_t *left = script_steps();
+        if (left && (*left -= n) < 0) rt_fail(TIMEOUT, -1);
+    }
     if (a->count != 1 || len > a->cap) {
         Obj *o = text_new(len + (a->count == 1 ? a->len : 0));
         o->len = len;
@@ -988,17 +985,19 @@ RT int64_t rt_concat(int64_t x, int64_t y) {
     a->len = len;
     return x;
 }
-RT int64_t rt_concat_item(int64_t x, int64_t y) {
-    rt_share_text(x);
-    return rt_concat(x, y);
-}
+RT int64_t rt_concat(int64_t x, int64_t y) { return concat(x, y, 0); }
+RT int64_t rt_concat_copy(int64_t x, int64_t y) { return concat(x, y, 1); }
+RT int64_t rt_concat_item(int64_t x, int64_t y) { return concat(x, y, 1); }
 RT int64_t jit_text_eq(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
     return a == b || (a->len == b->len && memcmp(BYTES(a), BYTES(b), a->len) == 0);
 }
 RT int64_t rt_text_eq(int64_t x, int64_t y) {
-    if (OBJ(x)->len == OBJ(y)->len) work(OBJ(x)->len / 8);
-    return jit_text_eq(x, y);
+    Obj *a = OBJ(x), *b = OBJ(y);
+    if (a->len != b->len) return 0;
+    if (a->len == 1) return *BYTES(a) == *BYTES(b);
+    work(a->len / 8);
+    return a == b || memcmp(BYTES(a), BYTES(b), a->len) == 0;
 }
 static inline int64_t compare_text(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
@@ -3861,7 +3860,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
-    F(share_text), F(concat), F(concat_item), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
+    F(concat), F(concat_copy), F(concat_item), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(read_line), F(args), F(read_file), F(write_file),

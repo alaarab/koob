@@ -2,12 +2,14 @@
 
 ## 0.1.6
 
-- Rename checks every affected program in the workspace before offering edits. If a call would
-  break or a name would point somewhere else, the editor explains where it stopped.
+- Renaming a shared name checks every affected program in the workspace before offering edits.
+  If a call would break or a name would point somewhere else, the editor explains where it stopped.
+  Renaming a local checks just its own program.
 - Type a dot after a list, map or record to see its members. This also works in text expressions,
   conditions and loop headers while you type.
 - A script can run out of steps while formatting a large value, searching or copying text, comparing lists or sorting.
-  Building text a piece at a time counts the bytes added. Keeping old copies costs extra.
+  An append counts both parts unless the compiler can reuse the old text. Passing a text around
+  costs no extra steps.
 - Comparing equal values takes the same number of steps before and after a save and restore.
   Comparing a large state with itself can take longer because nested lists and texts count too.
 - Random tests now cover jumps inside loops over characters, including characters that take several bytes.

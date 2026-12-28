@@ -157,11 +157,16 @@ if sys.platform != "win32":
 # A local can have the same name as an unrelated field. Capturing a use
 # of an outer variable in an inner block must still fail the check.
 with tempfile.TemporaryDirectory() as folder:
-    root = pathlib.Path(folder).resolve()
+    workspace = pathlib.Path(folder).resolve()
+    root = workspace / "one"
+    root.mkdir()
+    other = workspace / "two"
+    other.mkdir()
+    (other / f"b.{ext}").write_text("function z(: int")
     code = root / f"a.{ext}"
     code.write_text("function f(i: int): int { return i }")
     (root / f"row.{ext}").write_text("type Row = { x: int, name: string }")
-    e = Editor(compiler, root)
+    e = Editor(compiler, workspace)
 
     def local_change(name, line=0, col=11):
         return e.request("textDocument/rename", {"textDocument": {"uri": code.as_uri()},
@@ -169,6 +174,9 @@ with tempfile.TemporaryDirectory() as folder:
 
     for name in ("x", "name"):
         assert len(local_change(name)["result"]["changes"][code.as_uri()]) == 2
+    if sys.platform != "win32":
+        (other / "up").symlink_to(workspace)
+        assert len(local_change("value")["result"]["changes"][code.as_uri()]) == 2
     code.write_text('function make(x: int): Row { return { x, name: "a" } }')
     short = local_change("value", 0, code.read_text().index("x, name"))
     changes = short["result"]["changes"][code.as_uri()]

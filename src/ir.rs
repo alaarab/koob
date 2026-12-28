@@ -176,7 +176,6 @@ const INTERNAL: [(&str, &str, &str); 49] = [
     ("find_text", "ii", "i"),
     ("known", "ii", "i"),
     ("insert", "iii", "i"),
-    ("share_text", "i", ""),
     ("retain", "i", ""),
     ("release", "i", ""),
     ("list", "ii", "i"),
@@ -191,6 +190,7 @@ const INTERNAL: [(&str, &str, &str); 49] = [
     ("fail", "ii", ""),
     ("last", "i", "i"),
     ("concat", "ii", "i"),
+    ("concat_copy", "ii", "i"),
     ("concat_item", "ii", "i"),
     ("text_eq", "ii", "i"),
     ("text_cmp", "ii", "i"),
@@ -609,13 +609,8 @@ impl<'p, 'a> Lower<'p, 'a> {
         (0..s.len()).filter(|&i| s[i].is_ref()).collect()
     }
     fn retain(&mut self, v: &Val) {
-        for (i, slot) in self.p.types.slots(v.ty).iter().enumerate() {
-            if matches!(slot, Slot::Text) {
-                self.run("share_text", vec![v.regs[i]]);
-            }
-            if slot.is_ref() {
-                self.run("retain", vec![v.regs[i]]);
-            }
+        for i in self.refs(v.ty) {
+            self.run("retain", vec![v.regs[i]]);
         }
     }
     fn own(&mut self, mut v: Val) -> Val {
@@ -1381,11 +1376,8 @@ impl<'p, 'a> Lower<'p, 'a> {
             self.done_all(&indices);
             let old = self.read(&home, ty);
             let new = if ty == Ty::Text {
-                // Copying an enclosing list can share this text without
-                // a separate retain of the item. Its last unique check
-                // and the append are in the same straight run of code.
-                let op = if matches!(home, Home::Memory(..)) { "concat_item" } else { "concat" };
-                self.runtime(op, vec![old.regs[0], v.regs[0]], false)
+                let name = if matches!(home, Home::Memory(..)) { "concat_item" } else { "concat_copy" };
+                self.runtime(name, vec![old.regs[0], v.regs[0]], false)
             } else {
                 self.arithmetic(op, &old, &v, line)
             };
@@ -1453,7 +1445,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             return;
         }
         let new = if ty == Ty::Text {
-            let new = self.runtime("concat", vec![old.regs[0], v.regs[0]], false);
+            let new = self.runtime("concat_copy", vec![old.regs[0], v.regs[0]], false);
             self.done(&v);
             new
         } else {
@@ -1742,7 +1734,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     return self.owned(b, Ty::Text);
                 }
                 let v = self.all_with(&[a, b], &[Ty::Text, Ty::Text], |i| i == 0);
-                let r = self.runtime("concat", vec![v[0].regs[0], v[1].regs[0]], false);
+                let r = self.runtime("concat_copy", vec![v[0].regs[0], v[1].regs[0]], false);
                 self.done(&v[1]);
                 Val { ty: Ty::Text, regs: vec![r], owned: true }
             }

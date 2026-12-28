@@ -441,7 +441,12 @@ its subfolders. Koob checks your changes while you type, using unsaved edits in 
 
 - Hover over a name for its type or signature. Jump to the definition, list uses, or rename
   across files. Renaming an import alias keeps the exported name. Renaming an export keeps
-  existing aliases. Rename needs a successful check. Review the edits in your editor.
+  existing aliases. The editor checks the program before and after the proposed change.
+  Open a folder that includes all callers. If another program there imports the name, a replay
+  may use it, or a link or unreadable file prevents a full check, the editor explains why it stopped.
+  Review the edits before applying them. Callers outside the workspace are beyond this check.
+- Type a dot to see list operations, map members or the fields of a record. For example,
+  `names.` on a list of strings offers `join`, and `counts.` on a map offers `keys` and `values`.
 - Use Quick Fix on a marked mistake. Where the compiler can identify the edit, it can fix
   a typo, add an import or a missing effect, change `const` to `let`, or add `ref`.
 - Turn on inlay hints to see **passed** or **failed** next to a test. A failure also marks
@@ -471,7 +476,12 @@ steps on every machine. `save` turns a value into bytes for a file or another co
 after the code has changed. Each `Script` has memory of its own, so a server can run one for each match, all
 at once on several threads.
 
+Calls and loop rounds count against `limit`. So does work inside a single operation, including
+formatting, searching and copying text, comparing lists and sorting. If a call runs out of steps,
+it reports `took too long`. The next call starts with the full budget.
+
 A shared tree can have many more paths than nodes. Adoption copies each shared list once.
+Formatting writes each occurrence and counts eight steps per 64 bytes of output.
 Hashing visits every path, and each item of a list counts as a step of `limit`, as does each
 eight bytes of a text in one. In Rust,
 `value.try_hash(limit)` returns `None` if the budget runs out. `value.hash()` has no limit.
@@ -651,7 +661,7 @@ browser each time, and varies by 20% from run to run:
   order takes a second.
 - A program can't mix 32-bit and 64-bit decimals.
 - No real phone has run it yet, only Android's emulator and the iPhone simulator.
-- No debugger or packages. The editor still lacks completion and formatting.
+- No debugger or packages. The editor offers member completion. It still lacks formatting.
 
 `./rename.sh NAME` renames the language.
 

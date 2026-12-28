@@ -1,5 +1,14 @@
 # Changes
 
+## 0.1.6
+
+- Rename checks the proposed edits before offering them. If another program in the workspace imports the name,
+  or a file or link prevents a safe check, the editor explains why it stopped.
+- Type a dot after a list, map or record to see its members.
+- A script can now run out of steps while formatting a large value, searching or copying text, comparing lists or sorting.
+  A small tree with shared branches can produce a very long string.
+- Random tests now cover jumps inside loops over characters, including characters that take several bytes.
+
 ## 0.1.5
 
 - `koob new` starts a playable puzzle. `koob guide --short` prints the [cheat sheet](docs/cheatsheet.md) included in new projects.

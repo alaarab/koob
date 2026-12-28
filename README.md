@@ -56,6 +56,9 @@ target/release/koob build examples/count -o count
 cargo run --release --example engine
 ```
 
+On x86-64, an executable from `koob build` needs a processor with x86-64-v2, which Intel has had since about 2009 and AMD since 2011.
+An older one stops it with "illegal instruction".
+
 - `examples/squeeze` is a game for touch and mouse. Its tests include a player that plays it.
 - `examples/rocks` is a game for two thumbs, or a keyboard and a mouse, with pictures.
 - `examples/swarm` has 20,000 bugs on screen that push each other away.

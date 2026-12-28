@@ -386,8 +386,15 @@ eight bytes of a text in one. In Rust,
 program around the code can put its own in place of, with `Engine::give` and `Script::load_with`. Calling it
 `uses Engine`. Tests use what is written there. `Value::read` and `Value::write` copy whole lists, or one field
 of all their items. With `""` as the path, that is the value itself, such as a list that a function returned.
-`Script::quick` finds a function whose types are only compared once, so that calls take less than 0.1 microseconds. It takes lists
-as slices: `quick::<(&[Item], i64), i64>("pick")`. That is the way to give a small list to a rule many times.
+`Script::quick` compares types once. A slice in `quick::<(&[Item], i64), i64>("pick")` becomes a list the rule can keep
+or change. Each call copies those items.
+
+For a read-only decision per unit, [borrow Rust rows and replay a wave](docs/research/borrowed-rows.md).
+`RowRule::<Unit>::load_for::<12>` and `built_rows!("pick", Unit)` read the same structs in place.
+One batch takes the units, a window of neighbour indices for each decision and a slice for the answers.
+The companion derive supplies the type declaration and field offsets. Edit the rule with the headless
+[example](bench/inside/examples/targets.rs) running to see the first decision that changes.
+
 A state with lists inside of lists goes in and out as a `Value`, without a copy, and a `Vec` takes a list that comes back:
 `quick::<(Value, &[Event]), (Vec<Hit>, Value)>("step")` for `function step(ref world: World, events: Event[]): Hit[]`. What the function
 returns comes first, and then its `ref` parameters. To keep an older state, pass a clone. A call that fails takes the state it got with it.

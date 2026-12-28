@@ -53,5 +53,6 @@
 //! }
 //! pick.one(slice, &[0], 0).unwrap();
 //! ```
+pub mod count;
 pub mod model;
 pub mod replay;

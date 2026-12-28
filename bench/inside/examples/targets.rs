@@ -1,8 +1,6 @@
 //! cargo run --release --manifest-path bench/inside/Cargo.toml --features live --example targets
-#[path = "../src/count.rs"]
-mod count;
 use koob::{Engine, Script};
-use inside::{model::{Candidate, Unit}, replay};
+use inside::{count, model::{Candidate, Unit}, replay};
 use std::hint::black_box;
 use std::time::Instant;
 

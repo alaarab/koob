@@ -19,8 +19,9 @@ function scale(n: int): int { return n * RATE }
 const RATE = 2
 function bonus(): int { return 1 }
 """)
-    (cases / f"case.{ext}").write_text('import { step as move } from "../game"\n'
-                                      'test("through alias", () => { expect(move(0, 1)).toBe(2) })\n')
+    case = cases / f"case.{ext}"
+    case.write_text('import { step as move } from "../game"\n'
+                    'test("through alias", () => { expect(move(0, 1)).toBe(2) })\n')
     (cases / f"other.{ext}").write_text('import { start } from "../game"\n'
                                        'test("first state", () => { expect(start()).toBe(0) })\n')
     (plays / "first.play").write_text("# advance on line three\ninput 1\n1 expect world == 120\n")
@@ -37,7 +38,7 @@ function bonus(): int { return 1 }
     assert "pass through alias" in tests and "pass first state" in tests, tests
     for symbol in ("step", "scale", "RATE"):
         view = run("map", symbol, "--tests")
-        assert f"nested/case.{ext}:2" in view and "through alias" in view, view
+        assert any('test "through alias"' in line and line.endswith(f"{case}:2") for line in view.splitlines()), view
         assert "first.play:3" in view and "again.play:2" in view, view
         assert "still.play" not in view and "first state" not in view, view
 

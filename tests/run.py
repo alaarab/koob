@@ -1127,6 +1127,7 @@ jobs[f"stable sorts and nested lists {seed}"] = lambda: run(sys.executable, "tes
 jobs[f"results across builds {seed}"] = lambda: run(sys.executable, "tests/fuzz_results.py", compiler, seed).strip()
 jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/fuzz_numbers.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
+jobs["Python test discovery"] = lambda: run(sys.executable, "tests/review.py").strip()
 jobs["runner without Node"] = lambda: run(sys.executable, "tests/without_node.py").strip()
 if os.name == "posix":
     jobs["runner catches incomplete optimized output"] = lambda: run(sys.executable, "tests/check_fuzz_opt.py").strip()

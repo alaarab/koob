@@ -1,0 +1,15 @@
+type Entry = { offsets: int[] }
+const TABLE: Entry[] = [{ offsets: [1, 4] }, { offsets: [2, 5] }]
+
+function tables(samples: Sample[], near: int[], i: int): int {
+  let local = TABLE
+  local[0].offsets.push(i)
+  let total = TABLE[0].offsets.length
+  for (const id of near) {
+    const item = samples[id]
+    if (!item.active) continue
+    const row = item.weight > 0.75 ? 0 : 1
+    total += item.id + local[row].offsets[i % 2]
+  }
+  return total + local[0].offsets[2]
+}

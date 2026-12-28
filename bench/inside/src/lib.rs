@@ -56,3 +56,6 @@
 pub mod count;
 pub mod model;
 pub mod replay;
+
+#[cfg(all(test, feature = "live"))]
+mod row_tests;

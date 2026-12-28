@@ -15,5 +15,6 @@ fn main() -> Result<(), String> {
     koob::build::folder("rules", file).unwrap_or_else(|e| koob::build::stop(&e));
     koob::build::rows_for::<model::Unit, 12>("pick", "rules/pick.koob")?;
     koob::build::rows::<model::Sample>("read", "rules/read.koob")?;
+    koob::build::rows_for::<model::Sample, 3>("tables", "rules/tables.koob")?;
     Ok(())
 }

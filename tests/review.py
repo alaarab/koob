@@ -1,6 +1,7 @@
 """Small programs that a review found going wrong. Each case runs by itself, also if one before it failed.
 
 python3 tests/review.py COMPILER [WORD]"""
+import json
 import os
 import pathlib
 import re
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 compiler = pathlib.Path(sys.argv[1]).resolve()
 word = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -108,8 +110,76 @@ def every_test_runs(folder):
     assert not missing, f"nothing calls {', '.join(missing)}"
 
 
+def enum_that_starts_to_hold_itself(folder):
+    """A value that is the same before and after is no change, also when its type gets a case that holds the enum around it."""
+    text = """enum World { A(State), C }
+enum State { CASES }
+function start(): World { return World.A(State.X) }
+function step(w: World, input: int): World { return w }
+"""
+    flat, deep = folder / "flat", folder / "deep"
+    for at, cases in (flat, "X, Y"), (deep, "X, Y, Z(World)"):
+        (at / "replays").mkdir(parents=True)
+        (at / f"main.{kind}").write_text(text.replace("CASES", cases))
+        (at / "replays" / "a.play").write_text("input 1\n1\n")
+    for new, old in (deep, flat), (flat, deep):
+        code, out = run(compiler, "impact", new, "--against", old)
+        assert "0 of 1 replays changed" in out, out
+
+
+def editor_after_a_type_changed(folder):
+    """An object can get its type from its fields alone. Its file names no type, but a change to the type still breaks it."""
+    files = {"types": "type P = { x: int }\n", "use": "function f(): int { const p = { x: 1 }; return p.x }\n"}
+    changed = {"types": "type P = { y: int }\n"}
+    paths = {f: (folder / f"{f}.{kind}").resolve() for f in files}
+    for f, text in files.items():
+        paths[f].write_text(text)
+    p = subprocess.Popen([str(compiler), "editor"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=folder)
+    marks = {}
+
+    def send(**message):
+        body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+        p.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        p.stdin.flush()
+
+    def ask(n, method, params):
+        send(id=n, method=method, params=params)
+        while True:
+            size = int(p.stdout.readline().split(b":")[1])
+            p.stdout.readline()
+            answer = json.loads(p.stdout.read(size))
+            if answer.get("method") == "textDocument/publishDiagnostics":
+                marks[answer["params"]["uri"]] = [d["message"] for d in answer["params"]["diagnostics"]]
+            if answer.get("id") == n:
+                return
+
+    # An answer comes after everything that was sent before it.
+    look = {"textDocument": {"uri": paths["types"].as_uri()}, "position": {"line": 0, "character": 0}}
+    stop = threading.Timer(60, p.kill)
+    stop.start()
+    try:
+        ask(1, "initialize", {"rootUri": folder.resolve().as_uri(), "capabilities": {}})
+        send(method="initialized", params={})
+        for f, text in files.items():
+            send(method="textDocument/didOpen", params={"textDocument": {"uri": paths[f].as_uri(), "languageId": kind, "version": 1, "text": text}})
+        ask(2, "textDocument/hover", look)
+        assert not any(marks.values()), marks
+        for f, text in changed.items():
+            paths[f].write_text(text)
+            send(method="textDocument/didChange", params={"textDocument": {"uri": paths[f].as_uri(), "version": 2}, "contentChanges": [{"text": text}]})
+        ask(3, "textDocument/hover", look)
+    finally:
+        stop.cancel()
+        p.kill()
+        p.wait()
+    code, out = run(compiler, "run", folder)
+    assert code and f"use.{kind}:1:" in out, out
+    assert marks.get(paths["use"].as_uri()), "the editor shows nothing, but a run says: " + out
+
+
 failed = 0
-for case in constant_in_the_library, swapped_cases, replaced_compiler, killed_build, every_test_runs:
+for case in constant_in_the_library, swapped_cases, replaced_compiler, killed_build, every_test_runs, \
+        enum_that_starts_to_hold_itself, editor_after_a_type_changed:
     if word not in case.__name__:
         continue
     with tempfile.TemporaryDirectory() as folder:

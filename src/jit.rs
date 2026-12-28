@@ -33,6 +33,8 @@ use profile::Profile;
 mod wide;
 #[path = "conditions.rs"]
 mod conditions;
+#[path = "late.rs"]
+mod late;
 
 pub type Entry = extern "C" fn() -> i64;
 
@@ -702,13 +704,13 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
             let guards = optimize && profile.is_none();
-            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, uses: None, guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
             g.stack(&body.code);
             g.step(None);
-            g.code(&body.code);
+            g.late(&body.code);
             // Every way through the body has returned by now.
             g.b.ins().trap(TrapCode::unwrap_user(1));
             g.b.seal_all_blocks();
@@ -806,7 +808,7 @@ struct Gen<'x, 'p, 'a> {
     pairs: Option<pairs::Uses>,
     body: &'x Body,
     literals: Option<Vec<Option<i64>>>,
-    reads: Option<Vec<usize>>,
+    uses: Option<Rc<conditions::Uses>>,
     /// Whether small choices may run without a branch, and what that needs to know, once there is one.
     guards: bool,
     choices: Option<Facts>,
@@ -979,20 +981,27 @@ impl Gen<'_, '_, '_> {
         if self.profile.is_some() {
             if let Some(loc) = profile::first_place(code, self.body) { self.b.set_srcloc(SourceLoc::new(loc)); }
         }
-        self.code(code);
+        self.late(code);
     }
-    fn code(&mut self, mut code: &[Inst]) {
-        while !code.is_empty() {
-            if let Some(n) = self.pairs.as_ref().and_then(|uses| uses.width(code)) {
-                self.pair(&code[..n]);
-                code = &code[2 * n..];
+    /// The body of a function, a loop or an arm, with each field read where it is needed.
+    fn late(&mut self, code: &[Inst]) {
+        // The two halves of a pair have to stay next to each other.
+        let moved = if self.guards && self.pairs.is_none() { late::block(code, &self.uses()) } else { None };
+        self.code(moved.as_deref().unwrap_or(code));
+    }
+    fn code(&mut self, code: &[Inst]) {
+        let mut tests = if self.profile.is_none() && code.iter().any(|i| matches!(i, Inst::If(..))) { self.uses().tests(code) } else { vec![] };
+        let mut at = 0;
+        while at < code.len() {
+            if let Some(n) = self.pairs.as_ref().and_then(|uses| uses.width(&code[at..])) {
+                self.pair(&code[at..at + n]);
+                at += 2 * n;
+            } else if let Some((_, end, test)) = tests.pop_if(|t| t.0 == at) {
+                self.inst(&code[end], Some(&test));
+                at = end + 1;
             } else {
-                let mut n = if self.profile.is_some() { 0 } else { conditions::prefix(code) };
-                if n > 2 && !self.temporary_conditions(&code[..n]) {
-                    n = 0;
-                }
-                self.inst(&code[n], &code[..n]);
-                code = &code[n + 1..];
+                self.inst(&code[at], None);
+                at += 1;
             }
         }
     }
@@ -1056,7 +1065,7 @@ impl Gen<'_, '_, '_> {
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(after);
     }
-    fn inst(&mut self, i: &Inst, prefix: &[Inst]) {
+    fn inst(&mut self, i: &Inst, test: Option<&conditions::Test>) {
         if let Some(pr) = &mut self.profile {
             if let Some(loc) = pr.location(i, self.body) {
                 self.b.set_srcloc(SourceLoc::new(loc));
@@ -1322,14 +1331,12 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(previous);
             }
             // An operand before this one may jump straight to an arm, so only a whole condition fits.
-            Inst::If(..) if prefix.is_empty() && self.guarded(i) => {}
+            Inst::If(..) if test.is_none() && self.guarded(i) => {}
             Inst::If(c, a, z) => {
                 let (x, y, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 // What comes after it runs as often as what came before, and an arm perhaps never.
                 let place = self.b.srcloc();
-                self.conditions(prefix, x, y);
-                let c = self.get(*c);
-                self.b.ins().brif(c, x, &[], y, &[]);
+                self.jump(test.unwrap_or(&conditions::Test::Is(*c)), x, y);
                 self.b.switch_to_block(x);
                 self.part(a);
                 self.b.ins().jump(after, &[]);
@@ -1417,7 +1424,7 @@ impl Gen<'_, '_, '_> {
         self.b.switch_to_block(slow);
         // The same instructions again, this time with the branch and all checks.
         self.guards = false;
-        self.inst(i, &[]);
+        self.inst(i, None);
         self.guards = true;
         self.b.ins().jump(after, &[]);
         self.b.switch_to_block(after);

@@ -304,6 +304,9 @@ impl Code {
         assert!(self.place.is_none_or(|p| p == profile::call_place()), "code with a profile runs on the thread that compiled it");
         let mut r = Report::empty();
         let mut trace = Trace::default();
+        // Until the texts in the report are read, since they belong to that heap.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let code = unsafe { jit_run(f, state.as_ptr(), timeout_ms, memory, &mut r, (&raw const *self).cast(), record, &mut trace) };
         if code == 0 {
             return Outcome::Done(r.value, r.leaked);
@@ -377,6 +380,30 @@ fn arithmetic_failure_in_a_part() {
     let script = crate::Script::part(&project, "rule").unwrap();
     assert!(script.call("rule", [0.into()]).is_err());
     assert_eq!(script.call("rule", [3.into()]).unwrap().int(), 1);
+}
+
+/// The command has one heap and one place to go back to after a failure, so a second run has to wait.
+#[cfg(live)]
+#[test]
+fn runs_of_the_command_wait_for_each_other() {
+    std::thread::scope(|scope| for k in 0..4 {
+        scope.spawn(move || {
+            let mut project = crate::project::Project::open("", false);
+            project.add("main", &format!("function main(): int {{ let xs = [{k}]\nfor (let i = 0; i < 50; i++) xs.push(i)\nreturn xs[{}] }}", if k % 2 == 0 { 50 } else { 51 }));
+            project.checked(|p| {
+                let main = crate::project::entry(p, "main").unwrap();
+                let code = compile(p, &[main], &[], true, None);
+                for _ in 0..2000 {
+                    match code.run(code.func(main), &[], 0, 0) {
+                        Outcome::Done(v, 0) => assert!(k % 2 == 0 && v == 49),
+                        Outcome::Failed(why, _) => assert!(k % 2 == 1 && why.contains("no item 51"), "{why}"),
+                        _ => panic!("something is left"),
+                    }
+                }
+                code.free();
+            }).unwrap();
+        });
+    });
 }
 
 #[cfg(all(live, target_os = "linux"))]

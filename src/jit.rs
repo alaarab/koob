@@ -3,7 +3,7 @@ use crate::check::{Cell, Program, Slot};
 use crate::ir::{self, kind, Body, Calls, Inst, Locs, Lower, Site, NO_CALL, R};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    types::{F32, F32X4, F64, F64X2, I64},
+    types::{F32, F32X4, F64, F64X2, I32, I64},
     AbiParam, Block, FuncRef, InstBuilder, InstructionData, MemFlagsData, Opcode, SourceLoc, StackSlotData, StackSlotKind, TrapCode, Type, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
@@ -1495,6 +1495,7 @@ impl Gen<'_, '_, '_> {
     fn bin(&mut self, op: ir::Bin, a: Value, b: Value) -> Value {
         use ir::Bin::*;
         let power = self.power(b);
+        let low = op == And && self.constant(b) == Some(0xffff_ffff);
         if let FMin | FMax = op {
             for (x, k) in [(a, b), (b, a)] {
                 if let Some(v) = self.limit(op == FMin, x, k) { return v; }
@@ -1540,6 +1541,11 @@ impl Gen<'_, '_, '_> {
             AddFast | AddWrap => return i.iadd(a, b),
             SubFast | SubWrap => return i.isub(a, b),
             MulFast | MulWrap => return i.imul(a, b),
+            // The lowest half is a move, where the mask would be read from memory each time.
+            And if low => {
+                let half = i.ireduce(I32, a);
+                return self.b.ins().uextend(I64, half);
+            }
             And => return i.band(a, b),
             Or => return i.bor(a, b),
             Xor => return i.bxor(a, b),

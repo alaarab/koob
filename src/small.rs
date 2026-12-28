@@ -10,7 +10,7 @@
 //! full. So nothing has to know how long it gets.
 use crate::check::{Cell, Program};
 use crate::cores::shallow;
-use crate::ir::{Body, Inst, Spot, NO_CALL, R};
+use crate::ir::{Bin, Body, Inst, Spot, NO_CALL, R};
 use crate::opt::{each, registers, remove_unused};
 use std::collections::{HashMap, HashSet};
 
@@ -103,6 +103,8 @@ struct Site {
 /// Registers that can hold the same list.
 #[derive(Default)]
 struct Class {
+    /// How far a loop with a known end fills it.
+    most: i64,
     bad: bool,
     sites: Vec<usize>,
     /// The kind of list.
@@ -207,10 +209,11 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
     writes[..b.params].fill(1);
     each(&b.code, &mut |i| registers(&mut shallow(i), &mut |r, w| writes[*r as usize] += w as u32));
     let once = |r: &R| writes[*r as usize] == 1;
-    let (mut ints, mut descs, mut tables) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let (mut ints, mut descs, mut tables, mut ends) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     each(&b.code, &mut |i| match i {
         Inst::Int(r, k) if once(r) => drop(ints.insert(*r, *k)),
         Inst::Desc(r, l) if once(r) => drop(descs.insert(*r, *l)),
+        Inst::Bin(Bin::Distance, r, end, ..) if once(r) => drop(ends.insert(*r, *end)),
         Inst::Table(r, i, k) if once(r) && p.tables.ready => {
             let o = &p.tables.objects[p.tables.values[*i][*k] as usize];
             if let Some(l) = o.list {
@@ -316,6 +319,10 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
                     let Some(c) = of(a) else { continue };
                     classes[c].varies |= k == 0 && CHANGES.contains(name) && *name != "unique";
                     classes[c].header |= !matches!(*name, "unique" | "retain" | "release" | "reuse");
+                    if let ("extend" | "fits_extend", 0) = (*name, k) {
+                        let end = ends.get(&args[2]).and_then(|e| ints.get(e)).copied();
+                        classes[c].most = classes[c].most.max(end.unwrap_or(0));
+                    }
                 }
             }
             Inst::Len(r, _) => if let Some(c) = of(r) { classes[c].bad = true },
@@ -377,7 +384,10 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
     let size = |l: u32| p.layout(l).size as i64;
     let room = |c: &Class, len: i64| {
         let one = size(c.list.unwrap());
-        if c.varies { len.max((GROWING / one).max(4)) } else { len }
+        if !c.varies { return len }
+        // Just enough, if a loop is known to fill it and that isn't too much.
+        let most = if c.most <= LARGEST / one { c.most } else { 0 };
+        len.max(most).max((GROWING / one).max(4))
     };
     for c in classes.iter_mut() {
         let Some(l) = c.list.filter(|_| !c.bad) else {
@@ -388,7 +398,8 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
         for at in &c.sites {
             let (From::New(len) | From::Copy(_, len)) = sites[at].from;
             c.bad |= !(0..=LARGEST).contains(&len) || len == 0 && !c.varies;
-            c.bad = c.bad || room(c, len) * size(l) > LARGEST;
+            // A loop that is known to add more than there is room for would only start in the frame.
+            c.bad = c.bad || room(c, len) * size(l) > LARGEST || c.varies && c.most > room(c, len);
         }
     }
     if classes.iter().all(|c| c.bad) {

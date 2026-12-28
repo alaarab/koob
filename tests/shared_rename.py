@@ -224,6 +224,21 @@ with tempfile.TemporaryDirectory() as folder:
     # The attributes of an ordinary element are something else.
     other.write_text(page.replace("<Twice n={3} />", "<b title={3}>n</b>") + "\nfunction z(: int")
     finished(parameter())
+    # What stands between the tags is the parameter `children`.
+    whole = "\nfunction start(): int { return 0 }\nfunction view(s: int): Html { return %s }"
+    code.write_text("export function Boxed(children: Html): Html { return <div>{children}</div> }" + whole % "<p>one</p>")
+    other.write_text('import { Boxed } from "../one/a"' + whole % "<Boxed><b>Hi</b></Boxed>")
+    refused(parameter("content"), "another program")
+    other.write_text("function shown(): Html { return <p>Hi</p> }\nfunction z(: int")
+    finished(parameter("content"))
+    # A file that is open in the editor can name it before it is ever saved.
+    other.unlink()
+    code.write_text("export function Shown(title: string): string { return title }")
+    finished(parameter())
+    unsaved = 'import { Shown as Panel } from "../one/a"' + whole % '<p><Panel title="Hi" /></p>'
+    e.tell("textDocument/didOpen", {"textDocument": {"uri": other.as_uri(), "version": 1, "languageId": ext, "text": unsaved}})
+    refused(parameter(), "another program")
+    assert not other.exists()
     e.tell("exit", None)
     assert e.p.wait(5) == 0
 

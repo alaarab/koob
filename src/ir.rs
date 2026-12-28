@@ -73,6 +73,10 @@ pub enum Inst {
     Table(R, usize, usize),
     /// The address of the description of a list type.
     Desc(R, u32),
+    /// A place in the stack frame for a list with up to `room` items of `size` bytes. It has a
+    /// header only if something reads that. One that `varies` can also move to the heap, and its
+    /// address tells the runtime which of the two it is.
+    Stack { r: R, list: u32, room: i64, size: i64, header: bool, varies: bool },
     Copy(R, R),
     Bin(Bin, R, R, R, u32),
     Un(Un, R, R),
@@ -168,7 +172,7 @@ impl Locs {
 }
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 47] = [
+const INTERNAL: [(&str, &str, &str); 49] = [
     ("slice", "iii", "i"),
     ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
@@ -188,6 +192,9 @@ const INTERNAL: [(&str, &str, &str); 47] = [
     ("insert", "iii", "i"),
     ("retain", "i", ""),
     ("release", "i", ""),
+    // For lists in the stack frame, see `small`.
+    ("leave", "i", ""),
+    ("copy_words", "iii", ""),
     ("list", "ii", "i"),
     ("reuse", "ii", "i"),
     ("cut", "ii", "i"),

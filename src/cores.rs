@@ -546,7 +546,7 @@ fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: u
                 out.push(Inst::If(c, x, share(f, y, plain, groups, first, chunks)));
             }
             Inst::Loop(x, at) => {
-                let l = counted(f, &x, false);
+                let l = counted(f, &x, false).filter(|l| !short(f, l, &out));
                 match l.and_then(|l| Some((independent(f, &x, &l, plain, groups, &just_made(&out, &x, groups))?, l))) {
                     Some((work, l)) => {
                         let id = first + chunks.len();
@@ -559,6 +559,20 @@ fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: u
         }
     }
     out
+}
+
+/// Whether a loop is known to have so few rounds that asking the runtime about them only costs.
+fn short(f: &Func, l: &Counted, before: &[Inst]) -> bool {
+    const FEW: i64 = 64;
+    let start = before.iter().rev().find_map(|i| match i {
+        Inst::Copy(r, a) if *r == l.i => Some(f.int(*a)),
+        Inst::Int(r, n) if *r == l.i => Some(Some(*n)),
+        // Something in there could have changed it.
+        Inst::If(..) | Inst::Loop(..) => Some(None),
+        _ => None,
+    });
+    let (Some(Some(start)), Some(end)) = (start, f.int(l.limit)) else { return false };
+    end.saturating_sub(start) <= FEW && std::env::var_os("SHARE_ALL").is_none()
 }
 
 struct Work {

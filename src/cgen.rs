@@ -97,6 +97,8 @@ struct Out<'a> {
     worker: bool,
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
+    /// Whether the next loop counts its steps where it is left.
+    until: bool,
     /// Which registers of the function are pointers to an item.
     places: Vec<bool>,
     /// The lists that have a place in the frame, and how many items are in it.
@@ -608,7 +610,7 @@ impl<'a> Out<'a> {
         Out {
             tables: &p.tables, used: BTreeSet::new(),
             worker: false,
-            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], frames: HashMap::new(), apart: vec![],
+            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, until: false, places: vec![], frames: HashMap::new(), apart: vec![],
             part: false, line: String::new(), hot: false, single: p.single, choices: None,
         }
     }
@@ -704,6 +706,8 @@ impl<'a> Out<'a> {
         }
     }
     fn func(&mut self, i: usize, b: &Body) {
+        let once = if self.part { crate::budget::body(b) } else { None };
+        let b = once.as_ref().unwrap_or(b);
         writeln!(self.code, "{} {{", self.head(i, b)).unwrap();
         if self.packed.contains(&i) {
             for k in 0..b.params {
@@ -950,7 +954,16 @@ impl<'a> Out<'a> {
                 self.counted = true;
                 format!("COUNT_ROUNDS(r{i}, r{end}, {})", self.line)
             }
+            Inst::Until(r, i, end) => {
+                self.until = true;
+                format!("r{r} = (r{end} > r{i} ? (uint64_t)r{end} - (uint64_t)r{i} : 0) >= (uint64_t)run->steps ? r{i} + run->steps : r{end};")
+            }
+            Inst::Spent(first, i, limit, _) => {
+                let over = if *limit { format!(" if (__builtin_expect(run->steps < 0, 0)) rt_out_of_steps({});", self.line) } else { String::new() };
+                format!("run->steps -= r{i} - r{first} + 1;{over}")
+            }
             Inst::Loop(code, _) => {
+                let until = std::mem::take(&mut self.until);
                 let counted = std::mem::take(&mut self.counted);
                 let fields = if counted { apart(code, b, &self.places) } else { vec![] };
                 self.code.push_str("{\n");
@@ -975,7 +988,7 @@ impl<'a> Out<'a> {
                     }
                 }
                 self.code.push_str("for (;;) {\n");
-                if self.part && !counted {
+                if self.part && !counted && !until {
                     writeln!(self.code, "COUNT_STEP({})", self.line).unwrap();
                 }
                 self.block(code, b, true);

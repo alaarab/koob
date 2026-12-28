@@ -1,77 +1,128 @@
-//! A short-circuit condition ending in a branch can jump straight to its
-//! destination. The code that evaluates each operand still runs in order.
+//! A condition of `&&`, `||` and `!` that ends in a branch jumps straight to its destination, instead of
+//! making a number out of each part. The code that evaluates each operand still runs in order.
 use super::*;
 
-/// Number of instructions in a chain of `||` or `&&` before the final If.
-/// Each pair copies the condition, then on one side computes the next one.
-/// Bound the lookahead for long expressions that don't end in an If.
-pub(super) fn prefix(code: &[Inst]) -> usize {
-    let [Inst::Copy(_, first), Inst::If(_, yes, _), ..] = code else { return 0 };
-    let either = yes.is_empty();
-    let mut input = *first;
-    for k in (0..code.len()).step_by(2).take(9) {
-        match &code[k..] {
-            [Inst::Copy(to, from), Inst::If(c, x, y), ..]
-                if *from == input && c == from && x.is_empty() == either && y.is_empty() != either => input = *to,
-            [Inst::If(c, ..), ..] if *c == input => return k,
-            _ => return 0,
+/// How a condition is put together. An operand comes after the instructions that it alone needs.
+pub(super) enum Test<'c> {
+    Is(R),
+    Not(Box<Test<'c>>),
+    /// `a && b`, or with `either` `a || b`.
+    Two { either: bool, a: Box<Test<'c>>, before: &'c [Inst], b: Box<Test<'c>> },
+}
+
+/// How often each register is read and written in a function.
+pub(super) struct Uses {
+    pub reads: Vec<u32>,
+    pub writes: Vec<u32>,
+}
+
+impl Uses {
+    pub(super) fn new(b: &Body) -> Self {
+        let (mut reads, mut writes) = (vec![0; b.regs.len()], vec![0; b.regs.len()]);
+        writes[..b.params].fill(1);
+        crate::cores::count(&b.code, &mut writes, &mut reads);
+        Self { reads, writes }
+    }
+
+    /// What `r` stands for, if the last instructions here make it only for the one that follows, which reads it
+    /// `reads` times. Also how many instructions come before those.
+    fn test<'c>(&self, code: &'c [Inst], r: R, reads: u32, depth: u32) -> (usize, Test<'c>) {
+        let n = code.len();
+        let whole = (n, Test::Is(r));
+        if depth == 0 || self.reads[r as usize] != reads {
+            return whole;
+        }
+        match code {
+            [.., Inst::Un(ir::Un::Not, to, a)] if *to == r && self.writes[r as usize] == 1 => {
+                let (n, a) = self.test(&code[..n - 1], *a, 1, depth - 1);
+                (n, Test::Not(a.into()))
+            }
+            [.., Inst::Copy(to, first), Inst::If(c, yes, no)] if *to == r && c == first && self.writes[r as usize] == 2 => {
+                let (either, second) = match (&yes[..], &no[..]) {
+                    (x, []) => (false, x),
+                    ([], x) => (true, x),
+                    _ => return whole,
+                };
+                let Some((Inst::Copy(to, b), before)) = second.split_last() else { return whole };
+                if *to != r {
+                    return whole;
+                }
+                let (k, b) = self.test(before, *b, 1, depth - 1);
+                let (n, a) = self.test(&code[..n - 2], *first, 2, depth - 1);
+                (n, Test::Two { either, a: a.into(), before: &before[..k], b: b.into() })
+            }
+            _ => whole,
         }
     }
-    0
+
+    /// Where the conditions of the branches in a block start, the last one first: the first instruction, the branch, and the condition.
+    pub(super) fn tests<'c>(&self, code: &'c [Inst]) -> Vec<(usize, usize, Test<'c>)> {
+        let mut found = vec![];
+        let mut end = code.len();
+        while end > 1 {
+            end -= 1;
+            let Inst::If(c, ..) = code[end] else { continue };
+            let (start, test) = self.test(&code[..end], c, 1, 24);
+            if start < end {
+                found.push((start, end, test));
+                end = start;
+            }
+        }
+        found
+    }
 }
 
 impl Gen<'_, '_, '_> {
-    /// A jump over several operands also skips their copies. Only do this
-    /// when every destination is used solely by the next test and copy
-    /// (or, for the last one, the final test).
-    pub(super) fn temporary_conditions(&mut self, code: &[Inst]) -> bool {
-        let b = self.body;
-        let reads = self.reads.get_or_insert_with(|| {
-            let mut reads = vec![0; b.regs.len()];
-            opt::each(&b.code, &mut |i| {
-                opt::registers(&mut crate::cores::shallow(i), &mut |r, write| {
-                    if !write {
-                        reads[*r as usize] += 1;
-                    }
-                });
-            });
-            reads
-        });
-        code.chunks_exact(2).enumerate().all(|(k, pair)| {
-            let Inst::Copy(to, _) = pair[0] else { unreachable!() };
-            reads[to as usize] == if 2 * (k + 1) == code.len() { 1 } else { 2 }
-        })
+    pub(super) fn uses(&mut self) -> Rc<Uses> {
+        let body = self.body;
+        self.uses.get_or_insert_with(|| Rc::new(Uses::new(body))).clone()
     }
 
-    pub(super) fn conditions(&mut self, code: &[Inst], yes: Block, no: Block) {
-        for pair in code.chunks_exact(2) {
-            let [Inst::Copy(to, from), Inst::If(_, x, y)] = pair else { unreachable!() };
-            let c = self.get(*from);
-            self.set(*to, c);
-            let next = self.b.create_block();
-            let (a, b) = if x.is_empty() { (yes, next) } else { (next, no) };
-            self.b.ins().brif(c, a, &[], b, &[]);
-            self.b.switch_to_block(next);
-            self.code(if x.is_empty() { y } else { x });
+    pub(super) fn jump(&mut self, test: &Test, yes: Block, no: Block) {
+        match test {
+            Test::Is(r) => {
+                let c = self.get(*r);
+                self.b.ins().brif(c, yes, &[], no, &[]);
+            }
+            Test::Not(a) => self.jump(a, no, yes),
+            Test::Two { either, a, before, b } => {
+                let next = self.b.create_block();
+                if *either { self.jump(a, yes, next) } else { self.jump(a, next, no) }
+                self.b.switch_to_block(next);
+                self.code(before);
+                self.jump(b, yes, no);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+fn shape(t: &Test) -> String {
+    match t {
+        Test::Is(r) => r.to_string(),
+        Test::Not(a) => format!("!{}", shape(a)),
+        Test::Two { either, a, before, b } => format!("({} {} {}:{})", shape(a), if *either { "|" } else { "&" }, before.len(), shape(b)),
     }
 }
 
 #[test]
-fn conditions_must_feed_the_next_test() {
+fn a_condition_is_only_taken_apart_if_nothing_else_reads_it() {
+    use ir::Un::Not;
     use Inst::*;
-    let mut code = [
-        Copy(1, 0), If(0, vec![], vec![Int(1, 0)]),
-        Copy(2, 1), If(1, vec![], vec![Int(2, 1)]),
-        If(2, vec![Break], vec![]),
-    ];
-    assert_eq!(prefix(&code), 4);
-    assert_eq!(prefix(&code[..4]), 0);
-    code[3] = If(1, vec![Int(2, 0)], vec![]);
-    assert_eq!(prefix(&code), 0);
-    assert_eq!(prefix(&code[2..]), 2);
-    code[1] = If(0, vec![Int(1, 1)], vec![]);
-    assert_eq!(prefix(&code), 4);
-    code[4] = If(0, vec![Break], vec![]);
-    assert_eq!(prefix(&code), 0);
+    let look = |code: Vec<Inst>| {
+        let b = Body { regs: vec![false; 9], origins: vec![], single: vec![], params: 0, returns: vec![], code };
+        Uses::new(&b).tests(&b.code).iter().map(|(from, to, t)| format!("{from}..{to} {}", shape(t))).collect::<Vec<_>>().join(", ")
+    };
+    let and = |r, a, b| [Copy(r, a), If(a, vec![Int(b, 1), Copy(r, b)], vec![])];
+    let or = |r, a, b| [Copy(r, a), If(a, vec![], vec![Int(b, 0), Copy(r, b)])];
+    let end = |r| If(r, vec![Break], vec![]);
+    let all = |parts: &[&[Inst]]| parts.concat();
+    // (0 && 1) || 3, and the same with a `!` around it.
+    assert_eq!(look(all(&[&[Int(0, 1)], &and(2, 0, 1), &or(4, 2, 3), &[end(4)]])), "1..5 ((0 & 1:1) | 1:3)");
+    assert_eq!(look(all(&[&[Int(0, 1)], &and(2, 0, 1), &or(4, 2, 3), &[Un(Not, 5, 4), end(5)]])), "1..6 !((0 & 1:1) | 1:3)");
+    // Something reads the inner or the outer one again.
+    assert_eq!(look(all(&[&[Int(0, 1)], &and(2, 0, 1), &or(4, 2, 3), &[end(4), Copy(8, 2)]])), "3..5 (2 | 1:3)");
+    assert_eq!(look(all(&[&[Int(0, 1)], &and(2, 0, 1), &[end(2), Copy(8, 2)]])), "");
+    // One that another instruction can change.
+    assert_eq!(look(all(&[&[Int(0, 1), Int(2, 0)], &and(2, 0, 1), &[end(2)]])), "");
 }

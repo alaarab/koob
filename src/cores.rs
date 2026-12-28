@@ -65,8 +65,8 @@ fn cost(code: &[Inst], plain: &Plain) -> u64 {
 }
 
 /// What a function knows about its registers.
-struct Func {
-    regs: Vec<bool>,
+pub(crate) struct Func {
+    pub regs: Vec<bool>,
     origins: Vec<u32>,
     /// How often each one is written and read.
     writes: Vec<u32>,
@@ -77,7 +77,7 @@ struct Func {
     copies: HashMap<R, Vec<R>>,
 }
 impl Func {
-    fn new(regs: Vec<bool>, params: usize, code: &[Inst]) -> Func {
+    pub fn new(regs: Vec<bool>, params: usize, code: &[Inst]) -> Func {
         let n = regs.len();
         let mut f = Func { regs, origins: vec![], writes: vec![0; n], reads: vec![0; n], defs: HashMap::new(), copies: HashMap::new() };
         f.writes[..params].fill(1);
@@ -96,7 +96,7 @@ impl Func {
         });
         f
     }
-    fn reg(&mut self, float: bool) -> R {
+    pub fn reg(&mut self, float: bool) -> R {
         self.regs.push(float);
         self.writes.push(1);
         self.reads.push(1);
@@ -163,10 +163,10 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
 }
 
 /// A loop that counts up by one to a limit that stays the same.
-struct Counted {
+pub(crate) struct Counted {
     /// Where the comparison is. What comes before it finds the limit.
-    at: usize,
-    i: R,
+    pub at: usize,
+    pub i: R,
     limit: R,
 }
 /// Only looks at how the loop starts, not whether each round moves `i` by one.
@@ -206,10 +206,17 @@ fn next(f: &Func, i: R, t: R) -> bool {
 }
 /// `straight` asks for a loop without `continue`.
 fn counted(f: &Func, code: &[Inst], straight: bool) -> Option<Counted> {
+    counts(f, code, straight, false)
+}
+/// The same for a loop that may also be left earlier.
+pub(crate) fn counted_until(f: &Func, code: &[Inst]) -> Option<Counted> {
+    counts(f, code, false, true)
+}
+fn counts(f: &Func, code: &[Inst], straight: bool, leave: bool) -> Option<Counted> {
     let l = head(f, code)?;
     let changed: HashSet<R> = written(code).into_iter().collect();
     // Everything else that leaves the round, or changes `i`.
-    fn steps(f: &Func, changed: &HashSet<R>, code: &[Inst], i: R, top: bool, inside: bool, straight: bool) -> bool {
+    fn steps(f: &Func, changed: &HashSet<R>, code: &[Inst], i: R, top: bool, inside: bool, straight: bool, leave: bool) -> bool {
         for (k, x) in code.iter().enumerate() {
             let fine = match x {
                 Inst::Copy(r, t) if *r == i => {
@@ -217,13 +224,13 @@ fn counted(f: &Func, code: &[Inst], straight: bool) -> Option<Counted> {
                     let last = if k + 1 == code.len() { top } else { matches!(code[k + 1], Inst::Continue) };
                     one && last && !inside
                 }
-                Inst::Return(_) => false,
-                Inst::Break => inside,
+                Inst::Return(_) => leave,
+                Inst::Break => inside || leave,
                 Inst::Continue => {
                     inside || !straight && k > 0 && matches!(code[k - 1], Inst::Copy(r, _) if r == i)
                 }
-                Inst::If(_, x, y) => steps(f, changed, x, i, false, inside, straight) && steps(f, changed, y, i, false, inside, straight),
-                Inst::Loop(x, _) => steps(f, changed, x, i, false, true, straight),
+                Inst::If(_, x, y) => steps(f, changed, x, i, false, inside, straight, leave) && steps(f, changed, y, i, false, inside, straight, leave),
+                Inst::Loop(x, _) => steps(f, changed, x, i, false, true, straight, leave),
                 x => {
                     let mut fine = true;
                     registers(&mut x.clone(), &mut |r, w| fine &= !w || *r != i);
@@ -237,10 +244,10 @@ fn counted(f: &Func, code: &[Inst], straight: bool) -> Option<Counted> {
         true
     }
     let ends = matches!(code.last(), Some(Inst::Copy(r, _)) if *r == l.i);
-    (ends && steps(f, &changed, &code[l.at + 2..], l.i, true, false, straight)).then_some(l)
+    (ends && steps(f, &changed, &code[l.at + 2..], l.i, true, false, straight, leave)).then_some(l)
 }
 /// Computes the limit of a loop in front of it.
-fn limit(f: &mut Func, code: &[Inst], l: &Counted, out: &mut Vec<Inst>) -> R {
+pub(crate) fn limit(f: &mut Func, code: &[Inst], l: &Counted, out: &mut Vec<Inst>) -> R {
     let mut new: HashMap<R, R> = HashMap::new();
     for i in &code[..l.at] {
         let mut i = i.clone();

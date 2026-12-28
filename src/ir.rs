@@ -106,6 +106,12 @@ pub enum Inst {
     /// Counts all rounds of the loop right after it at once, from the first number up to the
     /// second. Only code that counts its steps needs it.
     Rounds(R, R),
+    /// Up to where a loop from the second to the third number can count before the steps are used up, or the third.
+    /// `budget` adds these two for the loop right after it, only in code that counts its steps.
+    Until(R, R, R),
+    /// Takes the steps of a loop where it is left: from its first number to the one it is at. At its limit (`true`) that
+    /// can be one more than there are, which stops the program.
+    Spent(R, R, bool, Option<u32>),
     Loop(Vec<Inst>, Option<u32>),
     Break,
     Continue,

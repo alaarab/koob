@@ -3,8 +3,8 @@ use crate::check::{Cell, Program, Slot};
 use crate::ir::{self, kind, Body, Calls, Inst, Locs, Lower, Site, NO_CALL, R};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    types::{F32, F32X4, F64, F64X2, I64},
-    AbiParam, Block, FuncRef, InstBuilder, InstructionData, MemFlagsData, Opcode, SourceLoc, StackSlotData, StackSlotKind, TrapCode, Value,
+    types::{F32, F32X4, F64, F64X2, I32, I64},
+    AbiParam, Block, FuncRef, InstBuilder, InstructionData, MemFlagsData, Opcode, SourceLoc, StackSlotData, StackSlotKind, TrapCode, Type, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
@@ -33,6 +33,8 @@ use profile::Profile;
 mod wide;
 #[path = "conditions.rs"]
 mod conditions;
+#[path = "late.rs"]
+mod late;
 
 pub type Entry = extern "C" fn() -> i64;
 
@@ -340,6 +342,18 @@ impl Code {
 fn param(float: bool) -> AbiParam {
     AbiParam::new(if float { F64 } else { I64 })
 }
+/// How a function takes and returns a slot. With 32 bits every number is rounded before it is passed on.
+fn slot_type(p: &Program, float: bool) -> Type {
+    if !float { I64 } else if p.single { F32 } else { F64 }
+}
+/// Changes the size of a Float to that of `to`.
+fn resize(b: &mut FunctionBuilder, v: Value, to: Type) -> Value {
+    match (b.func.dfg.value_type(v), to) {
+        (F64, F32) => b.ins().fdemote(F32, v),
+        (F32, F64) => b.ins().fpromote(F64, v),
+        _ => v,
+    }
+}
 
 /// What a program that runs the code from inside itself needs.
 pub struct Embed {
@@ -569,7 +583,12 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             lines[k] = Some(locs.0.len() as i64 - 1);
         }
     }
-    let signature = |m: &JITModule, b: &Body| sig(m, &b.regs[..b.params], &b.returns);
+    let signature = |m: &JITModule, b: &Body| {
+        let mut s = m.make_signature();
+        s.params = b.regs[..b.params].iter().map(|&f| AbiParam::new(slot_type(p, f))).collect();
+        s.returns = b.returns.iter().map(|&f| AbiParam::new(slot_type(p, f))).collect();
+        s
+    };
     for (&i, b) in funcs.iter().zip(&bodies) {
         let s = if rows && i == funcs[0] { sig(&module, &[false; 3], &[]) } else { signature(&module, b) };
         ids.funcs.insert(i, module.declare_function(&format!("f{i}"), Linkage::Local, &s).unwrap());
@@ -670,6 +689,8 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
                     continue;
                 }
             }
+            let once = if watch == Watch::Count { crate::budget::body(body) } else { None };
+            let body = once.as_ref().unwrap_or(body);
             let vars: Vec<Variable> = (0..body.regs.len()).map(|k| b.declare_var(if body.is_single(k as R) { F32 } else if body.regs[k] { F64 } else { I64 })).collect();
             let output = row.then(|| b.block_params(entry)[1]);
             for k in 0..body.params {
@@ -677,7 +698,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
                     let from = b.block_params(entry)[0];
                     b.ins().load(I64, MemFlagsData::trusted(), from, k as i32 * 8)
                 } else { b.block_params(entry)[k] };
-                let v = if body.is_single(k as R) { b.ins().fdemote(F32, v) } else { v };
+                let v = if body.regs[k] { resize(&mut b, v, if body.is_single(k as R) { F32 } else { F64 }) } else { v };
                 b.def_var(vars[k], v);
             }
             // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
@@ -685,13 +706,13 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
             let guards = optimize && profile.is_none();
-            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, frames: HashMap::new(), guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, uses: None, frames: HashMap::new(), guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, until: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
             g.stack(&body.code);
             g.step(None);
-            g.code(&body.code);
+            g.late(&body.code);
             // Every way through the body has returned by now.
             g.b.ins().trap(TrapCode::unwrap_user(1));
             g.b.seal_all_blocks();
@@ -708,10 +729,14 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             b.switch_to_block(entry);
             let (from, to) = (b.block_params(entry)[0], b.block_params(entry)[1]);
             let kind = |f: bool| if f { F64 } else { I64 };
-            let args: Vec<Value> = (0..body.params).map(|k| b.ins().load(kind(body.regs[k]), MemFlagsData::trusted(), from, k as i32 * 8)).collect();
+            let args: Vec<Value> = (0..body.params).map(|k| {
+                let v = b.ins().load(kind(body.regs[k]), MemFlagsData::trusted(), from, k as i32 * 8);
+                resize(&mut b, v, slot_type(p, body.regs[k]))
+            }).collect();
             let f = module.declare_func_in_func(ids.funcs[&i], b.func);
             let c = b.ins().call(f, &args);
             for (k, v) in b.inst_results(c).to_vec().into_iter().enumerate() {
+                let v = resize(&mut b, v, F64);
                 b.ins().store(MemFlagsData::trusted(), v, to, k as i32 * 8);
             }
             b.ins().return_(&[]);
@@ -785,7 +810,7 @@ struct Gen<'x, 'p, 'a> {
     pairs: Option<pairs::Uses>,
     body: &'x Body,
     literals: Option<Vec<Option<i64>>>,
-    reads: Option<Vec<usize>>,
+    uses: Option<Rc<conditions::Uses>>,
     /// Whether small choices may run without a branch, and what that needs to know, once there is one.
     guards: bool,
     choices: Option<Facts>,
@@ -799,6 +824,8 @@ struct Gen<'x, 'p, 'a> {
     quick_push: bool,
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
+    /// Whether the next loop counts its steps where it is left.
+    until: bool,
     run: *mut Run,
     profile: Option<&'x mut Profile>,
     /// Where the thread keeps the number of the runtime call that it is in, if this function can run on any.
@@ -824,6 +851,11 @@ impl Gen<'_, '_, '_> {
         let v = self.b.use_var(self.vars[r as usize]);
         if self.body.is_single(r) { self.b.ins().fpromote(F64, v) } else { v }
     }
+    /// What is in a register, the way a function takes and returns it.
+    fn slot(&mut self, r: R) -> Value {
+        let v = self.b.use_var(self.vars[r as usize]);
+        if self.body.regs[r as usize] { resize(&mut self.b, v, slot_type(self.p, true)) } else { v }
+    }
     /// The same for several registers at once, but with 32 bits if they all have that.
     fn get_all<const N: usize>(&mut self, rs: [R; N]) -> [Value; N] {
         if rs.iter().all(|&r| self.body.is_single(r)) {
@@ -833,12 +865,7 @@ impl Gen<'_, '_, '_> {
     }
     /// A Float can have either size, whatever the register has.
     fn set(&mut self, r: R, v: Value) {
-        let (single, has) = (self.body.is_single(r), self.b.func.dfg.value_type(v));
-        let v = match has {
-            F64 if single => self.b.ins().fdemote(F32, v),
-            F32 if !single => self.b.ins().fpromote(F64, v),
-            _ => v,
-        };
+        let v = if self.body.regs[r as usize] { resize(&mut self.b, v, if self.body.is_single(r) { F32 } else { F64 }) } else { v };
         self.b.def_var(self.vars[r as usize], v);
     }
     fn call(&mut self, id: FuncId, args: &[Value], outs: &[R]) {
@@ -883,6 +910,10 @@ impl Gen<'_, '_, '_> {
         };
         let over = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
         self.stop_if(over, "out_of_steps", line);
+    }
+    fn steps(&mut self) -> Value {
+        let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
+        self.b.ins().load(I64, MemFlagsData::trusted(), at, 0)
     }
     /// Counts all rounds of a loop, and the look at its limit after the last one.
     fn rounds(&mut self, i: Value, end: Value) {
@@ -960,20 +991,27 @@ impl Gen<'_, '_, '_> {
         if self.profile.is_some() {
             if let Some(loc) = profile::first_place(code, self.body) { self.b.set_srcloc(SourceLoc::new(loc)); }
         }
-        self.code(code);
+        self.late(code);
     }
-    fn code(&mut self, mut code: &[Inst]) {
-        while !code.is_empty() {
-            if let Some(n) = self.pairs.as_ref().and_then(|uses| uses.width(code)) {
-                self.pair(&code[..n]);
-                code = &code[2 * n..];
+    /// The body of a function, a loop or an arm, with each field read where it is needed.
+    fn late(&mut self, code: &[Inst]) {
+        // The two halves of a pair have to stay next to each other.
+        let moved = if self.guards && self.pairs.is_none() { late::block(code, &self.uses()) } else { None };
+        self.code(moved.as_deref().unwrap_or(code));
+    }
+    fn code(&mut self, code: &[Inst]) {
+        let mut tests = if self.profile.is_none() && code.iter().any(|i| matches!(i, Inst::If(..))) { self.uses().tests(code) } else { vec![] };
+        let mut at = 0;
+        while at < code.len() {
+            if let Some(n) = self.pairs.as_ref().and_then(|uses| uses.width(&code[at..])) {
+                self.pair(&code[at..at + n]);
+                at += 2 * n;
+            } else if let Some((_, end, test)) = tests.pop_if(|t| t.0 == at) {
+                self.inst(&code[end], Some(&test));
+                at = end + 1;
             } else {
-                let mut n = if self.profile.is_some() { 0 } else { conditions::prefix(code) };
-                if n > 2 && !self.temporary_conditions(&code[..n]) {
-                    n = 0;
-                }
-                self.inst(&code[n], &code[..n]);
-                code = &code[n + 1..];
+                self.inst(&code[at], None);
+                at += 1;
             }
         }
     }
@@ -1037,7 +1075,7 @@ impl Gen<'_, '_, '_> {
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(after);
     }
-    fn inst(&mut self, i: &Inst, prefix: &[Inst]) {
+    fn inst(&mut self, i: &Inst, test: Option<&conditions::Test>) {
         if let Some(pr) = &mut self.profile {
             if let Some(loc) = pr.location(i, self.body) {
                 self.b.set_srcloc(SourceLoc::new(loc));
@@ -1050,7 +1088,7 @@ impl Gen<'_, '_, '_> {
                 self.set(*r, v);
             }
             Inst::Float(r, n) => {
-                let v = self.b.ins().f64const(*n);
+                let v = if self.body.is_single(*r) { self.b.ins().f32const(*n as f32) } else { self.b.ins().f64const(*n) };
                 self.set(*r, v);
             }
             Inst::Table(r, i, k) => {
@@ -1158,7 +1196,7 @@ impl Gen<'_, '_, '_> {
                 self.set(*r, v);
             }
             Inst::Bin(op, r, a, b, loc) => {
-                let compares = matches!(op, ir::Bin::FEq | ir::Bin::FNe | ir::Bin::FLt | ir::Bin::FLe | ir::Bin::FGt | ir::Bin::FGe);
+                let compares = matches!(op, ir::Bin::FMin | ir::Bin::FMax | ir::Bin::FEq | ir::Bin::FNe | ir::Bin::FLt | ir::Bin::FLe | ir::Bin::FGt | ir::Bin::FGe);
                 let [a, b] = if compares || self.body.is_single(*r) { self.get_all([*a, *b]) } else { [self.get(*a), self.get(*b)] };
                 if self.profile.is_none() { self.b.set_srcloc(SourceLoc::new(*loc)); }
                 let v = self.bin(*op, a, b);
@@ -1249,11 +1287,17 @@ impl Gen<'_, '_, '_> {
                 self.set(*r, v);
             }
             Inst::Call(outs, f, args, site) => {
-                let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
+                let args: Vec<Value> = args.iter().map(|&a| self.slot(a)).collect();
                 let previous = self.b.srcloc();
                 self.b.set_srcloc(SourceLoc::new(*site));
                 self.call(self.ids.funcs[f], &args, outs);
                 self.b.set_srcloc(previous);
+            }
+            Inst::Runtime(Some(r), "to_int", args, _) if self.profile.is_none() => {
+                // Zero for what is no number, and the nearest Int for what is too large, as in the runtime.
+                let [a] = self.get_all([args[0]]);
+                let v = self.b.ins().fcvt_to_sint_sat(I64, a);
+                self.set(*r, v);
             }
             Inst::Runtime(out, name, args, site) => {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
@@ -1330,14 +1374,12 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(previous);
             }
             // An operand before this one may jump straight to an arm, so only a whole condition fits.
-            Inst::If(..) if prefix.is_empty() && self.guarded(i) => {}
+            Inst::If(..) if test.is_none() && self.guarded(i) => {}
             Inst::If(c, a, z) => {
                 let (x, y, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 // What comes after it runs as often as what came before, and an arm perhaps never.
                 let place = self.b.srcloc();
-                self.conditions(prefix, x, y);
-                let c = self.get(*c);
-                self.b.ins().brif(c, x, &[], y, &[]);
+                self.jump(test.unwrap_or(&conditions::Test::Is(*c)), x, y);
                 self.b.switch_to_block(x);
                 self.part(a);
                 self.b.ins().jump(after, &[]);
@@ -1356,14 +1398,38 @@ impl Gen<'_, '_, '_> {
                     self.rounds(i, end);
                 }
             }
+            Inst::Until(r, i, end) => {
+                self.until = true;
+                let (i, end) = (self.get(*i), self.get(*end));
+                let steps = self.steps();
+                let n = self.bin(ir::Bin::Distance, end, i);
+                let over = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, n, steps);
+                let last = self.b.ins().iadd(i, steps);
+                let v = self.b.ins().select(over, last, end);
+                self.set(*r, v);
+            }
+            Inst::Spent(first, i, limit, at) => {
+                let (first, i) = (self.get(*first), self.get(*i));
+                let steps = self.steps();
+                let n = self.b.ins().isub(i, first);
+                let left = self.b.ins().isub(steps, n);
+                let left = self.b.ins().iadd_imm_s(left, -1);
+                let run = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
+                self.b.ins().store(MemFlagsData::trusted(), left, run, 0);
+                if *limit {
+                    let over = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, left, 0);
+                    self.stop_if(over, "out_of_steps", at.map(i64::from).or(self.line).unwrap_or(-1));
+                }
+            }
             Inst::Loop(code, at) => {
+                let until = std::mem::take(&mut self.until);
                 if self.profile.is_none() && !self.scan(code) {
                     self.wide(code);
                 }
                 let (head, after) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
-                if !std::mem::take(&mut self.counted) {
+                if !std::mem::take(&mut self.counted) && !until {
                     self.step(*at);
                 }
                 self.loops.push((head, after));
@@ -1384,11 +1450,12 @@ impl Gen<'_, '_, '_> {
                 self.dead();
             }
             Inst::Return(rs) => {
-                let v: Vec<Value> = rs.iter().map(|&r| self.get(r)).collect();
                 if let Some(out) = self.output {
-                    self.b.ins().store(flags, v[0], out, 0);
+                    let v = self.get(rs[0]);
+                    self.b.ins().store(flags, v, out, 0);
                     self.b.ins().return_(&[]);
                 } else {
+                    let v: Vec<Value> = rs.iter().map(|&r| self.slot(r)).collect();
                     self.b.ins().return_(&v);
                 }
                 self.dead();
@@ -1424,7 +1491,7 @@ impl Gen<'_, '_, '_> {
         self.b.switch_to_block(slow);
         // The same instructions again, this time with the branch and all checks.
         self.guards = false;
-        self.inst(i, &[]);
+        self.inst(i, None);
         self.guards = true;
         self.b.ins().jump(after, &[]);
         self.b.switch_to_block(after);
@@ -1436,6 +1503,25 @@ impl Gen<'_, '_, '_> {
         let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = dfg.insts[made_by] else { return None };
         Some(imm.bits())
     }
+    /// The smaller or larger of `x` and a constant, without the branches that `fmin` and `fmax` need for NaN and
+    /// the two zeros. One instruction of x86 and one choice of ARM give `x` when the two are equal or `x` is NaN.
+    fn limit(&mut self, min: bool, x: Value, k: Value) -> Option<Value> {
+        let dfg = &self.b.func.dfg;
+        let made_by = dfg.value_def(dfg.resolve_aliases(k)).inst()?;
+        let n = match dfg.insts[made_by] {
+            InstructionData::UnaryIeee64 { opcode: Opcode::F64const, imm } => imm.as_f64(),
+            InstructionData::UnaryIeee32 { opcode: Opcode::F32const, imm } => imm.as_f32() as f64,
+            _ => return None,
+        };
+        // The smaller of 0 and -0 is -0, which `x` might not be.
+        if n.is_nan() || min && n == 0.0 && n.is_sign_negative() {
+            return None;
+        }
+        let test = if min { self.b.ins().fcmp(FloatCC::LessThan, k, x) } else { self.b.ins().fcmp(FloatCC::LessThan, x, k) };
+        let v = self.b.ins().select(test, k, x);
+        // The larger of -0 and 0 is 0, and -0 + 0 is, too. Any other number stays the same.
+        Some(if !min && n == 0.0 && n.is_sign_positive() { self.b.ins().fadd(v, k) } else { v })
+    }
     /// k, if `v` is known to be 2^k and k isn't 0.
     fn power(&self, v: Value) -> Option<u32> {
         let n = self.constant(v)?;
@@ -1444,6 +1530,12 @@ impl Gen<'_, '_, '_> {
     fn bin(&mut self, op: ir::Bin, a: Value, b: Value) -> Value {
         use ir::Bin::*;
         let power = self.power(b);
+        let low = op == And && self.constant(b) == Some(0xffff_ffff);
+        if let FMin | FMax = op {
+            for (x, k) in [(a, b), (b, a)] {
+                if let Some(v) = self.limit(op == FMin, x, k) { return v; }
+            }
+        }
         if op == MulFast {
             // One addition of x and x * 2, 4 or 8 is faster than a multiplication, and wraps to the same bits.
             for (x, n) in [(a, b), (b, a)] {
@@ -1484,6 +1576,11 @@ impl Gen<'_, '_, '_> {
             AddFast | AddWrap => return i.iadd(a, b),
             SubFast | SubWrap => return i.isub(a, b),
             MulFast | MulWrap => return i.imul(a, b),
+            // The lowest half is a move, where the mask would be read from memory each time.
+            And if low => {
+                let half = i.ireduce(I32, a);
+                return self.b.ins().uextend(I64, half);
+            }
             And => return i.band(a, b),
             Or => return i.bor(a, b),
             Xor => return i.bxor(a, b),

@@ -17,6 +17,10 @@
   to a text from `slice`. **For a host with a fixed step limit:** a call that really copies large texts many times can now run out where
   0.1.6 finished. With the default limit that takes about 25 GB of copies, such as 25,600 appends to separate copies of a million bytes.
 - Rules built into a Rust program add to lists and take off their last item without a call into the library.
+- Live code is faster where rules do a lot of small work: 32-bit floats stay 32 bits between functions, limits by a constant
+  and turning a number into an int need no call, a field is read where it is first needed, and `&&`, `||` and `!` jump straight to their branch.
+- Rules called from Rust count the steps of most innermost `for` loops once, where the loop ends, also if it ends early. The counts
+  are the same as before. A program in Rust built for x86-64-v2 or newer gets its rules built for that as well.
 - The editor renames a parameter of an exported function without checking other programs, unless a tag in some file could name it.
 
 ## 0.1.6

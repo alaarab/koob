@@ -15,6 +15,11 @@ pub fn compiler() -> cc::Build {
         // that this compiles watches the end of the stack itself.
         c.flag("-fno-stack-check");
     }
+    // A program in Rust that is only for newer processors has C for them too, where `floor` isn't a call.
+    let has = var("CARGO_CFG_TARGET_FEATURE");
+    if var("CARGO_CFG_TARGET_ARCH") == "x86_64" && ["sse4.2", "ssse3", "popcnt", "cmpxchg16b"].iter().all(|x| has.split(',').any(|y| x == &y)) {
+        c.flag_if_supported("-march=x86-64-v2");
+    }
     // Never fuse a * b + c into one rounding, which only some processors can do. And a square root
     // is one instruction if it doesn't have to set `errno`.
     for flag in ["-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing", "-fbracket-depth=100000"] {

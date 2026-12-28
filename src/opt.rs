@@ -37,7 +37,7 @@ const RARE: [&str; 1] = ["Math.scaled"];
 const LARGE: usize = 6000;
 
 /// Runtime functions whose result depends on nothing but their arguments.
-const SAME_AGAIN: [&str; 20] = [
+pub const SAME_AGAIN: [&str; 20] = [
     "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "to_int", "text_eq", "text_cmp", "is_int", "parse_int_or", "is_float", "hash_int",
     "hash_float", "hash_text", "empty_list", "find_int", "find_text", "slice_eq",
 ];
@@ -247,6 +247,12 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             f(a, false);
             f(b, false);
         }
+        Inst::Until(r, a, b) => {
+            f(a, false);
+            f(b, false);
+            f(r, true);
+        }
+        Inst::Spent(a, b, ..) => [a, b].into_iter().for_each(|r| f(r, false)),
         Inst::If(c, ..) => f(c, false),
         Inst::Return(v) => v.iter_mut().for_each(|r| f(r, false)),
         Inst::Loop(..) | Inst::Break | Inst::Continue => {}
@@ -1028,7 +1034,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 out.push(Inst::Given(outs, f, args, site));
             }
             // These come after this walk.
-            Inst::Cores { .. } | Inst::Wide { .. } | Inst::Rounds(..) | Inst::Stack { .. } => unreachable!(),
+            Inst::Cores { .. } | Inst::Wide { .. } | Inst::Rounds(..) | Inst::Until(..) | Inst::Spent(..) | Inst::Stack { .. } => unreachable!(),
             Inst::Return(v) => out.push(Inst::Return(v.into_iter().map(|r| self.best(r)).collect())),
         }
     }

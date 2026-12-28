@@ -10,9 +10,9 @@
 //! full. So nothing has to know how long it gets.
 use crate::check::{Cell, Program};
 use crate::cores::shallow;
-use crate::ir::{Bin, Body, Inst, Spot, NO_CALL, R};
+use crate::ir::{Body, Inst, Spot, NO_CALL, R};
 use crate::opt::{each, registers, remove_unused};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The largest list in bytes, the room for one that grows, and the most for all of a function.
 const LARGEST: i64 = 512;
@@ -95,6 +95,12 @@ enum From {
     /// A copy of the one in this register, which has so many items.
     Copy(R, i64),
 }
+impl From {
+    fn len(self) -> i64 {
+        let (From::New(len) | From::Copy(_, len)) = self;
+        len
+    }
+}
 struct Site {
     from: From,
     class: usize,
@@ -103,16 +109,21 @@ struct Site {
 /// Registers that can hold the same list.
 #[derive(Default)]
 struct Class {
-    /// How far a loop with a known end fills it.
-    most: i64,
     bad: bool,
     sites: Vec<usize>,
-    /// The kind of list.
+    /// The kind of list, and the bytes of an item.
     list: Option<u32>,
+    size: i64,
     /// Whether the number of items can change.
     varies: bool,
     /// Whether something reads the description or the length from memory.
     header: bool,
+}
+impl Class {
+    /// How many items its place is for, if it starts with so many.
+    fn room(&self, len: i64) -> i64 {
+        if self.varies { len.max((GROWING / self.size).max(4)) } else { len }
+    }
 }
 
 fn find(g: &mut [R], mut r: R) -> R {
@@ -204,286 +215,291 @@ enum Now {
 }
 
 fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
-    let n = b.regs.len();
-    let mut writes = vec![0u32; n];
-    writes[..b.params].fill(1);
-    each(&b.code, &mut |i| registers(&mut shallow(i), &mut |r, w| writes[*r as usize] += w as u32));
-    let once = |r: &R| writes[*r as usize] == 1;
-    let (mut ints, mut descs, mut tables, mut ends) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-    each(&b.code, &mut |i| match i {
-        Inst::Int(r, k) if once(r) => drop(ints.insert(*r, *k)),
-        Inst::Desc(r, l) if once(r) => drop(descs.insert(*r, *l)),
-        Inst::Bin(Bin::Distance, r, end, ..) if once(r) => drop(ends.insert(*r, *end)),
-        Inst::Table(r, i, k) if once(r) && p.tables.ready => {
-            let o = &p.tables.objects[p.tables.values[*i][*k] as usize];
-            if let Some(l) = o.list {
-                tables.insert(*r, (l, o.len as i64));
-            }
-        }
-        _ => {}
-    });
+    let known = Known::new(p, b);
+    let mut lists = Lists::new(b);
+    lists.follow(b, all, &known);
+    lists.measure_copies(&known);
+    lists.fit(p);
+    if lists.classes.iter().all(|c| c.bad) {
+        return None;
+    }
+    lists.stay_apart(b);
+    lists.divide_frame();
+    if lists.classes.iter().all(|c| c.bad) {
+        return None;
+    }
+    Some(lists.places(b, known.ints))
+}
 
-    // Follow every copy, to see which lists change. In those, one that takes a count makes a
-    // copy of the items instead, so what it writes is another list.
-    let mut taken = HashMap::new();
-    owners(&b.code, &mut 0, &mut taken);
-    let group = |splits: &dyn Fn(usize, R) -> bool| {
-        let mut g: Vec<R> = (0..n as R).collect();
+/// What registers hold that only one instruction writes.
+struct Known {
+    ints: HashMap<R, i64>,
+    descs: HashMap<R, u32>,
+    /// The kind of a constant list, and how many items it has.
+    tables: HashMap<R, (u32, i64)>,
+}
+impl Known {
+    fn new(p: &Program, b: &Body) -> Known {
+        let mut writes = vec![0u32; b.regs.len()];
+        writes[..b.params].fill(1);
+        each(&b.code, &mut |i| registers(&mut shallow(i), &mut |r, w| writes[*r as usize] += w as u32));
+        let once = |r: &R| writes[*r as usize] == 1;
+        let mut known = Known { ints: HashMap::new(), descs: HashMap::new(), tables: HashMap::new() };
+        each(&b.code, &mut |i| match i {
+            Inst::Int(r, k) if once(r) => drop(known.ints.insert(*r, *k)),
+            Inst::Desc(r, l) if once(r) => drop(known.descs.insert(*r, *l)),
+            Inst::Table(r, i, k) if once(r) && p.tables.ready => {
+                let o = &p.tables.objects[p.tables.values[*i][*k] as usize];
+                if let Some(l) = o.list {
+                    known.tables.insert(*r, (l, o.len as i64));
+                }
+            }
+            _ => {}
+        });
+        known
+    }
+}
+
+/// Which registers can hold the same list, if a copy at one of the numbers in `apart` makes another one.
+fn group(b: &Body, apart: impl Fn(usize, R) -> bool) -> Vec<R> {
+    let mut g: Vec<R> = (0..b.regs.len() as R).collect();
+    numbered(&b.code, &mut 0, &mut |at, i| {
+        let (a, b) = match i {
+            Inst::Copy(r, a) if !apart(at, *a) => (*r, *a),
+            Inst::Runtime(Some(r), name, args, _) if CHANGES.contains(name) => (*r, args[0]),
+            _ => return,
+        };
+        let (a, b) = (find(&mut g, a), find(&mut g, b));
+        g[a as usize] = b;
+    });
+    (0..b.regs.len() as R).map(|r| find(&mut g, r)).collect()
+}
+
+/// `b = a` where `b` gets items of its own, since one of the two changes.
+#[derive(Clone, Copy)]
+struct Copied {
+    to: R,
+    from: R,
+    /// The number of the `retain` that isn't needed then.
+    retain: usize,
+}
+/// The lists of a function. Each step after `new` finds out more about them, and marks those that can't be in the frame.
+struct Lists {
+    classes: Vec<Class>,
+    /// The class of each register, or `usize::MAX`.
+    class: Vec<usize>,
+    /// The instructions that make a list, and those that copy the items of one.
+    sites: HashMap<usize, Site>,
+    copies: BTreeMap<usize, Copied>,
+    /// The classes that an item's address in this register can belong to.
+    inside: Vec<Vec<usize>>,
+}
+impl Lists {
+    /// Follows every copy, to see which registers share a list and which of those lists change. In
+    /// those, a copy that takes a count copies the items instead, so what it writes is another list.
+    fn new(b: &Body) -> Lists {
+        let n = b.regs.len();
+        let mut retains = HashMap::new();
+        owners(&b.code, &mut 0, &mut retains);
+        let joined = group(b, |_, _| false);
+        let mut changes = vec![false; n];
+        each(&b.code, &mut |i| if let Inst::Runtime(_, name, args, _) = i {
+            if CHANGES.contains(name) {
+                changes[joined[args[0] as usize] as usize] = true;
+            }
+        });
+        let groups = group(b, |at, a| retains.contains_key(&at) && changes[joined[a as usize] as usize]);
+
+        let mut names: HashMap<R, usize> = HashMap::new();
+        let mut copies = BTreeMap::new();
         numbered(&b.code, &mut 0, &mut |at, i| {
-            let (a, b) = match i {
-                Inst::Copy(r, a) if !splits(at, *a) => (*r, *a),
-                Inst::Runtime(Some(r), name, args, _) if CHANGES.contains(name) => (*r, args[0]),
+            let made = match i {
+                Inst::Runtime(Some(r), "list" | "reuse", ..) => *r,
+                Inst::Copy(r, a) if changes[joined[*a as usize] as usize] => {
+                    let Some(&retain) = retains.get(&at) else { return };
+                    copies.insert(at, Copied { to: *r, from: *a, retain });
+                    *r
+                }
                 _ => return,
             };
-            let (a, b) = (find(&mut g, a), find(&mut g, b));
-            g[a as usize] = b;
+            let next = names.len();
+            names.entry(groups[made as usize]).or_insert(next);
         });
-        (0..n as R).map(|r| find(&mut g, r)).collect::<Vec<R>>()
-    };
-    let joined = group(&|_, _| false);
-    let mut changes = vec![false; n];
-    each(&b.code, &mut |i| if let Inst::Runtime(_, name, args, _) = i {
-        if CHANGES.contains(name) {
-            changes[joined[args[0] as usize] as usize] = true;
-        }
-    });
-    let splits = |at: usize, a: R| taken.contains_key(&at) && changes[joined[a as usize] as usize];
-    let groups = group(&splits);
-
-    let mut names: HashMap<R, usize> = HashMap::new();
-    let mut classes: Vec<Class> = vec![];
-    let mut class = vec![usize::MAX; n];
-    let mut sites: HashMap<usize, Site> = HashMap::new();
-    numbered(&b.code, &mut 0, &mut |_, i| if let Inst::Runtime(Some(r), "list" | "reuse", ..) = i {
-        names.entry(groups[*r as usize]).or_insert_with(|| {
-            classes.push(Class::default());
-            classes.len() - 1
-        });
-    });
-    // One that starts as a copy has no `list` of its own.
-    numbered(&b.code, &mut 0, &mut |at, i| if let Inst::Copy(r, a) = i {
-        if splits(at, *a) {
-            names.entry(groups[*r as usize]).or_insert_with(|| {
-                classes.push(Class::default());
-                classes.len() - 1
-            });
-        }
-    });
-    for r in 0..n {
-        if let Some(&c) = names.get(&groups[r]) {
-            class[r] = c;
-            classes[c].bad |= r < b.params;
-        }
+        let mut classes: Vec<Class> = names.iter().map(|_| Class::default()).collect();
+        let class: Vec<usize> = groups.iter().map(|g| names.get(g).copied().unwrap_or(usize::MAX)).collect();
+        class[..b.params].iter().filter(|&&c| c != usize::MAX).for_each(|&c| classes[c].bad = true);
+        Lists { classes, class, sites: HashMap::new(), copies, inside: vec![vec![]; n] }
+    }
+    fn of(&self, r: &R) -> Option<usize> {
+        Some(self.class[*r as usize]).filter(|&c| c != usize::MAX)
     }
 
-    // What makes each list, and what else happens to it. An address of an item belongs to it.
-    let mut inside: Vec<Vec<usize>> = vec![vec![]; n];
-    let mut copies = vec![];
-    numbered(&b.code, &mut 0, &mut |at, i| {
-        let of = |r: &R| Some(class[*r as usize]).filter(|&c| c != usize::MAX);
-        uses(i, all, &mut |r, how| if let Some(c) = of(r) {
-            classes[c].bad |= how == Use::Escape;
-        });
-        match i {
-            Inst::Copy(r, a) => {
-                let Some(c) = of(r) else { return };
-                if splits(at, *a) {
-                    copies.push((at, *r, *a));
-                } else {
-                    classes[c].bad |= of(a) != Some(c);
-                }
-            }
-            Inst::Item(r, a, ..) | Inst::KnownItem(r, a, ..) => {
-                if let Some(c) = of(a) {
-                    inside[*r as usize].push(c);
-                }
-                if let Some(c) = of(r) {
-                    classes[c].bad = true;
-                }
-            }
-            Inst::Runtime(out, name, args, _) => {
-                let made = out.as_ref().and_then(of);
-                if let (Some(c), "list" | "reuse") = (made, *name) {
-                    let (d, len) = if *name == "list" { (args[0], ints.get(&args[1]).copied()) } else {
-                        (args[1], tables.get(&args[0]).map(|t| t.1))
-                    };
-                    let kind = descs.get(&d).copied();
-                    let (Some(kind), Some(len)) = (kind, len) else { return classes[c].bad = true };
-                    classes[c].bad |= classes[c].list.is_some_and(|l| l != kind);
-                    classes[c].list = Some(kind);
-                    sites.insert(at, Site { from: From::New(len), class: c });
-                } else if let Some(c) = made {
-                    classes[c].bad |= !CHANGES.contains(name);
-                }
-                for (k, a) in args.iter().enumerate() {
-                    let Some(c) = of(a) else { continue };
-                    classes[c].varies |= k == 0 && CHANGES.contains(name) && *name != "unique";
-                    classes[c].header |= !matches!(*name, "unique" | "retain" | "release" | "reuse");
-                    if let ("extend" | "fits_extend", 0) = (*name, k) {
-                        let end = ends.get(&args[2]).and_then(|e| ints.get(e)).copied();
-                        classes[c].most = classes[c].most.max(end.unwrap_or(0));
+    /// What makes each list, and what else happens to it. An address of an item belongs to it.
+    fn follow(&mut self, b: &Body, all: &Reads, known: &Known) {
+        numbered(&b.code, &mut 0, &mut |at, i| {
+            uses(i, all, &mut |r, how| if let Some(c) = self.of(r) {
+                self.classes[c].bad |= how == Use::Escape;
+            });
+            match i {
+                Inst::Copy(r, a) => if let Some(c) = self.of(r).filter(|_| !self.copies.contains_key(&at)) {
+                    self.classes[c].bad |= self.of(a) != Some(c);
+                },
+                Inst::Item(r, a, ..) | Inst::KnownItem(r, a, ..) => {
+                    if let Some(c) = self.of(a) {
+                        self.inside[*r as usize].push(c);
+                    }
+                    if let Some(c) = self.of(r) {
+                        self.classes[c].bad = true;
                     }
                 }
-            }
-            Inst::Len(r, _) => if let Some(c) = of(r) { classes[c].bad = true },
-            Inst::Call(outs, _, args, _) => {
-                args.iter().filter_map(of).for_each(|c| classes[c].header = true);
-                outs.iter().filter_map(of).for_each(|c| classes[c].bad = true);
-            }
-            Inst::Cores { args, outs, .. } => {
-                args.iter().filter_map(of).for_each(|c| classes[c].header = true);
-                outs.iter().filter_map(of).for_each(|c| classes[c].bad = true);
-            }
-            i => registers(&mut shallow(i), &mut |r, w| if let (true, Some(c)) = (w, of(r)) { classes[c].bad = true }),
-        }
-    });
-    // An address may only be used to load or store right there.
-    each(&b.code, &mut |i| {
-        let mut other = |r: &R| inside[*r as usize].iter().for_each(|&c| classes[c].bad = true);
-        match i {
-            Inst::Load(r, ..) => other(r),
-            Inst::Store(_, _, r) => other(r),
-            Inst::Item(_, l, i, ..) | Inst::KnownItem(_, l, i, _) => [l, i].into_iter().for_each(other),
-            i => registers(&mut shallow(i), &mut |r, _| other(r)),
-        }
-    });
-
-    // How long a copy is comes from what it copies, which can be a copy too.
-    let mut waiting = copies.clone();
-    loop {
-        let before = waiting.len();
-        waiting.retain(|&(at, r, a)| {
-            let found = tables.get(&a).copied().or_else(|| {
-                let c = class[a as usize];
-                if c == usize::MAX || classes[c].varies || waiting_for(&copies, &sites, &class, c) {
-                    return None;
+                Inst::Runtime(out, name, args, _) => self.follow_runtime(at, *out, name, args, known),
+                Inst::Call(outs, _, args, _) | Inst::Cores { args, outs, .. } => {
+                    args.iter().filter_map(|r| self.of(r)).collect::<Vec<_>>().into_iter().for_each(|c| self.classes[c].header = true);
+                    outs.iter().filter_map(|r| self.of(r)).collect::<Vec<_>>().into_iter().for_each(|c| self.classes[c].bad = true);
                 }
-                let mut lens = sites.values().filter(|s| s.class == c).map(|s| match s.from { From::New(n) | From::Copy(_, n) => n });
-                let first = lens.next()?;
-                // Any other way to write it would make the length unknown.
-                (lens.all(|n| n == first) && only_sites(b, &class, c, &sites, &splits)).then_some((classes[c].list?, first))
-            });
-            let Some((l, len)) = found else { return true };
-            let c = &mut classes[class[r as usize]];
-            c.bad |= c.list.is_some_and(|x| x != l);
-            c.list = Some(l);
-            sites.insert(at, Site { from: From::Copy(a, len), class: class[r as usize] });
-            false
+                i => registers(&mut shallow(i), &mut |r, w| if let (true, Some(c)) = (w, self.of(r)) { self.classes[c].bad = true }),
+            }
         });
-        if waiting.len() == before {
-            break;
-        }
+        // An address may only be used to load or store right there.
+        each(&b.code, &mut |i| {
+            let mut other = |r: &R| self.inside[*r as usize].iter().for_each(|&c| self.classes[c].bad = true);
+            match i {
+                Inst::Load(r, ..) => other(r),
+                Inst::Store(_, _, r) => other(r),
+                Inst::Item(_, l, i, ..) | Inst::KnownItem(_, l, i, _) => [l, i].into_iter().for_each(other),
+                i => registers(&mut shallow(i), &mut |r, _| other(r)),
+            }
+        });
     }
-    waiting.iter().for_each(|w| classes[class[w.1 as usize]].bad = true);
-
-    let mut order: Vec<usize> = sites.keys().copied().collect();
-    order.sort_unstable();
-    for at in &order {
-        classes[sites[at].class].sites.push(*at);
-    }
-    let size = |l: u32| p.layout(l).size as i64;
-    let room = |c: &Class, len: i64| {
-        let one = size(c.list.unwrap());
-        if !c.varies { return len }
-        // Just enough, if a loop is known to fill it and that isn't too much.
-        let most = if c.most <= LARGEST / one { c.most } else { 0 };
-        len.max(most).max((GROWING / one).max(4))
-    };
-    for c in classes.iter_mut() {
-        let Some(l) = c.list.filter(|_| !c.bad) else {
-            c.bad = true;
-            continue;
-        };
-        c.bad |= p.types.slots(p.types.item(l)).iter().any(|s| s.is_ref()) || size(l) == 0;
-        for at in &c.sites {
-            let (From::New(len) | From::Copy(_, len)) = sites[at].from;
-            c.bad |= !(0..=LARGEST).contains(&len) || len == 0 && !c.varies;
-            // A loop that is known to add more than there is room for would only start in the frame.
-            c.bad = c.bad || room(c, len) * size(l) > LARGEST || c.varies && c.most > room(c, len);
-        }
-    }
-    if classes.iter().all(|c| c.bad) {
-        return None;
-    }
-
-    let mut alive = Alive { class: &class, inside: &inside, sites: &sites, bad: classes.iter().map(|c| c.bad).collect(), varies: classes.iter().map(|c| c.varies).collect(), words: n.div_ceil(64), check: false, known: HashMap::new() };
-    let end = alive.none();
-    alive.check = true;
-    alive.block(&b.code, 0, end.clone(), &end, &end);
-    classes.iter_mut().zip(alive.bad).for_each(|(c, bad)| c.bad = bad);
-
-    // The frame has room for so many. Then a list and its copy are either both in the frame or both on the heap. Only there
-    // `Alive` knows that the first one can change while a register still stands for the copy. A constant never changes.
-    let mut left = FRAME;
-    for c in classes.iter_mut().filter(|c| !c.bad) {
-        let need: i64 = c.sites.iter().map(|at| {
-            let (From::New(len) | From::Copy(_, len)) = sites[at].from;
-            room(c, len) * size(c.list.unwrap()) + 48
-        }).sum();
-        if need > left { c.bad = true } else { left -= need }
-    }
-    loop {
-        let mut again = false;
-        for &(_, r, a) in &copies {
-            let (to, from) = (class[r as usize], class[a as usize]);
-            if from != usize::MAX && classes[to].bad != classes[from].bad {
-                (classes[to].bad, classes[from].bad) = (true, true);
-                again = true;
+    fn follow_runtime(&mut self, at: usize, out: Option<R>, name: &str, args: &[R], known: &Known) {
+        if let Some(c) = out.and_then(|r| self.of(&r)) {
+            let made = match name {
+                "list" => Some((args[0], known.ints.get(&args[1]).copied())),
+                "reuse" => Some((args[1], known.tables.get(&args[0]).map(|t| t.1))),
+                _ => None,
+            };
+            if let Some((d, len)) = made {
+                if let (Some(&kind), Some(len)) = (known.descs.get(&d), len) {
+                    self.made(at, c, kind, From::New(len));
+                } else {
+                    self.classes[c].bad = true;
+                }
+            } else {
+                self.classes[c].bad |= !CHANGES.contains(&name);
             }
         }
-        if !again {
-            break;
+        for (k, a) in args.iter().enumerate() {
+            if let Some(c) = self.of(a) {
+                self.classes[c].varies |= k == 0 && CHANGES.contains(&name) && name != "unique";
+                self.classes[c].header |= !matches!(name, "unique" | "retain" | "release" | "reuse");
+            }
         }
     }
-    if classes.iter().all(|c| c.bad) {
-        return None;
+    /// All lists of a class have to be of one kind.
+    fn made(&mut self, at: usize, class: usize, kind: u32, from: From) {
+        let c = &mut self.classes[class];
+        c.bad |= c.list.is_some_and(|l| l != kind);
+        c.list = Some(kind);
+        self.sites.insert(at, Site { from, class });
     }
 
-    let mut plan = Plan { start: vec![], now: vec![None; n], sites: HashMap::new(), gone: HashSet::new(), ints };
-    let mut one = vec![None; classes.len()];
-    for at in order {
-        let Site { from, class: k } = sites[&at];
-        let c = &classes[k];
-        if c.bad {
-            continue;
-        }
-        let (From::New(len) | From::Copy(_, len)) = from;
-        b.regs.push(false);
-        let r = b.regs.len() as R - 1;
-        let single = c.sites.len() == 1 && !c.varies;
-        plan.start.push(Inst::Stack { r, list: c.list.unwrap(), room: room(c, len), size: size(c.list.unwrap()), header: c.header || !single, varies: c.varies });
-        if let From::Copy(..) = from {
-            plan.gone.insert(taken[&at]);
-        }
-        plan.sites.insert(at, (r, from, size(c.list.unwrap()) as u32));
-        one[k] = single.then_some(Now::One(r, len));
-    }
-    for r in 0..n {
-        if let Some(c) = classes.get(class[r]).filter(|c| !c.bad) {
-            plan.now[r] = Some(one[class[r]].unwrap_or(if c.varies { Now::Varies } else { Now::Some }));
+    /// How long a copy is. What it copies has to be a constant, or always made anew with the same number of items.
+    fn measure_copies(&mut self, known: &Known) {
+        let found: Vec<_> = self.copies.iter().map(|(&at, x)| (at, *x, known.tables.get(&x.from).copied().or_else(|| self.always_as_long(x.from)))).collect();
+        for (at, x, found) in found {
+            let c = self.class[x.to as usize];
+            match found {
+                Some((kind, len)) => self.made(at, c, kind, From::Copy(x.from, len)),
+                None => self.classes[c].bad = true,
+            }
         }
     }
-    Some(plan)
-}
+    fn always_as_long(&self, r: R) -> Option<(u32, i64)> {
+        let k = self.of(&r)?;
+        let c = &self.classes[k];
+        if c.bad || c.varies || self.copies.values().any(|x| self.class[x.to as usize] == k) {
+            return None;
+        }
+        let mut lens = self.sites.values().filter(|s| s.class == k).map(|s| s.from.len());
+        let first = lens.next()?;
+        lens.all(|n| n == first).then_some((c.list?, first))
+    }
 
-/// Whether some copy that writes this class has no known length yet.
-fn waiting_for(copies: &[(usize, R, R)], sites: &HashMap<usize, Site>, class: &[usize], c: usize) -> bool {
-    copies.iter().any(|(at, r, _)| class[*r as usize] == c && !sites.contains_key(at))
-}
-/// Whether each list in these registers was made by one of the sites.
-fn only_sites(b: &Body, class: &[usize], c: usize, sites: &HashMap<usize, Site>, splits: &dyn Fn(usize, R) -> bool) -> bool {
-    let mut only = true;
-    numbered(&b.code, &mut 0, &mut |at, i| {
-        let fine = match i {
-            Inst::Copy(_, a) => sites.contains_key(&at) || !splits(at, *a) && class[*a as usize] == c,
-            Inst::Runtime(_, "unique", ..) => true,
-            _ => sites.contains_key(&at),
-        };
-        if !fine {
-            registers(&mut shallow(i), &mut |r, w| only &= !w || class[*r as usize] != c);
+    /// Only plain items, and not too many of them.
+    fn fit(&mut self, p: &Program) {
+        let mut order: Vec<usize> = self.sites.keys().copied().collect();
+        order.sort_unstable();
+        for at in order {
+            self.classes[self.sites[&at].class].sites.push(at);
         }
-    });
-    only && !(0..b.params).any(|r| class[r] == c)
+        for c in &mut self.classes {
+            let Some(l) = c.list.filter(|_| !c.bad) else {
+                c.bad = true;
+                continue;
+            };
+            c.size = p.layout(l).size as i64;
+            c.bad = c.size == 0 || p.types.slots(p.types.item(l)).iter().any(|s| s.is_ref()) || c.sites.iter().any(|at| {
+                let len = self.sites[at].from.len();
+                !(0..=LARGEST).contains(&len) || len == 0 && !c.varies || c.room(len) * c.size > LARGEST
+            });
+        }
+    }
+
+    /// Nothing else may still need a list where it changes, or where its place is used again.
+    fn stay_apart(&mut self, b: &Body) {
+        let bad = self.classes.iter().map(|c| c.bad).collect();
+        let varies = self.classes.iter().map(|c| c.varies).collect();
+        let mut alive = Alive { class: &self.class, inside: &self.inside, sites: &self.sites, bad, varies, words: b.regs.len().div_ceil(64), check: false, known: HashMap::new() };
+        let end = alive.none();
+        alive.check = true;
+        alive.block(&b.code, 0, end.clone(), &end, &end);
+        let bad = alive.bad;
+        self.classes.iter_mut().zip(bad).for_each(|(c, bad)| c.bad = bad);
+    }
+
+    /// The frame has room for so many. Then a list and its copy are either both in the frame or both on the heap. Only there
+    /// `Alive` knows that the first one can change while a register still stands for the copy. A constant never changes.
+    fn divide_frame(&mut self) {
+        let mut left = FRAME;
+        for c in self.classes.iter_mut().filter(|c| !c.bad) {
+            let need: i64 = c.sites.iter().map(|at| c.room(self.sites[at].from.len()) * c.size + 48).sum();
+            if need > left { c.bad = true } else { left -= need }
+        }
+        let mut again = true;
+        while std::mem::take(&mut again) {
+            for x in self.copies.values() {
+                let (to, from) = (self.class[x.to as usize], self.class[x.from as usize]);
+                if from != usize::MAX && self.classes[to].bad != self.classes[from].bad {
+                    (self.classes[to].bad, self.classes[from].bad) = (true, true);
+                    again = true;
+                }
+            }
+        }
+    }
+
+    /// Gives each list that is left its place.
+    fn places(&self, b: &mut Body, ints: HashMap<R, i64>) -> Plan {
+        let mut plan = Plan { start: vec![], now: vec![None; self.class.len()], sites: HashMap::new(), gone: HashSet::new(), ints };
+        for (k, c) in self.classes.iter().enumerate().filter(|(_, c)| !c.bad) {
+            let single = c.sites.len() == 1 && !c.varies;
+            let mut now = if c.varies { Now::Varies } else { Now::Some };
+            for at in &c.sites {
+                let from = self.sites[at].from;
+                b.regs.push(false);
+                let r = b.regs.len() as R - 1;
+                plan.start.push(Inst::Stack { r, list: c.list.unwrap(), room: c.room(from.len()), size: c.size, header: c.header || !single, varies: c.varies });
+                if let From::Copy(..) = from {
+                    plan.gone.insert(self.copies[at].retain);
+                }
+                plan.sites.insert(*at, (r, from, c.size as u32));
+                if single {
+                    now = Now::One(r, from.len());
+                }
+            }
+            plan.now.iter_mut().zip(&self.class).filter(|(_, x)| **x == k).for_each(|(n, _)| *n = Some(now));
+        }
+        plan
+    }
 }
 
 // ---- What is still needed ----

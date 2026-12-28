@@ -90,3 +90,7 @@ function main() { recur(1) }
 enum Maybe { None, Many(Wide[32768]) }
 type Wide = { x: int, y: int }
 => 1: this array needs more than 65535 values
+---
+const N = BASE.sum()
+const BASE: int[N] = [2, 3]
+=> 2: `N` needs to be a whole-number constant to size an array

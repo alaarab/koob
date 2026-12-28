@@ -67,3 +67,10 @@ const WIDTH_IN_CELLS = columns()
 function columns(): int { return 2 }
 function pair(): int[WIDTH_IN_CELLS] { return [3, 5] }
 test("sizes from constants", () => { expect(pair()[1]).toBe(5) })
+
+const TOTAL = COSTS.sum()
+const COSTS: int[WIDTH_IN_CELLS] = [2, 3]
+test("a size from a sized array", () => {
+  const a: int[TOTAL] = fill(2)
+  expect(a.sum()).toBe(10)
+})

@@ -366,6 +366,12 @@ impl Given {
 
 static PROGRAMS: AtomicU32 = AtomicU32::new(1);
 
+#[derive(Default)]
+struct Sizes {
+    known: HashMap<Sym, i64>,
+    needed: cell::Cell<Option<Sym>>,
+}
+
 pub struct Program<'a> {
     /// Those that a file has come first, and then those that are made out of `generics`. The same
     /// goes for structs and enums.
@@ -396,7 +402,7 @@ pub struct Program<'a> {
     pub changing: Changing,
     pub names: &'a Names,
     sources: Vec<&'a File>,
-    sizing: bool,
+    sizing: Option<&'a Sizes>,
     pub types: Types,
     pub len: Sym,
     /// Types that a definition uses without naming them: whether it is a test, its number, and
@@ -604,9 +610,44 @@ impl<'a> Program<'a> {
             if let Kind::Int(n) = c.value.kind { return Some(n); }
         }
         if let Some(&n) = self.tables.numbers.borrow().get(&i) { return Some(n); }
-        if self.sizing { return None; }
+        if let Some(s) = self.sizing {
+            if let Some(&n) = s.known.get(&c.name) {
+                self.tables.numbers.borrow_mut().insert(i, n);
+                return Some(n);
+            }
+            s.needed.set(Some(c.name));
+            return None;
+        }
+        // A size may be computed from an array whose size also needs
+        // evaluating. Finish the inner size first without recursive checks.
+        let mut sizes = Sizes::default();
+        for (&k, &n) in self.tables.numbers.borrow().iter() {
+            sizes.known.insert(self.consts[k].1.name, n);
+        }
+        let mut pending = vec![c.name];
+        while let Some(&name) = pending.last() {
+            if sizes.known.contains_key(&name) {
+                pending.pop();
+            } else if let Some(values) = self.compute_sizes(name, &sizes) {
+                if !values.contains_key(&name) { return None; }
+                sizes.known.extend(values);
+            } else {
+                let next = sizes.needed.take()?;
+                if pending.contains(&next) { return None; }
+                pending.push(next);
+            }
+        }
+        let mut numbers = self.tables.numbers.borrow_mut();
+        for (name, n) in sizes.known {
+            if let Some(&Global::Const(j)) = self.by_name.get(&name) {
+                numbers.insert(j, n);
+            }
+        }
+        numbers.get(&i).copied()
+    }
+    fn compute_sizes(&self, name: Sym, sizes: &Sizes) -> Option<HashMap<Sym, i64>> {
         let mut names = HashSet::new();
-        let mut todo = vec![c.name];
+        let mut todo = vec![name];
         todo.extend(self.consts.iter().filter(|(_, c)| self.names.plain(c.name) == "FLOAT_BITS").map(|(_, c)| c.name));
         while let Some(n) = todo.pop() {
             if !names.insert(n) { continue; }
@@ -628,16 +669,14 @@ impl<'a> Program<'a> {
             consts: f.consts.iter().filter(|x| names.contains(&x.name)).cloned().collect(),
             ..File::default()
         }).collect();
-        let p = check_program(&files.iter().collect::<Vec<_>>(), self.names, None, true).ok()?;
-        let mut numbers = self.tables.numbers.borrow_mut();
+        let p = check_program(&files.iter().collect::<Vec<_>>(), self.names, None, Some(sizes)).ok()?;
+        let mut numbers = HashMap::new();
         for (k, (_, source)) in p.consts.iter().enumerate() {
             if p.tables.types[k].get() == Some(Ty::Int) && p.tables.init[k].is_some() {
-                if let Some(&Global::Const(j)) = self.by_name.get(&source.name) {
-                    numbers.insert(j, p.tables.values[k][0]);
-                }
+                numbers.insert(source.name, p.tables.values[k][0]);
             }
         }
-        numbers.get(&i).copied()
+        Some(numbers)
     }
     fn array_width(&self, t: Ty) -> usize {
         match t {
@@ -1153,10 +1192,10 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names) -> Result<Program<'a>, Ve
 }
 /// The same for a page, whose state has this name.
 pub fn check_with<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>) -> Result<Program<'a>, Vec<(usize, Error)>> {
-    check_program(files, names, state, false)
+    check_program(files, names, state, None)
 }
 
-fn check_program<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, sizing: bool) -> Result<Program<'a>, Vec<(usize, Error)>> {
+fn check_program<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, sizing: Option<&'a Sizes>) -> Result<Program<'a>, Vec<(usize, Error)>> {
     let mut errors = vec![];
     let mut p = Program {
         sizing,

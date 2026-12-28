@@ -77,3 +77,16 @@ fn small_lists_stay_right_through_edits_and_faster_code() {
     assert!(s.call("down", [10_000.into()]).unwrap().int() < 1000);
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// Each loop inside of another one adds to the work of the compiler, and doesn't multiply it.
+#[test]
+fn many_loops_inside_of_each_other_compile_soon() {
+    let file = std::env::temp_dir().join(format!("{NAME}-nested-{}.{NAME}", std::process::id()));
+    let open: String = (0..40).map(|k| format!("for (let i{k} = 0; i{k} < n; i{k}++) {{ let t{k} = [i{k}, n]\nt{k}[0] += sums[1]\nsums[i{k} & 1] += t{k}[0]\n")).collect();
+    std::fs::write(&file, format!("function nest(n: int): int {{ let sums = [1, 2]\n{open}{}return sums[0] + sums[1] }}", "}".repeat(40))).unwrap();
+    let start = std::time::Instant::now();
+    let s = Script::load(&file).unwrap();
+    assert_eq!(s.call("nest", [1.into()]).unwrap().int(), 3 + 40 * 2);
+    std::fs::remove_file(&file).unwrap();
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}

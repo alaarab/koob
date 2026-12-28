@@ -406,7 +406,7 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
         return None;
     }
 
-    let mut alive = Alive { class: &class, inside: &inside, sites: &sites, bad: classes.iter().map(|c| c.bad).collect(), varies: classes.iter().map(|c| c.varies).collect(), words: n.div_ceil(64), check: false };
+    let mut alive = Alive { class: &class, inside: &inside, sites: &sites, bad: classes.iter().map(|c| c.bad).collect(), varies: classes.iter().map(|c| c.varies).collect(), words: n.div_ceil(64), check: false, known: HashMap::new() };
     let end = alive.none();
     alive.check = true;
     alive.block(&b.code, 0, end.clone(), &end, &end);
@@ -501,6 +501,9 @@ struct Alive<'x> {
     words: usize,
     /// Off while the end of a loop isn't known yet.
     check: bool,
+    /// What each loop needed after it, and then before it. A round of the loop around it only ever adds to the first one,
+    /// so the second one goes on from there. Without this, each loop inside of another one would double the work.
+    known: HashMap<usize, (Set, Set)>,
 }
 type Set = Vec<u64>;
 
@@ -549,14 +552,15 @@ impl Alive<'_> {
                 Inst::Loop(x, _) => {
                     let check = std::mem::replace(&mut self.check, false);
                     // Only what a round needs from the one before can still be missing.
-                    let mut start = self.none();
-                    loop {
+                    let (after, mut start) = self.known.remove(&at).unwrap_or_else(|| (vec![], self.none()));
+                    while after != now {
                         let first = self.block(x, at + 1, start.clone(), &now, &start);
                         if first == start {
                             break;
                         }
                         start = first;
                     }
+                    self.known.insert(at, (now.clone(), start.clone()));
                     self.check = check;
                     if check {
                         self.block(x, at + 1, start.clone(), &now, &start);

@@ -14,6 +14,7 @@ with tempfile.TemporaryDirectory() as folder:
     out = call("new")
     assert "0 failed, 2 passed" in out and "#####.." in out, out
     game = root / "game"
+    assert (game / "AGENTS.md").read_text().startswith(call("guide", "--short"))
     assert f"{name} play ." in (game / "AGENTS.md").read_text()
     assert "0 failed, 2 passed" in call("test", game, "--no-cache")
     assert "All on in 3 moves" in call("run", game, "147")

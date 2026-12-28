@@ -917,6 +917,52 @@ def errors():
     return f"{len(all_of_it)} programs"
 
 
+def check_command():
+    """Type-check the whole program without running its tests or main."""
+    with tempfile.TemporaryDirectory() as d:
+        source = pathlib.Path(d) / f"main.{name}"
+        source.write_text('function main() { expect(false) }\ntest("fails", () => { expect(false) })')
+        run(compiler, "check", d)
+        source.write_text('test("wrong type", () => { if (1) return })')
+        out = run(compiler, "check", source, code=1)
+        assert "the condition should be boolean" in out, out
+    return "valid and invalid programs"
+
+
+def short_guide():
+    """Run every block and compare both sides of every correction with the compiler."""
+    page = run(compiler, "guide", "--short")
+    assert page == (root / "docs/cheatsheet.md").read_text()
+    blocks = re.findall(r"^```js\n(.*?)^```$", page, re.M | re.S)
+    assert len(blocks) >= 6 and page.count("```") == 2 * len(blocks)
+    for i, block in enumerate(blocks):
+        with tempfile.TemporaryDirectory() as d:
+            # The imports example names each file in a comment.
+            files = re.split(rf"^// (\w+\.{name})\n", block, flags=re.M)
+            if len(files) == 1:
+                (pathlib.Path(d) / f"main.{name}").write_text(block)
+            else:
+                assert not files[0]
+                for path, source in zip(files[1::2], files[2::2]):
+                    (pathlib.Path(d) / path).write_text(source)
+            out = run(compiler, "test", d, "--no-cache", timeout=15)
+            assert re.search(r"0 failed, [1-9]\d* passed", out), out
+            if i == 0:
+                assert run(compiler, "run", d) == "Red 3\n"
+                assert "damage stops at zero" in run(compiler, "map", d, "hit", "--tests")
+    rows = re.findall(r"^`([^`]+)` \| `([^`]+)` \| (.+)$", page, re.M)
+    assert len(rows) == 10
+    with tempfile.TemporaryDirectory() as d:
+        source = pathlib.Path(d) / f"main.{name}"
+        for wrong, right, message in rows:
+            source.write_text(wrong)
+            out = run(compiler, "check", source, code=1)
+            assert out.splitlines() == [f"{source}:1: {message}", "1 error"], (wrong, out)
+            source.write_text(right)
+            run(compiler, "check", source)
+    return f"{len(blocks)} programs and {len(rows)} corrections"
+
+
 def guide():
     """Run the guide and the complete examples in the README, including their assertions."""
     text = run(compiler, "guide")
@@ -1098,6 +1144,8 @@ jobs["the example page"] = lambda: page("examples/todo")
 for f in ("trees", "change", "generics", "functions", "numbers"):
     jobs[f"optimized {f}"] = lambda f=f: optimized(f)
 jobs["the guide"] = guide
+jobs["short guide"] = short_guide
+jobs["check command"] = check_command
 jobs["what errors say"] = errors
 jobs["long sum"] = long_sum
 jobs["shared conditions"] = conditions
@@ -1107,6 +1155,7 @@ jobs["a program that runs out of memory"] = memory
 def new():
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "new", f"{d}/app")
+        assert (pathlib.Path(d) / "app/AGENTS.md").read_text() == run(compiler, "guide", "--short")
         return run(compiler, "test", f"{d}/app", "--no-cache").strip()
 jobs["a new program"] = new
 jobs["a new game"] = lambda: run(sys.executable, "tests/new_game.py", compiler).strip()

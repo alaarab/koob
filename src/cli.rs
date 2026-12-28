@@ -11,10 +11,11 @@ const USAGE: &str = concat!(
     "usage: ", env!("CARGO_PKG_NAME"), " COMMAND PATH\n",
     "  new                               make, test and run a puzzle in ./game\n",
     "  new FOLDER --game                 do the same in a new or empty folder\n",
-    "  new FOLDER                        start a program, with notes for AI agents\n",
+    "  new FOLDER                        start a program with the short guide\n",
     "  test [--profile] PATH [--no-cache] [--list]\n",
     "                                    run the tests that an edit could affect\n",
-    "  watch PATH                        run them again on every save\n",
+    "  check PATH                        report mistakes without running the program or tests\n",
+    "  watch PATH                        run tests again on every save\n",
     "  run [--profile] PATH [ARGUMENTS]  run main() right away\n",
     "  --profile                         show CPU time by function and line\n",
     "  build PATH -o FILE                make an optimized executable (needs clang)\n",
@@ -29,7 +30,8 @@ const USAGE: &str = concat!(
     "  impact PATH                       compare saved replays to the first run on every save\n",
     "  impact PATH --against BASE        compare two versions once\n",
     "  web PATH -o DIR                   make a page that plays the game (needs clang and lld)\n",
-    "  guide                             the language and its library on one page, for people and AI agents\n",
+    "  guide                             the language and its library\n",
+    "  guide --short                     examples and common mistakes from the project notes\n",
     "  editor                            show mistakes and failed tests while you type (a language server)\n",
     "PATH is a source file, or a folder of them. A program that greets each line of its input:\n\n",
     "  function greet(name: string): string { return `Hello, ${name}!` }\n",
@@ -50,13 +52,7 @@ test(\"greet\", () => {
   expect(greet(\"Ann\")).toBe(\"Hello, Ann!\")
 })
 ";
-const AGENTS: &str = concat!("\
-This program is written in a language that looks like TypeScript, and isn't. Run `", env!("CARGO_PKG_NAME"), " guide` before
-you write any of it: one page has the whole language and its library.
-
-- `", env!("CARGO_PKG_NAME"), " test .` checks everything and runs the tests. Do that after each change.
-- `", env!("CARGO_PKG_NAME"), " run .` runs `main`.
-");
+const AGENTS: &str = include_str!("../docs/cheatsheet.md");
 
 fn create(args: &[String]) -> Result<(), String> {
     let (folder, game) = match args {
@@ -80,7 +76,7 @@ fn create(args: &[String]) -> Result<(), String> {
         if std::fs::read_dir(dir).map_err(why)?.next().is_some() {
             return Err(format!("{folder} must be empty to start a game"));
         }
-        notes += &format!("- `{NAME} run . 14` presses lights 1 and 4. `{NAME} play .` runs the game in a browser.\n");
+        notes += &format!("\n- `{NAME} run . 14` presses lights 1 and 4. `{NAME} play .` runs the game in a browser.\n");
         include_str!("starter.txt")
     } else {
         FIRST
@@ -91,7 +87,7 @@ fn create(args: &[String]) -> Result<(), String> {
         return Err(format!("{} already exists", dir.join(f.0).display()));
     }
     files.iter().try_for_each(|f| std::fs::write(dir.join(f.0), f.1)).map_err(why)?;
-    println!("made {}, and AGENTS.md for AI agents", dir.join(code).display());
+    println!("made {}, and AGENTS.md with the short guide", dir.join(code).display());
     if game {
         let start = Instant::now();
         jit::init(&[]);
@@ -461,6 +457,9 @@ pub fn main() {
     if args == ["editor"] {
         return editor::serve();
     }
+    if args == ["guide", "--short"] {
+        return print!("{AGENTS}");
+    }
     if args == ["guide"] {
         return print!("{}", include_str!("../GUIDE.md"));
     }
@@ -490,6 +489,10 @@ pub fn main() {
         if profile { jit::profile::enable(p.file_names()); }
     };
     let code = match (cmd.as_str(), rest) {
+        ("check", []) => {
+            refresh(&mut p);
+            !p.check(|_| ()) as i32
+        }
         ("watch", []) => match on_save(&mut p, |_| (), |p, start| { p.test(start, true, false); }) {
             Ok(()) => 0,
             Err(e) => fail(&format!("{path}: {e}")),

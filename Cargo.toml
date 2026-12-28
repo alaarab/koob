@@ -7,7 +7,7 @@ description = "A small typed language for games, web pages and tools, written li
 keywords = ["language", "compiler", "scripting", "gamedev"]
 categories = ["compilers", "game-development", "command-line-utilities"]
 readme = "README.md"
-include = ["/src", "/build.rs", "/examples", "/GUIDE.md", "/README.md", "/LICENSE-*"]
+include = ["/src", "/build.rs", "/examples", "/GUIDE.md", "/docs/cheatsheet.md", "/README.md", "/LICENSE-*"]
 repository = "https://github.com/alaarab/koob"
 default-run = "koob"
 

@@ -1,5 +1,7 @@
 # Koob
 
+[Cheat sheet](docs/cheatsheet.md) (`koob guide --short`) · [Full guide](GUIDE.md)
+
 A small typed language for games, web pages and tools, written like JavaScript and TypeScript. Tests rerun
 within milliseconds of a save, and the same program runs at once, as an optimized executable, as
 a web page, or inside a Rust program.

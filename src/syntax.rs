@@ -1982,6 +1982,9 @@ impl<'a> Parser<'a, '_> {
     }
     /// `test("name", { Clock: 5 }, () => { ... })`, where the middle part can be left out.
     fn test(&mut self, line: u32) -> Res<Test> {
+        if matches!(self.peek(), Tok::Str(_)) {
+            return Err(Error { line, msg: r#"write a test as `test("name", () => { expect(true) })`"#.into() });
+        }
         self.need("(")?;
         let Tok::Str(name) = self.peek() else { return self.fail("expected the test's name") };
         self.pos += 1;

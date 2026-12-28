@@ -49,7 +49,9 @@ test("Space lifts once", () => {
 ## Programs
 
 `koob new` creates, tests and runs a game. `koob new app` starts a CLI project. `koob run .` calls `main()`. `koob build . -o app` builds it.
-Memory defaults to half of RAM. Set `MAX_MEMORY` in GB.
+Memory defaults to half of RAM. On Linux, Koob also accounts for detected cgroup limits.
+If your Rust host runs third-party scripts or row rules, set `MAX_MEMORY` in GB before starting the host
+to give them a smaller budget, for example `MAX_MEMORY=0.25` for 256 MiB.
 
 ```js
 type Item = { name: string, price: number, tags: string[] }

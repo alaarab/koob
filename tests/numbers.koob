@@ -148,3 +148,21 @@ test("arithmetic that wraps around", () => {
   // What fits is the same as without it.
   for (let i = -5; i < 5; i++) expect(i *% 7 -% i +% 3 == i * 7 - i + 3)
 })
+
+function members(set: int): int[] {
+  let out: int[] = []
+  while (set != 0) {
+    out.push(Math.lowestBit(set))
+    set &= set -% 1
+  }
+  return out
+}
+test("bits of an int", () => {
+  const least = -9223372036854775807 - 1
+  expect([1, 2, 12, -1, least, 0].map(x => Math.lowestBit(x)) == [0, 1, 2, 0, 63, 64])
+  expect([1, 2, 12, -1, least, 0].map(x => Math.highestBit(x)) == [0, 1, 3, 63, 63, -1])
+  expect([1, 2, 12, -1, least, 0].map(x => Math.countBits(x)) == [1, 1, 2, 64, 1, 0])
+  expect(members(0x8001 | least) == [0, 15, 63] && members(0) == [])
+  expect(members(-1).length == 64)
+  for (let i = 0; i < 64; i++) expect(Math.lowestBit(-1 << i) == i && Math.highestBit(1 << i) == i && Math.countBits((1 << i) -% 1) == i)
+})

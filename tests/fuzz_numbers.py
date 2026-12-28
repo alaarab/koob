@@ -90,6 +90,7 @@ function show(a: int, b: int, x: number) uses Console {{
   w[1] -%= b
   w[2] *%= b
   console.log(a +% b, a -% b, a *% b, w[0] == a +% b, w[1] == a -% b, w[2] == a *% b, fold(a, b))
+  console.log(Math.lowestBit(a), Math.highestBit(a), Math.countBits(a), Math.lowestBit(a & b), Math.highestBit(a & b), Math.countBits(a & b))
   console.log(Math.sin(x), Math.cos(x), Math.hypot(x, 0), parseFloat(String(x)) == x)
 }}
 function main() uses Console {{
@@ -114,11 +115,13 @@ function main() uses Console {{
             h = wrap((h ^ (b >> k & 0xff)) * 0x100000001b3)
         fold = h ^ wrap(b + sum(a * k - b for k in range(9)))
         want.append(f"{wrap(a + b)} {wrap(a - b)} {wrap(a * b)} true true true {fold}")
+        places = lambda n: f"{(n & -n).bit_length() - 1 if n else 64} {(n % (1 << 64)).bit_length() - 1} {(n % (1 << 64)).bit_count()}"
+        want.append(f"{places(a)} {places(a & b)}")
         want.append((math.sin(x), math.cos(x), abs(x)))
     for n in rnd.sample(range(len(lines)), 6):
         a, b, x = lines[n].split()
         source.append(f"  show({literal(int(a))}, {literal(int(b))}, {x})")
-        want.extend(want[3 * n:3 * n + 3])
+        want.extend(want[4 * n:4 * n + 4])
     source.append(motion())
     want.append("true true")
     source.append(trail(bits))

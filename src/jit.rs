@@ -1153,6 +1153,13 @@ impl Gen<'_, '_, '_> {
                     ir::Un::Floor => i.floor(a),
                     ir::Un::Ceil => i.ceil(a),
                     ir::Un::ToFloat => i.fcvt_from_sint(F64, a),
+                    ir::Un::LowestBit => i.ctz(a),
+                    ir::Un::CountBits => i.popcnt(a),
+                    ir::Un::HighestBit => {
+                        let zeros = i.clz(a);
+                        let most = self.b.ins().iconst(I64, 63);
+                        self.b.ins().isub(most, zeros)
+                    }
                 };
                 self.set(*r, v);
             }

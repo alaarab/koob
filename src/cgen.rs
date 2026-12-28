@@ -844,6 +844,10 @@ impl<'a> Out<'a> {
                 Un::Floor => format!("r{r} = __builtin_floor(r{a});"),
                 Un::Ceil => format!("r{r} = __builtin_ceil(r{a});"),
                 Un::ToFloat => format!("r{r} = (double)r{a};"),
+                // C leaves both open for 0.
+                Un::LowestBit => format!("r{r} = r{a} ? __builtin_ctzll(r{a}) : 64;"),
+                Un::HighestBit => format!("r{r} = r{a} ? 63 - __builtin_clzll(r{a}) : -1;"),
+                Un::CountBits => format!("r{r} = __builtin_popcountll(r{a});"),
                 Un::ToSingle | Un::Round => format!("r{r} = (double)(float)r{a};"),
             },
             Inst::Load(r, at, s) if self.apart.contains(at) => format!("r{r} = *({} *)(r{at}_{} + r{at}_at);", cell_type(s.cell), s.from),

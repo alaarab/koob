@@ -32,7 +32,15 @@ pub enum Bin {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Un { Not, FNeg, FAbs, Sqrt, Floor, Ceil, ToFloat, ToSingle, Round }
+pub enum Un {
+    Not, FNeg, FAbs, Sqrt, Floor, Ceil, ToFloat, ToSingle, Round,
+    /// The place of a bit from 0 to 63, or 64 and -1 if there is none, and how many are set.
+    LowestBit, HighestBit, CountBits,
+}
+impl Un {
+    /// Whether the result is an Int.
+    pub fn gives_int(self) -> bool { matches!(self, Un::Not | Un::LowestBit | Un::HighestBit | Un::CountBits) }
+}
 
 /// A slot of an item: the type of the list, how far into the item, and how it is stored.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -321,6 +329,9 @@ fn given_body(p: &Program, i: usize, at: i64) -> Body {
 fn inline(name: &str) -> Option<Un> {
     Some(match name {
         "sqrt" => Un::Sqrt,
+        "lowest_bit" => Un::LowestBit,
+        "highest_bit" => Un::HighestBit,
+        "count_bits" => Un::CountBits,
         _ => return None,
     })
 }
@@ -574,7 +585,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         if float { self.round(r) } else { r }
     }
     fn un(&mut self, op: Un, a: R) -> R {
-        let r = self.reg(!matches!(op, Un::Not));
+        let r = self.reg(!op.gives_int());
         let op = if op == Un::ToFloat && self.p.single { Un::ToSingle } else { op };
         self.emit(Inst::Un(op, r, a));
         if op == Un::Sqrt { self.round(r) } else { r }
@@ -2445,7 +2456,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let mut regs: Vec<R> = vals.iter().map(|v| v.regs[0]).collect();
                 if let Some(op) = inline(name) {
                     let r = self.un(op, regs[0]);
-                    return self.val(Ty::Float, r);
+                    return self.val(ret, r);
                 }
                 if CAN_FAIL.contains(&name) {
                     let loc = self.loc(line);

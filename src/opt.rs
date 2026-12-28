@@ -918,6 +918,19 @@ impl<'p, 'a> Opt<'p, 'a> {
                     self.says[v as usize] = Says::Not(x);
                     let k = self.known(x).map(|n| 1 - n);
                     self.narrow(v, k.unwrap_or(0), k.unwrap_or(1));
+                } else if op.gives_int() {
+                    let ((low, high), known) = (self.range[x as usize], self.known(x));
+                    let some = low > 0 || high < 0;
+                    let (from, to) = match op {
+                        Un::LowestBit => known.map_or((0, 64 - some as i64), |n| (n.trailing_zeros() as i64, n.trailing_zeros() as i64)),
+                        Un::HighestBit => {
+                            let at = |n: i64| 63 - n.leading_zeros() as i64;
+                            // Of numbers that aren't negative, a larger one never has a lower highest bit.
+                            if low >= 0 { (at(low), at(high)) } else { (known.map_or(some as i64 - 1, at), 63) }
+                        }
+                        _ => known.map_or((some as i64, 64), |n| (n.count_ones() as i64, n.count_ones() as i64)),
+                    };
+                    self.narrow(v, from, to);
                 }
                 self.give(out, r, v, Inst::Un(op, r, a));
             }

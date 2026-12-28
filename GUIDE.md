@@ -121,6 +121,8 @@ test("reading in order", () => {
 `Math.trunc(a / b)` and `Math.floor(a / b)` give exact integer quotients of ints. `%` follows the dividend's sign.
 Integer overflow and integer division by zero stop execution. `& | ^ ~ << >>` operate on 64 bits. Mask for 32.
 `+% -% *%` keep the lowest 64 bits instead of stopping, for hashes and random numbers: `h = (h ^ byte) *% 0x100000001b3`. Also `+%= -%= *%=`.
+`Math.lowestBit(x)` and `Math.highestBit(x)` give the place of a bit from 0 to 63, or 64 and -1 for `x == 0`. `Math.countBits(x)` counts those that are set.
+An int can hold a set of 64 members: `while (set != 0) { visit(Math.lowestBit(set)); set &= set -% 1 }`.
 
 ```js
 const FLOAT_BITS = 32

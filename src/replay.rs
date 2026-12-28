@@ -14,9 +14,16 @@ extern "C" {
 }
 
 #[derive(PartialEq)]
+struct Argument {
+    ty: Ty,
+    at: usize,
+    boxed: bool,
+}
+
+#[derive(PartialEq)]
 enum Kind {
     Struct(Vec<(String, Ty, usize)>),
-    Enum(Vec<(String, Vec<(Ty, usize)>)>),
+    Enum(Vec<(String, Vec<Argument>)>),
     List(Ty),
     Map(Ty, Ty),
     Plain,
@@ -58,8 +65,15 @@ impl Schema {
                     (p.names.plain(name), t, at)
                 }).collect()),
                 Ty::Enum(e) => Kind::Enum(p.types.enums[e as usize].cases.iter().map(|c| {
-                    todo.extend(c.fields.iter().map(|f| f.0));
-                    (p.names.plain(c.name), c.fields.clone())
+                    let args = c.fields.iter().zip(&c.boxed).map(|(&(storage, at), &boxed)| {
+                        let ty = match (boxed, storage) {
+                            (true, Ty::List(l)) => p.types.item(l),
+                            _ => storage,
+                        };
+                        todo.push(ty);
+                        Argument { ty, at, boxed }
+                    }).collect();
+                    (p.names.plain(c.name), args)
                 }).collect()),
                 Ty::List(l) => {
                     let item = p.types.item(l);
@@ -107,6 +121,15 @@ impl<'a> Value<'a> {
     fn shape(self) -> &'a Shape { &self.schema.types[&self.ty] }
     fn part(self, ty: Ty, at: usize) -> Self {
         Self { ty, slots: &self.slots[at..], ..self }
+    }
+    // A case can gain or lose a recursive box as other cases change.
+    // Decode each side in its own layout before comparing the argument.
+    fn argument<'b>(self, arg: &Argument, slots: &'b mut Vec<&'a [u8]>) -> Result<Value<'b>, String> where 'a: 'b {
+        if !arg.boxed { return Ok(self.part(arg.ty, arg.at)); }
+        let mut data = self.slots[arg.at];
+        if word(&mut data) != 1 { return Err("missing recursive argument in replay".into()); }
+        *slots = self.schema.slots(arg.ty, &mut data);
+        Ok(Value { schema: self.schema, ty: arg.ty, slots })
     }
     fn show(self) -> String {
         let get = || i64::from_ne_bytes(self.slots[0].try_into().unwrap());
@@ -183,8 +206,11 @@ impl<'a> Value<'a> {
             (Kind::Enum(left), Kind::Enum(right)) if self.show() == other.show() => {
                 let (case, old) = &left[i64::from_ne_bytes(self.slots[0].try_into().unwrap()) as usize];
                 let (_, new) = &right[i64::from_ne_bytes(other.slots[0].try_into().unwrap()) as usize];
-                for (i, (&(t, at), &(u, to))) in old.iter().zip(new).enumerate() {
-                    if let Some(d) = self.part(t, at).difference(other.part(u, to), &format!("{path}.{case}[{i}]"), depth + 1)? { return Ok(Some(d)); }
+                for (i, (x, y)) in old.iter().zip(new).enumerate() {
+                    let (mut a, mut b) = (vec![], vec![]);
+                    let x = self.argument(x, &mut a)?;
+                    let y = other.argument(y, &mut b)?;
+                    if let Some(d) = x.difference(y, &format!("{path}.{case}[{i}]"), depth + 1)? { return Ok(Some(d)); }
                 }
                 if old.len() != new.len() {
                     return Ok(Some(format!("{path}.{case}.length: {} -> {}", old.len(), new.len())));

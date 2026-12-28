@@ -14,7 +14,7 @@ function step(w: int, input: int): int {
 }
 """
 
-def difference(before, after, command, tick, path, left, right):
+def compare_versions(before, after, command):
     with tempfile.TemporaryDirectory() as folder:
         old, new = (Path(folder) / name for name in ("old", "new"))
         for at, text in [(old, before), (new, after)]:
@@ -22,9 +22,13 @@ def difference(before, after, command, tick, path, left, right):
             (at / ("main." + Path(compiler).stem)).write_text(text)
             (at / "replays" / "a.play").write_text(command)
         r = subprocess.run([compiler, "impact", new, "--against", old], capture_output=True, text=True, timeout=20)
-        out = r.stdout + r.stderr
-        assert r.returncode == 1 and "1 of 1 replays changed" in out, out
-        assert f"first difference at tick {tick}" in out and f"{path}: {left} -> {right}" in out, out
+        return r.returncode, r.stdout + r.stderr
+
+
+def difference(before, after, command, tick, path, left, right):
+    code, out = compare_versions(before, after, command)
+    assert code == 1 and "1 of 1 replays changed" in out, out
+    assert f"first difference at tick {tick}" in out and f"{path}: {left} -> {right}" in out, out
 
 
 # An enum's first case can change its meaning while retaining the value 0.
@@ -41,6 +45,30 @@ function step(w: Mode, input: int): Mode { return w }
 """
 difference(mode, mode.replace("Calm, Mad", "Mad, Calm").replace("Mode.Calm", "Mode.Mad"),
            "input 0\n1\n", 0, "world", "Mode.Calm", "Mode.Mad")
+
+# A new recursive case can put an existing payload into a one-item
+# box without changing its logical value. A real list is still a list.
+flat = """enum World { A(State), C }
+enum State { X, Y }
+function start(): World { return World.A(State.X) }
+function step(w: World, input: int): World { return w }
+"""
+deep = flat.replace("X, Y", "X, Y, Z(World)")
+
+
+def payload(text, n):
+    return text.replace("X, Y", "X(int), Y").replace("State.X", f"State.X({n})")
+
+
+for old, new in [(flat, deep), (deep, flat)]:
+    code, out = compare_versions(old, new, "input 1\n1\n")
+    assert code == 0 and "0 of 1 replays changed" in out, out
+    difference(old, new.replace("State.X", "State.Y"), "input 1\n1\n", 0, "world.A[0]", "State.X", "State.Y")
+    code, out = compare_versions(payload(old, 43), payload(new, 43), "input 1\n1\n")
+    assert code == 0 and "0 of 1 replays changed" in out, out
+    difference(payload(old, 43), payload(new, 42), "input 1\n1\n", 0, "world.A[0].X[0]", "43", "42")
+listed = flat.replace("A(State)", "A(State[])").replace("A(State.X)", "A([State.X])")
+difference(deep, listed, "input 1\n1\n", 0, "world.A[0]", "State.X", "State[]")
 
 # A game can expose its result separately, or only show it on the canvas.
 base = source.replace("RATE", "1")

@@ -38,11 +38,25 @@ void rt_free(int64_t);
     run->steps -= (end > i ? end - i : 0) + 1;
 #define COUNT_STEP(line) if (__builtin_expect(--run->steps < 0, 0)) rt_out_of_steps(line);
 "#;
-/// These do the usual case without a call.
+/// These do the usual case without a call, where the loop around it can reuse the length.
+/// The runtime still handles growth, sharing, shifting, references and errors.
 const QUICK: &str = r#"
 static inline void quick_retain(int64_t x) { keep(OBJ(x)); }
 static inline void quick_release(int64_t x) { if (let_go(OBJ(x))) rt_free(x); }
 static inline int64_t quick_unique(int64_t x, int64_t d) { return OBJ(x)->count == 1 ? x : rt_unique(x, d); }
+static inline int64_t quick_last(int64_t x) { return OBJ(x)->len - 1; }
+static inline int64_t quick_push(int64_t x, int64_t d) {
+    Obj *o = OBJ(x);
+    if (__builtin_expect(o->count != 1 || o->len == o->cap, 0)) return rt_push(x, d);
+    o->len++;
+    return x;
+}
+static inline int64_t quick_remove(int64_t x, int64_t i, int64_t loc) {
+    Obj *o = OBJ(x);
+    if (i < 0 || i != o->len - 1 || o->desc->refs) return rt_remove(x, i, loc);
+    o->len--;
+    return x;
+}
 "#;
 
 pub enum Target {
@@ -169,23 +183,6 @@ pub(crate) fn hot_header(bindings: &str) -> String {
     part_header(&mut s);
     s.push_str(bindings);
     s.push_str(QUICK);
-    // Keep common operations in the loop where clang can reuse the length.
-    // The runtime still handles growth, sharing, shifting, references and errors.
-    s.push_str(r#"
-static inline int64_t quick_last(int64_t x) { return OBJ(x)->len - 1; }
-static inline int64_t quick_push(int64_t x, int64_t d) {
-    Obj *o = OBJ(x);
-    if (__builtin_expect(o->count != 1 || o->len == o->cap, 0)) return rt_push(x, d);
-    o->len++;
-    return x;
-}
-static inline int64_t quick_remove(int64_t x, int64_t i, int64_t loc) {
-    Obj *o = OBJ(x);
-    if (i < 0 || i != o->len - 1 || o->desc->refs) return rt_remove(x, i, loc);
-    o->len--;
-    return x;
-}
-"#);
     s
 }
 
@@ -878,8 +875,7 @@ impl<'a> Out<'a> {
             },
             Inst::Runtime(out, name, args, _) => {
                 let set = out.map_or(String::new(), |r| format!("r{r} = "));
-                let quick = (self.part || self.hot) && ["retain", "release", "unique"].contains(name)
-                    || self.hot && ["last", "push", "remove"].contains(name);
+                let quick = (self.part || self.hot) && ["retain", "release", "unique", "last", "push", "remove"].contains(name);
                 let how = if quick { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))
             }

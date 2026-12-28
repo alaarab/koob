@@ -58,6 +58,7 @@ pub(crate) struct Run {
     pub steps: i64,
     pub stack_end: usize,
     given: *const i64,
+    call: i64,
 }
 
 /// What the runtime says about a call that failed.

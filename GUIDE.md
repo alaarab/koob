@@ -254,7 +254,8 @@ world = candidate;
   To accept losses after reviewing the error, retry with `{ allowLoss: true }`. The call returns the loss messages.
 - Saves start with `state` and format byte 2. Earlier development saves are rejected.
   The bytes use UTF-8, variable-length signed integers and little-endian floating-point bits at the program's precision.
-  Changing to 32-bit numbers rounds saved numbers to that precision.
+  Restoring a save with `FLOAT_BITS = 32` rounds saved numbers to that precision.
+  A value such as `1e300` becomes infinity without a warning.
   A checksum catches accidents. Check the values yourself before trusting another player's save.
   The file and the allocation budget are each limited to 64 MiB, with a smaller budget for small inputs and a depth limit of 500. Shared lists are written once per occurrence.
 

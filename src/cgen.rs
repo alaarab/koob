@@ -263,7 +263,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String])
         Target::Part(_) => {
             for (i, b) in funcs.iter().zip(&bodies) {
                 let body = invoke(*i, b, "run");
-                writeln!(s, "static void c{i}(const int64_t *a, int64_t *r, Run *restrict run) {{{body} }}").unwrap();
+                writeln!(s, "static void c{i}(const int64_t *a, int64_t *r, Run *run) {{{body} }}").unwrap();
             }
             let calls: Vec<String> = funcs.iter().map(|i| format!("c{i}")).collect();
             let descs: String = (0..o.lists.len()).map(|l| format!("&d{l}, ")).collect();
@@ -613,12 +613,14 @@ impl<'a> Out<'a> {
         self.names.get(&i).cloned().unwrap_or_else(|| format!("f{i}"))
     }
     /// The functions of a `Part` hand on a pointer to what they need of the heap.
+    /// The runtime can also reach run->steps through the active heap while
+    /// hashing or comparing lists, so this pointer must allow aliasing.
     fn head(&self, i: usize, b: &Body) -> String {
         if self.packed.contains(&i) {
-            let run = if self.part { "Run *restrict run, " } else { "" };
+            let run = if self.part { "Run *run, " } else { "" };
             return format!("static {} packed{i}({run}struct args{i} args)", ret_type(&b.returns));
         }
-        let run = if self.hot { Some("Run *restrict run, const int64_t *lines") } else { self.part.then_some("Run *restrict run") };
+        let run = if self.hot { Some("Run *run, const int64_t *lines") } else { self.part.then_some("Run *run") };
         let params: Vec<String> = run.map(String::from).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
         let params = if params.is_empty() { "void".into() } else { params.join(", ") };
         format!("static {} {}({params})", ret_type(&b.returns), self.name(i))

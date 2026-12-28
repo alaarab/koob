@@ -100,6 +100,7 @@ fn wide(s: &Script) -> Result<(), String> {
 }
 
 fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
+    assert_eq!(steps(s, "hashRounds", || [100.into(), 20.into()]), 1 + 101 + 21 + 20 * 101);
     wide(s)?;
     assert!(s.call("unknownNumber", [])?.float().is_nan());
     let rows = s.call("samples", [])?;

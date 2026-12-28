@@ -114,7 +114,7 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     let mut expr = s.call("negative", [])?;
     // A fixed file shared by live code, built code and WebAssembly. The payload
     // of Neg is stored in a one-item list of Expr.
-    let saved = b"state\x01\x01\x02\x01\x04Expr\x03\x03Num\x01\0\0\x03Neg\x01\x05\x01\x04Many\x01\x05\0\x02\x04\x01\x01\0\x0e\x7c\x49\x8a\x3b\x9c\x6d\x69\x0d";
+    let saved = b"state\x02\x01\x02\x01\x12./parts.koob::Expr\x03\x03Num\x01\x00\x00\x03Neg\x01\x05\x01\x04Many\x01\x05\x00\x02\x04\x01\x01\x00\x0e\xb9\x94\x03;\xc5\x9d\xba\xc8";
     assert_eq!(expr.save()?, saved);
     assert_eq!(s.restore(saved)?, expr);
     assert!(expr.arrange("0", &[]).is_err());
@@ -211,8 +211,38 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
 }
 
 fn all(load: impl Fn(&str, Built, &str) -> Result<Script, String>) -> Result<String, String> {
-    let old = load("old", built!("old"), "../save_web/old.koob")?;
-    let new = load("new", built!("new"), "../save_web/new.koob")?;
+    let plain = load("plain", built!("plain"), "../save_web/plain")?;
+    let added = load("added", built!("added"), "../save_web/added")?;
+    let mut world = plain.call("update", [plain.call("start", [])?, plain.make("Input")?, (1.0 / 60.0).into()])?;
+    let tick = world.save()?;
+    for version in [&plain, &added, &plain] {
+        world = version.restore(&world.save()?)?;
+        assert_eq!(world.get("item.id")?.int(), 43);
+        assert_eq!(world.get("bag.rows.0.id")?.int(), 17);
+        assert_eq!(world.save()?, tick);
+    }
+    let deep = load("deep", built!("deep"), "../save_web/deep")?;
+    let (boxed, losses) = deep.restore_report(&tick, None)?;
+    assert_eq!(boxed, deep.call("start", [])?);
+    assert_eq!(losses, ["`World.tree.Expr.Wrap[0].lives` was removed or renamed (old int, new <removed>)"]);
+    assert_eq!(deep.restore(&tick).unwrap_err(), losses[0]);
+    let (flat, losses) = plain.restore_report(&boxed.save()?, None)?;
+    assert_eq!(flat.get("tree.0.n")?.int(), 7);
+    assert_eq!(flat.get("tree.0.lives")?.int(), 0);
+    assert_eq!(losses.len(), 1);
+    assert!(losses[0].contains("World.tree.Expr.Wrap[0].next"));
+    let moved = load("moved", built!("moved"), "../save_web/moved")?;
+    let from = "./main.koob::Item";
+    let to = "./items.koob::Entry";
+    let names = [(from, to), ("./main.koob::Box<./main.koob::Item>", "./main.koob::Box<./items.koob::Entry>")];
+    assert!(moved.restore(&tick).unwrap_err().contains("World.item"));
+    assert!(moved.restore_mapped(&tick, None, &[(from, to), (from, to)]).is_err());
+    assert!(moved.restore_mapped(&tick, None, &[(from, "./main.koob::Part")]).is_err());
+    let (back, losses) = moved.restore_mapped(&tick, None, &names)?;
+    assert!(losses.is_empty());
+    assert_eq!(back, moved.call("start", [])?);
+    let old = load("old", built!("old"), "../save_web/old")?;
+    let new = load("new", built!("new"), "../save_web/new")?;
     let bytes = old.call("start", [])?.save()?;
     let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     assert_eq!(hex, include_str!("../../save_web/start.txt").trim());

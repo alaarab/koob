@@ -115,7 +115,7 @@ function again() {
 }
 // What the player did up to this moment, as a script that plays it again without a window.
 function script() {
-  const out = [], held = new Set();
+  const out = ["# recording"], held = new Set();
   const spots = [{ x: 0, y: 0, down: 0 }, { x: 0, y: 0, down: 0 }];
   // With the step that failed, if one did.
   const end = now + (broken ? 1 : 0);
@@ -145,7 +145,7 @@ function script() {
       Object.assign(spot, { x, y, down: touching });
     }
   }
-  return out.concat(`${(end / 60).toFixed(3)} show world`, "").join("\n");
+  return out.concat(`${(end / 60).toFixed(3)} show world`, "# end recording", "").join("\n");
 }
 const seek = to => { playing = false; attempt(() => go(Math.min(Math.max(to, 0), log.length))); };
 $("toggle").onclick = e => { toggle(); e.target.blur(); };

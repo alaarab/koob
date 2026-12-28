@@ -244,6 +244,11 @@ FAIL never "more than 5 rocks"
 ```
 
 The file in `replays` is a script like the one above, so it can also show values and save pictures.
+A recording that can't be read or parsed fails the test with its path. Empty files and comments
+alone fail too. Write `0` to check just the initial state. Generated recordings have a
+`# recording` header and a `# end recording` line so a cut-off file fails even at a command
+boundary. You can add expectations after that line. A hand-written script can omit the markers.
+In that case a cut at a complete command is indistinguishable from a shorter script.
 `koob test` plays it again from then on, and it passes once the rule holds. Results are cached
 like those of tests.
 
@@ -336,23 +341,32 @@ a difference that lasted only one step.
 ```text
 rules.koob:8: edited const GRAVITY  ·  koob map . GRAVITY --tests
 replays/tap.play: first difference at tick 26, different final state
+  world.players[0].score: 43 -> 42
 1 of 1 replays changed, 0 not compared
 ```
 
 The line points to an edited definition. The comparison can't tell which edit caused the
 difference or what would happen after a move that no replay tried.
-Tick 0 is the result of `start()`. The command compares `hash(world)` there, after each step
-(60 per second) and after each `set`. A tie can miss a hash collision. The final state is the last
-sample in the script, even if the game would continue. A script can choose its next input from the
-world, so the same script can make different moves. Pictures are drawn without writing files.
-This compares game state only. Keep running `koob test` for tests and bot searches.
+Tick 0 is the result of `start()`. Impact compares the actual values there, after each step
+(60 per second) and after each `set`. It matches fields and enum cases by name. It also
+compares a pure `result(world)` function when present, the canvas size and commands from
+`draw(world)`, and console output such as `show`. Automatic draws leave the clock and random
+sequence alone. The report gives the first differing path and values for each recording.
+The final state is the last world in the script. A script can choose its next input from the
+world, so the same script can make different moves.
+
+Pictures are drawn without writing files. Impact compares the picture filename and placement.
+It doesn't compare the image files themselves, browser rendering, audio or frames between ticks.
+Keep running `koob test` for tests and bot searches.
 
 Impact reports added, edited and removed declarations, including changes to imports.
 A removal points to its old location in the baseline.
 The baseline stays in memory until you stop the command. An added, removed or edited script
 is reported separately. A failure can still show the first difference up to that point.
-Each script has the replay test's two-second run limit and room for 65,536 samples.
-The baseline holds up to four million samples in all.
+Each script has the replay test's two-second run limit and room for 65,536 samples
+with up to 64 MiB of data and 500 nested lists. Finding the changed field can descend
+through 1,024 nested values. The baseline holds up to four million
+samples and 512 MiB of data in all. Reaching beyond these limits fails the comparison.
 
 Short scripts share a compiled driver in batches of up to 512. Each still starts a fresh
 game. A script that fails to compile is isolated so its neighbours can still run.

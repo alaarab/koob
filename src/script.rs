@@ -256,6 +256,7 @@ pub(crate) struct Struct {
     /// The file that it is from, if the code comes from files: from its project's folder, and as errors show it, which
     /// built code doesn't know. Two files can have a type of the same name.
     pub home: [String; 2],
+    pub identity: String,
     /// Name, type and first slot.
     pub fields: Vec<(String, Ty, usize)>,
     pub slots: Vec<Slot>,
@@ -263,6 +264,7 @@ pub(crate) struct Struct {
 pub(crate) struct Enum {
     pub name: String,
     pub home: [String; 2],
+    pub identity: String,
     /// Each case's name and the storage type, first slot and boxing of each payload.
     pub cases: Vec<(String, Vec<(Ty, usize, bool)>)>,
     pub slots: Vec<Slot>,
@@ -323,12 +325,14 @@ impl Types {
             structs: p.types.structs.iter().zip(0..).map(|(s, i)| Struct {
                 name: p.shown(s.name, crate::check::Global::Struct(i)),
                 home: files.map(|f| crate::build::home(p, f, Ty::Struct(i))),
+                identity: crate::build::identity(p, files[0], Ty::Struct(i)),
                 fields: s.fields.iter().map(|f| (name(f.0), f.1, f.2)).collect(),
                 slots: s.slots.to_vec(),
             }).collect(),
             enums: p.types.enums.iter().zip(0..).map(|(e, i)| Enum {
                 name: p.shown(e.name, crate::check::Global::Enum(i)),
                 home: files.map(|f| crate::build::home(p, f, Ty::Enum(i))),
+                identity: crate::build::identity(p, files[0], Ty::Enum(i)),
                 cases: e.cases.iter().map(|c| (name(c.name), c.fields.iter().zip(&c.boxed).map(|(&(t, at), &boxed)| (t, at, boxed)).collect())).collect(),
                 slots: e.slots.to_vec(),
             }).collect(),
@@ -1242,7 +1246,7 @@ impl Script {
         p.checked(|program| {
             let roots: Vec<usize> = program.runtime_functions().filter(|&i| program.names.get(program.funcs[i].1.name).starts_with(space)).collect();
             let funcs = reachable(&hash::hash(program).func_calls, roots.iter());
-            version = Some(Version::new(program, program.names, &engine, funcs, [&[]; 2], false));
+            version = Some(Version::new(program, program.names, &engine, funcs, [&p.inside(), &[]], false));
         })?;
         let stamps = p.file_names().into_iter().skip(1).map(Stamp::fixed).collect();
         Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })

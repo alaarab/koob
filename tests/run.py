@@ -619,11 +619,12 @@ def save_web():
     with tempfile.TemporaryDirectory() as d:
         folder = root / "tests/save_web"
         pages = []
-        for version in ("old", "new"):
+        for version in ("old", "new", "plain", "added", "deep", "moved"):
             path = pathlib.Path(d) / version
-            run(compiler, "web", folder / f"{version}.{name}", "-o", path)
+            run(compiler, "web", folder / version, "-o", path)
             pages.append(path / "index.html")
-        got = run("node", folder / "test.mjs", *pages).strip()
+        run("node", folder / "names.mjs", *pages[2:])
+        got = run("node", folder / "test.mjs", *pages[:2]).strip()
         assert got == (folder / "start.txt").read_text().strip(), got
         return "the same bytes as Rust, and a changed program played on"
 
@@ -1136,6 +1137,7 @@ jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/dri
 jobs["late orders"] = lambda: run(sys.executable, "tests/late_orders.py", compiler).strip()
 for case in sorted((root / "tests").glob("map*.py")):
     jobs[case.stem] = lambda case=case: run(sys.executable, case, compiler).strip()
+jobs["invalid replay recordings"] = lambda: run(sys.executable, "tests/replay_files.py", compiler).strip()
 jobs["replay impact"] = lambda: run(sys.executable, "tests/impact.py", compiler).strip()
 jobs["watching replays"] = watch_replays
 jobs["imports that change"] = imports
@@ -1191,7 +1193,7 @@ jobs["Rust documentation examples"] = lambda: run("cargo", "test", "-q", "--rele
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "no_memory").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "no_memory").strip().splitlines()[-1]
 
 
 def timed(name, job):

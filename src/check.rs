@@ -289,7 +289,7 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 40] = [
     // What `drive` uses.
     ("Play.game", &[I], Ty::Unit, 0, "play_game"),
     ("Play.step", &[], Ty::Unit, 0, "play_step"),
-    ("Play.sample", &[I], Ty::Unit, 0, "play_sample"),
+    ("Play\u{1}999999.sample", &[I, Ty::Empty], Ty::Unit, 0, "play_sample"),
     ("Play.record", &[], Ty::Unit, 16, "play_record"),
     ("Play.picture", &[T], Ty::Unit, 16, "play_picture"),
     ("tone", &[F, F, F, F], Ty::Unit, 32, "tone"),
@@ -3193,7 +3193,14 @@ impl<'p, 'a> Checker<'p, 'a> {
                         let (_, params, ret, uses, runtime) = BUILTINS[i];
                         count(params.len())?;
                         for (a, &t) in args.iter().zip(params) {
-                            self.value(a, t, "this argument")?;
+                            // The replay driver passes a one-item list of the world's or result's type.
+                            if t == Ty::Empty {
+                                if !matches!(self.expr(a, Ty::Unit)?, Ty::List(_)) {
+                                    return err(e.line, "expected a list".into());
+                                }
+                            } else {
+                                self.value(a, t, "this argument")?;
+                            }
                         }
                         self.uses(name, uses, e.line)?;
                         if LISTS.contains(&runtime) { p.types.list_of(Ty::Text) } else { ret }

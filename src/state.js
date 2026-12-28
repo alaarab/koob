@@ -50,7 +50,8 @@ const koobState = (() => {
         return { name: key, ...f() };
       });
     }
-    check(utf8.decode(take(5)) === "state" && data[pos++] === 1);
+    check(utf8.decode(take(5)) === "state");
+    if (data[pos++] !== 2) throw Error("this value was saved in another format");
     const single = flag(), size = count();
     spend(size * 1024);
     const type = () => { const t = number(); check(t < size + 4); return t; };
@@ -156,53 +157,122 @@ const koobState = (() => {
     new DataView(out.buffer).setBigUint64(end, sum(out.subarray(0, end)), true);
     return out.slice(0, used);
   }
-  function restore(input) {
+  function restore(input, { moves = [], allowLoss = false } = {}) {
     check(input instanceof Uint8Array && input.length >= 16);
     limit(input.length <= max);
     const file = new Uint8Array(input), data = file.subarray(0, file.length - 8);
     check(sum(data) === new DataView(file.buffer).getBigUint64(data.length, true));
     const src = reader(data, false), old = src.types, { types, single } = schema();
-    const changes = new Set();
-    function note(s) { if (changes.size < 64) changes.add(s); }
+    const changes = [], aliases = new Map();
+    let track = false;
+    function names(table) {
+      const result = new Map();
+      for (const t of table) if (t.name !== undefined) {
+        check(!result.has(t.name));
+        result.set(t.name, t);
+      }
+      return result;
+    }
+    const before = names(old), now = names(types), targets = new Set();
+    for (const [a, b] of moves) {
+      if (!before.has(a) || !now.has(b) || now.has(a) || before.has(b) || aliases.has(a) || targets.has(b))
+        throw Error("name one matching destination for each missing type: " + a + " to " + b);
+      aliases.set(a, b);
+      targets.add(b);
+    }
+    const short = t => t.name.slice(t.name.indexOf("::") + 2);
+    function show(table, t, left = { n: 32 }) {
+      if (!t) return "<removed>";
+      if (--left.n < 0) return "...";
+      if (t.name !== undefined) return t.name.slice(0, 256);
+      if (!t.items) return ["int", "number", "boolean", "string"][t.kind];
+      const args = t.items.map(i => show(table, table[i], left));
+      return t.kind === 6 ? args[0] + "[]" : "Record<" + args.join(", ") + ">";
+    }
+    function lost(path, from, to) {
+      if (changes.length === 64) {
+        changes[63] += " … further losses omitted";
+        track = false;
+        return;
+      }
+      const why = to ? "changed type" : "was removed or renamed";
+      changes.push("`" + path + "` " + why + " (old " + from + ", new " + show(types, to) + ")");
+    }
     function same(a, b) {
       if (b === undefined || !old[a]) return false;
       const x = old[a], y = types[b];
-      return x.kind === y.kind && x.name === y.name && (!x.items || x.items.every((t, i) => same(t, y.items[i])));
+      return x.kind === y.kind && (aliases.get(x.name) ?? x.name) === y.name &&
+        (!x.items || x.items.every((t, i) => same(t, y.items[i])));
     }
-    if (!same(4, 4)) throw Error("the saved type does not match this program");
+    check(old[4]);
+    if (!same(4, 4)) throw Error("root changed type (old " + show(old, old[4]) + ", new " + show(types, types[4]) + "). Name a matching type in moves");
     // Resolve the old names once. Cycles stop at an already planned pair.
-    const plans = new Map(), todo = [];
+    const plans = new Map(), todo = [], moved = new Map();
     function plan(a, b) {
       if (!same(a, b)) b = undefined;
       const key = a + "/" + b;
       if (!plans.has(key)) {
         const pair = { from: old[a], to: types[b] };
         plans.set(key, pair);
+        if (pair.to && aliases.has(pair.from.name)) moved.set(pair.from.name, pair);
         todo.push(pair);
       }
       return plans.get(key);
+    }
+    // A recursive argument lives in a one-item list. The box is storage,
+    // independent of the argument's identity and of its path in a report.
+    function logical(table, f) {
+      if (!f?.box) return f?.type;
+      const list = table[f.type];
+      check(list.kind === 6);
+      return list.items[0];
+    }
+    function field(f, dest) {
+      const a = logical(old, f), b = logical(types, dest);
+      const part = plan(a, b);
+      if (!part.to) track = true;
+      return { part, at: dest?.at, expected: types[b], box: f.box, row: dest?.box && types[dest.type].layout[0] };
     }
     const root = plan(4, 4);
     for (const pair of todo) {
       const { from, to } = pair;
       if (from.fields) pair.fields = from.fields.map(f => {
         const dest = to?.fields.find(g => g.name === f.name);
-        const part = plan(f.type, dest?.type);
-        if (to && !part.to) note("field " + to.name + "." + f.name.slice(0, 128) + (dest ? " changed type" : " was removed or renamed"));
-        return { part, at: dest?.at };
+        return { ...field(f, dest), name: f.name.slice(0, 128) };
       });
       if (from.cases) pair.cases = from.cases.map(c => {
         const i = to?.cases.findIndex(d => d.name === c.name) ?? -1;
-        if (to && i < 0) note("case " + to.name + "." + c.name.slice(0, 128) + " was removed or renamed");
-        const args = c.args.map((f, k) => {
-          const dest = to?.cases[i]?.args[k];
-          const part = plan(f.type, dest?.box === f.box ? dest.type : undefined);
-          if (i >= 0 && !part.to) note("case " + to.name + "." + c.name.slice(0, 128) + " changed arguments");
-          return { part, at: dest?.at };
-        });
-        return { i, args };
+        if (i < 0) track = true;
+        const args = c.args.map((f, k) => field(f, to?.cases[i]?.args[k]));
+        return { i, args, name: c.name.slice(0, 128) };
       });
       if (from.items) pair.items = from.items.map((x, k) => plan(x, to?.items[k]));
+    }
+    // Require the complete shape, including cases absent from this value.
+    const visited = new Set();
+    for (const [a, b] of aliases) {
+      const work = [moved.get(a)];
+      function match(ok) {
+        if (!ok) throw Error("no structural match for " + a + " to " + b);
+      }
+      while (work.length) {
+        const pair = work.pop();
+        if (visited.has(pair)) continue;
+        visited.add(pair);
+        match(pair?.to);
+        if (pair.fields) {
+          match(pair.fields.length === pair.to.fields.length);
+          for (const f of pair.fields) work.push(f.part);
+        }
+        if (pair.cases) {
+          match(pair.cases.length === pair.to.cases.length);
+          for (const c of pair.cases) {
+            match(c.i >= 0 && c.args.length === pair.to.cases[c.i].args.length);
+            for (const f of c.args) work.push(f.part);
+          }
+        }
+        if (pair.items) work.push(...pair.items);
+      }
     }
     // Inline defaults are zero, false, empty text or empty lists. A required
     // recursive child is the exception. Its box must contain exactly one item.
@@ -219,7 +289,19 @@ const koobState = (() => {
       integer(p, slot, layout, at);
       return at + 32;
     }
-    function read(pair, p, slot, layout, depth) {
+    function readField(f, p, slot, layout, depth, path) {
+      if (f.box) {
+        check(src.count() === 1);
+        depth++;
+      }
+      if (track && p && !f.part.to) lost(path, show(old, f.part.from), f.expected);
+      if (p && f.part.to && f.row) {
+        const at = list(f.row, 1, p, slot + f.at, layout);
+        read(f.part, at, 0, f.row, depth, path);
+        complete(f.part.to, at, 0, f.row);
+      } else read(f.part, p, slot + f.at, layout, depth, path);
+    }
+    function read(pair, p, slot, layout, depth, path) {
       check(depth <= 500);
       const { from, to } = pair;
       if (!to) p = 0;
@@ -253,14 +335,18 @@ const koobState = (() => {
         }
         case 4:
           if (!pair.fields.length) check(src.flag() === 0);
-          for (const f of pair.fields) read(f.part, p, slot + f.at, layout, depth + 1);
+          for (const f of pair.fields) readField(f, p, slot, layout, depth + 1, track && path + "." + f.name);
           return;
         case 5: {
           const c = pair.cases[src.number()];
           check(c);
+          if (p && track) {
+            path = (path ? path + "." : "") + short(to) + "." + c.name;
+            if (c.i < 0) lost(path, show(old, from) + "." + c.name);
+          }
           if (c.i < 0) p = 0;
           if (p) integer(p, slot, layout, c.i);
-          for (const f of c.args) read(f.part, p, slot + f.at, layout, depth + 1);
+          for (let k = 0; k < c.args.length; k++) readField(c.args[k], p, slot, layout, depth + 1, track && path + "[" + k + "]");
           return;
         }
       }
@@ -286,6 +372,10 @@ const koobState = (() => {
             last = tag;
             const now = key.cases[tag].i;
             if (now >= 0) indices.push([now, i]);
+            else if (track) {
+              const name = key.cases[tag].name;
+              lost(path + ".keys[" + i + "]." + short(key.to) + "." + name, show(old, key.from) + "." + name);
+            }
           }
           indices.sort((a, b) => a[0] - b[0]);
           kept = indices.length;
@@ -312,21 +402,22 @@ const koobState = (() => {
       const start = list(row, kept, p, slot + k, layout);
       for (let i = 0; i < n; i++) {
         const j = order ? order[i] : i, at = j < 0 ? 0 : start + j * row.step;
-        read(item, at, 0, row, depth + 1);
+        read(item, at, 0, row, depth + 1, track && path + (k ? ".values" : "") + "[" + i + "]");
         if (at) complete(item.to, at, 0, row);
       }
     }
     const at = wasm.state_begin(1);
     try {
-      read(root, at, 0, null, 0);
+      read(root, at, 0, null, 0, root.fields ? short(root.to) : "");
       check(src.done());
+      if (changes.length && allowLoss !== true) throw Error(changes.join("\n"));
       complete(root.to, at, 0, null);
     } catch (e) {
       wasm.state_end(0);
       throw e;
     }
     wasm.state_end(1);
-    return [...changes];
+    return changes;
   }
   return { save, restore };
 })();

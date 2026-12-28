@@ -106,3 +106,52 @@ impl<T: Row> RowRule<T> {
         Err(format!("batch item {item}: {}:{}: {why}", self.file.display(), line.unwrap_or(0)))
     }
 }
+
+/// A typed, immutable C entry emitted alongside the layout it reads.
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct RowEntry(Call);
+
+impl<T: Row> RowRule<T> {
+    /// The target may lay out T differently from the build script. Reject
+    /// the binding at compile time before exposing the C entry.
+    #[doc(hidden)]
+    pub const fn matches(name: &str, stride: usize, fields: &[(&str, usize, u8)]) -> bool {
+        const fn same(a: &str, b: &str) -> bool {
+            if a.len() != b.len() { return false }
+            let mut i = 0;
+            while i < a.len() {
+                if a.as_bytes()[i] != b.as_bytes()[i] { return false }
+                i += 1;
+            }
+            true
+        }
+        if size_of::<T>() != stride || !same(name, T::NAME) || fields.len() != T::FIELDS.len() { return false }
+        let mut i = 0;
+        while i < fields.len() {
+            let f = T::FIELDS[i];
+            let (name, at, kind) = fields[i];
+            if !same(name, f.name) || at != f.offset || kind != f.kind as u8 { return false }
+            i += 1;
+        }
+        true
+    }
+
+    /// # Safety
+    /// The entry must come from build::rows and match the layout of T.
+    #[doc(hidden)]
+    pub unsafe fn built(entry: &'static RowEntry, file: &str, lines: &'static [u32]) -> Result<Self, String> {
+        Ok(Self { heap: Heap::new()?, machine: Some(Machine::Built(lines)), call: entry.0,
+                  file: file.into(), row: PhantomData, limit: LIMIT })
+    }
+}
+
+/// Bind the checked entry made by `build::rows::<Unit>("pick", path)`.
+#[macro_export]
+macro_rules! built_rows {
+    ($name:literal, $row:ty) => {{
+        use $crate::RowEntry as BoundEntry;
+        type BoundRule = $crate::RowRule<$row>;
+        include!(concat!(env!("OUT_DIR"), "/", $name, ".rows.rs"))
+    }};
+}

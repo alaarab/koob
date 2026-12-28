@@ -26,7 +26,7 @@ pub use script::{Args, Batch, Engine, Flat, Gives, List, Object, Quick, RowRule,
 #[doc(hidden)]
 pub use layout::Cell;
 #[doc(hidden)]
-pub use script::{names_of_cases, names_within, Big, Bigs, Name, Part, Rows, Sink, Source, Takes};
+pub use script::{names_of_cases, names_within, Big, Bigs, Name, Part, RowEntry, Rows, Sink, Source, Takes};
 
 /// The language's name, which is also the extension of its files. It comes from Cargo.toml.
 pub const NAME: &str = env!("CARGO_PKG_NAME");

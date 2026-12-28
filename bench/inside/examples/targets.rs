@@ -138,6 +138,12 @@ fn main() -> Result<(), String> {
     let live = Script::LIVE.then(|| packed(&Script::load(concat!(env!("OUT_DIR"), "/damage.koob"))?)).transpose()?;
     let mut rules: Vec<(&str, &Rule)> = vec![("Rust", &rust), ("built packed", &*built)];
     if let Some(live) = &live { rules.push(("live packed", &**live)); }
+    let compiled = koob::built_rows!("pick", Unit)?;
+    let batch = |units: &[Unit], near: &Near, out: &mut Targets| compiled.call(units, near, out);
+    rules.push(("built rows", &batch));
+    let loaded = Script::LIVE.then(|| koob::RowRule::<Unit>::load(PICK, "pick")).transpose()?;
+    let live_batch = |units: &[Unit], near: &Near, out: &mut Targets| loaded.as_ref().unwrap().call(units, near, out);
+    if loaded.is_some() { rules.push(("live rows", &live_batch)); }
     bench(&rules)
 }
 
@@ -162,13 +168,33 @@ fn offsets_and_declarations_come_from_the_host() {
 
 const PICK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/rules/pick.koob");
 
-#[cfg(feature = "live")]
 #[test]
-fn live_borrows() {
-    let rule = koob::RowRule::<Unit>::load(PICK, "pick").unwrap();
-    let wave = start(1);
-    assert!(rule.one(&wave.units, &[200], 0).unwrap_err().contains("there is no item"));
-    assert_eq!(rule.one(&wave.units, &[1], 0).unwrap(), 1);
+fn bounds_and_recovery() {
+    let mut rules = vec![koob::built_rows!("pick", Unit).unwrap()];
+    if Script::LIVE { rules.push(koob::RowRule::load(PICK, "pick").unwrap()); }
+    for mut rule in rules {
+        let mut wave = start(1);
+        for bad in [i64::MIN, -1, N as i64, i64::MAX] {
+            assert!(rule.one(&wave.units, &[bad], 0).unwrap_err().contains("there is no item"));
+            assert!(rule.one(&wave.units, &[], bad).is_err());
+        }
+        assert!(rule.one(&[], &[], 0).is_err());
+        assert_eq!(rule.one(&wave.units, &[], 0).unwrap(), -1);
+        rule.call::<0>(&[], &[], &mut []).unwrap();
+        assert!(rule.call(&wave.units, &[[1]], &mut []).is_err());
+        let mut out = [77; 3];
+        let error = rule.call(&wave.units, &[[1], [-1], [0]], &mut out).unwrap_err();
+        assert!(error.contains("item 1") && error.contains("pick.koob:"), "{error}");
+        assert_eq!((out[0], out[2]), (1, 77));
+        rule.limit = 0;
+        assert!(rule.one(&wave.units, &[1], 0).is_err());
+        rule.limit = 100;
+        wave.units[1].id = 42;
+        assert_eq!(rule.one(&wave.units, &[1], 0).unwrap(), 42);
+        drop(wave);
+        let next = start(4);
+        assert_eq!(rule.one(&next.units, &[1], 0).unwrap(), 1);
+    }
 }
 
 #[cfg(feature = "live")]

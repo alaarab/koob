@@ -3647,7 +3647,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),

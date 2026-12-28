@@ -88,7 +88,8 @@ struct Out<'a> {
     /// Whether the code is a `Part`, which counts its steps.
     part: bool,
     /// The place of the function that is being written.
-    line: usize,
+    line: String,
+    hot: bool,
     single: bool,
     choices: Option<choices::Facts>,
 }
@@ -115,6 +116,78 @@ fn keep_state(p: &Program, f: usize) -> String {
     p.types.slots(ty).iter().enumerate().filter(|(_, slot)| slot.is_ref()).map(|(i, _)| format!("    rt_retain(s{i});\n")).collect()
 }
 
+fn part_header(s: &mut String) {
+    s.push_str("#define PART\n");
+    s.push_str(RUNTIME.split("// ---- Failing ----").next().unwrap());
+    s.push_str(PART);
+    for (name, params, ret) in runtime_functions() {
+        let params: Vec<&str> = params.iter().map(|&f| c_type(f)).collect();
+        let params = if params.is_empty() { "void".into() } else { params.join(", ") };
+        if !["empty_list", "fail", "fail_index", "cores"].contains(&name) {
+            writeln!(s, "{} rt_{name}({params});", ret.map_or("void", c_type)).unwrap();
+        }
+    }
+}
+
+fn invoke(i: usize, b: &Body, first: &str) -> String {
+    let args: Vec<String> = std::iter::once(first.to_string()).chain((0..b.params).map(|k| if b.regs[k] { format!("((const Slot *)a)[{k}].f") } else { format!("a[{k}]") })).collect();
+    let call = format!("f{i}({})", args.join(", "));
+    let set = |k: usize, v: &str| if b.returns[k] { format!(" ((Slot *)r)[{k}].f = {v};") } else { format!(" r[{k}] = {v};") };
+    match b.returns.len() {
+        0 => format!(" {call};"),
+        1 => set(0, &call),
+        n => format!(" {} x = {call};{}", ret_type(&b.returns), (0..n).map(|k| set(k, &format!("x.v{k}"))).collect::<String>()),
+    }
+}
+
+/// One loop from the same optimized body that the JIT saw. The enclosing
+/// version supplies its heap and step location, even after a reload.
+#[cfg(all(live, target_os = "linux"))]
+pub(crate) fn hot(p: &Program, group: &[(usize, &Body)], count: bool) -> String {
+    let mut o = Out::new(p);
+    o.hot = true;
+    o.part = count;
+    o.names = Rc::new(group.iter().enumerate().map(|(k, &(i, _))| (i, format!("f{k}"))).collect());
+    // Define callees before the functions that call them.
+    for (k, &(i, body)) in group.iter().enumerate().rev() {
+        o.line = format!("lines[{k}]");
+        o.func(i, body);
+    }
+    let mut s = String::new();
+    o.shapes(group.iter().map(|&(_, b)| b), &mut s);
+    o.data(p, &mut s);
+    s.push_str(&o.code);
+    let body = invoke(0, group[0].1, "run, lines");
+    writeln!(s, "void enter(const int64_t *a, int64_t *r, Run *run, const int64_t *lines) {{{body} }}").unwrap();
+    s
+}
+
+#[cfg(all(live, target_os = "linux"))]
+pub(crate) fn hot_header(bindings: &str) -> String {
+    let mut s = String::new();
+    part_header(&mut s);
+    s.push_str(bindings);
+    s.push_str(QUICK);
+    // Keep common operations in the loop where clang can reuse the length.
+    // The runtime still handles growth, sharing, shifting, references and errors.
+    s.push_str(r#"
+static inline int64_t quick_last(int64_t x) { return OBJ(x)->len - 1; }
+static inline int64_t quick_push(int64_t x, int64_t d) {
+    Obj *o = OBJ(x);
+    if (__builtin_expect(o->count != 1 || o->len == o->cap, 0)) return rt_push(x, d);
+    o->len++;
+    return x;
+}
+static inline int64_t quick_remove(int64_t x, int64_t i, int64_t loc) {
+    Obj *o = OBJ(x);
+    if (i < 0 || i != o->len - 1 || o->desc->refs) return rt_remove(x, i, loc);
+    o->len--;
+    return x;
+}
+"#);
+    s
+}
+
 /// Returns the C code, and the table that turns a location's number into a file and line.
 pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String]) -> (String, Locs) {
     let mut locs = Locs::default();
@@ -138,7 +211,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String])
     }
     for (&i, b) in funcs.iter().zip(&bodies) {
         if o.part {
-            o.line = locs.0.len();
+            o.line = locs.0.len().to_string();
             locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
         }
         o.func(i, b);
@@ -147,16 +220,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String])
     let mut s = String::from(if matches!(target, Target::Page(_)) { "#define PAGE\n" } else { "" });
     if !p.tables.objects.is_empty() { s.push_str("#define TABLES\n"); }
     if o.part {
-        s.push_str("#define PART\n");
-        s.push_str(RUNTIME.split("// ---- Failing ----").next().unwrap());
-        s.push_str(PART);
-        for (name, params, ret) in runtime_functions() {
-            let params: Vec<&str> = params.iter().map(|&f| c_type(f)).collect();
-            let params = if params.is_empty() { "void".into() } else { params.join(", ") };
-            if !["empty_list", "fail", "fail_index", "cores"].contains(&name) {
-                writeln!(s, "{} rt_{name}({params});", ret.map_or("void", c_type)).unwrap();
-            }
-        }
+        part_header(&mut s);
         s.push_str(QUICK);
     } else {
         s.push_str(RUNTIME);
@@ -197,14 +261,7 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String])
     match target {
         Target::Part(_) => {
             for (i, b) in funcs.iter().zip(&bodies) {
-                let args: Vec<String> = std::iter::once("run".into()).chain((0..b.params).map(|k| if b.regs[k] { format!("((const Slot *)a)[{k}].f") } else { format!("a[{k}]") })).collect();
-                let call = format!("f{i}({})", args.join(", "));
-                let set = |k: usize, v: &str| if b.returns[k] { format!(" ((Slot *)r)[{k}].f = {v};") } else { format!(" r[{k}] = {v};") };
-                let body = match b.returns.len() {
-                    0 => format!(" {call};"),
-                    1 => set(0, &call),
-                    n => format!(" {} x = {call};{}", ret_type(&b.returns), (0..n).map(|k| set(k, &format!("x.v{k}"))).collect::<String>()),
-                };
+                let body = invoke(*i, b, "run");
                 writeln!(s, "static void c{i}(const int64_t *a, int64_t *r, Run *restrict run) {{{body} }}").unwrap();
             }
             let calls: Vec<String> = funcs.iter().map(|i| format!("c{i}")).collect();
@@ -305,14 +362,20 @@ const BLOCK: usize = 1 << 12;
 
 /// Which places in the source each function has: blocks of numbers that depend on its name, so that they stay when others change.
 #[derive(Default)]
-struct Blocks {
+pub(crate) struct Blocks<const BITS: u32> {
     taken: HashSet<usize>,
-    rows: Vec<(u32, usize, u32)>,
+    pub(crate) rows: Vec<(u32, usize, u32)>,
 }
-impl Blocks {
-    fn lower(&mut self, p: &Program, i: usize, name: u64) -> Body {
+impl<const BITS: u32> Blocks<BITS> {
+    /// A script keeps dense location numbers for step and stack checks.
+    #[cfg(host_jit)]
+    pub(crate) fn after(entries: usize) -> Self {
+        Self { taken: (0..entries.div_ceil(BLOCK)).collect(), rows: vec![] }
+    }
+
+    pub(crate) fn lower(&mut self, p: &Program, i: usize, name: u64, given: Option<&HashMap<usize, i64>>) -> Body {
         // The highest numbers mean that there is no place.
-        let all = (1 << 32) / BLOCK - 1;
+        let all = (1 << BITS) / BLOCK - 1;
         let (mut at, mut blocks) = (name as usize % all, 1);
         loop {
             while at + blocks > all || (at..at + blocks).any(|k| self.taken.contains(&k)) {
@@ -320,7 +383,7 @@ impl Blocks {
             }
             let first = (at * BLOCK) as u32;
             let mut locs = Locs(vec![], None, first);
-            let body = Lower::func(p, &mut locs, i);
+            let body = Lower::with_host(p, &mut locs, i, given);
             let need = locs.0.len().div_ceil(BLOCK).max(1);
             if need <= blocks {
                 self.taken.extend(at..at + blocks);
@@ -345,8 +408,8 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         let n = seen.entry(name.clone()).and_modify(|n| *n += 1).or_insert(0);
         names.insert(i, hash(&format!("{name} {n}")));
     }
-    let mut blocks = Blocks::default();
-    let bodies = funcs.iter().map(|&i| blocks.lower(p, i, names[&i])).collect();
+    let mut blocks = Blocks::<32>::default();
+    let bodies = funcs.iter().map(|&i| blocks.lower(p, i, names[&i], None)).collect();
     let (bodies, funcs) = opt::program(p, &mut Locs::default(), funcs, bodies, &mut [], |i| i == main, true);
     let optimize = std::env::var_os("SKIP_OPTIMIZER").is_none();
 
@@ -542,7 +605,7 @@ impl<'a> Out<'a> {
             tables: &p.tables,
             worker: false,
             code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
-            part: false, line: 0, single: p.single, choices: None,
+            part: false, line: String::new(), hot: false, single: p.single, choices: None,
         }
     }
     fn name(&self, i: usize) -> String {
@@ -554,7 +617,8 @@ impl<'a> Out<'a> {
             let run = if self.part { "Run *restrict run, " } else { "" };
             return format!("static {} packed{i}({run}struct args{i} args)", ret_type(&b.returns));
         }
-        let params: Vec<String> = self.part.then(|| "Run *restrict run".into()).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
+        let run = if self.hot { Some("Run *restrict run, const int64_t *lines") } else { self.part.then_some("Run *restrict run") };
+        let params: Vec<String> = run.map(String::from).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
         let params = if params.is_empty() { "void".into() } else { params.join(", ") };
         format!("static {} {}({params})", ret_type(&b.returns), self.name(i))
     }
@@ -661,7 +725,10 @@ impl<'a> Out<'a> {
     }
     fn inst(&mut self, i: &Inst, b: &Body, in_loop: bool) {
         let list = |v: &[R]| v.iter().map(|r| format!("r{r}")).collect::<Vec<_>>().join(", ");
-        let pass = |v: &[R]| if !self.part { list(v) } else if v.is_empty() { "run".into() } else { format!("run, {}", list(v)) };
+        let pass = |v: &[R]| {
+            let prefix = if self.hot { "run, lines" } else if self.part { "run" } else { return list(v) };
+            if v.is_empty() { prefix.into() } else { format!("{prefix}, {}", list(v)) }
+        };
         let line = match i {
             Inst::Int(r, n) if *n == i64::MIN => format!("r{r} = -INT64_C({}) - 1;", i64::MAX),
             Inst::Int(r, n) => format!("r{r} = INT64_C({n});"),
@@ -761,7 +828,9 @@ impl<'a> Out<'a> {
             },
             Inst::Runtime(out, name, args, _) => {
                 let set = out.map_or(String::new(), |r| format!("r{r} = "));
-                let how = if self.part && ["retain", "release", "unique"].contains(name) { "quick" } else { "rt" };
+                let quick = (self.part || self.hot) && ["retain", "release", "unique"].contains(name)
+                    || self.hot && ["last", "push", "remove"].contains(name);
+                let how = if quick { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))
             }
             Inst::Given(outs, f, args, site) => {
@@ -772,7 +841,7 @@ impl<'a> Out<'a> {
                     let round = if self.single && b.regs[*r as usize] { "(double)(float)" } else { "" };
                     format!(" r{r} = {round}a[{}].{};", n + k, part(r))
                 }).collect();
-                let loc = if *site == crate::ir::NO_CALL { self.line } else { *site as usize };
+                let loc = if *site == crate::ir::NO_CALL { self.line.clone() } else { site.to_string() };
                 format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, loc)
             }
             Inst::Cores { f, args, from, to, outs, counts, parallel } => {

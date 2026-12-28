@@ -410,11 +410,11 @@ impl Version {
         Ok((v, a.files))
     }
     #[cfg(live)]
-    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: [&[String]; 2]) -> Result<Version, String> {
+    fn new(p: &Program, names: &Names, engine: &Engine, all: Vec<usize>, files: [&[String]; 2], hot: bool) -> Result<Version, String> {
         let heap = Heap::new()?;
         let mut engine = engine.clone();
         let types = Arc::new(Types::new(p, names, files));
-        let code = jit::compile(p, &all, &[], true, Some(engine.embed(p, names, heap.run, &types)?));
+        let code = jit::script(p, &all, engine.embed(p, names, heap.run, &types)?, hot);
         let functions = all.iter().enumerate().filter_map(|(k, &i)| {
             let entry = p.entry_name(i)?;
             let s = &p.signatures[i];
@@ -1168,12 +1168,10 @@ fn outside(path: &PathBuf, more: &[(PathBuf, [u8; 32])]) -> Result<Vec<Stamp>, S
     let all = stamps(path, &paths)?.into_iter();
     Ok(all.filter_map(|s| more.iter().find(|m| m.0 == s.path).map(|m| Stamp { content: Some(m.1), ..s })).collect())
 }
-#[cfg(host_jit)]
-pub(crate) static START: Once = Once::new();
 #[cfg(live)]
 /// The code, and the files that it is from which aren't at `path`.
 fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Version>, Vec<(PathBuf, [u8; 32])>), String> {
-    START.call_once(jit::init_script);
+    jit::init_script();
     roomy(|| {
         let mut p = Project::open(&path.to_string_lossy(), false);
         p.refresh().map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1203,7 +1201,7 @@ fn compile(path: &PathBuf, engine: &Engine, restricted: bool) -> Result<(Arc<Ver
                 }
             }
             let all = (0..program.funcs.len()).filter(|&i| !restricted || program.funcs[i].1.uses == 0).collect();
-            version = Some(Version::new(program, program.names, engine, all, [&files[0], &files[1]]));
+            version = Some(Version::new(program, program.names, engine, all, [&files[0], &files[1]], !restricted));
         })?;
         Ok((Arc::new(version.unwrap()?), p.outside_read()))
     })
@@ -1238,13 +1236,13 @@ impl Script {
     /// what they need. This can't be reloaded.
     #[cfg(live)]
     pub(crate) fn part(p: &Project, space: &str) -> Result<Script, String> {
-        START.call_once(|| ());
+        jit::init_script();
         let engine = Engine::default();
         let mut version = None;
         p.checked(|program| {
             let roots: Vec<usize> = (0..program.funcs.len()).filter(|&i| program.names.get(program.funcs[i].1.name).starts_with(space)).collect();
             let funcs = reachable(&hash::hash(program).func_calls, roots.iter());
-            version = Some(Version::new(program, program.names, &engine, funcs, [&[]; 2]));
+            version = Some(Version::new(program, program.names, &engine, funcs, [&[]; 2], false));
         })?;
         let stamps = p.file_names().into_iter().skip(1).map(Stamp::fixed).collect();
         Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
@@ -1699,4 +1697,170 @@ unsafe fn fill(copied: &mut HashMap<(i64, Ty, i64), i64>, pending: &mut Vec<Pend
         (Ty::Int, Ty::Int) | (Ty::Bool, Ty::Bool) | (Ty::Float, Ty::Float) => to.set(0, from.get(0)),
         _ => {}
     }
+}
+
+#[cfg(all(live, test, target_os = "linux"))]
+#[test]
+fn hot_loop_survives_an_unrelated_save() {
+    use std::time::{Duration, Instant};
+    let file = std::env::temp_dir().join(format!("hot-{}.{}", std::process::id(), crate::NAME));
+    let source = "function double(n: int): int { return n * 2 }
+function sum(n: int): int {
+  let result = 0
+  for (let i = 0; i < 100; i++) result += double(i)
+  return result % n
+}\n";
+    let promoted = |s: &Script| match s.version.code() {
+        Code::Jit(code) => code.promoted(),
+        _ => unreachable!(),
+    };
+    std::fs::write(&file, source).unwrap();
+    let mut s = Script::load(&file).unwrap();
+    let bound = s.quick::<i64, i64>("sum").unwrap();
+    assert_eq!(bound.call(10001).unwrap(), 9900);
+    let steps = s.taken();
+    let error = bound.call(0).unwrap_err();
+    assert!(error.contains(":5:"), "{error}");
+    assert_eq!(promoted(&s), None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for _ in 0..64 {
+        assert_eq!(bound.call(10001).unwrap(), 9900);
+    }
+    while promoted(&s).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let entry = promoted(&s).expect("the repeated loop should be compiled in the background");
+    assert_eq!(bound.call(10001).unwrap(), 9900);
+    assert_eq!(s.taken(), steps);
+    assert_eq!(bound.call(0).unwrap_err(), error);
+    s.limit = steps - 1;
+    assert!(s.call("sum", [10001.into()]).is_err());
+    s.limit = steps;
+    assert_eq!(s.call("sum", [10001.into()]).unwrap().int(), 9900);
+
+    std::fs::write(&file, format!("\n{source}function other(): int {{ return 1 }}\n")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(promoted(&s), Some(entry));
+    assert!(s.call("sum", [0.into()]).unwrap_err().contains(":6:"));
+    // New locations before the loop should not change its generated code.
+    std::fs::write(&file, format!("function other(n: int): int {{\n  return n + 1\n}}\n{source}")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(promoted(&s), Some(entry));
+    assert!(s.call("sum", [0.into()]).unwrap_err().contains(":8:"));
+    std::fs::write(&file, source.replace("n * 2", "n * 3")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(promoted(&s), None);
+    assert_eq!(s.call("sum", [20001.into()]).unwrap().int(), 14850);
+    assert_eq!(bound.call(20001).unwrap(), 9900);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[cfg(all(live, test, target_os = "linux"))]
+#[test]
+fn promoted_lists_and_literals_outlive_their_code_changes() {
+    use std::time::{Duration, Instant};
+    let file = std::env::temp_dir().join(format!("hot-values-{}.{}", std::process::id(), crate::NAME));
+    let source = r#"
+const FLOAT_BITS = 32
+type Row = { label: string, values: int[] }
+type State = { rows: Row[], x: number }
+function start(): State { return { rows: [{ label: "base", values: [1] }], x: 0.1 } }
+function update(ref s: State, amount: number): number {
+  for (let i = 0; i < 12; i++) {
+    s.rows.push({ label: "added", values: [i] })
+    s.rows[0].values[0] += 1
+    s.x += amount
+  }
+  return s.x
+}
+"#;
+    std::fs::write(&file, source).unwrap();
+    let mut script = Script::load(&file).unwrap();
+    let base = script.call("start", []).unwrap();
+    let update = script.quick::<(Value, f64), (f64, Value)>("update").unwrap();
+    let (cold, first) = update.call((base.clone(), 0.1)).unwrap();
+    let steps = script.taken();
+    let Code::Jit(code) = script.version.code() else { unreachable!() };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while code.promoted().is_none() && Instant::now() < deadline {
+        let (n, _) = update.call((base.clone(), 0.1)).unwrap();
+        assert_eq!(n.to_bits(), cold.to_bits());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(code.promoted().is_some());
+    let (hot, next) = update.call((base.clone(), 0.1)).unwrap();
+    assert_eq!(steps, script.taken());
+    assert_eq!(hot.to_bits(), cold.to_bits());
+    assert_eq!(format!("{first:?}"), format!("{next:?}"));
+    assert_eq!(base.get("rows.0.values.0").unwrap().int(), 1);
+    assert_eq!(next.get("rows.0.values.0").unwrap().int(), 13);
+    drop((first, base, update));
+    std::fs::write(&file, source.replace("added", "other")).unwrap();
+    assert!(script.reload_with(|_| Err::<(), _>("reject".into())).is_err());
+    assert!(script.reload().unwrap());
+    let adopted = script.adopt(&next).unwrap();
+    drop(script);
+    // Only the values now own their respective versions.
+    assert_eq!(next.get("rows.12.label").unwrap().text(), "added");
+    drop(next);
+    assert_eq!(adopted.get("rows.12.label").unwrap().text(), "added");
+    assert_eq!(adopted.get("rows.12.values.0").unwrap().int(), 11);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[cfg(all(live, test, target_os = "linux"))]
+#[test]
+fn promote_a_loop_with_a_separate_command_handler() {
+    use std::time::{Duration, Instant};
+    let file = std::env::temp_dir().join(format!("hot-call-{}.{}", std::process::id(), crate::NAME));
+    // Both sides can return early, so the handler remains a separate call.
+    let source = "function handle(ref count: int, step: int): boolean {
+  if (step > 0) {
+    if (step == 4) return false
+  } else {
+    if (step == 0) return false
+  }
+  count += step
+  return true
+}
+function apply(n: int): int {
+  let count = n
+  for (let i = 0; i < 10; i++) handle(count, i)
+  return count
+}\n";
+    std::fs::write(&file, source).unwrap();
+    let mut s = Script::load(&file).unwrap();
+    let apply = s.quick::<i64, i64>("apply").unwrap();
+    assert_eq!(apply.call(1).unwrap(), 42);
+    let steps = s.taken();
+    let overflow = apply.call(i64::MAX).unwrap_err();
+    assert!(overflow.contains(":7:"), "{overflow}");
+    let budget = s.limit;
+    s.limit = 2;
+    let limited = s.call("apply", [1.into()]).unwrap_err();
+    s.limit = budget;
+    let Code::Jit(code) = s.version.code() else { unreachable!() };
+    for _ in 0..32 { assert_eq!(apply.call(1).unwrap(), 42); }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while code.promoted().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let entry = code.promoted().expect("handler should compile with its caller");
+    assert_eq!(apply.call(1).unwrap(), 42);
+    assert_eq!(s.taken(), steps);
+    assert_eq!(apply.call(i64::MAX).unwrap_err(), overflow);
+    s.limit = 2;
+    assert_eq!(s.call("apply", [1.into()]).unwrap_err(), limited);
+    std::fs::write(&file, format!("function earlier(): int {{ return 1 }}\n{source}")).unwrap();
+    assert!(s.reload().unwrap());
+    let Code::Jit(code) = s.version.code() else { unreachable!() };
+    assert_eq!(code.promoted(), Some(entry));
+    assert!(s.call("apply", [i64::MAX.into()]).unwrap_err().contains("too long"));
+    s.limit = steps;
+    assert!(s.call("apply", [i64::MAX.into()]).unwrap_err().contains(":8:"));
+    std::fs::write(&file, source.replace("step == 4", "step == 3")).unwrap();
+    assert!(s.reload().unwrap());
+    assert_eq!(s.call("apply", [1.into()]).unwrap().int(), 43);
+    assert_eq!(apply.call(1).unwrap(), 42);
+    std::fs::remove_file(file).unwrap();
 }

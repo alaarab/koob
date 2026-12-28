@@ -54,7 +54,7 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
     if std::env::var_os("SKIP_OPTIMIZER").is_some() {
         return (bodies, funcs.to_vec());
     }
-    let rare = |f: usize| RARE.contains(&&*p.names.get(p.funcs[f].1.name));
+    let mut small = vec![false; bodies.len()];
     let at: HashMap<usize, usize> = funcs.iter().enumerate().map(|(k, &i)| (i, k)).collect();
     let mut bodies: Vec<Option<Body>> = bodies.into_iter().map(Some).collect();
     let mut done: Vec<Option<Body>> = bodies.iter().map(|_| None).collect();
@@ -69,9 +69,16 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
                 // one large entry point. Changing any one would compile them all again.
                 // Keep inlining in loops and in scripts, where each call costs a step.
                 if !(share && needed(funcs[k]) && many_calls(&b.code)) {
-                    inline(&mut b, locs, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
+                    inline(&mut b, locs, &|f| at.get(&f).filter(|&&k| small[k]).and_then(|&k| done[k].as_ref()));
                 }
                 body(p, &mut b);
+                // A call passing and returning a whole record can cost more
+                // than the handler. Only standalone programs get the extra
+                // allowance. In an embedded script every remaining call
+                // consumes a step, so both backends keep the usual limit.
+                let slots = if share && b.returns.len() > 2 { b.params + b.returns.len() } else { 0 };
+                small[k] = !RARE.contains(&&*p.names.get(p.funcs[funcs[k]].1.name))
+                    && size(&b.code) <= SMALL + slots.min(SMALL / 2);
                 done[k] = Some(b);
                 in_order.push(k);
             } else if bodies[k].is_some() && !todo.contains(&(k, true)) {
@@ -83,7 +90,7 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
     let mut keep = HashSet::new();
     let mut todo: Vec<usize> = funcs.iter().copied().filter(|&i| needed(i)).collect();
     for t in tests.iter_mut() {
-        inline(t, locs, &|f| at.get(&f).filter(|_| !rare(f)).and_then(|&k| done[k].as_ref()));
+        inline(t, locs, &|f| at.get(&f).filter(|&&k| small[k]).and_then(|&k| done[k].as_ref()));
         body(p, t);
         calls(&t.code, &mut |f| todo.push(f));
     }
@@ -329,8 +336,7 @@ fn inline_block<'b>(code: Vec<Inst>, regs: &mut Vec<bool>, origins: &mut Vec<u32
             Inst::Loop(x, at) => out.push(Inst::Loop(inline_block(x, regs, origins, total, locs, find), at)),
             Inst::Call(outs, f, args, site) => {
                 let copy = find(f).filter(|g| {
-                    let n = size(&g.code);
-                    n <= SMALL && *total + n <= LARGE && regs.len() + g.regs.len() <= LARGE
+                    *total + size(&g.code) <= LARGE && regs.len() + g.regs.len() <= LARGE
                 });
                 let first = regs.len() as R;
                 let Some(mut code) = copy.and_then(|g| without_return(&g.code, &outs, first)) else {

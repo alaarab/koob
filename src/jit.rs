@@ -21,6 +21,10 @@ use std::sync::{mpsc::Sender, Mutex};
 
 #[path = "pairs.rs"]
 mod pairs;
+#[cfg(all(live, target_os = "linux"))]
+#[path = "hot.rs"]
+mod hot;
+
 #[path = "profile.rs"]
 pub(crate) mod profile;
 use profile::Profile;
@@ -40,21 +44,24 @@ extern "C" {
     fn jit_symbol(i: i64, address: *mut *const u8) -> *const c_char;
 }
 
+// A part may be the first code in a host, or run inside the command.
+// Install the signal handlers exactly once, before either can trap.
+static START: std::sync::Once = std::sync::Once::new();
+
 /// `args` are what the program sees as its arguments.
 pub fn init(args: &[String]) {
-    crate::script::START.call_once(|| ());
     crate::script::shared();
     let list: Vec<*const c_char> = args
         .iter()
         .map(|a| std::ffi::CString::new(a.as_str()).unwrap().into_raw() as *const c_char)
         .collect();
-    unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr(), 1) }
+    START.call_once(|| unsafe { jit_init(list.len() as i32, Vec::leak(list).as_ptr(), 1) });
 }
 
 /// Embedded calls count steps and never arm the command's wall-clock timer.
 pub fn init_script() {
     crate::script::shared();
-    unsafe { jit_init(0, std::ptr::null(), 0) }
+    START.call_once(|| unsafe { jit_init(0, std::ptr::null(), 0) });
 }
 
 pub enum Outcome {
@@ -189,6 +196,8 @@ unsafe extern "C" fn record(code: *const c_void, trace: &mut Trace, pc: usize) -
 
 pub struct Code {
     module: JITModule,
+    #[cfg(all(live, target_os = "linux"))]
+    _hot: Vec<Option<hot::Binding>>,
     funcs: HashMap<usize, FuncId>,
     tests: Vec<FuncId>,
     calls: Vec<FuncId>,
@@ -196,6 +205,8 @@ pub struct Code {
     spans: Vec<(usize, usize, u32)>,
     names: HashMap<usize, String>,
     locs: Locs,
+    /// Locations in reusable script functions, ordered by their stable number.
+    rows: Vec<(u32, usize, u32)>,
     /// Which thread the code is for, if it has a profile.
     place: Option<i64>,
     // The code refers to these by address.
@@ -250,6 +261,11 @@ impl Data {
 }
 
 impl Code {
+    #[cfg(all(live, test, target_os = "linux"))]
+    pub(crate) fn promoted(&self) -> Option<usize> {
+        self._hot.iter().flatten().find_map(|binding| binding.unit.address())
+    }
+
     fn entry(&self, id: FuncId) -> Entry {
         unsafe { std::mem::transmute(self.module.get_finalized_function(id)) }
     }
@@ -312,7 +328,11 @@ impl Code {
     /// The file and line where a call failed.
     pub(crate) fn place(&self, r: &Report) -> Option<(usize, u32)> {
         let loc = if r.trap != 0 { self.source(r.trap as usize)? as i64 } else { r.loc };
-        self.locs.0.get(loc as usize).copied()
+        self.locs.0.get(loc as usize).copied().or_else(|| {
+            let id = u32::try_from(loc).ok()?;
+            let k = self.rows.binary_search_by_key(&id, |row| row.0).ok()?;
+            Some((self.rows[k].1, self.rows[k].2))
+        })
     }
 }
 
@@ -331,6 +351,55 @@ pub struct Embed {
 #[cfg(test)]
 thread_local! {
     static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(live)]
+#[test]
+fn arithmetic_failure_in_a_part() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("rules", "function rule(n: int): int { return 10 % n }");
+    let script = crate::Script::part(&project, "rule").unwrap();
+    assert!(script.call("rule", [0.into()]).is_err());
+    assert_eq!(script.call("rule", [3.into()]).unwrap().int(), 1);
+}
+
+#[cfg(all(live, target_os = "linux"))]
+#[test]
+fn hot_calls_inside_main_keep_their_failure_trace() {
+    use std::time::{Duration, Instant};
+    init_script();
+    let mut project = crate::project::Project::open("", false);
+    // Large enough to stay a separate call. Each run invokes it nine times.
+    let mix = "x = (x * 31 + i) % 10007\n".repeat(24);
+    let source = format!("function work(n: int): int {{
+        let x = 42
+        for (let i = 0; i < 10; i++) {{ {mix} }}
+        return x % n
+    }}
+    function main(): int {{
+        let answer = 0
+        for (let k = 8; k >= 0; k--) answer += work(k)
+        return answer
+    }}");
+    project.add("main", &source);
+    project.checked(|p| {
+        let main = crate::project::entry(p, "main").unwrap();
+        let work = crate::project::entry(p, "work").unwrap();
+        let (code, _) = profile::compile(p, &[work, main], &[], true);
+        let fail = || match code.run_with_files(code.func(main), &[], 0, 0, &project.file_names()) {
+            Outcome::Failed(message, Some(site)) => (message, site),
+            _ => panic!("the last call should fail"),
+        };
+        let before = fail();
+        assert!(before.0.contains("in work, called from"), "{before:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while code.promoted().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(code.promoted().is_some());
+        assert_eq!(fail(), before);
+        code.free();
+    }).unwrap();
 }
 
 #[cfg(live)]
@@ -375,10 +444,14 @@ const HELPER_STACK: usize = 8 << 20;
 
 /// `embed` adds what is needed to call each function from outside.
 pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>) -> Code {
-    compile_inner(p, funcs, tests, optimize, embed, None)
+    compile_inner(p, funcs, tests, optimize, embed, None, false)
 }
 
-fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>, mut profile: Option<&mut Profile>) -> Code {
+pub(crate) fn script(p: &Program, funcs: &[usize], embed: Embed, hot: bool) -> Code {
+    compile_inner(p, funcs, &[], true, Some(embed), None, hot)
+}
+
+fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>, mut profile: Option<&mut Profile>, _hot: bool) -> Code {
     let callable = embed.is_some();
     let (run, given) = embed.map_or_else(|| (unsafe { jit_first() }, HashMap::new()), |e| (e.run, e.given));
     let mut flags = settings::builder();
@@ -433,9 +506,22 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         locs.1 = Some(Calls { profiling, ..Calls::default() });
     }
     let host = (!given.is_empty()).then_some(&given);
+    // Number locations by function, as in a native build. Adding a rule
+    // earlier in the file then leaves both code and embedded checks alone.
+    let promote = cfg!(all(live, target_os = "linux")) && _hot && std::env::var_os("SKIP_HOT").is_none();
+    // Cranelift reserves the high bit for relative locations.
+    let mut blocks = (promote && callable).then(|| crate::cgen::Blocks::<31>::after(funcs.len()));
+    let mut seen = HashMap::new();
     let bodies: Vec<Body> = funcs.iter().map(|&i| {
         if let Some(pr) = &mut profile { pr.function(p, &mut locs, i); }
-        Lower::with_host(p, &mut locs, i, host)
+        if let Some(blocks) = &mut blocks {
+            let name = p.funcs[i].1.name;
+            let n = seen.entry(name).and_modify(|n| *n += 1).or_insert(0);
+            let key = blake3::hash(format!("{} {n}", p.names.get(name)).as_bytes());
+            blocks.lower(p, i, u64::from_le_bytes(key.as_bytes()[..8].try_into().unwrap()), host)
+        } else {
+            Lower::with_host(p, &mut locs, i, host)
+        }
     }).collect();
     let mut test_bodies: Vec<Body> = tests.iter().map(|&i| {
         if let Some(pr) = &mut profile { pr.test(p, &mut locs, i); }
@@ -485,6 +571,10 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     }
 
     let quick_push = !profiling && std::env::var_os("SKIP_INLINE_PUSH").is_none();
+    #[cfg(all(live, target_os = "linux"))]
+    let _hot = if promote {
+        hot::prepare(p, funcs, &bodies, locs.1.as_ref(), &lines)
+    } else { vec![] };
     let mut data = Data::default();
     // Allocate every object before filling in pointers to the other objects.
     for object in &p.tables.objects {
@@ -558,6 +648,15 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
+            #[cfg(all(live, target_os = "linux"))]
+            if let Some(Some(binding)) = _hot.get(k) {
+                if binding.unit.dispatch(&mut b, entry, run, binding.lines.as_ptr()) {
+                    b.seal_all_blocks();
+                    b.finalize(config);
+                    submit(id, cx);
+                    continue;
+                }
+            }
             let vars: Vec<Variable> = (0..body.regs.len()).map(|k| b.declare_var(if body.is_single(k as R) { F32 } else if body.regs[k] { F64 } else { I64 })).collect();
             for k in 0..body.params {
                 let v = b.block_params(entry)[k];
@@ -640,8 +739,14 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             data.desc(p, l);
         }
     }
+    let mut rows = blocks.map_or_else(Vec::new, |b| b.rows);
+    rows.sort_unstable_by_key(|row| row.0);
     let _texts = data.texts.into_values().chain(data.frozen).collect();
-    Code { module, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs }
+    Code {
+        #[cfg(all(live, target_os = "linux"))]
+        _hot,
+        module, rows, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs,
+    }
 }
 
 struct Ids {
@@ -1129,10 +1234,17 @@ impl Gen<'_, '_, '_> {
                 let in_loop = self.quick_push && !self.loops.is_empty();
                 if in_loop && *name == "push" {
                     self.push(&args, out.unwrap());
-                } else if in_loop && *name == "last" {
-                    let len = self.b.ins().load(I64, flags, args[0], 8);
-                    let last = self.b.ins().iadd_imm_s(len, -1);
-                    self.set(out.unwrap(), last);
+                } else if *name == "unique" && !self.loops.is_empty() && self.profile.is_none() {
+                    let count = self.b.ins().load(I64, flags, args[0], 0);
+                    let alone = self.b.ins().icmp_imm_s(IntCC::Equal, count, 1);
+                    let (copy, after) = (self.b.create_block(), self.b.create_block());
+                    self.b.set_cold_block(copy);
+                    self.set(out.unwrap(), args[0]);
+                    self.b.ins().brif(alone, after, &[], copy, &[]);
+                    self.b.switch_to_block(copy);
+                    self.call(self.ids.runtime["unique"], &args, out.as_slice());
+                    self.b.ins().jump(after, &[]);
+                    self.b.switch_to_block(after);
                 } else if *name == "fail" {
                     // Arithmetic that always fails. It stops here as any other does, so that Windows can show the calls, too.
                     // Not `trap`: Cranelift moves that to the branch before it, which has no location.

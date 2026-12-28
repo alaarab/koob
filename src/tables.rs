@@ -113,7 +113,7 @@ pub fn evaluate(p: &mut Program) -> Result<(), Problem> {
     use crate::{jit, script};
     let (funcs, order) = order(p)?;
     let (file, c) = p.consts[order[0]];
-    script::START.call_once(jit::init_script);
+    jit::init_script();
     let heap = script::Heap::new().map_err(|msg| (file, Error { line: c.line, msg }))?;
     unsafe { script::jit_heap_limit(heap.run, 1 << 30) };
     // The generated loads refer to these buffers. No resizing until the code is freed.

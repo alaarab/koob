@@ -26,7 +26,8 @@ pub fn tests(p: &Program, funcs: &[usize], tests: &[usize]) -> Option<(Code, Opt
 
 pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool) -> (Code, Option<Timer>) {
     let mut profile = FILES.get().map(|_| Profile { place: call_place(), ..Profile::default() });
-    let code = compile_inner(p, funcs, tests, optimize, None, profile.as_mut());
+    let hot = optimize && tests.is_empty() && profile.is_none();
+    let code = compile_inner(p, funcs, tests, optimize, None, profile.as_mut(), hot);
     let timer = profile.map(|pr| pr.start(&code));
     (code, timer)
 }

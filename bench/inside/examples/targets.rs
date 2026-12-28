@@ -318,3 +318,63 @@ fn concurrent_batches_have_independent_inputs_and_errors() {
         });
     }
 }
+
+// The live compiler emits native loads that AddressSanitizer cannot see.
+// Put each end of each slice against an inaccessible page. A trap from
+// the guard page is a failure here, even if the host catches the signal.
+#[cfg(target_os = "linux")]
+#[test]
+fn guard_pages() {
+    use inside::model::Sample;
+    use libc::{mmap, mprotect, munmap, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
+
+    struct Edge<T> {
+        base: *mut libc::c_void,
+        size: usize,
+        item: *mut T,
+    }
+    impl<T> Edge<T> {
+        fn new(value: T, right: bool) -> Self {
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            assert!(page > 0 && size_of::<T>() <= page as usize);
+            let page = page as usize;
+            assert_eq!(page % align_of::<T>(), 0);
+            // Only the middle page is writable. Place one whole aligned T
+            // at its left or right edge, then lend only a shared slice.
+            unsafe {
+                let base = mmap(std::ptr::null_mut(), page * 3, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                assert_ne!(base, MAP_FAILED);
+                let start = base.cast::<u8>().add(page);
+                assert_eq!(mprotect(start.cast(), page, PROT_READ | PROT_WRITE), 0);
+                let item = start.add(if right { page - size_of::<T>() } else { 0 }).cast::<T>();
+                item.write(value);
+                Self { base, size: page * 3, item }
+            }
+        }
+        fn slice(&self) -> &[T] {
+            unsafe { std::slice::from_raw_parts(self.item, 1) }
+        }
+    }
+    impl<T> Drop for Edge<T> {
+        fn drop(&mut self) {
+            unsafe {
+                self.item.drop_in_place();
+                assert_eq!(munmap(self.base, self.size), 0);
+            }
+        }
+    }
+
+    let mut rules = vec![koob::built_rows!("read", Sample).unwrap()];
+    if Script::LIVE {
+        rules.push(koob::RowRule::load(concat!(env!("CARGO_MANIFEST_DIR"), "/rules/read.koob"), "read").unwrap());
+    }
+    for rule in rules {
+        for bad in [-1, 1] {
+            let rows = Edge::new(Sample { active: true, weight: 4., id: 75, label: "private".into() }, bad == 1);
+            let ids = Edge::new(0, bad == 1);
+            assert_eq!(rule.one(rows.slice(), ids.slice(), 0).unwrap(), 75);
+            assert!(rule.one(rows.slice(), ids.slice(), bad).unwrap_err().contains("there is no item"));
+            assert!(rule.one(rows.slice(), &[bad], 0).unwrap_err().contains("there is no item"));
+        }
+    }
+}

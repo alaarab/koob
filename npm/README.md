@@ -5,6 +5,16 @@ milliseconds of a save, and the same program runs at once, as an optimized execu
 
 ```
 npm install -g koob
+koob new
+```
+
+This makes a puzzle in `game`, runs its tests and plays the first two moves in the terminal.
+Type the last digit and press Enter to light all seven. Try your own moves with `koob run game 14`
+or use `koob play game` for the browser.
+
+To start a command-line program instead, give `new` a folder name.
+
+```
 koob new my-app
 koob test my-app
 echo Ann | koob run my-app

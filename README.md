@@ -33,12 +33,23 @@ Windows the compiler itself needs LLVM's `clang-cl`.
 
 ```
 cargo build --release
+target/release/koob new
+```
+
+`koob new` makes a puzzle in `game`, runs its tests and plays the first two moves in your terminal.
+Each digit flips a light and its neighbours. At the prompt, press one more digit and Enter to light
+all seven. With input or output redirected it finishes automatically. Try your own moves with
+`koob run game 14`.
+To play with taps and see changes on save, run `koob play game` and open the address it prints.
+Use `koob new FOLDER --game` to choose another new or empty folder.
+
+```
 target/release/koob test examples/squeeze
 target/release/koob watch examples/squeeze
 target/release/koob play examples/squeeze             # then open the address it prints
 target/release/koob web examples/squeeze -o page      # open page/index.html
 target/release/koob run examples/count .
-target/release/koob new my-app                           # start a program, with notes for AI agents
+target/release/koob new my-app                       # start a command-line program
 target/release/koob build examples/count -o count
 cargo run --release --example engine
 ```
@@ -407,10 +418,19 @@ There is no routing, loading from a server, timer or storage for pages yet.
 
 ## In an editor
 
-`koob editor` is a language server. It marks type errors and failed tests in the code while you
-type, about 20 ms after a keystroke in a small program, and it can show and open definitions.
-Tests that `uses` something real never run by themselves here. A folder is one program, together
-with the folders inside it.
+Start `koob editor` over standard input and output. Open a folder as one program, including
+its subfolders. Koob checks your changes while you type, using unsaved edits in place of files on disk.
+
+- Hover over a name for its type or signature. Jump to the definition, list uses, or rename
+  across files. Renaming an import alias keeps the exported name. Renaming an export keeps
+  existing aliases. Rename needs a successful check. Review the edits in your editor.
+- Use Quick Fix on a marked mistake. Where the compiler can identify the edit, it can fix
+  a typo, add an import or a missing effect, change `const` to `let`, or add `ref`.
+- Turn on inlay hints to see **passed** or **failed** next to a test. A failure also marks
+  the line that failed. Tests that use real effects never run automatically here.
+
+See [editor timings](bench/editor.md) for the first jump, full check and subsequent edits
+in programs of 1,000 to 200,000 lines.
 
 `editors/vscode` is the extension for VS Code. `npm install`, `npm run package` and
 `code --install-extension koob.vsix` install it. The setting `koob.path` says where the compiler
@@ -606,7 +626,7 @@ browser each time, and varies by 20% from run to run:
   order takes a second.
 - A program can't mix 32-bit and 64-bit decimals.
 - No real phone has run it yet, only Android's emulator and the iPhone simulator.
-- No debugger or packages. The editor support has no completion, renaming or formatting.
+- No debugger or packages. The editor still lacks completion and formatting.
 
 `./rename.sh NAME` renames the language.
 

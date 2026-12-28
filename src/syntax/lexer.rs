@@ -18,7 +18,7 @@ pub(super) enum Tok<'a> {
     Piece(&'a str),
     /// The backtick at the end.
     Tock,
-    P(&'static str),
+    P(&'a str),
     /// `<name`, where the name is empty in `<>`.
     Open(&'a str),
     /// The name in front of an attribute's value.
@@ -26,7 +26,7 @@ pub(super) enum Tok<'a> {
     /// Text in HTML, as it was written.
     Words(&'a str),
     /// `</name>`.
-    Close,
+    Close(&'a str),
     End,
 }
 
@@ -101,7 +101,13 @@ impl<'a> Lexer<'a> {
         &self.src[start..self.at]
     }
     pub fn push(&mut self, t: Tok<'a>) {
-        self.out.push((t, self.line));
+        // Keep the original slice for editor positions, including punctuation
+        // at the end of a function signature.
+        let token = match t {
+            Tok::P(s) => Tok::P(&self.src[self.at - s.len()..self.at]),
+            _ => t,
+        };
+        self.out.push((token, self.line));
     }
     pub fn fail<T>(&self, line: u32, msg: impl Into<String>) -> Res<T> {
         Err(Error { line, msg: msg.into() })
@@ -267,4 +273,38 @@ impl<'a> Lexer<'a> {
         self.push(tok);
         Ok(())
     }
+}
+
+/// A diagnostic can suggest replacing a word. Only offer the edit when the token
+/// is unambiguous, including in code embedded in text. LSP counts UTF-16 units.
+#[cfg(live)]
+pub(crate) fn identifier(src: &str, line: u32, word: &str) -> Option<usize> {
+    let mut matches = lex(src).ok()?.into_iter().filter_map(|(tok, at)| match tok {
+        Tok::Ident(s) if at == line && s == word => Some(s),
+        _ => None,
+    });
+    let token = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let before = &src[..token.as_ptr() as usize - src.as_ptr() as usize];
+    Some(before.rsplit('\n').next()?.encode_utf16().count())
+}
+
+/// The start column of each identifier or punctuation token, counting UTF-16 code units. All these
+/// names are slices of the input, in order, including code in templates.
+pub(super) fn columns(src: &str, toks: &[(Tok, u32)]) -> Vec<u32> {
+    let (mut previous, mut column) = (0, 0);
+    toks.iter().map(|(tok, _)| {
+        let name = match tok {
+            Tok::Ident(n) | Tok::Open(n) | Tok::Attr(n) | Tok::Close(n) | Tok::P(n) => n,
+            _ => return 0,
+        };
+        let at = name.as_ptr() as usize - src.as_ptr() as usize;
+        for c in src[previous..at].chars() {
+            column = if c == '\n' { 0 } else { column + c.len_utf16() as u32 };
+        }
+        previous = at;
+        column
+    }).collect()
 }

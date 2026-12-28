@@ -147,7 +147,10 @@ impl Project {
     pub fn refresh(&mut self) -> std::io::Result<bool> {
         let mut paths = vec![];
         find(&self.dir, &mut paths)?;
+        // An editor can open a named buffer before creating it on disk.
+        paths.extend(self.open.keys().filter(|p| p.starts_with(&self.dir)).cloned());
         paths.sort();
+        paths.dedup();
         self.refresh_files(paths)
     }
 
@@ -171,7 +174,7 @@ impl Project {
             changed |= new;
             for i in &s.shared.imports {
                 let to = modules::target(&p, &i.from);
-                if !seen.contains(&to) && to.is_file() {
+                if !seen.contains(&to) && (self.open.contains_key(&to) || to.is_file()) {
                     seen.insert(to.clone());
                     self.imported.insert(to.clone());
                     paths.push_back(to);
@@ -205,8 +208,6 @@ impl Project {
     }
     /// A file as it is now, and whether it is different from before.
     fn read(&mut self, p: &Path, old: Option<Source>) -> std::io::Result<(Source, bool)> {
-        let m = std::fs::metadata(p)?;
-        let stamp = (m.modified()?, m.len(), moved(&m));
         if let Some(text) = self.open.get(p) {
             let content = blake3::hash(text.as_bytes());
             return Ok(match old {
@@ -214,6 +215,8 @@ impl Project {
                 _ => (Source::new(None, text.clone(), Operations::new(), &mut self.names), true),
             });
         }
+        let m = std::fs::metadata(p)?;
+        let stamp = (m.modified()?, m.len(), moved(&m));
         if let Some(s) = old.as_ref().filter(|s| s.stamp == Some(stamp)) {
             debug_assert!(!s.added);
             return Ok((old.unwrap(), false));
@@ -289,6 +292,55 @@ impl Project {
         self.files.iter().enumerate().filter_map(|(i, (_, s))| Some((i + 1, s.parsed.as_ref().ok()?)))
     }
 
+    /// Parse a candidate for the first definition request. The regular refresh
+    /// that follows verifies the snapshot and adds the rest of the program.
+    #[cfg(live)]
+    pub(crate) fn prime(&mut self, path: &Path) -> Option<()> {
+        let (source, _) = self.read(path, None).ok()?;
+        if source.parsed.as_ref().ok()?.imports.is_empty() {
+            self.files.push((path.into(), source));
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    /// Whether files can be checked apart without changing how they parse
+    /// or which library functions they see.
+    #[cfg(live)]
+    pub(crate) fn independent_syntax(&self) -> bool {
+        let (ops, modules) = self.operations();
+        let files: Vec<_> = std::iter::once(&self.prelude).chain(self.parsed_files().map(|(_, f)| f)).collect();
+        ops.is_empty() && !modules && !rewrite::replaces(&files)
+    }
+
+    #[cfg(live)]
+    pub(crate) fn spelling_suggestions(&mut self, active: Option<&[bool]>) {
+        self.names.suggestions.clear();
+        if let Some(active) = active {
+            for (i, (_, source)) in self.files.iter().enumerate() {
+                if !active[i + 1] {
+                    if let Ok(file) = &source.parsed {
+                        self.names.suggestions.extend(file.funcs.iter().map(|f| f.name));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(live)]
+    pub(crate) fn source_text(&self, file: usize) -> &str {
+        file.checked_sub(1).and_then(|i| self.files.get(i)).map_or("", |(_, s)| &s.text)
+    }
+
+    /// Keep editor queries on precisely the snapshots read by the parser.
+    #[cfg(live)]
+    pub(crate) fn documents(&self) -> impl Iterator<Item = (usize, &Path, &File, &syntax::sites::Sites, &str)> {
+        self.files.iter().enumerate().filter_map(|(i, (path, s))| {
+            Some((i + 1, path.as_path(), s.parsed.as_ref().ok()?, s.shared.sites.as_deref()?, s.text.as_str()))
+        })
+    }
+
     /// The name of a file as errors show it. The first one is the prelude.
     pub fn file_names(&self) -> Vec<String> {
         let own = self.files.iter().map(|f| f.0.display().to_string());
@@ -328,11 +380,17 @@ impl Project {
     }
     /// Like `checked`, with each mistake by itself.
     pub fn problems(&self, then: impl FnOnce(&check::Program)) -> Result<(), Vec<Problem>> {
+        self.problems_in(None, then)
+    }
+    /// Preserve file numbers and source locations when the editor can reuse
+    /// checked results for independent groups of files.
+    pub(crate) fn problems_in(&self, active: Option<&[bool]>, then: impl FnOnce(&check::Program)) -> Result<(), Vec<Problem>> {
+        let empty = File::default();
         let mut errors = vec![];
         let mut files = vec![&self.prelude];
         for (i, (_, s)) in self.files.iter().enumerate() {
             match &s.parsed {
-                Ok(f) => files.push(f),
+                Ok(f) => files.push(if active.is_some_and(|a| !a[i + 1]) { &empty } else { f }),
                 Err(e) => errors.push((i + 1, e.line, e.msg.clone())),
             }
         }

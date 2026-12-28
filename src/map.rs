@@ -71,7 +71,7 @@ fn reaches(p: &check::Program, file: usize, name: &str) -> Vec<bool> {
     Graph::new(p).reaches(file, name)
 }
 
-fn ty(t: &TypeExpr, names: &Names) -> String {
+pub(crate) fn ty(t: &TypeExpr, names: &Names) -> String {
     match t {
         TypeExpr::Name(n) => names.plain(*n),
         TypeExpr::List(t) => format!("{}[]", ty(t, names)),
@@ -89,7 +89,7 @@ fn reference(by_ref: bool) -> &'static str {
     if by_ref { "ref " } else { "" }
 }
 
-fn signature(f: &Func, names: &Names, instances: Effects) -> String {
+pub(crate) fn signature(f: &Func, names: &Names, instances: Effects) -> String {
     let mut out = format!("function {}", names.plain(f.name));
     if !f.types.is_empty() {
         let params: Vec<_> = f.types.iter().map(|t| {

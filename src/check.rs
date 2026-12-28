@@ -227,7 +227,7 @@ impl Special {
         matches!(self, Special::Map | Special::Filter | Special::Any | Special::All | Special::Position | Special::Sum | Special::SortBy)
     }
     /// Whether a program can have its own function with this name.
-    fn replaceable(self) -> bool {
+    pub(crate) fn replaceable(self) -> bool {
         self.each() || self as u8 >= Special::Reduce as u8
     }
     fn rounds(self) -> bool {
@@ -246,6 +246,10 @@ pub const SPECIALS: [(&str, Special); 29] = [
     ("includes", Special::Includes), ("indexOf", Special::IndexOf), ("slice", Special::Slice),
     ("reverse", Special::Reverse), ("charCodeAt", Special::CharCode), ("toString", Special::Text),
 ];
+
+pub fn builtin_type(name: &str) -> bool {
+    matches!(name, "int" | "number" | "boolean" | "string")
+}
 
 pub fn belongs(name: &str) -> String {
     format!("`{name}` belongs to the language, so this needs another name, such as `{name}_`")
@@ -349,6 +353,13 @@ impl Given {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Local {
+    Binding(usize),
+    /// Loop variables, lambda arguments and names introduced by match arms.
+    Line(u32, Sym),
+}
+
 static PROGRAMS: AtomicU32 = AtomicU32::new(1);
 
 pub struct Program<'a> {
@@ -379,6 +390,10 @@ pub struct Program<'a> {
     /// The names that each file sees. One that isn't in here sees all.
     sees: HashMap<usize, &'a HashMap<Sym, Sym>>,
     pub changing: Changing,
+    /// Inferred local types for editor hovers, before the checked program goes away.
+    pub locals: Option<RefCell<Vec<(usize, Local, Ty)>>>,
+    /// (file, occurrence, type file, type name) before specializations disappear.
+    pub fields: Option<RefCell<Vec<(usize, usize, usize, Sym)>>>,
     pub names: &'a Names,
     pub types: Types,
     pub len: Sym,
@@ -621,6 +636,17 @@ impl<'a> Program<'a> {
         let ok = self.allowed(g, &types[..types.len().min(g.types().len())], line);
         self.asking.borrow_mut().pop();
         ok?;
+        // The constraint can require a field even when the body never reads it.
+        if let Some(fields) = &self.fields {
+            for (param, &ty) in g.types().iter().zip(types) {
+                if let (Limit::Fields(_), Ty::Struct(i)) = (&param.limit, ty) {
+                    if !self.is_open(ty) {
+                        let (file, record) = &self.structs[i as usize];
+                        fields.borrow_mut().push((self.generics[k].0, param.site as usize, *file, record.name));
+                    }
+                }
+            }
+        }
         Ok(None)
     }
     fn remember(&self, k: usize, types: Vec<Ty>, g: Global) {
@@ -1024,6 +1050,8 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
         by_name: HashMap::new(),
         sees: files.iter().enumerate().filter_map(|(i, f)| Some((f.file.unwrap_or(i), f.sees.as_ref()?))).collect(),
         changing: Changing::new(files),
+        locals: names.locate.then(RefCell::default),
+        fields: names.locate.then(RefCell::default),
         names,
         types: Types::default(),
         len: names.find("length").unwrap(),
@@ -1055,10 +1083,9 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
         let added = fi == 0 || f.file.is_some();
         let fi = f.file.unwrap_or(fi);
         let mut define = |name: Sym, line: u32, g: Global| {
-            let builtin_type = matches!(names.get(name), "int" | "number" | "boolean" | "string");
             let (n, old) = (name, by_name.insert(name, g));
             // A program can have its own function with the name of a list function.
-            if old.is_some_and(|o| !matches!(o, Global::Special(s) if s.replaceable())) || builtin_type {
+            if old.is_some_and(|o| !matches!(o, Global::Special(s) if s.replaceable())) || builtin_type(names.get(name)) {
                 let name = names.get(name);
                 let msg = if name.starts_with(RULE) { "there are two rules with this name".into() } else if library.contains(&n) && !added { belongs(name) } else { format!("`{name}` is already defined") };
                 errors.push((fi, Error { line, msg }));
@@ -1116,7 +1143,7 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
     let mut stand_ins = vec![];
     for (fi, g) in &p.generics {
         let all = p.stand_ins(*fi, g).and_then(|all| {
-            let own = |g| matches!(p.names.get(g), "int" | "number" | "boolean" | "string");
+            let own = |g| builtin_type(p.names.get(g));
             if let Some(q) = g.types().iter().find(|q| own(q.name)) {
                 return err(g.line(), format!("`{}` is a type already, so a type parameter needs another name", names.get(q.name)));
             }
@@ -1481,9 +1508,14 @@ impl<'p, 'a> Checker<'p, 'a> {
         self.vars.truncate(depth);
         Ok(if ends { Ty::Never } else { t })
     }
+    fn local_type(&self, local: Local, ty: Ty) {
+        if let Some(locals) = &self.p.locals {
+            locals.borrow_mut().push((self.file, local, ty));
+        }
+    }
     fn stmt(&mut self, s: &Stmt, ends: &mut bool) -> Res<()> {
         match &s.kind {
-            StmtKind::Let { name, mutable, ty, value } => {
+            StmtKind::Let { binding, name, mutable, ty, value } => {
                 let t = match ty {
                     Some(t) => {
                         let t = self.p.resolve(t, s.line)?;
@@ -1499,7 +1531,10 @@ impl<'p, 'a> Checker<'p, 'a> {
                         let n = self.p.names.get(*name);
                         return err(s.line, format!("say what it holds, as in `{n}: int[] = []` or `{n}: Record<string, int> = {{}}`"));
                     }
-                    _ => self.vars.push((*name, t, *mutable)),
+                    _ => {
+                        self.local_type(binding.map_or(Local::Line(s.line, *name), Local::Binding), t);
+                        self.vars.push((*name, t, *mutable));
+                    }
                 }
             }
             StmtKind::Assign(place, op, e) => {
@@ -1563,6 +1598,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         return err(s.line, format!("`for` needs a list or a string, not {t}"));
                     }
                 };
+                self.local_type(Local::Line(s.line, *name), t);
                 self.vars.push((*name, t, false));
                 self.items.push(*name);
                 self.body(body)?;
@@ -1654,7 +1690,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             Kind::Field(x, f) => {
                 let t = self.place(x)?;
-                self.field(t, *f, e.line)
+                self.field(t, *f, e.line, e.site)
             }
             Kind::Index(x, i, _) => {
                 let (key, what, item) = match self.place(x)? {
@@ -1668,10 +1704,16 @@ impl<'p, 'a> Checker<'p, 'a> {
             _ => err(e.line, "this can't be changed".into()),
         }
     }
-    fn field(&self, t: Ty, f: Sym, line: u32) -> Res<Ty> {
+    fn field(&self, t: Ty, f: Sym, line: u32, site: u32) -> Res<Ty> {
         let name = self.p.names.get(f);
         if let Ty::Struct(s) = t {
             if let Some((t, _)) = self.p.types.field(s, f) {
+                if let (Some(fields), Some(id)) = (&self.p.fields, site.checked_sub(1)) {
+                    if !self.p.is_open(Ty::Struct(s)) {
+                        let (file, record) = &self.p.structs[s as usize];
+                        fields.borrow_mut().push((self.file, id as usize, *file, record.name));
+                    }
+                }
                 return Ok(t);
             }
         }
@@ -1751,6 +1793,10 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             (Pattern::Int(_), Ty::Int) | (Pattern::Bool(_), Ty::Bool) | (Pattern::Text(_), Ty::Text) => Ok(()),
             (Pattern::Case(n, names, of), Ty::Enum(i)) => {
+                if let Some(fields) = &p.fields {
+                    let (file, en) = &p.enums[i as usize];
+                    fields.borrow_mut().push((self.file, arm.first as usize, *file, en.name));
+                }
                 let e = &p.types.enums[i as usize];
                 let f = p.names.get(*n);
                 if let Some(of) = of.filter(|&of| of != e.name) {
@@ -1779,6 +1825,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         if names[..i].contains(&Some(*n)) {
                             return err(arm.line, format!("`{}` is used twice", p.names.get(*n)));
                         }
+                        self.local_type(Local::Line(arm.line, *n), p.types.held(&e.cases[c], i));
                         self.vars.push((*n, p.types.held(&e.cases[c], i), false));
                     }
                 }
@@ -1874,6 +1921,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             (Special::Map, Ty::List(w)) => self.p.types.item(w),
             _ => Ty::Unit,
         };
+        self.local_type(Local::Line(args[1].line, *x), self.p.types.item(l));
         self.vars.push((*x, self.p.types.item(l), false));
         self.items.push(*x);
         let (loops, each) = (std::mem::replace(&mut self.loops, 0), std::mem::replace(&mut self.each, true));
@@ -2065,7 +2113,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             _ => true,
         });
         let hidden = ["Page.", "Play.", MADE];
-        let near = all.map(|g| self.p.names.get(*g.0)).filter(|n| !hidden.iter().any(|h| n.starts_with(h)) && !Names::is_builtin(n));
+        let near = all.map(|g| g.0).chain(&self.p.names.suggestions).map(|&n| self.p.names.get(n)).filter(|n| !hidden.iter().any(|h| n.starts_with(h)) && !Names::is_builtin(n));
         let low = last.to_lowercase();
         let of = name.split_once('.').map_or(String::new(), |n| n.0.to_lowercase());
         if low == "log" && of != "math" {
@@ -2727,6 +2775,14 @@ impl<'p, 'a> Checker<'p, 'a> {
     /// `Option.Some(x)`.
     fn case_named(&mut self, e: &Expr, g: Global, case: Sym, args: &[Expr], want: Ty) -> Res<Ty> {
         let p = self.p;
+        if let (Some(fields), Some(id)) = (&p.fields, e.site.checked_sub(1)) {
+            let (file, name) = match g {
+                Global::Enum(i) => (p.enums[i as usize].0, p.enums[i as usize].1.name),
+                Global::Generic(k) => (p.generics[k].0, p.generics[k].1.name()),
+                _ => unreachable!(),
+            };
+            fields.borrow_mut().push((self.file, id as usize, file, name));
+        }
         let k = match g {
             Global::Enum(i) => return self.case(i, case, args, &[], e.line),
             Global::Generic(k) => k,
@@ -2819,7 +2875,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         _ => {}
                     }
                 }
-                self.field(t, *f, e.line)?
+                self.field(t, *f, e.line, e.site)?
             }
             Kind::Index(x, i, _) => {
                 let t = self.expr(x, Ty::Unit)?;
@@ -2916,7 +2972,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 let name = p.names.get(p.types.structs[s as usize].name);
                 for (i, x) in given.iter().enumerate() {
                     let Some(f) = x.name else { return err(x.key.line, format!("`{name}` has fixed fields, so this can't be a key")) };
-                    let t = self.field(Ty::Struct(s), f, x.value.line)?;
+                    let t = self.field(Ty::Struct(s), f, x.value.line, x.key.site)?;
                     let f_name = p.names.get(f);
                     if given[..i].iter().any(|g| g.name == x.name) {
                         return err(x.value.line, format!("`{f_name}` is given twice"));

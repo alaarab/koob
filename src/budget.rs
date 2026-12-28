@@ -7,8 +7,8 @@ use crate::ir::{Body, Inst, R};
 use crate::opt::each;
 
 /// What a round may call. None of these takes steps, whatever it is given.
-const FREE: [&str; 28] = [
-    "retain", "release", "unique", "push", "last", "remove", "insert", "shorten", "list", "empty_list", "cut", "reuse", "char_at", "to_int",
+const FREE: [&str; 31] = [
+    "retain", "release", "keep", "leave", "copy_words", "unique", "push", "last", "remove", "insert", "shorten", "list", "empty_list", "cut", "reuse", "char_at", "to_int",
     "find_int", "find_text", "known", "fmod", "fail", "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "is_int", "is_float",
 ];
 

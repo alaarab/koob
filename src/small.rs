@@ -406,7 +406,7 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
         return None;
     }
 
-    let mut alive = Alive { class: &class, inside: &inside, sites: &sites, bad: classes.iter().map(|c| c.bad).collect(), words: n.div_ceil(64), check: false };
+    let mut alive = Alive { class: &class, inside: &inside, sites: &sites, bad: classes.iter().map(|c| c.bad).collect(), varies: classes.iter().map(|c| c.varies).collect(), words: n.div_ceil(64), check: false };
     let end = alive.none();
     alive.check = true;
     alive.block(&b.code, 0, end.clone(), &end, &end);
@@ -489,13 +489,15 @@ fn only_sites(b: &Body, class: &[usize], c: usize, sites: &HashMap<usize, Site>,
 // ---- What is still needed ----
 
 /// Goes backwards through the code with the registers that something later reads.
-/// `release` doesn't count, since a list in the frame has nothing to give back.
+/// `release` is noted apart from those, in a second half. A list in the frame has nothing to give back, but one that can
+/// move to the heap may only do so while nobody else holds it, since it starts there with a count of one.
 struct Alive<'x> {
     class: &'x [usize],
     /// The classes that an item's address can belong to.
     inside: &'x [Vec<usize>],
     sites: &'x HashMap<usize, Site>,
     bad: Vec<bool>,
+    varies: Vec<bool>,
     words: usize,
     /// Off while the end of a loop isn't known yet.
     check: bool,
@@ -504,16 +506,16 @@ type Set = Vec<u64>;
 
 impl Alive<'_> {
     fn none(&self) -> Set {
-        vec![0; self.words]
+        vec![0; 2 * self.words]
     }
     /// The list in `r` is new or changes here, so nothing else may still need what was there.
-    fn alone(&mut self, r: R, after: &Set) {
+    fn alone(&mut self, r: R, after: &Set, moves: bool) {
         let c = self.class[r as usize];
         if !self.check || c == usize::MAX || self.bad[c] {
             return;
         }
-        for (k, &word) in after.iter().enumerate() {
-            let mut word = word;
+        for k in 0..self.words {
+            let mut word = after[k] | if moves && self.varies[c] { after[self.words + k] } else { 0 };
             while word != 0 {
                 let x = k * 64 + word.trailing_zeros() as usize;
                 word &= word - 1;
@@ -561,15 +563,22 @@ impl Alive<'_> {
                     }
                     now = start;
                 }
-                Inst::Copy(r, _) if self.sites.contains_key(&at) => self.alone(*r, &now),
-                Inst::Runtime(Some(r), name, ..) if self.sites.contains_key(&at) || CHANGES.contains(name) => self.alone(*r, &now),
+                Inst::Copy(r, _) if self.sites.contains_key(&at) => self.alone(*r, &now, false),
+                Inst::Runtime(Some(r), _, ..) if self.sites.contains_key(&at) => self.alone(*r, &now, false),
+                Inst::Runtime(Some(r), name, ..) if CHANGES.contains(name) => self.alone(*r, &now, *name != "unique"),
                 _ => {}
             }
-            if matches!(i, Inst::Runtime(None, "retain" | "release", ..)) {
+            if let Inst::Runtime(None, name @ ("retain" | "release"), args, _) = i {
+                if *name == "release" {
+                    now[self.words + args[0] as usize / 64] |= 1 << (args[0] % 64);
+                }
                 continue;
             }
             let mut i = shallow(i);
-            registers(&mut i, &mut |r, w| if w { now[*r as usize / 64] &= !(1 << (*r % 64)) });
+            registers(&mut i, &mut |r, w| if w {
+                now[*r as usize / 64] &= !(1 << (*r % 64));
+                now[self.words + *r as usize / 64] &= !(1 << (*r % 64));
+            });
             registers(&mut i, &mut |r, w| if !w { now[*r as usize / 64] |= 1 << (*r % 64) });
         }
         now
@@ -627,10 +636,10 @@ fn rewrite(code: Vec<Inst>, plan: &Plan, regs: &mut Vec<bool>, n: &mut usize, ou
                 out.push(Inst::Loop(a, line));
                 continue;
             }
-            Inst::Runtime(None, "retain", ref args, _) if now(&args[0]).is_some() => continue,
-            Inst::Runtime(None, "release", ref args, _) if now(&args[0]).is_some() => {
+            // One that can be on the heap is counted there, and not in the frame.
+            Inst::Runtime(None, name @ ("retain" | "release"), ref args, _) if now(&args[0]).is_some() => {
                 if let Some(Now::Varies) = now(&args[0]) {
-                    out.push(Inst::Runtime(None, "leave", args.clone(), NO_CALL));
+                    out.push(Inst::Runtime(None, if name == "retain" { "keep" } else { "leave" }, args.clone(), NO_CALL));
                 }
                 continue;
             }

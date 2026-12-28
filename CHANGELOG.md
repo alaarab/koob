@@ -2,6 +2,9 @@
 
 ## Next
 
+- Small lists of numbers, booleans or records of those that stay in one function no longer need the heap, such as `let sums = [0, 0, 0, 0]` in a loop,
+  a copy of it, or a short list that grows. There is nothing to write for it. Rules that fill such tables take about half the instructions.
+- Comparing two lists of numbers with `==` is faster.
 - `a +% b`, `a -% b` and `a *% b` keep the lowest 64 bits of an int instead of stopping on overflow, for hashes, checksums and
   random numbers. `+%=`, `-%=` and `*%=` change a place.
 - `Math.lowestBit`, `Math.highestBit` and `Math.countBits` look at the bits of an int, for sets of units or cells.

@@ -1152,6 +1152,7 @@ jobs[f"saved values in changed code {seed}"] = lambda: run(sys.executable, "test
 jobs[f"watch {seed}"] = lambda: run(sys.executable, "tests/fuzz_watch.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
     jobs[f"copies stay copies {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_copies.py", compiler, s, seconds).splitlines()[0]
+jobs[f"small lists off the heap {seed}"] = lambda: run(sys.executable, "tests/fuzz_tables.py", compiler, seed, seconds).strip()
 jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()

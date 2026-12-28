@@ -14,7 +14,7 @@
 <script>
 let WIDTH = {{WIDTH}}, HEIGHT = {{HEIGHT}}, LOCS = {{LOCS}}, FILES = {{FILES}};
 const STEP = 1 / 60;
-const canvas = document.getElementById("c");
+let canvas = document.getElementById("c");
 const pictures = new Map();
 let wasm, stopped = false;
 {{HOST}}// The top byte of a color says how see-through it is, so that plain colors are solid.

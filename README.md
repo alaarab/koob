@@ -392,8 +392,8 @@ This also works for rules without a screen, such as those of a server: `start():
 `koob drive examples/rocks --random 10000 --seconds 120` lets the bots play for longer, and `--always
 "world.score >= 0"` adds a rule for once.
 
-A frame is one list of shapes and one call to WebGL 2, however much is on screen. Without WebGL the
-page draws on a plain canvas.
+A frame is one list of shapes and one call to WebGL 2, however much is on screen. The page uses
+Canvas 2D when WebGL is unavailable or the browser reports a software renderer such as SwiftShader.
 
 ## Web pages
 

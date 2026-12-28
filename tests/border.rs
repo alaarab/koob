@@ -699,3 +699,23 @@ fn boolean_sharing_a_slot_with_an_enum_must_be_a_boolean() {
         assert_eq!(s.restore(&flag.save().unwrap()).unwrap(), flag);
     }
 }
+
+#[test]
+fn saves_distinguish_generic_arguments_from_different_files() {
+    let rules = Rules::new("generic-save", r#"
+        export type Box<T> = { item: T }
+        type Row = { x: int }
+        function first(): Box<Row> { return { item: { x: 3 } } }
+    "#);
+    std::fs::write(rules.0.join(format!("other.{NAME}")), r#"
+        import { Box } from "./main"
+        type Row = { y: int }
+        function second(): Box<Row> { return { item: { y: 7 } } }
+    "#).unwrap();
+    let s = rules.load();
+    for name in ["first", "second"] {
+        let value = s.call(name, []).unwrap();
+        let saved = value.save().unwrap();
+        assert_eq!(s.restore(&saved).unwrap(), value, "{name}");
+    }
+}

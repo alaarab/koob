@@ -1,11 +1,12 @@
 # Changes
 
-## Unreleased
+## 0.1.5
 
 - `koob new` starts a playable puzzle. `koob guide --short` prints the [cheat sheet](docs/cheatsheet.md) included in new projects.
   `koob check PATH` reports mistakes without running tests or calling `main`.
 - The editor can rename symbols across files, find uses, suggest fixes and show test results beside the code.
 - The compiler now packs independent numeric updates into vectors. On Linux, frequently called loops can compile in the background.
+- Browser builds use Canvas 2D when the browser reports a software WebGL renderer.
 - Saves identify types by module, so an unrelated type with the same name cannot replace a saved value.
   Rust and browser restores report losses before applying changes. They reject development saves from format 1.
 - Replay checks now compare enum cases by name and detect changes in drawing. Recordings keep the initial random seed.

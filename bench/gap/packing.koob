@@ -1,0 +1,74 @@
+type Piece = { kind: int, x: int, y: int, alive: boolean, tags: int[] }
+
+// Seven bits a byte, the eighth says that more follow. Signed numbers fold their sign into the lowest bit.
+function put(ref bytes: int[], value: int) {
+  let rest = value
+  while (rest > 127) {
+    bytes.push(rest & 127 | 128)
+    rest = rest >> 7
+  }
+  bytes.push(rest)
+}
+function take(bytes: int[], ref at: int): int {
+  let value = 0
+  let shift = 0
+  while (bytes[at] > 127) {
+    value |= (bytes[at] & 127) << shift
+    shift += 7
+    at++
+  }
+  value |= bytes[at] << shift
+  at++
+  return value
+}
+function fold(v: int): int { return v << 1 ^ v >> 63 }
+function unfold(v: int): int { return v >> 1 ^ -(v & 1) }
+
+function pack(pieces: Piece[]): int[] {
+  let bytes: int[] = []
+  put(bytes, pieces.length)
+  for (const p of pieces) {
+    put(bytes, p.kind)
+    put(bytes, fold(p.x))
+    put(bytes, fold(p.y))
+    put(bytes, p.alive ? 1 : 0)
+    put(bytes, p.tags.length)
+    for (const t of p.tags) put(bytes, t)
+  }
+  return bytes
+}
+function unpack(bytes: int[]): Piece[] {
+  let at = 0
+  let pieces: Piece[] = []
+  const count = take(bytes, at)
+  for (let i = 0; i < count; i++) {
+    let p: Piece = {
+      kind: take(bytes, at), x: unfold(take(bytes, at)), y: unfold(take(bytes, at)), alive: take(bytes, at) == 1, tags: []
+    }
+    const tags = take(bytes, at)
+    for (let t = 0; t < tags; t++) p.tags.push(take(bytes, at))
+    pieces.push(p)
+  }
+  return pieces
+}
+
+// A state written as bytes and read back.
+function run(seed: int): int {
+  let rng = seed
+  let pieces: Piece[] = []
+  for (let i = 0; i < 500; i++) {
+    rng = (rng * 48271) % 2147483647
+    let tags: int[] = []
+    for (let t = 0; t < rng % 4; t++) tags.push(rng >> (t * 6))
+    pieces.push({ kind: rng % 90, x: rng % 40000 - 20000, y: (rng >> 8) % 3000, alive: rng % 3 != 0, tags })
+  }
+  let result = 0
+  for (let tick = 0; tick < 6; tick++) {
+    const bytes = pack(pieces)
+    const back = unpack(bytes)
+    if (back != pieces) return -1
+    result = (result * 31 + bytes.length + bytes.sum()) % 1000000007
+    for (const p of pieces) p.x += p.kind - 45
+  }
+  return result
+}

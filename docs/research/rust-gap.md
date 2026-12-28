@@ -113,7 +113,7 @@ with variable-length numbers, read back and compared.
 
 `python3 bench/gap.py --time --seeds 48 --trials 6 crowd discs boosts checksum packing`,
 one core of a Ryzen 9 9950X with other work on the machine. Two runs agreed
-within 2%, except for the time of packing, given as a range.
+within 4%, except for the time of packing, given as a range.
 
 | Workload | Rust MI | Built / Rust MI | Live / Rust MI | Rust µs | Built / Rust time | Live / Rust time |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -124,8 +124,10 @@ within 2%, except for the time of packing, given as a range.
 | packing | 2.39 | 1.43 | 1.79 | 160 to 240 | 0.82 to 0.93 | 1.09 to 1.24 |
 
 Koob loses `checksum` because a product past 64 bits stops the program, so the
-hash multiplies in parts. It loses `boosts` because each small table is a list
-on the heap, where Rust keeps an array of eight on the stack.
+hash multiplies in parts. With a multiplication that wraps, built Koob takes as
+many cycles as Rust. It loses `boosts` because each small table is a list on the
+heap, where Rust keeps an array of eight on the stack. Rust with heap tables
+takes 14% more cycles than built Koob.
 
 ## Which work to tackle first
 

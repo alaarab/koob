@@ -67,6 +67,7 @@ impl Target {
 
 struct Out<'a> {
     tables: &'a crate::tables::Tables,
+    used: BTreeSet<usize>,
     code: String,
     /// The functions with more arguments than a browser can take individually.
     packed: HashSet<usize>,
@@ -602,7 +603,7 @@ fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
 impl<'a> Out<'a> {
     fn new(p: &'a Program) -> Out<'a> {
         Out {
-            tables: &p.tables,
+            tables: &p.tables, used: BTreeSet::new(),
             worker: false,
             code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
             part: false, line: String::new(), hot: false, single: p.single, choices: None,
@@ -639,8 +640,15 @@ impl<'a> Out<'a> {
     }
     /// The texts, and the descriptions of lists, that the code so far uses.
     fn data(&mut self, p: &Program, s: &mut String) {
-        for obj in &p.tables.objects {
+        // Only emit the reachable part of a table in each compilation unit.
+        let mut used = std::mem::take(&mut self.used);
+        let mut todo: Vec<_> = used.iter().copied().collect();
+        while let Some(i) = todo.pop() {
+            let obj = &p.tables.objects[i];
             if let Some(l) = obj.list { self.list(l); }
+            for &(_, to) in &obj.refs {
+                if used.insert(to) { todo.push(to); }
+            }
         }
         // Every kind of list that these lists hold needs a description too.
         let mut rows = String::new();
@@ -665,13 +673,15 @@ impl<'a> Out<'a> {
         }
         s.push_str(&rows);
         // A pointer can be 32 bits on the web, but its slot always takes eight.
-        if !p.tables.objects.is_empty() {
+        if !used.is_empty() {
             s.push_str("typedef union { uint64_t bits; const void *ptr; } Word;\n");
         }
-        for (i, obj) in p.tables.objects.iter().enumerate() {
+        for &i in &used {
+            let obj = &p.tables.objects[i];
             writeln!(s, "static const struct Table{i} {{ Obj header; Word data[{}]; }} table{i};", obj.words.len().max(1)).unwrap();
         }
-        for (i, obj) in p.tables.objects.iter().enumerate() {
+        for &i in &used {
+            let obj = &p.tables.objects[i];
             let n = obj.len;
             let d = obj.list.map_or("NULL".into(), |l| format!("&d{}", self.list(l)));
             let mut words: Vec<_> = obj.words.iter().map(|w| format!("{{0x{w:x}ULL}}")).collect();
@@ -717,13 +727,34 @@ impl<'a> Out<'a> {
     fn value(&self, r: R) -> &'static str {
         if self.places[r as usize] { "" } else { "VAL" }
     }
-    fn block(&mut self, code: &[Inst], b: &Body, in_loop: bool) {
-        for i in code {
-            if in_loop && self.guarded(i, b) { continue; }
-            self.inst(i, b, in_loop);
+    fn block(&mut self, mut code: &[Inst], b: &Body, in_loop: bool) {
+        // A flat match can become thousands of nested ifs. Keep the other
+        // branch and what comes after it off the compiler's call stack.
+        let mut pending = vec![];
+        loop {
+            while let Some((i, rest)) = code.split_first() {
+                code = rest;
+                if in_loop && self.guarded(i, b) { continue; }
+                if let Inst::If(c, yes, no) = i {
+                    writeln!(self.code, "if (r{c}) {{").unwrap();
+                    pending.push((no.as_slice(), rest));
+                    code = yes;
+                } else {
+                    self.inst(i, b);
+                }
+            }
+            let Some((other, rest)) = pending.pop() else { break };
+            if other.is_empty() {
+                self.code.push_str("}\n");
+                code = rest;
+            } else {
+                self.code.push_str("} else {\n");
+                pending.push((&[], rest));
+                code = other;
+            }
         }
     }
-    fn inst(&mut self, i: &Inst, b: &Body, in_loop: bool) {
+    fn inst(&mut self, i: &Inst, b: &Body) {
         let list = |v: &[R]| v.iter().map(|r| format!("r{r}")).collect::<Vec<_>>().join(", ");
         let pass = |v: &[R]| {
             let prefix = if self.hot { "run, lines" } else if self.part { "run" } else { return list(v) };
@@ -735,7 +766,11 @@ impl<'a> Out<'a> {
             Inst::Float(r, n) if n.is_nan() => format!("r{r} = ((union {{ uint64_t bits; double value; }}){{0x{:x}ULL}}).value;", n.to_bits()),
             Inst::Float(r, n) if n.is_finite() => format!("r{r} = {n:e};"),
             Inst::Float(r, n) => format!("r{r} = {}__builtin_inf();", if *n < 0.0 { "-" } else { "" }),
-            Inst::Table(r, i, k) => format!("r{r} = VAL(&table{});", self.tables.values[*i][*k]),
+            Inst::Table(r, i, k) => {
+                let id = self.tables.values[*i][*k] as usize;
+                self.used.insert(id);
+                format!("r{r} = VAL(&table{id});")
+            }
             Inst::Text(r, s) => {
                 let k = self.texts.iter().position(|t| t == s).unwrap_or_else(|| {
                     self.texts.push(s.clone());
@@ -854,15 +889,7 @@ impl<'a> Out<'a> {
                 let direct = parallel.map_or_else(String::new, |r| format!(" if (!r{r}) {name}(VAL(a), r{from}, r{to}); else"));
                 format!("{{ Slot a[{}];{sets}{direct} rt_cores(VAL({name}), VAL(a), {n}, {}, r{from}, r{to}, {counts});{gets} }}", n + outs.len() + 1, outs.len())
             }
-            Inst::If(c, x, y) => {
-                writeln!(self.code, "if (r{c}) {{").unwrap();
-                self.block(x, b, in_loop);
-                if !y.is_empty() {
-                    self.code.push_str("} else {\n");
-                    self.block(y, b, in_loop);
-                }
-                "}".into()
-            }
+            Inst::If(..) => unreachable!("handled by block"),
             Inst::Wide { i, end, cell, ops } => {
                 use crate::ir::Packed::*;
                 let lanes = 16 / cell.size();

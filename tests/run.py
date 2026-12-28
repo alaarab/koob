@@ -877,6 +877,20 @@ os.execv(sys.argv[1], sys.argv[1:])
     return f"stops at {usual / 2**30:g} GB unless told otherwise"
 
 
+def many_arms():
+    """A flat match still has a long chain of branches when the compiler emits it."""
+    with tempfile.TemporaryDirectory() as folder:
+        d = pathlib.Path(folder)
+        file = d / f"main.{name}"
+        arms = "".join(f"{i * 7} => {i},\n" for i in range(1000))
+        file.write_text("function f(x: int): int { return match (x) {\n" + arms +
+                        "_ => 5000\n} }\nfunction main() uses Console { console.log(f(6265), f(6266)) }\n")
+        out = d / ("built.exe" if os.name == "nt" else "built")
+        run(compiler, "build", file, "-o", out)
+        assert run(out).strip() == "895 5000"
+        return "1000 arms and a default"
+
+
 def conditions():
     """A short program with exponentially many paths through its conditions."""
     with tempfile.TemporaryDirectory() as d:
@@ -1149,6 +1163,7 @@ jobs["check command"] = check_command
 jobs["what errors say"] = errors
 jobs["long sum"] = long_sum
 jobs["shared conditions"] = conditions
+jobs["a match with many arms"] = many_arms
 jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
 jobs["a program that runs out of memory"] = memory

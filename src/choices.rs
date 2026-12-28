@@ -134,7 +134,7 @@ impl Out<'_> {
         writeln!(self.code, "r{dst} = __builtin_unpredictable(r{c}) ? r{a} : r{b};\n}} else {{").unwrap();
         // Outside the interval only the chosen arm runs, with its original
         // checks in source order and its original failure locations.
-        self.inst(i, body, false);
+        self.block(std::slice::from_ref(i), body, false);
         self.code.push_str("}\n");
         true
     }

@@ -101,7 +101,7 @@ fn source(path: &Path, id: &str) -> Result<String, String> {
     let mut code = String::new();
     let inside = p.inside();
     p.checked(|program| {
-        let all: Vec<usize> = (0..program.funcs.len()).collect();
+        let all: Vec<usize> = program.runtime_functions().collect();
         let (c, locs) = cgen::generate(program, &all, cgen::Target::Part(ir::wanted(program, program.names).iter().map(|w| w.0).collect()), &inside);
         code = c;
         let about: Vec<String> = describe(program, program.names, &locs, &files, &inside).iter().map(|b| b.to_string()).collect();
@@ -148,9 +148,9 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String], inside: &
         [key, value].into_iter().for_each(|t| w.ty(t));
         lists.into_iter().for_each(|l| w.int(l as usize));
     });
-    let entries = (0..p.funcs.len()).filter_map(|i| Some((i, p.entry_name(i)?)));
-    w.list(entries.collect::<Vec<_>>(), |w, (i, entry)| {
-        w.int(i);
+    let entries = p.runtime_functions().enumerate().filter_map(|(k, i)| Some((k, i, p.entry_name(i)?)));
+    w.list(entries.collect::<Vec<_>>(), |w, (k, i, entry)| {
+        w.int(k);
         w.text(entry);
         w.list(&p.signatures[i].params, |w, q| {
             w.ty(q.1);

@@ -8,3 +8,22 @@ function changed(ref rows: Sample[]): string {
 
 const UNKNOWN = 0 / 0
 function unknownNumber(): number { return UNKNOWN }
+
+// Small lists that stay in one function, in every way that they can grow, be copied or be made again.
+type Tally = { kinds: int[], total: int, last: int }
+function noTally(): Tally { return { kinds: [0, 0, 0, 0], total: 0, last: 0 } }
+function largest(xs: int[]): int { return xs.reduce((a, b) => Math.max(a, b), 0) }
+function tallied(was: Tally, n: int, at: int): Tally {
+  let t = was
+  let sums = [0, 0, 0, 0]
+  for (let i = 0; i < n; i++) sums[i * 7 % 4] += i
+  const before = sums
+  sums[at] += 1000
+  let big: int[] = []
+  for (let i = 0; i < n; i++) if (i % 3 != 1) big.push(i * sums[i % 4])
+  const all = big
+  for (let k = 0; k < 4; k++) t.kinds[k] += sums[k] - before[k] + largest(all) % 10
+  t.total += big.length
+  t.last = before[at] + sums[at] + big.length
+  return t
+}

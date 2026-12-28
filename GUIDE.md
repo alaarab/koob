@@ -107,6 +107,9 @@ Reading an item copies nothing, whatever its size. Rough machine instructions pe
 | `out.shift()`, `text = "x" + text` | grows with the length |
 | `const old = world`, then `world.xs[i].a++` | 31,000, copies all of `xs` |
 
+- A small list that stays in the function costs no memory from the heap: `let sums = [0, 0, 0, 0]` in a loop, a copy of it, or a list that grows
+  to a few items. Its items have to be numbers, booleans or records of those, up to 512 bytes in all. It may go to functions that only read it.
+  One that is returned, stored in a record or list, or used in a function that calls itself is an ordinary list.
 - Change the place itself, or pass it to a `ref` parameter. A list or text that something else still holds is copied at the first change.
   Take an old state once before the loop. After that first copy, changes are cheap again.
 - `let e = xs[i]` is a copy of its own. `xs[i] = e` at the end also undoes what a function wrote to `xs[i]` in between.

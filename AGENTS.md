@@ -40,6 +40,9 @@ Lists, maps and texts share their memory until one of them changes, and each has
   `retain`, a call that gives back a list, also through `ref`, a list that is stored, and whatever copies items (`COPIES` in `src/opt.rs`).
   A new runtime function that copies items has to go in there.
 
+`src/small.rs` gives small lists that stay in one function a place in its stack frame. A new runtime function that changes a list and gives it back
+goes into its `CHANGES`, one that only reads it into `READS`. Any other use keeps the list on the heap. `tests/fuzz_tables.py` tries them.
+
 Values get shared by: `=` to a variable, a field, an item or a key; arguments, results and `ref`; objects and lists with values inside, `...`;
 `slice`, `filter`, `map`, `sort`, `sortBy`, `reverse`, `reduce`, `push`, `splice`, `Object.values`; enums and `match`; `for` over a list that changes;
 functions that get functions. In Rust: `clone`, `get`, `items`, `set`, `write`, `arrange`, `adopt`, `restore_into`, and arguments that a call keeps, also a `Value` that `quick` takes or gives.

@@ -7,7 +7,7 @@
 //! value. That finds work that was already done. The walk also knows the range of each Int,
 //! and which lists nothing else holds, which makes many checks unnecessary.
 use crate::check::{Cell, Program};
-use crate::{cores, single};
+use crate::{cores, single, small};
 use crate::ir::{Bin, Body, Inst, Locs, Site, Spot, Un, NO_CALL, R};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -118,6 +118,22 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
     for t in tests.iter_mut() {
         cores::body(t, &plain, share.then_some(first), &mut chunks);
     }
+    let mut called = HashMap::new();
+    for &k in &order {
+        let mut all = HashSet::new();
+        calls(&done[k].as_ref().unwrap().code, &mut |f| { all.insert(f); });
+        called.insert(funcs[k], all);
+    }
+    let (again, mut reads) = (small::recursive(&called), small::Reads::new());
+    for &k in &order {
+        let b = done[k].as_mut().unwrap();
+        let own = small::reads(b, &reads);
+        if !again.contains(&funcs[k]) {
+            small::body(p, b, &reads);
+        }
+        reads.insert(funcs[k], own);
+    }
+    tests.iter_mut().for_each(|t| small::body(p, t, &reads));
     if p.single {
         single::program(done.iter_mut().flatten().chain(tests), first, &mut chunks);
     }
@@ -182,7 +198,7 @@ pub fn size(code: &[Inst]) -> usize {
 /// so Early can record each write as it visits it.
 pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
     match i {
-        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) => f(r, true),
+        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Stack { r, .. } => f(r, true),
         Inst::Copy(r, a) | Inst::Un(_, r, a) | Inst::Load(r, a, _) | Inst::Len(r, a) => {
             f(a, false);
             f(r, true);
@@ -458,7 +474,7 @@ fn without_return(code: &[Inst], outs: &[R], first: R) -> Option<Vec<Inst>> {
 
 // ---- Leaving out what nothing needs ----
 
-fn remove_unused(b: &mut Body) {
+pub fn remove_unused(b: &mut Body) {
     let mut uses = vec![0u32; b.regs.len()];
     count(&mut b.code, &mut uses);
     while sweep(&mut b.code, &mut uses) {}
@@ -892,6 +908,12 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             Inst::Table(r, index, slot) => {
                 let v = self.number(Key::Table(index, slot));
+                // Its length never changes, so loops over it have a known number of rounds.
+                let tables = &self.p.tables;
+                if tables.ready && self.p.types.slots(tables.types[index].get().unwrap())[slot].is_ref() {
+                    let n = self.int(tables.objects[tables.values[index][slot] as usize].len as i64);
+                    self.made.insert(Key::Len(v), n);
+                }
                 self.give(out, r, v, i);
             }
             Inst::Text(r, ref s) => {
@@ -1006,7 +1028,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 out.push(Inst::Given(outs, f, args, site));
             }
             // These come after this walk.
-            Inst::Cores { .. } | Inst::Wide { .. } | Inst::Rounds(..) => unreachable!(),
+            Inst::Cores { .. } | Inst::Wide { .. } | Inst::Rounds(..) | Inst::Stack { .. } => unreachable!(),
             Inst::Return(v) => out.push(Inst::Return(v.into_iter().map(|r| self.best(r)).collect())),
         }
     }
@@ -1702,7 +1724,7 @@ pub fn written(code: &[Inst]) -> Vec<R> {
     let mut v = vec![];
     each(code, &mut |i| match i {
         Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
-        | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::Row(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
+        | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::Row(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) | Inst::Stack { r, .. } => v.push(*r),
         Inst::Call(outs, ..) | Inst::Given(outs, ..) => v.extend(outs),
         Inst::Wide { i, .. } => v.push(*i),
         _ => {}

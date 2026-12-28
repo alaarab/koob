@@ -73,14 +73,21 @@ struct Func {
     reads: Vec<u32>,
     /// The instruction that writes a register, for those that only one writes.
     defs: HashMap<R, Inst>,
+    /// Every register that is copied to one with several writes.
+    copies: HashMap<R, Vec<R>>,
 }
 impl Func {
     fn new(regs: Vec<bool>, params: usize, code: &[Inst]) -> Func {
         let n = regs.len();
-        let mut f = Func { regs, origins: vec![], writes: vec![0; n], reads: vec![0; n], defs: HashMap::new() };
+        let mut f = Func { regs, origins: vec![], writes: vec![0; n], reads: vec![0; n], defs: HashMap::new(), copies: HashMap::new() };
         f.writes[..params].fill(1);
         count(code, &mut f.writes, &mut f.reads);
         each(code, &mut |i| {
+            if let Inst::Copy(r, a) = i {
+                if f.writes[*r as usize] > 1 {
+                    f.copies.entry(*r).or_default().push(*a);
+                }
+            }
             registers(&mut shallow(i), &mut |r, w| {
                 if w && f.writes[*r as usize] == 1 {
                     f.defs.insert(*r, shallow(i));
@@ -546,7 +553,7 @@ fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: u
                 out.push(Inst::If(c, x, share(f, y, plain, groups, first, chunks)));
             }
             Inst::Loop(x, at) => {
-                let l = counted(f, &x, false);
+                let l = counted(f, &x, false).filter(|l| !short(f, l));
                 match l.and_then(|l| Some((independent(f, &x, &l, plain, groups, &just_made(&out, &x, groups))?, l))) {
                     Some((work, l)) => {
                         let id = first + chunks.len();
@@ -559,6 +566,16 @@ fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: u
         }
     }
     out
+}
+
+/// Whether a loop is known to have so few rounds that asking the runtime about them only costs.
+fn short(f: &Func, l: &Counted) -> bool {
+    const FEW: i64 = 64;
+    // It never starts below 0 if nothing else is ever written to `i`.
+    let from_zero = f.copies.get(&l.i).is_some_and(|all| {
+        all.len() == f.writes[l.i as usize] as usize && all.iter().all(|&a| f.int(a).is_some_and(|n| n >= 0) || next(f, l.i, a))
+    });
+    from_zero && f.int(l.limit).is_some_and(|n| n <= FEW) && std::env::var_os("SHARE_ALL").is_none()
 }
 
 struct Work {

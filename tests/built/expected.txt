@@ -33,6 +33,14 @@ Err("parts/parts.koob:67: took too long")
 Err("parts/parts.koob:67: took too long")
 Err("parts/parts.koob:67: took too long")
 Ok([0.022879548, 0.0070028785, -0.0070028785])
+0 in small lists: Tally { kinds: [0, 0, 0, 1000], total: 0, last: 1000 }, 12 steps
+1 in small lists: Tally { kinds: [0, 0, 0, 2000], total: 1, last: 1001 }, 18 steps
+7 in small lists: Tally { kinds: [8, 8, 8, 3008], total: 6, last: 1017 }, 46 steps
+30 in small lists: Tally { kinds: [8, 8, 8, 4008], total: 26, last: 1260 }, 152 steps
+200 in small lists: Tally { kinds: [8, 8, 8, 5008], total: 159, last: 11033 }, 944 steps
+Err("parts/tables.koob:21: there is no item 4 in a list or string of 4")
+Err("parts/tables.koob:21: there is no item -1 in a list or string of 4")
+Err("parts/tables.koob:21: there is no item -9223372036854775808 in a list or string of 4")
 Err("parts/parts.koob:69: there is no item 2 in a list or string of 2")
 Ok(6) Err("parts/parts.koob:69: there is no item 0 in a list or string of 0")
 Err("parts/parts.koob:70: integer overflow, or division by zero")

@@ -196,6 +196,17 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     resident.as_mut_slice()?[1] = 17;
     assert_eq!(index.call((resident.value(), 1))?, 17);
     assert_eq!(resident.as_slice(), [0, 17, 2]);
+    // Small lists that never leave the function, also in a state that was saved in between.
+    let mut tally = s.call("noTally", [])?;
+    for n in [0, 1, 7, 30, 200] {
+        let count = steps(s, "tallied", || [tally.clone(), n.into(), 3.into()]);
+        let next = s.call("tallied", [tally.clone(), n.into(), 3.into()])?;
+        writeln!(out, "{n} in small lists: {next:?}, {count} steps").unwrap();
+        tally = s.restore(&next.save()?)?;
+    }
+    for at in [4, -1, i64::MIN] {
+        writeln!(out, "{:?}", s.call("tallied", [tally.clone(), 5.into(), at.into()])).unwrap();
+    }
     // Each of these fails, and nothing is lost by that.
     let pick = s.quick::<(&[i64], i64), i64>("pick")?;
     s.limit = 1_000_000_000;

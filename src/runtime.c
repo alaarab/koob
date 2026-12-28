@@ -712,6 +712,19 @@ RT COLD void rt_free(int64_t x) {
 RT void rt_release(int64_t x) {
     if (let_go(OBJ(x))) rt_free(x);
 }
+// A list that only one function uses can start in its stack frame. Its address is 16 more than
+// a multiple of 32 there, and a block of the heap starts at a multiple of 64.
+static inline int framed(const Obj *o) { return ((uintptr_t)o & 16) != 0; }
+// Another name for such a list. In the frame nobody counts, and it only moves while it has one name.
+RT void rt_keep(int64_t x) {
+    if (!framed(OBJ(x))) rt_retain(x);
+}
+// Gives back such a list if it moved to the heap.
+RT void rt_leave(int64_t x) {
+    if (!framed(OBJ(x))) rt_release(x);
+}
+// Copies items between two lists, rounded up to whole words.
+RT void rt_copy_words(int64_t to, int64_t from, int64_t n) { memcpy(SLOTS(OBJ(to)), SLOTS(OBJ(from)), n * 8); }
 
 #ifdef HOSTED
 // ---- After a failure ----
@@ -818,7 +831,7 @@ static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
     n->len = o->len;
     memcpy(SLOTS(n), SLOTS(o), o->len * unit);
     if (o->count == 1) {
-        rt_put(o);
+        if (!framed(o)) rt_put(o);
         return n;
     }
     if (d->refs) keep_items(BYTES(n), d, o->len);
@@ -850,7 +863,7 @@ RT int64_t rt_cut(int64_t x, int64_t n) {
     // Most of the memory would be wasted.
     int64_t size = o->desc->size, new = rt_list(VAL(o->desc), n);
     memcpy(BYTES(OBJ(new)), BYTES(o), n * size);
-    rt_put(o);
+    if (!framed(o)) rt_put(o);
     return new;
 }
 // Makes room for one more item, which the caller fills in.
@@ -1624,6 +1637,18 @@ static int dense_ints(const Desc *d) {
     return 1;
 }
 
+// Whether two lists of n decimals are equal, as `==` sees each pair.
+static int same_floats(const Obj *a, const Obj *b, int64_t kind, int64_t n) {
+    if (kind == 5) {
+        const float *x = (const float *)BYTES(a), *y = (const float *)BYTES(b);
+        for (int64_t i = 0; i < n; i++) if (x[i] != y[i]) return 0;
+    } else {
+        const double *x = (const double *)BYTES(a), *y = (const double *)BYTES(b);
+        for (int64_t i = 0; i < n; i++) if (x[i] != y[i]) return 0;
+    }
+    return 1;
+}
+
 // With a second list this compares, otherwise it hashes, in the original slot order.
 // A shared subtree compares just once per pair. Its hash depends on everything that
 // preceded it, so count each visit instead: against the script's steps, or against what
@@ -1663,6 +1688,9 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
                 if ((!left || !d->refs) && (exact ? a == b : same_list(a, b))) { depth--; continue; }
                 if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) {
                     if (memcmp(BYTES(a), BYTES(b), a->len * d->size)) { h = 0; break; }
+                    v->i = a->len;
+                } else if (d->slots == 1 && IS_FLOAT(d->kinds[0].kind) && !exact) {
+                    if (!same_floats(a, b, d->kinds[0].kind, a->len)) { h = 0; break; }
                     v->i = a->len;
                 }
             } else {
@@ -3912,7 +3940,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(keep), F(leave), F(copy_words), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),

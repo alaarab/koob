@@ -43,6 +43,7 @@ void rt_free(int64_t);
 const QUICK: &str = r#"
 static inline void quick_retain(int64_t x) { keep(OBJ(x)); }
 static inline void quick_release(int64_t x) { if (let_go(OBJ(x))) rt_free(x); }
+static inline void quick_copy_words(int64_t to, int64_t from, int64_t n) { __builtin_memcpy(SLOTS(OBJ(to)), SLOTS(OBJ(from)), n * 8); }
 static inline int64_t quick_unique(int64_t x, int64_t d) { return OBJ(x)->count == 1 ? x : rt_unique(x, d); }
 static inline int64_t quick_last(int64_t x) { return OBJ(x)->len - 1; }
 static inline int64_t quick_push(int64_t x, int64_t d) {
@@ -98,6 +99,8 @@ struct Out<'a> {
     counted: bool,
     /// Which registers of the function are pointers to an item.
     places: Vec<bool>,
+    /// The lists that have a place in the frame, and how many items are in it.
+    frames: HashMap<R, i64>,
     /// Those whose fields have a pointer each in the loop that is being written.
     apart: Vec<R>,
     /// Whether the code is a `Part`, which counts its steps.
@@ -605,7 +608,7 @@ impl<'a> Out<'a> {
         Out {
             tables: &p.tables, used: BTreeSet::new(),
             worker: false,
-            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
+            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], frames: HashMap::new(), apart: vec![],
             part: false, line: String::new(), hot: false, single: p.single, choices: None,
         }
     }
@@ -708,6 +711,7 @@ impl<'a> Out<'a> {
             }
         }
         self.places = places(b);
+        self.frames.clear();
         for kind in ["int64_t", "double", "float", "char"] {
             let is = |&k: &usize| kind == if self.places[k] { "char" } else { reg_type(b, k) };
             let star = if kind == "char" { "*" } else { "" };
@@ -784,6 +788,16 @@ impl<'a> Out<'a> {
                 let d = self.list(*l);
                 format!("r{r} = VAL(&d{d});")
             }
+            Inst::Stack { r, list, room, size, header, varies } => {
+                // Clang follows the address of an item back to the array, so it knows what a store can't change.
+                let (d, bytes) = (self.list(*list), (room * size + 7) / 8 * 8);
+                writeln!(self.code, "_Alignas(16) struct {{ Obj o; char b[{}]; }} s{r};", bytes + 16 * *varies as i64).unwrap();
+                if !varies {
+                    self.frames.insert(*r, *room);
+                }
+                let at = if *varies { format!("r{r} = VAL(&s{r}) | 16;") } else { format!("r{r} = VAL(&s{r});") };
+                if *header { format!("{at} *OBJ(r{r}) = (Obj){{1, {room}, {room}, {{&d{d}}}}};") } else { at }
+            }
             Inst::Copy(r, a) => format!("r{r} = r{a};"),
             Inst::Bin(op, r, x, y, loc) => {
                 let over = |f: &str| {
@@ -853,6 +867,11 @@ impl<'a> Out<'a> {
             Inst::Row(r, data, i, len, n, loc) => format!(
                 "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)r{len}, 0)) rt_fail_index(r{i}, r{len}, {loc}); r{r} = VAL((const char *)(uintptr_t)r{data} + r{i} * {n});"
             ),
+            Inst::KnownItem(r, l, i, n) if self.frames.contains_key(l) => format!("r{r} = {}(s{l}.b + r{i} * {n});", self.value(*r)),
+            Inst::Item(r, l, i, n, loc) if self.frames.contains_key(l) => {
+                let len = self.frames[l];
+                format!("if (__builtin_expect((uint64_t)r{i} >= {len}, 0)) rt_fail_index(r{i}, {len}, {loc}); r{r} = {}(s{l}.b + r{i} * {n});", self.value(*r))
+            }
             Inst::Item(r, l, i, n, loc) => format!(
                 "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)OBJ(r{l})->len, 0)) rt_fail_index(r{i}, OBJ(r{l})->len, {loc}); r{r} = {}(BYTES(OBJ(r{l})) + r{i} * {n});", self.value(*r)
             ),
@@ -873,7 +892,7 @@ impl<'a> Out<'a> {
             },
             Inst::Runtime(out, name, args, _) => {
                 let set = out.map_or(String::new(), |r| format!("r{r} = "));
-                let quick = (self.part || self.hot) && ["retain", "release", "unique", "last", "push", "remove"].contains(name);
+                let quick = (self.part || self.hot) && ["retain", "release", "unique", "copy_words", "last", "push", "remove"].contains(name);
                 let how = if quick { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))
             }

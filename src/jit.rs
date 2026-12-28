@@ -685,7 +685,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
             let guards = optimize && profile.is_none();
-            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, frames: HashMap::new(), guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -789,6 +789,8 @@ struct Gen<'x, 'p, 'a> {
     /// Whether small choices may run without a branch, and what that needs to know, once there is one.
     guards: bool,
     choices: Option<Facts>,
+    /// The lists that have a place in the frame, and how many items are in it.
+    frames: HashMap<R, i64>,
     /// Where `continue` and `break` go.
     loops: Vec<(Block, Block)>,
     /// The location of the function, if its steps count.
@@ -1131,6 +1133,26 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().iconst(I64, at);
                 self.set(*r, v);
             }
+            Inst::Stack { r, list, room, size, header, varies } => {
+                let bytes = HEADER as i64 + (room * size + 7) / 8 * 8 + 16 * *varies as i64;
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes as u32, 4));
+                let mut at = self.b.ins().stack_addr(I64, slot, 0);
+                if *varies {
+                    at = self.b.ins().bor_imm_s(at, 16);
+                } else {
+                    self.frames.insert(*r, *room);
+                }
+                if *header {
+                    let one = self.b.ins().iconst(I64, 1);
+                    let room = self.b.ins().iconst(I64, *room);
+                    let desc = self.data.desc(self.p, *list);
+                    let desc = self.b.ins().iconst(I64, desc);
+                    for (k, v) in [one, room, room, desc].into_iter().enumerate() {
+                        self.b.ins().store(flags, v, at, 8 * k as i32);
+                    }
+                }
+                self.set(*r, at);
+            }
             Inst::Copy(r, a) => {
                 let [v] = self.get_all([*a]);
                 self.set(*r, v);
@@ -1196,8 +1218,12 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Item(r, list, index, slots, loc) | Inst::Row(r, list, index, _, slots, loc) => {
                 let borrowed = if let Inst::Row(_, _, _, len, ..) = i { Some(self.get(*len)) } else { None };
+                let frame = self.frames.get(list).copied();
                 let (list, i) = (self.get(*list), self.get(*index));
-                let len = borrowed.unwrap_or_else(|| self.b.ins().load(I64, flags, list, 8));
+                let len = borrowed.unwrap_or_else(|| match frame {
+                    Some(n) => self.b.ins().iconst(I64, n),
+                    None => self.b.ins().load(I64, flags, list, 8),
+                });
                 let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
                 let (bad, after) = (self.b.create_block(), self.b.create_block());
                 self.b.set_cold_block(bad);
@@ -1238,6 +1264,15 @@ impl Gen<'_, '_, '_> {
                     let last = self.b.ins().iadd_imm_s(len, -1);
                     self.set(r, last);
                     return;
+                }
+                if *name == "copy_words" {
+                    if let Some(n) = self.constant(args[2]).filter(|&n| n <= 16) {
+                        for k in 0..n as i32 {
+                            let v = self.b.ins().load(I64, flags, args[1], HEADER + 8 * k);
+                            self.b.ins().store(flags, v, args[0], HEADER + 8 * k);
+                        }
+                        return;
+                    }
                 }
                 if *name == "shorten" {
                     self.b.ins().store(flags, args[1], args[0], 8);

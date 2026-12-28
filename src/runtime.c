@@ -1633,6 +1633,18 @@ static int dense_ints(const Desc *d) {
     return 1;
 }
 
+// Whether two lists of n decimals are equal, as `==` sees each pair.
+static int same_floats(const Obj *a, const Obj *b, int64_t kind, int64_t n) {
+    if (kind == 5) {
+        const float *x = (const float *)BYTES(a), *y = (const float *)BYTES(b);
+        for (int64_t i = 0; i < n; i++) if (x[i] != y[i]) return 0;
+    } else {
+        const double *x = (const double *)BYTES(a), *y = (const double *)BYTES(b);
+        for (int64_t i = 0; i < n; i++) if (x[i] != y[i]) return 0;
+    }
+    return 1;
+}
+
 // With a second list this compares, otherwise it hashes, in the original slot order.
 // A shared subtree compares just once per pair. Its hash depends on everything that
 // preceded it, so count each visit instead: against the script's steps, or against what
@@ -1672,6 +1684,9 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
                 if ((!left || !d->refs) && (exact ? a == b : same_list(a, b))) { depth--; continue; }
                 if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) {
                     if (memcmp(BYTES(a), BYTES(b), a->len * d->size)) { h = 0; break; }
+                    v->i = a->len;
+                } else if (d->slots == 1 && IS_FLOAT(d->kinds[0].kind) && !exact) {
+                    if (!same_floats(a, b, d->kinds[0].kind, a->len)) { h = 0; break; }
                     v->i = a->len;
                 }
             } else {

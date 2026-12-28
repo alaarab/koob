@@ -137,20 +137,19 @@ fn numbered<'c>(code: &'c [Inst], n: &mut usize, f: &mut impl FnMut(usize, &'c I
     }
 }
 
-/// `retain(a); b = a` makes `b` another owner. Finds the number of each such copy.
-fn owners(code: &[Inst], n: &mut usize, out: &mut HashSet<usize>) {
-    let mut held: Vec<R> = vec![];
+/// `retain(a); b = a` makes `b` another owner. Finds the number of each such copy, and that of its `retain`.
+fn owners(code: &[Inst], n: &mut usize, out: &mut HashMap<usize, usize>) {
+    let mut held: Vec<(R, usize)> = vec![];
     for i in code {
         let at = *n;
         *n += 1;
         match i {
-            Inst::Runtime(None, "retain", args, _) => held.push(args[0]),
+            Inst::Runtime(None, "retain", args, _) => held.push((args[0], at)),
             Inst::Copy(r, a) => {
-                if let Some(k) = held.iter().position(|h| h == a) {
-                    held.remove(k);
-                    out.insert(at);
+                if let Some(k) = held.iter().position(|h| h.0 == *a) {
+                    out.insert(at, held.remove(k).1);
                 }
-                held.retain(|h| h != r);
+                held.retain(|h| h.0 != *r);
             }
             Inst::If(_, x, y) => {
                 held.clear();
@@ -161,7 +160,7 @@ fn owners(code: &[Inst], n: &mut usize, out: &mut HashSet<usize>) {
                 held.clear();
                 owners(x, n, out);
             }
-            i => registers(&mut shallow(i), &mut |r, w| if w { held.retain(|h| h != r) }),
+            i => registers(&mut shallow(i), &mut |r, w| if w { held.retain(|h| h.0 != *r) }),
         }
     }
 }
@@ -191,6 +190,8 @@ struct Plan {
     now: Vec<Option<Now>>,
     /// The instructions that make a list, with its place.
     sites: HashMap<usize, (R, From, u32)>,
+    /// A copy of the items takes no count of the list that they come from.
+    gone: HashSet<usize>,
     ints: HashMap<R, i64>,
 }
 #[derive(Clone, Copy)]
@@ -221,7 +222,7 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
 
     // Follow every copy, to see which lists change. In those, one that takes a count makes a
     // copy of the items instead, so what it writes is another list.
-    let mut taken = HashSet::new();
+    let mut taken = HashMap::new();
     owners(&b.code, &mut 0, &mut taken);
     let group = |splits: &dyn Fn(usize, R) -> bool| {
         let mut g: Vec<R> = (0..n as R).collect();
@@ -243,7 +244,7 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
             changes[joined[args[0] as usize] as usize] = true;
         }
     });
-    let splits = |at: usize, a: R| taken.contains(&at) && changes[joined[a as usize] as usize];
+    let splits = |at: usize, a: R| taken.contains_key(&at) && changes[joined[a as usize] as usize];
     let groups = group(&splits);
 
     let mut names: HashMap<R, usize> = HashMap::new();
@@ -400,7 +401,8 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
     alive.block(&b.code, 0, end.clone(), &end, &end);
     classes.iter_mut().zip(alive.bad).for_each(|(c, bad)| c.bad = bad);
 
-    // The frame has room for so many. Then who takes a count of a list in the frame has to be there too.
+    // The frame has room for so many. Then a list and its copy are either both in the frame or both on the heap. Only there
+    // `Alive` knows that the first one can change while a register still stands for the copy. A constant never changes.
     let mut left = FRAME;
     for c in classes.iter_mut().filter(|c| !c.bad) {
         let need: i64 = c.sites.iter().map(|at| {
@@ -413,8 +415,8 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
         let mut again = false;
         for &(_, r, a) in &copies {
             let (to, from) = (class[r as usize], class[a as usize]);
-            if from != usize::MAX && classes[to].bad && !classes[from].bad {
-                classes[from].bad = true;
+            if from != usize::MAX && classes[to].bad != classes[from].bad {
+                (classes[to].bad, classes[from].bad) = (true, true);
                 again = true;
             }
         }
@@ -426,7 +428,7 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
         return None;
     }
 
-    let mut plan = Plan { start: vec![], now: vec![None; n], sites: HashMap::new(), ints };
+    let mut plan = Plan { start: vec![], now: vec![None; n], sites: HashMap::new(), gone: HashSet::new(), ints };
     let mut one = vec![None; classes.len()];
     for at in order {
         let Site { from, class: k } = sites[&at];
@@ -439,6 +441,9 @@ fn plan(p: &Program, b: &mut Body, all: &Reads) -> Option<Plan> {
         let r = b.regs.len() as R - 1;
         let single = c.sites.len() == 1 && !c.varies;
         plan.start.push(Inst::Stack { r, list: c.list.unwrap(), room: room(c, len), size: size(c.list.unwrap()), header: c.header || !single, varies: c.varies });
+        if let From::Copy(..) = from {
+            plan.gone.insert(taken[&at]);
+        }
         plan.sites.insert(at, (r, from, size(c.list.unwrap()) as u32));
         one[k] = single.then_some(Now::One(r, len));
     }
@@ -566,6 +571,9 @@ fn rewrite(code: Vec<Inst>, plan: &Plan, regs: &mut Vec<bool>, n: &mut usize, ou
     for mut i in code {
         let at = *n;
         *n += 1;
+        if plan.gone.contains(&at) {
+            continue;
+        }
         let now = |r: &R| plan.now.get(*r as usize).copied().flatten();
         if let Some(&(place, from, size)) = plan.sites.get(&at) {
             let mut to = 0;
@@ -614,6 +622,16 @@ fn rewrite(code: Vec<Inst>, plan: &Plan, regs: &mut Vec<bool>, n: &mut usize, ou
                     out.push(Inst::Runtime(None, "leave", args.clone(), NO_CALL));
                 }
                 continue;
+            }
+            // The heap can't take over a place in the frame, so the new list gets memory of its own.
+            Inst::Runtime(Some(r), "reuse", ref args, site) if now(&args[0]).is_some() => {
+                let len = regs.len() as R;
+                regs.push(false);
+                out.push(match now(&args[0]) {
+                    Some(Now::One(_, n)) => Inst::Int(len, n),
+                    _ => Inst::Len(len, args[0]),
+                });
+                i = Inst::Runtime(Some(r), "list", vec![args[1], len], site);
             }
             Inst::Runtime(Some(r), "unique", ref args, _) if now(&args[0]).is_some() => i = Inst::Copy(r, args[0]),
             Inst::Len(r, ref a) => if let Some(Now::One(_, len)) = now(a) { i = Inst::Int(r, len) },

@@ -88,16 +88,19 @@ impl Project {
     pub fn results(&mut self, start: Instant, cached: bool, list: bool, work: i64) -> (bool, String) {
         let names = self.file_names();
         let mut out = String::new();
-        let ran = self.run_tests(start, cached, |t| t.uses != 0, TIMEOUT_MS, |t, failure| match failure {
+        let paths = self.replay_paths();
+        let mut games = Ok(None);
+        let prepare = |p: &check::Program, h: &hash::Hashes| games = bots::Games::prepare(p, h, paths);
+        let ran = self.run_tests(start, cached, |t| t.uses != 0, TIMEOUT_MS, prepare, |t, failure| match failure {
             None if list => out += &format!("pass {}\n", t.name),
             None => {}
             Some(p) => out += &format!("FAIL {}\n  {}:{}: {}\n", t.name, names[p.file], p.line, p.text),
         });
-        let tried = ran.and_then(|r| Ok((r, self.try_rules(work, cached, true)?)));
-        let (ran, tried) = match tried {
+        let ran = match ran {
             Ok(r) => r,
             Err(errors) => return (false, errors),
         };
+        let tried = self.try_rules(games, work, cached, true);
         for (at, title, text) in &tried.failed {
             let at = at.map_or(String::new(), |(f, line)| format!("{}:{line}: ", names[f]));
             out += &format!("FAIL {title}\n  {at}{text}\n");
@@ -129,6 +132,7 @@ impl Project {
         cached: bool,
         real: impl Fn(&Test) -> bool,
         timeout: i64,
+        prepare: impl FnOnce(&check::Program, &hash::Hashes),
         mut each: impl FnMut(&Test, Option<Problem>),
     ) -> Result<Ran, String> {
         let mut new = vec![];
@@ -137,6 +141,7 @@ impl Project {
         self.checked(|p| {
             let front = start.elapsed();
             let h = hash::hash(p);
+            prepare(p, &h);
             let pending: Vec<usize> = (0..p.tests.len())
                 .filter(|&i| if p.tests[i].1.uses != 0 { real(p.tests[i].1) } else { !self.passed.contains(&h.tests[i]) })
                 .collect();

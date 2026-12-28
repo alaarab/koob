@@ -325,7 +325,7 @@ impl Program {
             Ok(()) => {
                 self.places = places;
                 // Tests that touch real files or the clock never run by themselves here.
-                let _ = self.project.run_tests(Instant::now(), false, |_| false, TIMEOUT_MS, |t, p| {
+                let _ = self.project.run_tests(Instant::now(), false, |_| false, TIMEOUT_MS, |_, _| {}, |t, p| {
                     problems.extend(p.map(|p| (p, Some(t.name.clone()))));
                 });
             }

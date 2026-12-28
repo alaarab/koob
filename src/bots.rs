@@ -74,6 +74,9 @@ pub struct Game {
 
 impl Game {
     pub fn of(p: &Program) -> Result<Game, String> {
+        Self::with_hashes(p, &hash::hash(p))
+    }
+    fn with_hashes(p: &Program, h: &hash::Hashes) -> Result<Game, String> {
         let start = entry(p, "start").ok_or("a game needs a function `start`, which returns its first state")?;
         let world = p.signatures[start].ret;
         let show = p.show(world);
@@ -114,7 +117,6 @@ impl Game {
             }).collect(),
             _ => vec![],
         };
-        let h = hash::hash(p);
         let mut all = blake3::Hasher::new();
         let size = web::size(p);
         // Generated finger movements use these even when no game function does.
@@ -711,12 +713,38 @@ pub fn search(p: &mut Project, game: &Game, more: &[(&str, &str)], games: i64, s
 /// What `test` has to say about the rules.
 #[derive(Default)]
 pub struct Tried {
-    pub failed: Vec<(Option<(usize, u32)>, String, String)>,
+    pub failed: Vec<Failure>,
     pub passed: usize,
     pub cached: usize,
     /// How many games the bots played now, and how long.
     pub games: i64,
     pub seconds: f64,
+}
+
+type Failure = (Option<(usize, u32)>, String, String);
+
+/// What a test run needs after the checked program and its hashes go away.
+pub struct Games {
+    game: Game,
+    replays: Vec<PathBuf>,
+    all: Hash,
+}
+
+impl Games {
+    pub fn prepare(p: &Program, h: &hash::Hashes, paths: Result<Vec<PathBuf>, String>) -> Result<Option<Self>, Failure> {
+        let replays = paths.map_err(|e| (None, e, "could not list recordings".into()))?;
+        if replays.is_empty() && p.rules.is_empty() {
+            return Ok(None);
+        }
+        let game = Game::with_hashes(p, h).map_err(|e| match p.rules.first() {
+            Some((file, rule)) => (Some((*file, rule.line)), format!("never \"{}\"", rule.title), e),
+            None => (None, replays[0].display().to_string(), e),
+        })?;
+        // A recording can use anything in the program, including a function
+        // neither the game nor its rules call. Only its own text varies later.
+        let all = if replays.is_empty() { [0; 32] } else { hash::everything(p, h) };
+        Ok(Some(Self { game, replays, all }))
+    }
 }
 
 /// Reading a pipe as a recording could wait forever.
@@ -762,41 +790,14 @@ impl Project {
 
     /// Plays the saved replays, and then lets the bots look for something new. A new replay
     /// is only saved if `save` says so.
-    pub fn try_rules(&mut self, work: i64, cached: bool, save: bool) -> Result<Tried, String> {
+    pub fn try_rules(&mut self, prepared: Result<Option<Games>, Failure>, work: i64, cached: bool, save: bool) -> Tried {
         let mut out = Tried::default();
-        let mut game = None;
-        let mut first = None;
-        let replays = match self.replay_paths() {
-            Ok(paths) => paths,
+        let Games { game, replays, all } = match prepared {
+            Ok(None) => return out,
+            Ok(Some(games)) => games,
             Err(e) => {
-                out.failed.push((None, e, "could not list recordings".into()));
-                return Ok(out);
-            }
-        };
-        // run_tests has already checked the program. A saved replay still runs after
-        // the last rule is removed, even when no source file mentions a rule.
-        if replays.is_empty() && !self.parsed_files().any(|(_, file)| !file.rules.is_empty()) {
-            return Ok(out);
-        }
-        self.checked(|p| {
-            first = p.rules.first().map(|r| (r.0, r.1.line, r.1.title.clone()));
-            // What is saved is played also after the last rule is gone.
-            if first.is_some() || !replays.is_empty() {
-                game = Some(Game::of(p));
-            }
-        })?;
-        if game.is_none() {
-            return Ok(out);
-        }
-        let wrong = |e: String| match &first {
-            Some((file, line, title)) => (Some((*file, *line)), format!("never \"{title}\""), e),
-            None => (None, replays[0].display().to_string(), e),
-        };
-        let game = match game.unwrap() {
-            Ok(g) => g,
-            Err(e) => {
-                out.failed.push(wrong(e));
-                return Ok(out);
+                out.failed.push(e);
+                return out;
             }
         };
         let mut new = vec![];
@@ -809,11 +810,8 @@ impl Project {
                     continue;
                 }
             };
-            // A replay can use anything in the program, so any change plays it again.
             let mut key = blake3::Hasher::new();
             key.update(&game.hash).update(text.as_bytes());
-            let mut all = [0; 32];
-            self.checked(|p| all = hash::everything(p))?;
             let key = *key.update(&all).finalize().as_bytes();
             if cached && self.passed.contains(&key) {
                 out.cached += 1;
@@ -828,7 +826,7 @@ impl Project {
             }
         }
         if game.rules.is_empty() {
-            return Ok(self.keep(out, new, cached, save));
+            return self.keep(out, new, cached, save);
         }
         let mut key = blake3::Hasher::new();
         let key = *key.update(&game.hash).update(&work.to_le_bytes()).finalize().as_bytes();
@@ -836,7 +834,10 @@ impl Project {
             out.cached += game.rules.len();
         } else if out.failed.is_empty() {
             match search(self, &game, &[], GAMES, 60.0, work) {
-                Err(e) => out.failed.push(wrong(e)),
+                Err(e) => {
+                    let rule = &game.rules[0];
+                    out.failed.push((Some((rule.file, rule.line)), format!("never \"{}\"", rule.title), e));
+                }
                 Ok(s) => {
                     (out.games, out.seconds) = (s.games, s.seconds);
                     match s.found {
@@ -870,7 +871,7 @@ impl Project {
                 }
             }
         }
-        Ok(self.keep(out, new, cached, save))
+        self.keep(out, new, cached, save)
     }
     /// Remembers what passed.
     fn keep(&mut self, out: Tried, new: Vec<Hash>, cached: bool, save: bool) -> Tried {

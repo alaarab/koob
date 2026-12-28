@@ -106,7 +106,8 @@ thread_local! {
 
 #[cfg(live)]
 #[test]
-fn one_check_per_test_run_without_rules_or_replays() {
+fn one_check_per_test_run() {
+    use crate::hash::HASHES;
     let mut project = Project::open("no-replays/turn", false);
     project.add("turn", r#"test("turn", () => { expect(1 == 1) })"#);
     for expected in ["1 passed, 0 cached", "0 passed, 1 cached"] {
@@ -115,6 +116,35 @@ fn one_check_per_test_run_without_rules_or_replays() {
         assert!(ok && summary.contains(expected), "{summary}");
         assert_eq!(CHECKS.get(), 1);
     }
+
+    // A cached replay can name a function the game itself never calls.
+    let root = std::env::temp_dir().join(format!("{NAME}-replay-cache-{}", std::process::id()));
+    let plays = root.join("replays");
+    std::fs::create_dir_all(&plays).unwrap();
+    let source = root.join(format!("main.{NAME}"));
+    let code = "function start(): int { return 0 }\nfunction step(w: int, i: int): int { return i }\nfunction check(): int { return 1 }";
+    std::fs::write(&source, code).unwrap();
+    let a = plays.join("a.play");
+    std::fs::write(&a, "expect check() == 1\n").unwrap();
+    std::fs::write(plays.join("b.play"), "expect world == 0\n").unwrap();
+    let mut project = Project::open(root.to_str().unwrap(), false);
+    let mut test = |expected: &str| {
+        project.refresh().unwrap();
+        CHECKS.set(0);
+        HASHES.set(0);
+        let (ok, summary) = project.results(std::time::Instant::now(), true, false, 0);
+        assert!(summary.contains(expected), "{summary}");
+        assert_eq!(ok, expected.starts_with("0 failed"));
+        (CHECKS.get(), HASHES.get())
+    };
+    test("0 failed, 2 passed, 0 cached");
+    let cached = test("0 failed, 0 passed, 2 cached");
+    std::fs::write(&a, "expect check() == 2\n").unwrap();
+    test("1 failed, 0 passed, 1 cached");
+    std::fs::write(source, code.replace("return 1", "return 2")).unwrap();
+    test("0 failed, 2 passed, 0 cached");
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(cached, (1, 1));
 }
 
 impl Project {

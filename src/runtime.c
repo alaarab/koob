@@ -799,8 +799,9 @@ static inline int64_t *script_steps(void) {
     return NULL;
 #endif
 }
+// Leave short operations alone. Eight steps cover one block of 64 text bytes.
 static inline void work(int64_t n) {
-    if (!n) return;
+    if (n < 8) return;
     int64_t *left = script_steps();
     if (left && (*left -= n) < 0) rt_fail(TIMEOUT, -1);
 }

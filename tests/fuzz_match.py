@@ -1,6 +1,6 @@
 """Random programs with enums, `match` and loops, in each other's conditions, indices, arguments and assignments, and with
 `break`, `continue` and `return` in the middle of them. An interpreter in here, whose values never change, says what is right:
-for the optimizer, without it, and now and then after clang. A program that goes wrong is made smaller first.
+for the optimizer, without it, and sometimes as an executable. A program that goes wrong is made smaller first.
 
 usage: fuzz_match.py COMPILER SEED SECONDS"""
 import copy, json, os, pathlib, random, re, subprocess, sys, tempfile
@@ -751,7 +751,7 @@ WAYS = {"the optimizer": {}, "no optimizer": {"SKIP_OPTIMIZER": "1"}}
 
 def main():
     enough = Enough(seconds, programs=60)
-    count = clang = 0
+    count = built = 0
     used = Counter()
     with tempfile.TemporaryDirectory() as d:
         path = pathlib.Path(d) / f"main.{ext}"
@@ -789,14 +789,14 @@ def main():
                 if got.stdout + got.stderr != want:
                     keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_match_{seed}_{count}.{ext}"
                     keep.write_text(path.read_text())
-                    sys.exit(f"seed {seed}, program {count}, after clang: it is in {keep}\nwanted {want[-600:]}\ngot    {(got.stdout + got.stderr)[-600:]}")
-                clang += 1
+                    sys.exit(f"seed {seed}, program {count}, as an executable: it is in {keep}\nwanted {want[-600:]}\ngot    {(got.stdout + got.stderr)[-600:]}")
+                built += 1
             used += m.used
             count += 1
     rare = [k for k in ("match", "leaves a value", "break", "continue", "return", "hidden", "each", "items") if used[k] * 4 < count]
     assert used["characters"], "no loops over characters"
     assert not rare, f"rare: {rare} in {used}"
-    print(f"seed {seed}: {count} programs did what they should, {clang} also as executables, with {used['match']} times `match`, {used['leaves a value']} arms that leave instead of giving a value, {used['characters']} loops over characters and {used['break'] + used['continue']} times `break` and `continue` {enough}")
+    print(f"seed {seed}: {count} programs did what they should, {built} also as executables, with {used['match']} times `match`, {used['leaves a value']} arms that leave instead of giving a value, {used['characters']} loops over characters and {used['break'] + used['continue']} times `break` and `continue` {enough}")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@
     a field is read where it is first needed, and `&&`, `||` and `!` jump straight to their branch.
   - Small choices in a loop, such as those in Collatz, run without a branch in live code too, about 40 percent faster there.
   - Rules called from Rust count the steps of most innermost `for` loops once, where the loop ends, also if it ends early. The counts are the same as before.
+  - Hashes, checksums and random numbers: a short loop counts its steps in a register if nobody knows its number of rounds. In live code,
+    `x >> 8 & 0xffffffffffffff` is one shift, `x >= 0 && x <= 255` one comparison, and a constant table keeps its length at hand.
   - Rules built into a Rust program add to lists and take off their last item without a call into the library.
     If that program is built for x86-64-v2 or newer, its rules are too.
   - Comparing two lists of numbers with `==` is faster.

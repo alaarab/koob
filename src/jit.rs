@@ -733,7 +733,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
             let guards = optimize && profile.is_none();
-            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, uses: None, frames: HashMap::new(), guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, until: false, run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, uses: None, frames: HashMap::new(), guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, until: false, left: None, left_at: 0, lengths: HashMap::new(), run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -853,6 +853,12 @@ struct Gen<'x, 'p, 'a> {
     counted: bool,
     /// Whether the next loop counts its steps where it is left.
     until: bool,
+    /// Where the steps are, from `Borrow` to the end of the loop after it.
+    left: Option<R>,
+    /// How many loops are around that one.
+    left_at: usize,
+    /// Lists whose length can't change, as in `frames`, but which are elsewhere: constant tables.
+    lengths: HashMap<R, i64>,
     run: *mut Run,
     profile: Option<&'x mut Profile>,
     /// Where the thread keeps the number of the runtime call that it is in, if this function can run on any.
@@ -938,7 +944,20 @@ impl Gen<'_, '_, '_> {
         let over = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
         self.stop_if(over, "out_of_steps", line);
     }
+    /// The same in a register. It is never below 0 in front of this, so taking 1 from 0 is the only time it borrows.
+    fn step_in(&mut self, r: R, at: Option<u32>) {
+        let (n, one) = (self.get(r), self.b.ins().iconst(I64, 1));
+        let (n, over) = self.b.ins().usub_overflow(n, one);
+        self.set(r, n);
+        self.stop_if(over, "out_of_steps", at.map(i64::from).or(self.line).unwrap_or(-1));
+    }
+    fn set_steps(&mut self, n: Value) {
+        if let Some(r) = self.left { return self.set(r, n); }
+        let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
+        self.b.ins().store(MemFlagsData::trusted(), n, at, 0);
+    }
     fn steps(&mut self) -> Value {
+        if let Some(r) = self.left { return self.get(r); }
         let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
         self.b.ins().load(I64, MemFlagsData::trusted(), at, 0)
     }
@@ -1121,7 +1140,11 @@ impl Gen<'_, '_, '_> {
             Inst::Table(r, i, k) => {
                 let tables = &self.p.tables;
                 let v = if tables.ready {
-                    let at = self.data.frozen[tables.values[*i][*k] as usize].as_ptr();
+                    let id = tables.values[*i][*k] as usize;
+                    let at = self.data.frozen[id].as_ptr();
+                    if self.uses().writes[*r as usize] == 1 {
+                        self.lengths.insert(*r, self.p.tables.objects[id].len as i64);
+                    }
                     self.b.ins().iconst(I64, at as i64)
                 } else {
                     let at = self.b.ins().iconst(I64, tables.values[*i].as_ptr() as i64);
@@ -1224,7 +1247,7 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Bin(op, r, a, b, loc) => {
                 let compares = matches!(op, ir::Bin::FMin | ir::Bin::FMax | ir::Bin::FEq | ir::Bin::FNe | ir::Bin::FLt | ir::Bin::FLe | ir::Bin::FGt | ir::Bin::FGe);
-                let [a, b] = if compares || self.body.is_single(*r) { self.get_all([*a, *b]) } else { [self.get(*a), self.get(*b)] };
+                let [a, b] = if compares || self.body.is_single(*r) { self.get_all([*a, *b]) } else if op.takes_ints() { [self.scalar(*a), self.scalar(*b)] } else { [self.get(*a), self.get(*b)] };
                 if self.profile.is_none() { self.b.set_srcloc(SourceLoc::new(*loc)); }
                 let v = self.bin(*op, a, b);
                 if self.profile.is_none() { self.b.set_srcloc(SourceLoc::default()); }
@@ -1283,7 +1306,7 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Item(r, list, index, slots, loc) | Inst::Row(r, list, index, _, slots, loc) => {
                 let borrowed = if let Inst::Row(_, _, _, len, ..) = i { Some(self.get(*len)) } else { None };
-                let frame = self.frames.get(list).copied();
+                let frame = self.frames.get(list).or(self.lengths.get(list)).copied();
                 let (list, i) = (self.get(*list), self.get(*index));
                 let len = borrowed.unwrap_or_else(|| match frame {
                     Some(n) => self.b.ins().iconst(I64, n),
@@ -1441,12 +1464,22 @@ impl Gen<'_, '_, '_> {
                 let n = self.b.ins().isub(i, first);
                 let left = self.b.ins().isub(steps, n);
                 let left = self.b.ins().iadd_imm_s(left, -1);
-                let run = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
-                self.b.ins().store(MemFlagsData::trusted(), left, run, 0);
+                self.set_steps(left);
                 if *limit {
                     let over = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, left, 0);
                     self.stop_if(over, "out_of_steps", at.map(i64::from).or(self.line).unwrap_or(-1));
                 }
+            }
+            Inst::Borrow(r) => {
+                let steps = self.steps();
+                self.set(*r, steps);
+                (self.left, self.left_at) = (Some(*r), self.loops.len());
+            }
+            Inst::Settle(r) => {
+                let v = self.get(*r);
+                let held = self.left.take();
+                self.set_steps(v);
+                self.left = held;
             }
             Inst::Loop(code, at) => {
                 let until = std::mem::take(&mut self.until);
@@ -1457,13 +1490,17 @@ impl Gen<'_, '_, '_> {
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
                 if !std::mem::take(&mut self.counted) && !until {
-                    self.step(*at);
+                    match self.left {
+                        Some(r) => self.step_in(r, *at),
+                        None => self.step(*at),
+                    }
                 }
                 self.loops.push((head, after));
                 let place = self.b.srcloc();
                 self.b.set_srcloc(SourceLoc::default());
                 self.part(code);
                 self.loops.pop();
+                if self.loops.len() == self.left_at { self.left = None; }
                 self.b.ins().jump(head, &[]);
                 self.b.set_srcloc(place);
                 self.b.switch_to_block(after);
@@ -1554,9 +1591,21 @@ impl Gen<'_, '_, '_> {
         let n = self.constant(v)?;
         (n > 1 && n.count_ones() == 1).then(|| n.trailing_zeros())
     }
+    /// `a >> k` with a mask that takes away the k copies of the sign is one shift that brings in zeros.
+    fn unsigned_shift(&mut self, a: Value, mask: Value) -> Option<Value> {
+        let mask = self.constant(mask)? as u64;
+        let dfg = &self.b.func.dfg;
+        let made_by = dfg.value_def(dfg.resolve_aliases(a)).inst()?;
+        let InstructionData::Binary { opcode: Opcode::Sshr, args: [x, by] } = dfg.insts[made_by] else { return None };
+        let k = self.constant(by).filter(|k| (1..64).contains(k))?;
+        (mask == u64::MAX >> k).then(|| self.b.ins().ushr_imm_u(x, k))
+    }
     fn bin(&mut self, op: ir::Bin, a: Value, b: Value) -> Value {
         use ir::Bin::*;
         let power = self.power(b);
+        if op == And {
+            if let Some(v) = self.unsigned_shift(a, b) { return v; }
+        }
         let low = op == And && self.constant(b) == Some(0xffff_ffff);
         if let FMin | FMax = op {
             for (x, k) in [(a, b), (b, a)] {

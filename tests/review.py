@@ -177,9 +177,26 @@ def editor_after_a_type_changed(folder):
     assert marks.get(paths["use"].as_uri()), "the editor shows nothing, but a run says: " + out
 
 
+def renamed_type(folder):
+    """A type's name is no part of the state. Its new name must not hide what really changed either."""
+    text = """type World = { n: int }
+function start(): World { return { n: 0 } }
+function step(w: World, input: int): World { w.n += input; return w }
+"""
+    named = text.replace("World", "State")
+    for at, code in ("old", text), ("renamed", named), ("changed", named.replace("+= input", "+= input * 2")):
+        (folder / at / "replays").mkdir(parents=True)
+        (folder / at / f"main.{kind}").write_text(code)
+        (folder / at / "replays" / "a.play").write_text("input 1\n1\n")
+    code, out = run(compiler, "impact", folder / "changed", "--against", folder / "old")
+    assert "world.n: 1 -> 2" in out, out
+    code, out = run(compiler, "impact", folder / "renamed", "--against", folder / "old")
+    assert "0 of 1 replays changed" in out, out
+
+
 failed = 0
 for case in constant_in_the_library, swapped_cases, replaced_compiler, killed_build, every_test_runs, \
-        enum_that_starts_to_hold_itself, editor_after_a_type_changed:
+        enum_that_starts_to_hold_itself, editor_after_a_type_changed, renamed_type:
     if word not in case.__name__:
         continue
     with tempfile.TemporaryDirectory() as folder:

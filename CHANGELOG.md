@@ -13,6 +13,7 @@
   also deep in a state, as in `s.docs[0].sections[0].body += line`. Every other append counts the whole text, including the first one
   to a text from `slice`. **For a host with a fixed step limit:** a call that really copies large texts many times can now run out where
   0.1.6 finished. With the default limit that takes about 25 GB of copies, such as 25,600 appends to separate copies of a million bytes.
+- Rules built into a Rust program add to lists and take off their last item without a call into the library.
 - The editor renames a parameter of an exported function without checking other programs, unless a tag in some file could name it.
 
 ## 0.1.6

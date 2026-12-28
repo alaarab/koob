@@ -217,6 +217,36 @@ def result(s, xs, a, b):
         return str(e), r
 
 
+def cases():
+    while enough.more(programs=count, built=built):
+        s, xs = [("loop", *counter(0), block(2, 0))], rnd.choice([[rnd.randrange(4) for _ in range(4)], [rnd.randrange(4)] * 4])
+        a, b = rnd.choice([0, 0, 1, -4]), rnd.choice([0, 0, 5])
+        said, r = result(s, xs, a, b)
+        # Start so that the largest or the smallest number in between is at the limit, or just past it.
+        if rnd.random() < 0.8 and said != "long":
+            past = rnd.choice([0, 0, 0, 1, 1, 2, -1])
+            by = MOST - r.high + past if rnd.random() < 0.5 else LEAST - r.low - past
+            a, b = max(LEAST, min(MOST, a + by)), rnd.choice([b, max(LEAST, min(MOST, b + by))])
+            said, r = result(s, xs, a, b)
+        if said == "long":
+            continue
+        yield s, xs, a, b, said, r
+
+    # Keep every random trial. If a short run needs more overflows, reach
+    # one limit exactly on the penultimate round and cross it on the last.
+    # Each extra case increases both counts. The reference checks that too.
+    fixed = random.Random(32)
+    while edge <= count / 4 or stopped <= count / 20:
+        delta = fixed.choice([-1, 1]) * fixed.randrange(1, 100)
+        rounds = fixed.randrange(2, 20)
+        a = (MOST if delta > 0 else LEAST) - (rounds - 1) * delta
+        s = [("loop", 0, 0, rounds, 1, fixed.choice(["for", "first", "last"]), "<", [("add", "a", "a", delta)])]
+        xs = [0] * 4
+        said, r = result(s, xs, a, 0)
+        assert said == "failure" and (r.high == MOST or r.low == LEAST)
+        yield s, xs, a, 0, said, r
+
+
 TOP = ["function count(xs: int[]): string {"]
 enough, count, built, stopped, edge = Enough(seconds, programs=60, built=3), 0, 0, 0, 0
 with tempfile.TemporaryDirectory() as d:
@@ -239,18 +269,7 @@ function main() uses Console {{ console.log(count()) }}
         assert not run(compiler, "build", path, "-o", f"{d}/built")
         native = run(f"{d}/built", failure=True)
         assert native == want, native
-    while enough.more(programs=count, built=built):
-        s, xs = [("loop", *counter(0), block(2, 0))], rnd.choice([[rnd.randrange(4) for _ in range(4)], [rnd.randrange(4)] * 4])
-        a, b = rnd.choice([0, 0, 1, -4]), rnd.choice([0, 0, 5])
-        said, r = result(s, xs, a, b)
-        # Start so that the largest or the smallest number in between is at the limit, or just past it.
-        if rnd.random() < 0.8 and said != "long":
-            past = rnd.choice([0, 0, 0, 1, 1, 2, -1])
-            by = MOST - r.high + past if rnd.random() < 0.5 else LEAST - r.low - past
-            a, b = max(LEAST, min(MOST, a + by)), rnd.choice([b, max(LEAST, min(MOST, b + by))])
-            said, r = result(s, xs, a, b)
-        if said == "long":
-            continue
+    for s, xs, a, b, said, r in cases():
         out = TOP + [f"  let a = {a}", f"  let b = {b}", "  let kept = 0", "  let rounds = 0"]
         write(s, 2, out)
         out += ["  return `${a} ${b}`", "}", f"function main() uses Console {{ console.log(count({xs})) }}"]

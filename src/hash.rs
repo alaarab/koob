@@ -28,7 +28,14 @@ pub(crate) fn type_deps(p: &Program, mut types: Vec<Ty>, structs: usize, enums: 
     }
 }
 
+#[cfg(all(test, live))]
+thread_local! {
+    pub(crate) static HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn hash(p: &Program) -> Hashes {
+    #[cfg(all(test, live))]
+    HASHES.set(HASHES.get() + 1);
     // Every definition gets a number: functions first, then structs, enums, constants, and what has
     // type parameters.
     let structs = p.funcs.len();
@@ -105,10 +112,10 @@ pub fn hash(p: &Program) -> Hashes {
 }
 
 /// Changes with anything in the program that the code can use.
-pub fn everything(p: &Program) -> Hash {
+pub fn everything(p: &Program, hashes: &Hashes) -> Hash {
     let mut h = blake3::Hasher::new();
-    for f in hash(p).funcs {
-        h.update(&f);
+    for f in &hashes.funcs {
+        h.update(f);
     }
     let consts = p.consts.iter().map(|c| &c.1.print);
     let types = p.structs.iter().map(|s| &s.1.print).chain(p.enums.iter().map(|e| &e.1.print)).chain(p.generics.iter().map(|g| g.1.print()));

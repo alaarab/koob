@@ -356,7 +356,7 @@ impl Program {
             // with the same inputs or gets a fresh result here.
             let mut failed = HashMap::new();
             if !p.tests.is_empty() {
-                (_, passed) = self.project.checked_tests(p, Instant::now(), |_| false, TIMEOUT_MS, |i, error| {
+                (_, passed) = self.project.checked_tests(p, Instant::now(), |_| false, TIMEOUT_MS, |_, _| {}, |i, error| {
                     if let Some(problem) = error {
                         failed.insert(i, problem.text.clone());
                         problems.push((problem, Some(p.tests[i].1.name.clone())));

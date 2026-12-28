@@ -115,7 +115,7 @@ pub trait Rewrite {
                 names.iter_mut().for_each(|n| self.name(n));
                 self.expr(body);
             }
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::Descending(e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) => self.expr(e),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) => self.expr(e),
             Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
                 self.expr(a);
                 self.expr(b);

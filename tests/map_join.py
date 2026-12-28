@@ -49,6 +49,16 @@ function row(): Row {{
     join("left", "right", False, "case State.Extra", "tag 17", 'id "desk"', "name row",
          f"a.{ext}:1", f"b.{ext}:1", f"a.{ext}:2", f"b.{ext}:2", f"a.{ext}:3", f"b.{ext}:3")
     join("base", "right", True, "no collisions")
+    # Different constant tables can assign the same id, even inside a list.
+    for branch, name in [("first", "a"), ("second", "b")]:
+        git("checkout", "-qb", branch, "base")
+        (root / f"{name}.{ext}").write_text(f"""const {name}_ROWS: Row[] = [
+  {{ id: "seat" }}
+]
+""")
+        commit()
+    join("first", "second", False, 'id "seat"', f"a.{ext}:2 (a_ROWS)", f"b.{ext}:2 (b_ROWS)")
+    join("first", "left", True, "no collisions")
     git("checkout", "-qb", "other", "base")
     write_cases([], ["Different"])
     (root / f"b.{ext}").write_text("""const b_TAG = 19

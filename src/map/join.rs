@@ -21,6 +21,18 @@ fn literal(key: &str, value: &Expr) -> Option<String> {
     })
 }
 
+// Tables and functions may both contain objects nested in other values.
+fn object(k: &Kind, name: &str, add: &mut impl FnMut(String, &str, u32)) {
+    let Kind::Object(_, fields) = k else { return };
+    for field in fields {
+        if let Kind::Text(label) = &field.key.kind {
+            if let Some(key) = literal(label, &field.value) {
+                add(key, name, field.key.line);
+            }
+        }
+    }
+}
+
 fn claims(src: &str) -> Result<Claims, syntax::Error> {
     let mut names = Names::default();
     let file = syntax::parse(src, &mut names, &Default::default()).1?;
@@ -31,6 +43,7 @@ fn claims(src: &str) -> Result<Claims, syntax::Error> {
     for c in &file.consts {
         let name = names.get(c.name);
         add(format!("name {name}"), name, c.line);
+        ir::walk(&c.value, &mut |k| object(k, name, &mut add));
         if let Some(key) = literal(name, &c.value) {
             add(key, name, c.line);
         }
@@ -41,17 +54,7 @@ fn claims(src: &str) -> Result<Claims, syntax::Error> {
             continue;
         }
         add(format!("name {name}"), name, f.line);
-        let mut inspect = |k: &Kind| {
-            if let Kind::Object(_, fields) = k {
-                for field in fields {
-                    if let Kind::Text(label) = &field.key.kind {
-                        if let Some(key) = literal(label, &field.value) {
-                            add(key, name, field.key.line);
-                        }
-                    }
-                }
-            }
-        };
+        let mut inspect = |k: &Kind| object(k, name, &mut add);
         for e in f.params.iter().filter_map(|q| q.default.as_ref()) {
             ir::walk(e, &mut inspect);
         }

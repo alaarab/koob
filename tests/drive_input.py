@@ -69,6 +69,28 @@ expect world.x == 0
         for command in ["1 input { dx: 1 }", "+0.1", "until world.x > 0"]:
             drive("0 show world\n" + command, "script.txt:2: begin with what the player does")
 
+        # A seeded start must consume the same sequence as a test with fake Random.
+        game.write_text("""
+function start(): int[] uses Random { return [randomInt(1000000000), randomInt(1000000000)] }
+function step(w: int[], input: Input): int[] { return w }
+""")
+        drive(f"chance {0x5bd1e995}\n1 expect world == [194355700, 471545679]\n")
+
+        # Rebuilding the bot's moves and showing the states both call start again.
+        game.write_text("""
+function start(): int uses Random { return randomInt(1000000) + 1 }
+function bot(w: int, seed: int): int { return w }
+function step(w: int, by: int): int { return w + by }
+never("doubled", (a: int, b: int) => b == a * 2)
+""")
+        run = subprocess.run([compiler, "test", folder], capture_output=True, text=True, timeout=30)
+        assert run.returncode == 1 and 'never "doubled"' in run.stdout, run
+        saved = (Path(folder) / "replays" / "doubled.play").read_text()
+        assert "chance 1\n" in saved, saved
+        move = int(saved.split(" input ")[1].splitlines()[0])
+        assert f"before: {move}\n    after:  {move * 2}" in run.stdout, run.stdout
+        drive(saved, 'never "doubled"')
+
         # A bot replay for a rule broken by start() consists of just a timestamp.
         source = """
 function start(): int { return -1 }

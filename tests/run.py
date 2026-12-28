@@ -1086,6 +1086,9 @@ jobs["cached decimals"] = decimal_cache
 for e in sorted((root / "examples").iterdir()):
     if any("function draw(" in f.read_text() for f in e.glob(f"*.{name}")):
         jobs[f"{e.name} in the browser"] = lambda e=e: browser(f"examples/{e.name}", 12000)
+# At the minimum of 60 random programs these both produce just three overflows.
+for s in (32, 115):
+    jobs[f"counting loop coverage {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_counts.py", compiler, s, 0).strip()
 jobs[f"loops that count {seed}"] = lambda: run(sys.executable, "tests/fuzz_counts.py", compiler, seed, seconds).strip()
 jobs[f"small choices {seed}"] = lambda: run(sys.executable, "tests/fuzz_choices.py", compiler, seed, seconds).strip()
 jobs[f"order and names {seed}"] = lambda: run(sys.executable, "tests/fuzz_order.py", compiler, seed, seconds).strip()
@@ -1101,6 +1104,9 @@ jobs[f"stable sorts and nested lists {seed}"] = lambda: run(sys.executable, "tes
 jobs[f"results across builds {seed}"] = lambda: run(sys.executable, "tests/fuzz_results.py", compiler, seed).strip()
 jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/fuzz_numbers.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
+jobs["runner without Node"] = lambda: run(sys.executable, "tests/without_node.py").strip()
+if os.name == "posix":
+    jobs["runner catches incomplete optimized output"] = lambda: run(sys.executable, "tests/check_fuzz_opt.py").strip()
 jobs["first failure before allocation"] = lambda: run(sys.executable, "tests/first_failure.py", compiler).strip()
 jobs["copy coverage limits"] = copy_coverage
 def needs_node(job):
@@ -1133,6 +1139,7 @@ jobs["rules that bots try to break"] = bots
 jobs["one line of console input"] = one_line
 jobs["only text from outside"] = only_text
 jobs["programs with input"] = programs
+jobs["recording a random start"] = needs_node(lambda: run("node", "tests/random_start.mjs", compiler).strip())
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()
 jobs["late orders"] = lambda: run(sys.executable, "tests/late_orders.py", compiler).strip()
 for case in sorted((root / "tests").glob("map*.py")):

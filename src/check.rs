@@ -2996,7 +2996,11 @@ impl<'p, 'a> Checker<'p, 'a> {
                 }
                 Ty::Struct(s)
             }
-            Kind::Neg(x) | Kind::Descending(x) => match self.expr(x, Ty::Unit)? {
+            Kind::SortKey(SortKey::Text, x) => match self.expr(x, Ty::Unit)? {
+                Ty::Text => Ty::Text,
+                t => return err(e.line, format!("`localeCompare` needs a string, got {}", p.show(t))),
+            },
+            Kind::Neg(x) | Kind::SortKey(_, x) => match self.expr(x, Ty::Unit)? {
                 t @ (Ty::Int | Ty::Float) => t,
                 t => return err(e.line, format!("`-` doesn't work on {}", p.show(t))),
             },

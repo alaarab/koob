@@ -849,3 +849,17 @@ function f() { const a = [1,2].find(n => n > 1) }
 ---
 function f() { const m: Record<string,int> = {}; const a = m.keys() }
 => 1: there is no function `keys`. Use `Object.keys(map)` and `Object.values(map)`
+---
+function f(): string[] { return ["z", "a"].sort((a, b) => a - b) }
+=> 1: `-` doesn't work on string
+---
+function f(): int[] { return [2, 1].sort((a, b) => a.localeCompare(b)) }
+=> 1: `localeCompare` needs a string, got int
+---
+function f(): string[][] { return [["z"], ["a"]].sort((a, b) =>
+  a[0] - b[0]) }
+=> 2: `-` doesn't work on string
+---
+function f(): int[][] { return [[2], [1]].sort((a, b) =>
+  a[0].localeCompare(b[0])) }
+=> 2: `localeCompare` needs a string, got int

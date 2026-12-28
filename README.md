@@ -221,7 +221,9 @@ koob drive examples/rocks script.txt
 
 Expressions can use everything that the game defines. `koob drive examples/rocks` lists the
 commands. In the page of `play`, Copy script gives you what you just did as a script, which comes to
-exactly the same state.
+exactly the same state. The first command, `chance N`, records the seed. A `start` function that
+declares `uses Random` gets the same sequence from `randomInt` and `Math.random` when replayed
+by `drive`, `test` or `impact`. Keep `update` free of effects.
 
 ### Rules that a game can never break
 

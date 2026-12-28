@@ -1231,7 +1231,7 @@ jobs["borrowed rows"] = borrowed_rows
 built_check = "code that is built into a program"
 jobs[built_check] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "steps", "--test", "no_memory").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "steps", "--test", "small", "--test", "no_memory").strip().splitlines()[-1]
 
 
 def timed(name, job):
@@ -1244,6 +1244,8 @@ failed = skips = 0
 # Like each test, each program we start gets 1 GB. Four simultaneous programs can't each take half the
 # computer, and tests on small computers get the same allowance. memory() also checks the actual default.
 os.environ["MAX_MEMORY"] = "1"
+# Other loops over small lists each time. The test names its seed if it fails.
+os.environ.setdefault("LOOPS_SEED", str(seed))
 # The live build can replace an empty target while the other build creates target/plain.
 # Make the parent before any of the builds start.
 if word in built_check:

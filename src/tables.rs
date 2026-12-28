@@ -130,7 +130,8 @@ pub fn evaluate(p: &mut Program) -> Result<(), Problem> {
             let mut report = script::Report::empty();
             let out = p.tables.values[i].as_mut_ptr();
             if unsafe { script::jit_call(f, script::LIMIT, std::ptr::null(), std::ptr::null(), out, &mut report) } != 0 {
-                let (file, line) = code.place(&report).unwrap_or((file, c.line));
+                // A library operation has no line the caller can edit.
+                let (file, line) = code.place(&report).filter(|&(f, _)| f != 0).unwrap_or((file, c.line));
                 let msg = format!("while computing `{}`: {}", p.names.get(c.name), report.why());
                 return Err((file, Error { line, msg }));
             }

@@ -11,6 +11,11 @@ pub(super) struct Checked {
     links: Vec<Vec<(Sym, usize)>>,
     leaves: HashMap<Sym, [u8; 32]>,
     counts: Vec<usize>,
+    types: Vec<Vec<[u8; 32]>>,
+}
+
+fn type_declarations(file: &File) -> Vec<[u8; 32]> {
+    file.structs.iter().map(|s| s.print.tokens).chain(file.enums.iter().map(|e| e.print.tokens)).collect()
 }
 
 fn neighbours(file: &File, owners: &HashMap<Sym, usize>, i: usize) -> Vec<(Sym, usize)> {
@@ -48,8 +53,10 @@ impl Checked {
             }
         }
         let links = vec![vec![]; inputs.len() + 1];
-        let mut checked = Self { inputs, owners, links, counts, leaves: HashMap::new() };
+        let types = vec![vec![]; inputs.len() + 1];
+        let mut checked = Self { inputs, owners, links, counts, types, leaves: HashMap::new() };
         for (i, file) in project.parsed_files() {
+            checked.types[i] = type_declarations(file);
             checked.record(i, file);
         }
         Some(checked)
@@ -99,6 +106,9 @@ impl Checked {
             active[i] = changed[i] || !file.tests.is_empty() || !file.consts.is_empty()
                 || !file.structs.is_empty() || !file.enums.is_empty();
             if changed[i] {
+                // An object literal can depend on a declaration solely by
+                // its field names. No name edge leads back to that literal.
+                if type_declarations(file) != self.types[i] { return None; }
                 if !ordinary(file) || sites.definitions.keys().any(|s| self.owners.get(s) != Some(&i)) ||
                     self.counts[i] != sites.definitions.len() {
                     return None;

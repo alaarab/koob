@@ -742,6 +742,11 @@ def in_pieces():
                 clang.write_text(f'#!/bin/sh\nexec {real} {more} "$@"\n')
                 assert (changed := build()) >= first, (more, changed)
                 assert build() == 0
+            # A replacement driver can report identical flags and version.
+            with clang.open("a") as driver:
+                driver.write("# another installation\n")
+            assert (changed := build()) >= first, changed
+            assert build() == 0
             # What clang itself takes from the environment, and a header that changes in its place.
             env["CCC_OVERRIDE_OPTIONS"] = "# +-DTHREE"
             assert (changed := build()) >= first, changed

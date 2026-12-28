@@ -218,6 +218,26 @@ with tempfile.TemporaryDirectory() as folder:
     e.tell("exit", None)
     assert e.p.wait(5) == 0
 
+# An inferred object depends on its type without naming it.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder).resolve()
+    types, use = (root / f"{n}.{ext}" for n in ("types", "use"))
+    types.write_text("type P = { x: int }")
+    use.write_text("function f(): int { const p = { x: 1 }; return p.x }")
+    e = Editor(compiler, root)
+    doc = {"uri": types.as_uri()}
+    e.tell("textDocument/didOpen", {"textDocument": {**doc, "version": 1, "text": types.read_text()}})
+    e.ask("textDocument/hover", at(types, 0, 5))
+    assert not any(e.marks.values()), e.marks
+    for version, field in enumerate(("y", "x"), 2):
+        e.tell("textDocument/didChange", {"textDocument": {**doc, "version": version},
+               "contentChanges": [{"text": f"type P = {{ {field}: int }}"}]})
+        e.ask("textDocument/hover", at(types, 0, 5))
+        assert bool(e.marks.get(use.as_uri())) == (field == "y"), e.marks
+    e.ask("shutdown", None)
+    e.tell("exit", None)
+    assert e.p.wait(5) == 0
+
 # A named buffer can be open before the first save. Closing it must put
 # the missing import back, and neither navigation nor rename writes files.
 with tempfile.TemporaryDirectory() as folder:

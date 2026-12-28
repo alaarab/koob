@@ -188,6 +188,10 @@ const MAX = 9223372036854775807
 const NEXT = MAX + 1
 => 2: while computing `NEXT`: integer overflow, or division by zero
 ---
+const A = 5.5
+const Z = A.toFixed(40)
+=> 2: while computing `Z`: integer overflow, or division by zero
+---
 const COST: Record<string, int> = { tea: 5 }
 const TOTAL = COST["milk"]
 => 2: while computing `TOTAL`: there is no such key in the map

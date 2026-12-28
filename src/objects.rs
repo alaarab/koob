@@ -47,15 +47,20 @@ fn tool(program: &str, flags: &[&str], own: &Path) -> Option<blake3::Hasher> {
     });
     // Each build has another folder for its files, and where it was started makes no difference.
     let mut does = String::from_utf8(does?.stderr).ok()?.replace("\\\\", "\\");
+    // Look up the driver and the quoted compiler before stripping the working
+    // directory. It can be a parent of either executable.
+    let file = |path: &str| std::fs::metadata(path).ok().map(|m| format!("{} {:?}", m.len(), m.modified().ok())).unwrap_or_default();
+    let real = does.lines().find_map(|l| l.trim_start().strip_prefix('"')?.split('"').next()).map(file)?;
+    let driver = if Path::new(program).components().count() == 1 {
+        std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(program))
+            .find(|p| p.is_file()).and_then(|p| p.to_str().map(file)).unwrap_or_default()
+    } else { file(program) };
     for dir in [Some(own.to_path_buf()), std::env::current_dir().ok()].into_iter().flatten() {
         does = does.replace(dir.to_str()?, "");
     }
-    // The program that does the work comes first, in quotes. It can change without a new version.
-    let file = |path: &str| std::fs::metadata(path).ok().map(|m| format!("{} {:?}", m.len(), m.modified().ok())).unwrap_or_default();
-    let real = does.lines().find_map(|l| l.trim_start().strip_prefix('"')?.split('"').next()).map(file)?;
     // A compiler wrapper can use the deployment target even when the local clang ignores it.
     let target = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_default();
-    let parts = [env!("BUILD_ID"), program, &file(program), &real, &does, &target];
+    let parts = [env!("BUILD_ID"), program, &driver, &real, &does, &target];
     Some(start(parts.into_iter().map(|p| p.as_bytes()).chain([&headers?.stdout[..]]).chain(flags.iter().map(|f| f.as_bytes()))))
 }
 
@@ -93,7 +98,12 @@ fn interrupted(temp: &Path) {
         for part in files.flatten() {
             let path = part.path();
             let numbered = path.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.parse::<usize>().is_ok());
-            if part.file_name() == "runtime.c" || numbered && matches!(path.extension().and_then(|e| e.to_str()), Some("c" | "o")) {
+            // Clang writes a sibling such as 0-39f7a5d6.o.tmp before the rename.
+            let partial = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".o.tmp"))
+                .and_then(|n| n.split_once('-')).is_some_and(|(index, suffix)| {
+                    index.parse::<usize>().is_ok() && !suffix.is_empty() && suffix.bytes().all(|x| x.is_ascii_hexdigit())
+                });
+            if part.file_name() == "runtime.c" || partial || numbered && matches!(path.extension().and_then(|e| e.to_str()), Some("c" | "o")) {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -112,9 +122,11 @@ fn only_interrupted_builds_are_removed() {
     std::fs::create_dir(&build).unwrap();
     std::fs::create_dir(&other).unwrap();
     std::fs::write(build.join("0.o"), b"piece").unwrap();
+    std::fs::write(build.join("0-39f7a5d6.o.tmp"), b"unfinished").unwrap();
     let owner = mark(&build).unwrap();
     interrupted(&temp);
     assert!(build.join("0.o").exists());
+    assert!(build.join("0-39f7a5d6.o.tmp").exists());
     drop(owner);
     interrupted(&temp);
     assert!(!build.exists() && other.exists());

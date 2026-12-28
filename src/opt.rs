@@ -121,6 +121,46 @@ fn body(p: &Program, b: &mut Body) {
     remove_unused(b);
 }
 
+/// An indexed local keeps each field in one contiguous column on the stack.
+/// After propagation some reads can refer to the same register twice, or
+/// overlap another column. Only those reads need to assemble a temporary.
+#[derive(Default)]
+pub struct Columns {
+    pub regs: Vec<Vec<R>>,
+    pub place: Vec<Option<(usize, usize)>>,
+}
+impl Columns {
+    pub fn new(b: &Body) -> Self {
+        let mut c = Self::default();
+        each(&b.code, &mut |i| {
+            let Inst::Array { values, put, out, .. } = i else { return };
+            if put.is_some() && out != values {
+                return;
+            }
+            if c.place.is_empty() {
+                c.place.resize(b.regs.len(), None);
+            }
+            let single = b.is_single(values[0]);
+            let id = c.regs.len();
+            for (k, &r) in values.iter().enumerate() {
+                if c.place[r as usize].is_some() || b.is_single(r) != single {
+                    for &r in &values[..k] {
+                        c.place[r as usize] = None;
+                    }
+                    return;
+                }
+                c.place[r as usize] = Some((id, k));
+            }
+            c.regs.push(values.clone());
+        });
+        c
+    }
+    pub fn find(&self, values: &[R]) -> Option<usize> {
+        let (id, _) = self.place[values[0] as usize]?;
+        (self.regs[id] == values).then_some(id)
+    }
+}
+
 // ---- Walking over instructions ----
 
 /// Calls `f` with each instruction, also those inside others.

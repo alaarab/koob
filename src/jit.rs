@@ -4,7 +4,7 @@ use crate::ir::{self, given_body, kind, Body, Calls, Inst, Locs, Lower, Site, NO
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     types::{F32, F64, I64},
-    AbiParam, Block, FuncRef, InstBuilder, InstructionData, MemFlagsData, Opcode, SourceLoc, StackSlotData, StackSlotKind, TrapCode, Value,
+    AbiParam, Block, FuncRef, InstBuilder, InstructionData, MemFlagsData, Opcode, SourceLoc, StackSlot, StackSlotData, StackSlotKind, TrapCode, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
@@ -496,15 +496,17 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
             let vars: Vec<Variable> = (0..body.regs.len()).map(|k| b.declare_var(if body.is_single(k as R) { F32 } else if body.regs[k] { F64 } else { I64 })).collect();
-            for k in 0..body.params {
-                let v = b.block_params(entry)[k];
-                let v = if body.is_single(k as R) { b.ins().fdemote(F32, v) } else { v };
-                b.def_var(vars[k], v);
-            }
+            let columns = opt::Columns::new(body);
+            let slots = columns.regs.iter().map(|rs| {
+                b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, rs.len() as u32 * 8, 3))
+            }).collect();
             // Cranelift keeps locations as the distance from the first one, and takes -1 for none.
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
-            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, loops: vec![], line, watch, counted: false, run };
+            let mut g = Gen { b, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, columns, slots, body, loops: vec![], line, watch, counted: false, run };
+            for k in 0..body.params {
+                g.set(k as R, g.b.block_params(entry)[k]);
+            }
             g.stack(&body.code);
             g.step(None);
             g.code(&body.code);
@@ -584,6 +586,8 @@ struct Gen<'x, 'p, 'a> {
     data: &'x mut Data,
     refs: HashMap<FuncId, FuncRef>,
     vars: Vec<Variable>,
+    columns: opt::Columns,
+    slots: Vec<StackSlot>,
     body: &'x Body,
     /// Where `continue` and `break` go.
     loops: Vec<(Block, Block)>,
@@ -606,15 +610,24 @@ enum Watch {
 const HEADER: i32 = 32;
 
 impl Gen<'_, '_, '_> {
+    fn raw(&mut self, r: R) -> Value {
+        if let Some(&Some((id, k))) = self.columns.place.get(r as usize) {
+            let ty = if self.body.is_single(r) { F32 } else if self.body.regs[r as usize] { F64 } else { I64 };
+            let start = self.b.ins().stack_addr(I64, self.slots[id], 0);
+            self.b.ins().load(ty, MemFlagsData::trusted(), start, k as i32 * 8)
+        } else {
+            self.b.use_var(self.vars[r as usize])
+        }
+    }
     /// What is in a register. A Float has 64 bits, also if the register has 32.
     fn get(&mut self, r: R) -> Value {
-        let v = self.b.use_var(self.vars[r as usize]);
+        let v = self.raw(r);
         if self.body.is_single(r) { self.b.ins().fpromote(F64, v) } else { v }
     }
     /// The same for several registers at once, but with 32 bits if they all have that.
     fn get_all<const N: usize>(&mut self, rs: [R; N]) -> [Value; N] {
         if rs.iter().all(|&r| self.body.is_single(r)) {
-            return rs.map(|r| self.b.use_var(self.vars[r as usize]));
+            return rs.map(|r| self.raw(r));
         }
         rs.map(|r| self.get(r))
     }
@@ -626,7 +639,12 @@ impl Gen<'_, '_, '_> {
             F32 if !single => self.b.ins().fpromote(F64, v),
             _ => v,
         };
-        self.b.def_var(self.vars[r as usize], v);
+        if let Some(&Some((id, k))) = self.columns.place.get(r as usize) {
+            let start = self.b.ins().stack_addr(I64, self.slots[id], 0);
+            self.b.ins().store(MemFlagsData::trusted(), v, start, k as i32 * 8);
+        } else {
+            self.b.def_var(self.vars[r as usize], v);
+        }
     }
     fn call(&mut self, id: FuncId, args: &[Value], outs: &[R]) {
         let (m, b) = (&mut *self.module, &mut self.b);
@@ -851,6 +869,22 @@ impl Gen<'_, '_, '_> {
             }
             Inst::Array { out, values, index, put } => {
                 let i = self.get(*index);
+                if let Some(id) = self.columns.find(values).filter(|_| put.is_none() || values == out) {
+                    let start = self.b.ins().stack_addr(I64, self.slots[id], 0);
+                    let offset = self.b.ins().imul_imm_s(i, 8);
+                    let at = self.b.ins().iadd(start, offset);
+                    let single = self.body.is_single(values[0]);
+                    if let Some(r) = put {
+                        let v = self.get(*r);
+                        let v = if single { self.b.ins().fdemote(F32, v) } else { v };
+                        self.b.ins().store(flags, v, at, 0);
+                    } else {
+                        let ty = if single { F32 } else if self.body.regs[values[0] as usize] { F64 } else { I64 };
+                        let v = self.b.ins().load(ty, flags, at, 0);
+                        self.set(out[0], v);
+                    }
+                    return;
+                }
                 let bytes = 8 * values.len() as u32;
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
                 let start = self.b.ins().stack_addr(I64, slot, 0);

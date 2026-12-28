@@ -1317,6 +1317,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn write(&mut self, h: &Home, from: &[R]) {
         if let Home::Array(base, a, index, first) = h {
+            let local = matches!(base.as_ref(), Home::Regs(_));
             let mut all = self.read(base, Ty::Array(*a)).regs;
             let width = self.p.types.slots(self.p.types.array(*a).item).len();
             for (k, &r) in from.iter().enumerate() {
@@ -1324,12 +1325,17 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let mut out = vec![];
                 for cell in all.iter_mut().skip(first + k).step_by(width) {
                     values.push(*cell);
-                    *cell = self.reg(self.regs[r as usize]);
+                    if !local {
+                        *cell = self.reg(self.regs[r as usize]);
+                    }
                     out.push(*cell);
                 }
                 self.emit(Inst::Array { out, values, index: *index, put: Some(r) });
             }
-            return self.write(base, &all);
+            if !local {
+                self.write(base, &all);
+            }
+            return;
         }
         for (i, &r) in from.iter().enumerate() {
             match h {

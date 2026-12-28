@@ -80,6 +80,7 @@ struct Out<'a> {
     counted: bool,
     /// Which registers of the function are pointers to an item.
     places: Vec<bool>,
+    columns: opt::Columns,
     /// Those whose fields have a pointer each in the loop that is being written.
     apart: Vec<R>,
     /// Whether the code is a `Part`, which counts its steps.
@@ -515,7 +516,7 @@ impl<'a> Out<'a> {
     fn new(p: &'a Program) -> Out<'a> {
         Out {
             tables: &p.tables, used: BTreeSet::new(),
-            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
+            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], columns: opt::Columns::default(), apart: vec![],
             part: false, line: 0, single: p.single,
         }
     }
@@ -615,8 +616,18 @@ impl<'a> Out<'a> {
             }
         }
         self.places = places(b);
+        self.columns = opt::Columns::new(b);
+        for (id, regs) in self.columns.regs.iter().enumerate() {
+            writeln!(self.code, "{} col{id}[{}] = {{0}};", reg_type(b, regs[0] as usize), regs.len()).unwrap();
+            for (k, &r) in regs.iter().enumerate() {
+                if (r as usize) < b.params {
+                    writeln!(self.code, "col{id}[{k}] = r{r};").unwrap();
+                }
+                writeln!(self.code, "#define r{r} col{id}[{k}]").unwrap();
+            }
+        }
         for kind in ["int64_t", "double", "float", "char"] {
-            let is = |&k: &usize| kind == if self.places[k] { "char" } else { reg_type(b, k) };
+            let is = |&k: &usize| self.columns.place.get(k).is_none_or(Option::is_none) && kind == if self.places[k] { "char" } else { reg_type(b, k) };
             let star = if kind == "char" { "*" } else { "" };
             let v: Vec<String> = (b.params..b.regs.len()).filter(is).map(|k| format!("{star}r{k} = 0")).collect();
             if !v.is_empty() {
@@ -628,6 +639,9 @@ impl<'a> Out<'a> {
             writeln!(self.code, "{check}COUNT_STEP({})", self.line).unwrap();
         }
         self.block(&b.code, b);
+        for r in self.columns.regs.iter().flatten() {
+            writeln!(self.code, "#undef r{r}").unwrap();
+        }
         self.code.push_str("__builtin_unreachable();\n}\n");
     }
     fn cast(&self, at: R) -> &'static str {
@@ -673,6 +687,14 @@ impl<'a> Out<'a> {
             Inst::Float(r, n) => format!("r{r} = {}__builtin_inf();", if *n < 0.0 { "-" } else { "" }),
             Inst::Bounds(index, n, loc) => format!("if (__builtin_expect((uint64_t)r{index} >= {n}, 0)) rt_fail_array(r{index}, {n}, {loc});"),
             Inst::Array { out, values, index, put } => {
+                if let Some(id) = self.columns.find(values).filter(|_| put.is_none() || values == out) {
+                    if let Some(r) = put {
+                        writeln!(self.code, "col{id}[r{index}] = r{r};").unwrap();
+                    } else {
+                        writeln!(self.code, "r{} = col{id}[r{index}];", out[0]).unwrap();
+                    }
+                    return;
+                }
                 let n = values.len();
                 let ty = if b.regs[values[0] as usize] { "double" } else { "int64_t" };
                 let access = if let Some(r) = put {

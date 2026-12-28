@@ -943,7 +943,7 @@ jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()
     jobs[f"the same as in Python {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_reference.py", compiler, s, seconds).splitlines()[0]
-for kind in ("deep", "large", "long", "wrong"):
+for kind in ("arrays", "deep", "large", "long", "wrong"):
     jobs[f"at the edge: {kind} {seed}"] = lambda kind=kind: run(sys.executable, "tests/stress.py", compiler, seed, seconds, kind).splitlines()[0]
 jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive

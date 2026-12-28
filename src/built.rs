@@ -5,7 +5,7 @@ use crate::script::{Call, Enum, Function, Struct};
 use std::collections::HashMap;
 
 /// Goes up when what `build` writes changes.
-pub(crate) const FORMAT: i64 = 3;
+pub(crate) const FORMAT: i64 = 4;
 
 /// The end of the C that `build` writes.
 #[repr(C)]
@@ -229,8 +229,8 @@ impl About {
             single: r.int() != 0,
             files: r.list(|r| r.text()),
             locs: r.list(|r| (r.int(), r.int() as u32)),
-            structs: r.list(|r| Struct { home: Default::default(), name: r.text(), fields: r.list(|r| (r.text(), r.ty(), r.int())), slots: r.list(|r| r.slot()) }),
-            enums: r.list(|r| Enum { home: Default::default(), name: r.text(), cases: r.list(|r| (r.text(), r.list(|r| (r.ty(), r.int(), false)))), slots: r.list(|r| r.slot()) }),
+            structs: r.list(|r| Struct { home: Default::default(), identity: String::new(), name: r.text(), fields: r.list(|r| (r.text(), r.ty(), r.int())), slots: r.list(|r| r.slot()) }),
+            enums: r.list(|r| Enum { home: Default::default(), identity: String::new(), name: r.text(), cases: r.list(|r| (r.text(), r.list(|r| (r.ty(), r.int(), false)))), slots: r.list(|r| r.slot()) }),
             lists: r.list(|r| r.ty()),
             maps: r.list(|r| ([r.ty(), r.ty()], [r.int() as u32, r.int() as u32])),
             functions: r.list(|r| {
@@ -248,8 +248,11 @@ impl About {
                 }
             }
         }
-        if !r.0.is_empty() {
-            about.structs.iter_mut().map(|s| &mut s.home[0]).chain(about.enums.iter_mut().map(|e| &mut e.home[0])).for_each(|home| *home = r.text());
+        let structs = about.structs.iter_mut().map(|s| (&mut s.home[0], &mut s.identity));
+        let enums = about.enums.iter_mut().map(|e| (&mut e.home[0], &mut e.identity));
+        for (home, identity) in structs.chain(enums) {
+            *home = r.text();
+            *identity = r.text();
         }
         about
     }

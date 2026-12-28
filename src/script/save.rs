@@ -6,9 +6,11 @@
 use super::*;
 
 /// What saved values start with. The last byte is the version of the format.
-const START: &[u8] = b"state\x01";
+const START: &[u8] = b"state\x02";
 /// How many lists, structs and enums can be inside of each other.
 const DEEPEST: usize = 500;
+/// Preserve the first few losses in file order, even in a file with millions of items.
+const REPORT_LIMIT: usize = 64;
 // Limit both the file and the space it can ask for. A length that fits in
 // the file may still describe wide items, or be nested inside another list.
 const MAX_BYTES: usize = 64 << 20;
@@ -51,21 +53,12 @@ fn sum(bytes: &[u8]) -> [u8; 8] {
     bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)).to_le_bytes()
 }
 
-/// Only a collision needs the module path. The first home is relative to the program
-/// and uses forward slashes, including when a different computer builds the code.
-fn saved_name(v: &Types, t: Ty) -> Cow<'_, str> {
-    let (name, home, shared) = match t {
-        Ty::Struct(i) => {
-            let s = &v.structs[i as usize];
-            (&s.name, &s.home[0], v.structs.iter().any(|x| x.name == s.name && x.home[0] != s.home[0]))
-        }
-        Ty::Enum(i) => {
-            let e = &v.enums[i as usize];
-            (&e.name, &e.home[0], v.enums.iter().any(|x| x.name == e.name && x.home[0] != e.home[0]))
-        }
+fn saved_name(v: &Types, t: Ty) -> &str {
+    match t {
+        Ty::Struct(i) => &v.structs[i as usize].identity,
+        Ty::Enum(i) => &v.enums[i as usize].identity,
         _ => unreachable!(),
-    };
-    if shared { format!("{name} in {home}").into() } else { name.as_str().into() }
+    }
 }
 
 struct Writer<'a> {
@@ -339,8 +332,29 @@ fn table<'a>(from: &mut Bytes<'a>) -> Result<Vec<Saved<'a>>, String> {
     })).collect()
 }
 
+/// Bound and escape text supplied by the file, including in diagnostics.
+fn label(name: &[u8]) -> String {
+    String::from_utf8_lossy(&name[..name.len().min(512)]).chars().take(128).flat_map(char::escape_debug).collect()
+}
+/// Keep the qualifiers of generic arguments, just as in browser paths.
+fn short_name(v: &Types, t: Ty) -> &str {
+    let full = saved_name(v, t);
+    full.split_once("::").map_or(full, |(_, name)| name)
+}
+fn type_name(v: &Version, t: Ty) -> String {
+    match t {
+        Ty::Struct(_) | Ty::Enum(_) => saved_name(v, t).to_string(),
+        Ty::List(l) => format!("{}[]", type_name(v, v.lists[l as usize])),
+        Ty::Map(m) => {
+            let [k, x] = v.maps[m as usize].0;
+            format!("Record<{}, {}>", type_name(v, k), type_name(v, x))
+        }
+        _ => v.show(t),
+    }
+}
+
 /// How a value of a saved type gets to where it goes. Those that go nowhere are only read.
-enum Plan {
+enum Plan<'a> {
     Int,
     Float,
     Bool,
@@ -348,69 +362,117 @@ enum Plan {
     /// The plan for the items, and the list's number and what its items are when they are empty.
     List(usize, Option<(u32, Ty, Vec<i64>)>),
     Map([usize; 2], Option<u32>),
-    /// The plan for each field, and its first slot if it goes anywhere.
-    Struct(Vec<Field>),
-    /// The same for the values of each case, after the number that the case has now. Then what the enum's slots are when they are empty.
-    Enum(Vec<(Option<usize>, Vec<Field>)>, Option<(Vec<Slot>, Vec<i64>)>),
+    Struct(Vec<Field<'a>>),
+    Enum(Vec<Case<'a>>, Option<(Vec<Slot>, Vec<i64>)>),
 }
-/// Plan index, destination slot and whether the slot boxes a recursive child.
-type Field = (usize, Option<usize>, bool);
+struct Case<'a> {
+    name: &'a [u8],
+    index: Option<usize>,
+    args: Vec<Field<'a>>,
+}
+struct Field<'a> {
+    name: Option<&'a [u8]>,
+    plan: usize,
+    at: Option<usize>,
+    expected: Option<Ty>,
+    // Boxing can change independently of the type of a case's argument.
+    boxed: bool,
+    new_box: Option<u32>,
+}
 struct Plans<'a> {
     v: &'a Version,
     types: &'a [Saved<'a>],
-    all: Vec<Plan>,
+    all: Vec<Plan<'a>>,
     made: HashMap<(usize, Option<Ty>), usize>,
     todo: Vec<(usize, Option<Ty>)>,
+    moves: std::collections::BTreeMap<usize, Ty>,
+    /// Keep paths only when the schema could lose a value. A removed case may never occur.
+    track: bool,
 }
-impl Plans<'_> {
-    /// Whether a type of the code is called the same as a saved one.
+impl<'a> Plans<'a> {
+    /// Limit the work even for a file which claims its map contains itself twice.
+    fn name(&self, k: usize) -> String {
+        fn show(p: &Plans, k: usize, remaining: &mut usize) -> String {
+            if *remaining == 0 { return "...".into(); }
+            *remaining -= 1;
+            match k.checked_sub(PLAIN.len()).map(|i| &p.types[i]) {
+                None => p.v.show(PLAIN[k]),
+                Some(Saved::Struct(n, _) | Saved::Enum(n, _)) => label(n),
+                Some(Saved::List(item)) => format!("{}[]", show(p, *item, remaining)),
+                Some(Saved::Map([a, b])) => format!("Record<{}, {}>", show(p, *a, remaining), show(p, *b, remaining)),
+            }
+        }
+        show(self, k, &mut 32)
+    }
     fn same(&self, k: usize, t: Ty) -> bool {
         let v = self.v;
         match (k.checked_sub(PLAIN.len()).map(|i| &self.types[i]), t) {
             (None, _) => PLAIN[k] == t,
-            (Some(Saved::Struct(name, _)), Ty::Struct(_)) => saved_name(v, t).as_bytes() == *name,
-            (Some(Saved::Enum(name, _)), Ty::Enum(_)) => saved_name(v, t).as_bytes() == *name,
+            (Some(Saved::Struct(name, _)), Ty::Struct(_)) | (Some(Saved::Enum(name, _)), Ty::Enum(_)) => {
+                self.moves.get(&k).map_or_else(|| saved_name(v, t).as_bytes() == *name, |&target| target == t)
+            }
             (Some(Saved::List(item)), Ty::List(l)) => self.same(*item, v.lists[l as usize]),
             (Some(Saved::Map(parts)), Ty::Map(m)) => (0..2).all(|i| self.same(parts[i], v.maps[m as usize].0[i])),
             _ => false,
         }
     }
-    /// Compare definitions once, even if a list has thousands of values.
-    /// Limit both the number of messages and the text supplied by a file.
-    fn messages(&self) -> Vec<String> {
-        fn label(s: &[u8]) -> String {
-            String::from_utf8_lossy(s).chars().take(128).flat_map(char::escape_default).collect()
-        }
-        let mut out = vec![];
-        for (&(k, to), plan) in self.todo.iter().zip(&self.all) {
-            let (Some(t), Some(i)) = (to, k.checked_sub(PLAIN.len())) else { continue };
-            match (&self.types[i], plan, t) {
-                (Saved::Struct(_, fields), Plan::Struct(parts), Ty::Struct(s)) => {
-                    let now = &self.v.structs[s as usize];
-                    for ((name, _), (_, at, _)) in fields.iter().zip(parts) {
-                        if at.is_some() { continue; }
-                        let why = if now.fields.iter().any(|f| f.0.as_bytes() == *name) { "changed type" } else { "was removed or renamed" };
-                        out.push(format!("field `{}.{}` {why}. Its saved value was left out", now.name, label(name)));
-                        if out.len() == 64 { return out; }
-                    }
-                }
-                (Saved::Enum(_, cases), Plan::Enum(parts, _), Ty::Enum(e)) => {
-                    let now = &self.v.enums[e as usize];
-                    for ((name, _), (case, args)) in cases.iter().zip(parts) {
-                        if case.is_none() {
-                            out.push(format!("case `{}.{}` was removed or renamed. Its values use the default, and its map entries are omitted", now.name, label(name)));
-                        } else if args.iter().any(|f| f.1.is_none()) {
-                            out.push(format!("case `{}.{}` changed. Incompatible saved arguments were left out", now.name, label(name)));
-                        }
-                        if out.len() == 64 { return out; }
-                    }
-                }
-                _ => {}
+    /// Match full identities only. Even an explicit move may not steal
+    /// another saved type's destination or override a surviving identity.
+    fn remap(&mut self, moves: &[(&str, &str)], types: impl Iterator<Item = Ty>) -> Result<(), String> {
+        let mut old = HashMap::new();
+        for (k, t) in self.types.iter().enumerate() {
+            if let Saved::Struct(name, _) | Saved::Enum(name, _) = t {
+                if old.insert(*name, k + PLAIN.len()).is_some() { return Err(DAMAGED.into()); }
             }
         }
-        out
+        if moves.is_empty() { return Ok(()); }
+        let mut new = HashMap::new();
+        for t in types {
+            new.entry(saved_name(self.v, t)).and_modify(|v| *v = None).or_insert(Some(t));
+        }
+        for &(from, to) in moves {
+            let &k = old.get(from.as_bytes()).ok_or_else(|| format!("no saved type `{from}`"))?;
+            let target = new.get_mut(to).ok_or_else(|| format!("the code has no `{to}`"))?;
+            let t = target.take().ok_or_else(|| format!("ambiguous type `{to}`"))?;
+            if new.contains_key(from) || old.contains_key(to.as_bytes()) || self.moves.insert(k, t).is_some() {
+                return Err(format!("ambiguous move from `{from}` to `{to}`. Name one destination for each missing type"));
+            }
+            if !self.same(k, t) { return Err(format!("different types `{from}` and `{to}`")); }
+        }
+        Ok(())
     }
-
+    /// Follow the plans for a whole moved type, checking each pair once.
+    /// Field and case order may change. Names, payloads and counts must agree.
+    fn check_moves(&self) -> Result<(), String> {
+        if self.moves.is_empty() { return Ok(()); }
+        let mut seen = vec![false; self.all.len()];
+        for (&k, &t) in &self.moves {
+            let why = || format!("cannot move `{}` to `{}`. Name a matching type with the same fields and cases", self.name(k), type_name(self.v, t));
+            let mut visit = vec![*self.made.get(&(k, Some(t))).ok_or_else(why)?];
+            while let Some(p) = visit.pop() {
+                if std::mem::replace(&mut seen[p], true) { continue; }
+                let Some(ty) = self.todo[p].1 else { return Err(why()) };
+                match (&self.all[p], ty) {
+                    (Plan::Struct(fields), Ty::Struct(s)) => {
+                        if fields.len() != self.v.structs[s as usize].fields.len() { return Err(why()); }
+                        visit.extend(fields.iter().map(|f| f.plan));
+                    }
+                    (Plan::Enum(cases, _), Ty::Enum(e)) => {
+                        let now = &self.v.enums[e as usize].cases;
+                        if cases.len() != now.len() { return Err(why()); }
+                        for c in cases {
+                            if c.args.len() != now[c.index.ok_or_else(why)?].1.len() { return Err(why()); }
+                            visit.extend(c.args.iter().map(|f| f.plan));
+                        }
+                    }
+                    (Plan::List(item, _), _) => visit.push(*item),
+                    (Plan::Map(parts, _), _) => visit.extend(parts),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
     /// Assign the number before visiting children. A file can contain cycles
     /// or a chain of types much longer than any value actually stored in it.
     fn find(&mut self, k: usize, to: Option<Ty>) -> usize {
@@ -419,37 +481,56 @@ impl Plans<'_> {
             self.todo.len() - 1
         })
     }
-    fn build(&mut self, k: usize, to: Option<Ty>, room: &mut Budget) -> Result<Plan, String> {
+    fn build(&mut self, k: usize, to: Option<Ty>, room: &mut Budget) -> Result<Plan<'a>, String> {
         let (v, types) = (self.v, self.types);
         if let Some(t) = to {
             room.plan(v, t)?;
         }
-        let mut part = |k: usize, to: Option<(Ty, usize, bool)>| {
-            let to = to.filter(|t| self.same(k, t.0));
-            (self.find(k, to.map(|t| t.0)), to.map(|t| t.1), to.is_some_and(|t| t.2))
+        let mut part = |name, k: usize, boxed: bool, dest: Option<(Ty, usize, bool)>| {
+            let (expected, new_box) = match dest {
+                Some((Ty::List(l), _, true)) => (Some(v.lists[l as usize]), Some(l)),
+                _ => (dest.map(|d| d.0), None),
+            };
+            let target = expected.filter(|&t| self.same(k, t));
+            let at = target.and(dest).map(|d| d.1);
+            self.track |= to.is_some() && at.is_none();
+            Field { name, plan: self.find(k, target), at, expected, boxed, new_box }
         };
         let plan = match k.checked_sub(PLAIN.len()).map(|i| &types[i]) {
             None => [Plan::Int, Plan::Float, Plan::Bool, Plan::Text].into_iter().nth(k).unwrap(),
             Some(Saved::Struct(_, fields)) => {
                 let now = to.map(|t| if let Ty::Struct(s) = t { &v.structs[s as usize].fields[..] } else { unreachable!() }).unwrap_or(&[]);
-                Plan::Struct(fields.iter().map(|f| part(f.1, now.iter().find(|x| x.0.as_bytes() == f.0).map(|x| (x.1, x.2, false)))).collect())
+                Plan::Struct(fields.iter().map(|&(name, ty)| {
+                    let dest = now.iter().find(|x| x.0.as_bytes() == name).map(|x| (x.1, x.2, false));
+                    part(Some(name), ty, false, dest)
+                }).collect())
             }
             Some(Saved::Enum(_, cases)) => {
                 let now = to.map(|t| if let Ty::Enum(e) = t { &v.enums[e as usize].cases[..] } else { unreachable!() }).unwrap_or(&[]);
-                let cases = cases.iter().map(|(name, fields)| {
-                    let i = now.iter().position(|c| c.0.as_bytes() == *name);
-                    (i, fields.iter().enumerate().map(|(k, &f)| part(f.0, i.and_then(|i| now[i].1.get(k)).filter(|x| x.2 == f.1).copied())).collect())
-                });
-                Plan::Enum(cases.collect(), to.map(|t| (v.slots(t).into_owned(), v.empty(t))))
+                let mut planned = Vec::with_capacity(cases.len());
+                for &(name, ref fields) in cases {
+                    let index = now.iter().position(|c| c.0.as_bytes() == name);
+                    let mut args = Vec::with_capacity(fields.len());
+                    for (j, &(k, boxed)) in fields.iter().enumerate() {
+                        let k = if boxed {
+                            let Saved::List(item) = types[k.checked_sub(PLAIN.len()).ok_or(DAMAGED)?] else { return Err(DAMAGED.into()) };
+                            item
+                        } else { k };
+                        args.push(part(None, k, boxed, index.and_then(|i| now[i].1.get(j)).copied()));
+                    }
+                    planned.push(Case { name, index, args });
+                }
+                self.track |= to.is_some() && planned.iter().any(|c| c.index.is_none());
+                Plan::Enum(planned, to.map(|t| (v.slots(t).into_owned(), v.empty(t))))
             }
             Some(Saved::List(item)) => {
                 let to = to.map(|t| if let Ty::List(l) = t { (l, v.lists[l as usize]) } else { unreachable!() });
-                Plan::List(part(*item, to.map(|t| (t.1, 0, false))).0, to.map(|(l, t)| (l, t, v.empty(t))))
+                Plan::List(self.find(*item, to.map(|t| t.1)), to.map(|(l, t)| (l, t, v.empty(t))))
             }
             Some(Saved::Map(parts)) => {
                 let to = to.map(|t| if let Ty::Map(m) = t { m } else { unreachable!() });
-                let mut half = |i: usize| part(parts[i], to.map(|m| (v.maps[m as usize].0[i], 0, false)));
-                Plan::Map([half(0).0, half(1).0], to)
+                let mut half = |i: usize| self.find(parts[i], to.map(|m| v.maps[m as usize].0[i]));
+                Plan::Map([half(0), half(1)], to)
             }
         };
         Ok(plan)
@@ -461,7 +542,8 @@ struct Reader<'a> {
     from: Bytes<'a>,
     /// Whether the Floats have 32 bits.
     single: bool,
-    plans: &'a [Plan],
+    plans: &'a Plans<'a>,
+    changes: Vec<String>,
 }
 /// Keys can change order or disappear when an enum changes. Read both columns
 /// before sorting them. Until then these buffers own every reference in them.
@@ -534,8 +616,9 @@ impl<'a> Pairs<'a> {
 /// None of these moves until all its children have been read.
 enum Read<'a> {
     One(usize, Option<Place>, usize),
-    Fields(&'a [Field], Option<Place>, usize),
-    Many(usize, usize, Option<Items>, Option<Ty>, usize),
+    Fields(&'a [Field<'a>], Option<Place>, usize, usize),
+    Many(usize, usize, Option<Items>, Option<Ty>, usize, usize),
+    Leave(usize),
     Check(Ty, Place),
     Values(Pairs<'a>, Place, Items, usize, usize, usize),
 }
@@ -544,8 +627,14 @@ impl Reader<'_> {
         use Read::*;
         let v = self.v;
         let mut work = vec![Check(ty, dest.clone()), One(plan, Some(dest), 0)];
+        let mut path = if self.plans.track && matches!(ty, Ty::Struct(_)) { short_name(v, ty).to_owned() } else { String::new() };
         while let Some(next) = work.pop() {
-            let (p, to, depth, boxed) = match next {
+            let track = self.plans.track && self.changes.len() <= REPORT_LIMIT;
+            let (p, to, depth) = match next {
+                Leave(n) => {
+                    path.truncate(n);
+                    continue;
+                }
                 Check(t, at) => {
                     if !v.complete(t, at) { return Err(INCOMPLETE.into()); }
                     continue;
@@ -562,32 +651,79 @@ impl Reader<'_> {
                     let dest = keep.then(|| items.place.clone());
                     items.next();
                     work.push(Values(pairs, to, items, plan, i + 1, depth));
+                    if track && keep {
+                        work.push(Leave(path.len()));
+                        path.push_str(&format!(".values[{i}]"));
+                    }
                     if let Some(at) = &dest { work.push(Check(value, at.clone())); }
-                    (plan, dest, depth, false)
+                    (plan, dest, depth)
                 }
-                Fields(fields, to, depth) => {
-                    let Some((&(p, at, boxed), rest)) = fields.split_first() else { continue };
-                    let dest = to.as_ref().zip(at).map(|(t, i)| t.part(i));
-                    if !rest.is_empty() { work.push(Fields(rest, to, depth)); }
-                    (p, dest, depth, boxed)
+                Fields(fields, to, depth, i) => {
+                    let Some((f, rest)) = fields.split_first() else { continue };
+                    let mut dest = to.as_ref().zip(f.at).map(|(t, at)| t.part(at));
+                    let present = to.is_some();
+                    if !rest.is_empty() { work.push(Fields(rest, to, depth, i + 1)); }
+                    if track && present {
+                        work.push(Leave(path.len()));
+                        if let Some(name) = f.name {
+                            path.push('.');
+                            path.push_str(&label(name));
+                        } else {
+                            path.push_str(&format!("[{i}]"));
+                        }
+                        if dest.is_none() {
+                            let old = self.plans.name(self.plans.todo[f.plan].0);
+                            let (why, new) = match f.expected {
+                                Some(t) => ("changed type", type_name(v, t)),
+                                None => ("was removed or renamed", "<removed>".into()),
+                            };
+                            self.changes.push(format!("`{path}` {why} (old {old}, new {new})"));
+                        }
+                    }
+                    if f.boxed && self.from.len()? != 1 { return Err(INCOMPLETE.into()); }
+                    if let (Some(l), Some(at)) = (f.new_box, &dest) {
+                        let t = v.lists[l as usize];
+                        self.from.1.list(1, v.count(t))?;
+                        let desc = v.code().desc(l);
+                        // Keep a matching child's defaults, detaching the base first.
+                        let list = if len_of(at.get(0)) == 1 {
+                            unique(at.get(0), desc)?
+                        } else {
+                            let new = jit_list(desc, 1);
+                            enough()?;
+                            v.items(new, t)(0).set_all(&v.empty(t));
+                            rt_release(at.get(0));
+                            new
+                        };
+                        at.set(0, list);
+                        let child = v.items(list, t)(0);
+                        work.push(Check(t, child.clone()));
+                        dest = Some(child);
+                    }
+                    (f.plan, dest, depth + f.boxed as usize)
                 }
-                Many(n, p, mut items, ty, depth) => {
+                Many(n, p, mut items, ty, depth, i) => {
                     if n == 0 { continue; }
                     let dest = items.as_mut().map(|it| {
                         let at = it.place.clone();
                         it.next();
                         at
                     });
-                    if n > 1 { work.push(Many(n - 1, p, items, ty, depth)); }
+                    if n > 1 { work.push(Many(n - 1, p, items, ty, depth, i + 1)); }
+                    if track && dest.is_some() {
+                        work.push(Leave(path.len()));
+                        let key = if ty.is_none() { ".keys" } else { "" };
+                        path.push_str(&format!("{key}[{i}]"));
+                    }
                     if let (Some(t), Some(at)) = (ty, &dest) {
                         work.push(Check(t, at.clone()));
                     }
-                    (p, dest, depth, false)
+                    (p, dest, depth)
                 }
-                One(p, to, depth) => (p, to, depth, false),
+                One(p, to, depth) => (p, to, depth),
             };
             if depth > DEEPEST { return Err(DAMAGED.into()); }
-            let x = match &self.plans[p] {
+            let x = match &self.plans.all[p] {
                 Plan::Int => {
                     let x = self.from.number()?;
                     (x >> 1) as i64 ^ -((x & 1) as i64)
@@ -612,12 +748,25 @@ impl Reader<'_> {
                 }
                 Plan::Struct(fields) => {
                     if fields.is_empty() && self.from.take(1)?[0] != 0 { return Err(DAMAGED.into()); }
-                    work.push(Fields(fields, to, depth + 1));
+                    work.push(Fields(fields, to, depth + 1, 0));
                     continue;
                 }
                 Plan::Enum(cases, now) => {
                     let case = usize::try_from(self.from.number()?).map_err(|_| DAMAGED)?;
-                    let (i, fields) = cases.get(case).ok_or(DAMAGED)?;
+                    let Case { name, index: i, args: fields } = cases.get(case).ok_or(DAMAGED)?;
+                    if track && to.is_some() {
+                        work.push(Leave(path.len()));
+                        if !path.is_empty() { path.push('.'); }
+                        let (k, t) = self.plans.todo[p];
+                        let case = label(name);
+                        path.push_str(short_name(v, t.unwrap()));
+                        path.push('.');
+                        path.push_str(&case);
+                        if i.is_none() {
+                            let old = self.plans.name(k);
+                            self.changes.push(format!("`{path}` was removed or renamed (old {old}.{case}, new <removed>)"));
+                        }
+                    }
                     let to = to.filter(|_| i.is_some());
                     if let (Some(to), Some((kinds, empty)), Some(i)) = (&to, now, i) {
                         // Only a different case replaces defaults in the base.
@@ -629,25 +778,13 @@ impl Reader<'_> {
                             to.set(0, *i as i64);
                         }
                     }
-                    work.push(Fields(fields, to, depth + 1));
+                    work.push(Fields(fields, to, depth + 1, 0));
                     continue;
                 }
                 Plan::List(item, now) => {
                     let len = self.from.len()?;
                     if let (Some(to), Some((l, t, empty))) = (to, now) {
                         self.from.1.list(len, empty.len())?;
-                        // A recursive argument is stored as a one-item list.
-                        // Preserve the matching child's defaults, detaching
-                        // any shared base before applying the saved fields.
-                        if boxed {
-                            if len != 1 { return Err(INCOMPLETE.into()); }
-                            if len_of(to.get(0)) == 1 {
-                                let new = unique(to.get(0), v.code().desc(*l))?;
-                                to.set(0, new);
-                                work.push(Many(1, *item, Some(Items::new(v, new, *t)), Some(*t), depth + 1));
-                                continue;
-                            }
-                        }
                         let new = jit_list(v.code().desc(*l), len as i64);
                         enough()?;
                         rt_release(to.get(0));
@@ -660,9 +797,9 @@ impl Reader<'_> {
                             at.next();
                         }
                         at.place.at = start;
-                        work.push(Many(len, *item, Some(at), Some(*t), depth + 1));
+                        work.push(Many(len, *item, Some(at), Some(*t), depth + 1, 0));
                     } else {
-                        work.push(Many(len, *item, None, None, depth + 1));
+                        work.push(Many(len, *item, None, None, depth + 1, 0));
                     }
                     continue;
                 }
@@ -673,9 +810,9 @@ impl Reader<'_> {
                         let keys = pairs.items(0);
                         let values = pairs.items(1);
                         work.push(Values(pairs, to, values, parts[1], 0, depth + 1));
-                        work.push(Many(len, parts[0], Some(keys), None, depth + 1));
+                        work.push(Many(len, parts[0], Some(keys), None, depth + 1, 0));
                     } else {
-                        for &p in parts.iter().rev() { work.push(Many(len, p, None, None, depth + 1)); }
+                        for &p in parts.iter().rev() { work.push(Many(len, p, None, None, depth + 1, 0)); }
                     }
                     continue;
                 }
@@ -709,8 +846,9 @@ impl Value {
     }
 }
 impl Script {
-    /// The value that `save` made these bytes from. If the code has changed since, fields are matched by name as in `adopt`: a new one, or one
-    /// whose type changed, starts at its type's default. Use `restore_report` to see what was lost.
+    /// Restore a saved value. Fields are matched by name. New fields start at their
+    /// type's default. An error lists any saved values that would be discarded.
+    /// Use `restore_report` to inspect the proposed value before accepting those losses.
     ///
     /// The bytes can come from anywhere: those that make no sense are an error. They can still hold any value of their type, so what comes
     /// from another player has to be checked like all input. Both the input and the allocation budget are capped at 64 MiB.
@@ -719,11 +857,19 @@ impl Script {
     }
     /// The same, but a new field starts as what `base` has there, such as a fresh state.
     pub fn restore_into(&self, bytes: &[u8], base: Option<Value>) -> Result<Value, String> {
-        self.restore_report(bytes, base).map(|(value, _)| value)
+        let (value, changes) = self.restore_report(bytes, base)?;
+        if changes.is_empty() { Ok(value) } else { Err(changes.join("\n")) }
     }
-    /// Restore and describe up to 64 changes that could lose data. A rename
-    /// looks like a removal and an addition. No old name is guessed.
+    /// Return a candidate value and the first 64 actual losses, with paths and types.
+    /// A missing or incompatible field keeps its initial value. A missing case
+    /// keeps the initial case, or drops that entry when it was a map key.
     pub fn restore_report(&self, bytes: &[u8], base: Option<Value>) -> Result<(Value, Vec<String>), String> {
+        self.restore_mapped(bytes, base, &[])
+    }
+    /// Like `restore_report`, with explicit pairs of saved and current type names,
+    /// e.g. `("./old.koob::Item", "./items.koob::Entry")`. Each must identify one
+    /// type with the same structure. Include separate pairs for moved nested types.
+    pub fn restore_mapped(&self, bytes: &[u8], base: Option<Value>, moves: &[(&str, &str)]) -> Result<(Value, Vec<String>), String> {
         let v = &self.version;
         let start = START.len() - 1;
         if bytes.len() < START.len() + 1 + 8 || bytes[..start] != START[..start] {
@@ -741,14 +887,21 @@ impl Script {
         }
         let mut from = Bytes(&rest[start + 2..], Budget::for_file(bytes.len()));
         let types = table(&mut from)?;
-        let mut plans = Plans { v, types: &types, all: vec![], made: HashMap::new(), todo: vec![] };
-        let name = match types.first().ok_or(DAMAGED)? {
-            Saved::Struct(name, _) | Saved::Enum(name, _) => format!("`{}`", String::from_utf8_lossy(&name[..name.len().min(256)])),
-            _ => "such list or map".into(),
+        if types.is_empty() { return Err(DAMAGED.into()); }
+        let mut plans = Plans {
+            v, types: &types, all: vec![], made: HashMap::new(), todo: vec![], moves: Default::default(), track: false,
         };
-        let all = (0..v.structs.len() as u32).map(Ty::Struct).chain((0..v.enums.len() as u32).map(Ty::Enum));
-        let mut all = all.chain((0..v.lists.len() as u32).map(Ty::List)).chain((0..v.maps.len() as u32).map(Ty::Map));
-        let ty = all.find(|&t| plans.same(PLAIN.len(), t)).ok_or_else(|| format!("the code has no {name}"))?;
+        let named = (0..v.structs.len() as u32).map(Ty::Struct).chain((0..v.enums.len() as u32).map(Ty::Enum));
+        plans.remap(moves, named.clone())?;
+        let mut all = named.chain((0..v.lists.len() as u32).map(Ty::List)).chain((0..v.maps.len() as u32).map(Ty::Map));
+        let ty = all.find(|&t| plans.same(PLAIN.len(), t)).ok_or_else(|| {
+            let old = plans.name(PLAIN.len());
+            let new = match &base {
+                Some(Value::Object(o)) => type_name(&o.version, o.ty),
+                _ => "<missing>".into(),
+            };
+            format!("the code has no `{old}` at the root (old {old}, new {new}). Name a matching type with restore_mapped")
+        })?;
         let mut later = vec![];
         let _heap = v.heap.lock();
         let first = plans.find(PLAIN.len(), Some(ty));
@@ -756,19 +909,27 @@ impl Script {
             let plan = plans.build(k, to, &mut from.1)?;
             plans.all.push(plan);
         }
+        plans.check_moves()?;
         let mut slots = match base {
             None => v.empty(ty),
             Some(x) => unsafe { lower(v, ty, x, &mut later)? },
         };
-        let mut r = Reader { v, from, single: rest[start + 1] == 1, plans: &plans.all };
+        let mut r = Reader { v, from, single: rest[start + 1] == 1, plans: &plans, changes: vec![] };
         let result = unsafe { r.read(first, ty, Place::new(slots.as_mut_ptr(), slots.len())) };
         let result = if r.from.0.is_empty() { result } else { result.and(Err(DAMAGED.into())) };
+        if r.changes.len() > REPORT_LIMIT {
+            r.changes.truncate(REPORT_LIMIT);
+            r.changes[REPORT_LIMIT - 1].push_str(" … further losses omitted");
+        }
         unsafe {
             if let Err(e) = result {
                 release(&v.slots(ty), &slots);
+                if e == INCOMPLETE && !r.changes.is_empty() {
+                    return Err(format!("{e}\n{}", r.changes.join("\n")));
+                }
                 return Err(e);
             }
-            Ok((Value::Object(Object::with(v, ty, slots)), plans.messages()))
+            Ok((Value::Object(Object::with(v, ty, slots)), r.changes))
         }
     }
 }

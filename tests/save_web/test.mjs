@@ -46,6 +46,11 @@ for (let n = 7; n < start.length - 8; n++) {
   assert.throws(() => a.state.restore(signed(start.slice(0, n))));
   assert.equal(a.wasm.state_hash(), first);
 }
+const old = start.slice(0, -8);
+assert.equal(old[5], 2);
+old[5] = 1;
+assert.throws(() => a.state.restore(signed(old)), /another format/);
+assert.deepEqual(a.state.save(), start);
 const corrupt = start.slice(0, -8);
 corrupt[corrupt.length - 1] = 2;
 assert.throws(() => a.state.restore(signed(corrupt)));

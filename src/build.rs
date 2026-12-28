@@ -53,6 +53,34 @@ pub(crate) fn home(p: &Program, files: &[String], t: Ty) -> String {
     format!("{} {made}", files.get(file).map_or("", |f| f))
 }
 
+/// A save must identify a type without knowing what else was in scope.
+/// Qualify type arguments at their own definitions, even when the generic
+/// doesn't store an argument in any field. Escape punctuation in paths so
+/// they can't supply part of a generic argument or a second qualifier.
+pub(crate) fn identity(p: &Program, files: &[String], t: Ty) -> String {
+    let (file, symbol, g) = match t {
+        Ty::Struct(i) => (p.structs[i as usize].0, p.types.structs[i as usize].name, Global::Struct(i)),
+        Ty::Enum(i) => (p.enums[i as usize].0, p.types.enums[i as usize].name, Global::Enum(i)),
+        Ty::List(i) => return format!("{}[]", identity(p, files, p.types.item(i))),
+        Ty::Map(i) => {
+            let (k, v) = p.types.map(i);
+            return format!("Record<{}, {}>", identity(p, files, k), identity(p, files, v));
+        }
+        _ => return p.show(t),
+    };
+    let mut path = files[file].replace('%', "%25").replace(':', "%3A").replace(',', "%2C")
+        .replace('<', "%3C").replace('>', "%3E").replace('[', "%5B").replace(']', "%5D");
+    if path.is_empty() { path.push_str("prelude"); }
+    let name = p.names.plain(symbol);
+    match p.made_for(g) {
+        None => format!("{path}::{name}"),
+        Some(args) => {
+            let args = args.into_iter().map(|t| identity(p, files, t)).collect::<Vec<_>>();
+            format!("{path}::{name}<{}>", args.join(", "))
+        }
+    }
+}
+
 /// Compiles a source file, or a folder of them, for `built!(name)`. Only build scripts can call
 /// this. An error says what is wrong in the code, and where.
 pub fn folder(name: &str, path: impl AsRef<Path>) -> Result<(), String> {
@@ -178,6 +206,7 @@ fn describe(p: &Program, names: &Names, locs: &Locs, files: &[String], inside: &
     }
     for t in (0..p.types.structs.len() as u32).map(Ty::Struct).chain((0..p.types.enums.len() as u32).map(Ty::Enum)) {
         w.text(&home(p, inside, t));
+        w.text(&identity(p, inside, t));
     }
     w.0
 }

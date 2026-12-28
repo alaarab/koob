@@ -50,7 +50,8 @@ const koobState = (() => {
         return { name: key, ...f() };
       });
     }
-    check(utf8.decode(take(5)) === "state" && data[pos++] === 1);
+    check(utf8.decode(take(5)) === "state");
+    if (data[pos++] !== 2) throw Error("this value was saved in another format");
     const single = flag(), size = count();
     spend(size * 1024);
     const type = () => { const t = number(); check(t < size + 4); return t; };

@@ -114,7 +114,7 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     let mut expr = s.call("negative", [])?;
     // A fixed file shared by live code, built code and WebAssembly. The payload
     // of Neg is stored in a one-item list of Expr.
-    let saved = b"state\x01\x01\x02\x01\x04Expr\x03\x03Num\x01\0\0\x03Neg\x01\x05\x01\x04Many\x01\x05\0\x02\x04\x01\x01\0\x0e\x7c\x49\x8a\x3b\x9c\x6d\x69\x0d";
+    let saved = b"state\x02\x01\x02\x01\x12./parts.koob::Expr\x03\x03Num\x01\x00\x00\x03Neg\x01\x05\x01\x04Many\x01\x05\x00\x02\x04\x01\x01\x00\x0e\xb9\x94\x03;\xc5\x9d\xba\xc8";
     assert_eq!(expr.save()?, saved);
     assert_eq!(s.restore(saved)?, expr);
     assert!(expr.arrange("0", &[]).is_err());
@@ -211,8 +211,8 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
 }
 
 fn all(load: impl Fn(&str, Built, &str) -> Result<Script, String>) -> Result<String, String> {
-    let old = load("old", built!("old"), "../save_web/old.koob")?;
-    let new = load("new", built!("new"), "../save_web/new.koob")?;
+    let old = load("old", built!("old"), "../save_web/old")?;
+    let new = load("new", built!("new"), "../save_web/new")?;
     let bytes = old.call("start", [])?.save()?;
     let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     assert_eq!(hex, include_str!("../../save_web/start.txt").trim());

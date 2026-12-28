@@ -99,7 +99,7 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     assert!(s.call("rotate", [vec![3_i64, 5].into()]).unwrap_err().contains("needs 3 items"));
     for i in [-1_i64, 3] {
         let e = s.call("lookup", [row.clone(), i.into()]).unwrap_err();
-        assert!(e.contains("there is no item"), "{e}");
+        assert!(e.contains("in an array of 3"), "{e}");
     }
     let original = s.call("grid", [])?;
     let moved = s.call("moved", [original.clone(), 2_i64.into(), s.call("axis", [])?])?;

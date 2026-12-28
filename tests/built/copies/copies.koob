@@ -2,15 +2,16 @@
 type Leaf = { n: int, name: string, xs: int[] }
 enum Maybe { Nothing, One(Leaf), Many(Leaf[]) }
 type Mid = { on: boolean, leaves: Leaf[], by: Record<string, int[]> }
-type World = { id: int, mids: Mid[], grid: int[][][], maybe: Maybe, names: string[], spare: Leaf }
+type World = { id: int, mids: Mid[], grid: int[][][], maybe: Maybe, names: string[], spare: Leaf, rows: Leaf[2] }
 
 function leaf(n: int): Leaf { return { n, name: `leaf ${n}`, xs: [n, n + 1] } }
 function mid(n: int): Mid { return { on: n % 2 == 0, leaves: [leaf(n), leaf(n + 1)], by: { a: [n], b: [n, n] } } }
 function start(n: int): World {
-  return { id: n, mids: [mid(n), mid(n + 1)], grid: [[[n, 1], [2]], [[3], [4, n]]], maybe: Maybe.One(leaf(n)), names: [`w${n}`, "both"], spare: leaf(n + 9) }
+  return { id: n, mids: [mid(n), mid(n + 1)], grid: [[[n, 1], [2]], [[3], [4, n]]], maybe: Maybe.One(leaf(n)), names: [`w${n}`, "both"], spare: leaf(n + 9), rows: fill(leaf(n)) }
 }
 // Shares parts of a value with each other, or with parts of another one.
 function combine(ref w: World, from: World, how: int) {
+  w.rows[how % 2] = from.rows[0]
   if (how == 0) w.mids = from.mids.slice(0)
   if (how == 1) w.mids[0] = from.mids[1]
   if (how == 2) w.mids[0].leaves = [...from.mids[1].leaves, from.spare]
@@ -23,6 +24,7 @@ function combine(ref w: World, from: World, how: int) {
   if (how == 9) w.spare = from.mids[1].leaves.sortBy(x => -x.n)[0]
 }
 function change(ref w: World, how: int, n: int) {
+  w.rows[how % 2].xs[0] += n
   if (how == 0) w.mids[0].leaves[0].xs[0] = n
   if (how == 1) w.mids[1].leaves[1].xs.push(n)
   if (how == 2) w.grid[0][0][0] += n

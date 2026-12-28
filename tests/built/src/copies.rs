@@ -93,7 +93,7 @@ fn play(mut s: Script, other: Script, seed: u64, rounds: usize, mut reload: impl
                 assert_eq!(w.get(path).unwrap().text(), format!("new {n}"));
             }
             "set to a part of another value" => {
-                let path = ["mids", "mids.0", "mids.0.leaves", "mids.0.leaves.0", "mids.0.leaves.0.xs", "grid", "grid.0", "grid.0.0", "maybe", "spare", "mids.0.by", "mids.0.by.a", "names"][r.below(13)];
+                let path = ["rows", "rows.1", "mids", "mids.0", "mids.0.leaves", "mids.0.leaves.0", "mids.0.leaves.0.xs", "grid", "grid.0", "grid.0.0", "maybe", "spare", "mids.0.by", "mids.0.by.a", "names"][r.below(15)];
                 // Also from another place in the same value.
                 let part = if r.below(2) == 0 { from.get(path) } else { w.get(&path.replacen("mids.0", "mids.1", 1)) }.unwrap();
                 w.set(path, part.clone()).unwrap();

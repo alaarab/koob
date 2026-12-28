@@ -197,12 +197,12 @@ fn count_window(b: &mut Body, width: usize) {
     let Some(at) = b.code.iter().position(|i| matches!(i, Inst::Loop(_))) else { return };
     let Inst::Loop(body) = &b.code[at] else { return };
     if opt::size(body) > 120 { return }
-    let Some((i, end)) = crate::cores::window(b, body) else { return };
+    let Some((i, end, movable)) = crate::cores::window(b, body) else { return };
     let extra = b.regs.len() as R;
     let again = b.code[at].clone();
     let mut fast = vec![Inst::Rounds(i, end), again.clone()];
     if (1..=32).contains(&width) && width * opt::size(body) <= 640 {
-        if let Some(mut unrolled) = unroll(&body[2..], width) {
+        if let Some(mut unrolled) = unroll(&body[2..], width, &movable) {
             // Nothing else in this leaf can consume a step. Only enter
             // the straight-line code with the exact width and full budget.
             // Tell both backends the result of the guard. Repeating the
@@ -226,7 +226,7 @@ fn count_window(b: &mut Body, width: usize) {
 
 // Fold a single early continue into the opposite arm. Every Row in every
 // copy still has its original unsigned bounds check.
-fn unroll(body: &[Inst], width: usize) -> Option<Vec<Inst>> {
+fn unroll(body: &[Inst], width: usize, movable: &impl Fn(R) -> bool) -> Option<Vec<Inst>> {
     let mut one = body.to_vec();
     if let Some(k) = body.iter().position(|x| matches!(x, Inst::If(_, yes, no) if matches!(yes[..], [Inst::Continue]) && no.is_empty())) {
         let Inst::If(c, ..) = body[k] else { unreachable!() };
@@ -235,5 +235,39 @@ fn unroll(body: &[Inst], width: usize) -> Option<Vec<Inst>> {
     }
     let mut straight = true;
     opt::each(&one, &mut |x| straight &= !matches!(x, Inst::Break | Inst::Continue | Inst::Return(_)));
-    straight.then(|| (0..width).flat_map(|_| one.iter().cloned()).collect())
+    if !straight { return None }
+    defer_fields(&mut one, movable);
+    Some((0..width).flat_map(|_| one.iter().cloned()).collect())
+}
+
+// With `const other = units[id]`, a team check can rule out the rest
+// of the fields. Move the load into the branch that actually needs it.
+// Keep every index check in place, even for rows that end up unused.
+fn defer_fields(code: &mut Vec<Inst>, movable: &impl Fn(R) -> bool) {
+    let reads = |arm: &[Inst], r| {
+        let mut found = false;
+        opt::each(arm, &mut |i| {
+            opt::registers(&mut crate::cores::shallow(i), &mut |a, w| found |= !w && *a == r);
+        });
+        found
+    };
+    for k in (0..code.len()).rev() {
+        let Inst::Load(r, ..) = code[k] else { continue };
+        if !movable(r) { continue }
+        let (before, after) = code.split_at_mut(k + 1);
+        if let Some(arm) = after.iter_mut().find_map(|i| match i {
+            Inst::If(_, yes, _) if reads(yes, r) => Some(yes),
+            Inst::If(_, _, no) if reads(no, r) => Some(no),
+            _ => None,
+        }) {
+            arm.insert(0, before[k].clone());
+            code.remove(k);
+        }
+    }
+    for inst in code {
+        if let Inst::If(_, yes, no) = inst {
+            defer_fields(yes, movable);
+            defer_fields(no, movable);
+        }
+    }
 }

@@ -144,7 +144,10 @@ class Gen:
             self.vars.append((x, "int", False))
             body, test = self.expr("int", 1), self.expr("boolean", 1)
             self.vars.pop()
-            return rnd.choice([f"{l}.map({x} => {body})", f"{l}.filter({x} => {test})", f"{l}.sort()", f"[...{l}, {body.replace(x, '0')}]", f"{l}.slice({self.expr('int', 0)})"])
+            # Like push, spread can grow the very list that sets a loop's
+            # upper bound. Keep reading its current length on every turn.
+            spread = f"({l}.length < 40 ? [...{l}, {body.replace(x, '0')}] : {l})"
+            return rnd.choice([f"{l}.map({x} => {body})", f"{l}.filter({x} => {test})", f"{l}.sort()", spread, f"{l}.slice({self.expr('int', 0)})"])
         return self.items("int", d)
 
     def map(self, d):

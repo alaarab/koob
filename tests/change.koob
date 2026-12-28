@@ -702,3 +702,18 @@ test("a saved short-circuit result is still available after the branch", () => {
     expect(seen == (stop == 0 ? 1234 : stop == 1 ? -1 : stop == 2 ? -12 : stop == 3 ? -123 : -1234))
   }
 })
+
+// fuzz_opt seed 419146, program 981. The loop sees each new length.
+test("a spread grows the loop bound until the list reaches its limit", () => {
+  let xs = [0]
+  let visits = 0
+  for (let i = 0; i < xs.length; i++) {
+    const sorted = xs.sort()
+    xs = xs.length < 40 ? [...xs, xs.length] : xs
+    expect(sorted.length == i + 1)
+    expect(sorted[i] == i)
+    visits++
+  }
+  expect(visits == 40)
+  expect(xs.length == 40)
+})

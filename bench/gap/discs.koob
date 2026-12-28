@@ -1,0 +1,54 @@
+type Point = { x: number, y: number }
+type Disc = { at: Point, radius: number, hp: int }
+
+// How far along a straight step a point first touches a disc, or 2 for a miss.
+function touch(from: Point, step: Point, disc: Disc): number {
+  const x = from.x - disc.at.x
+  const y = from.y - disc.at.y
+  const c = x * x + y * y - disc.radius * disc.radius
+  if (c <= 0.0) return 0.0
+  const a = step.x * step.x + step.y * step.y
+  const b = x * step.x + y * step.y
+  const inside = b * b - a * c
+  if (b >= 0.0 || inside < 0.0) return 2.0
+  const t = (-b - Math.sqrt(inside)) / a
+  return t <= 1.0 ? t : 2.0
+}
+
+// Fast shots against moving discs: each shot stops at the first disc on its step.
+function run(seed: int): int {
+  let rng = seed
+  let discs: Disc[] = []
+  for (let i = 0; i < 64; i++) {
+    rng = (rng * 48271) % 2147483647
+    discs.push({ at: { x: rng % 1024, y: (rng >> 10) % 1024 }, radius: 4.0 + (rng >> 20) % 16, hp: 20 })
+  }
+  let result = 0
+  for (let volley = 0; volley < 24; volley++) {
+    for (let i = 0; i < 64; i++) {
+      rng = (rng * 48271) % 2147483647
+      const step = { x: ((rng >> 4) % 257 - 128) * 0.5, y: ((rng >> 14) % 257 - 128) * 0.5 + 0.25 }
+      let at = { x: rng % 1024 + 0.0, y: (rng >> 9) % 1024 + 0.0 }
+      for (let flight = 0; flight < 8; flight++) {
+        let first = 2.0
+        let hit = -1
+        for (let d = 0; d < discs.length; d++) {
+          if (discs[d].hp <= 0) continue
+          const t = touch(at, step, discs[d])
+          if (t < first) {
+            first = t
+            hit = d
+          }
+        }
+        if (hit >= 0) {
+          discs[hit].hp--
+          result = (result * 31 + hit * 4096 + int(first * 4096.0)) % 1000000007
+          break
+        }
+        at = { x: at.x + step.x, y: at.y + step.y }
+      }
+    }
+    for (const d of discs) d.at.x = d.at.x < 1000.0 ? d.at.x + 7.5 : 0.0
+  }
+  return result
+}

@@ -103,6 +103,30 @@ out differences that cancel before the result.
   3.03 million and for search from 9.06 to 10.88 million. This control includes
   changes to vectorization and other optimizations caused by the checks.
 
+## Five more pairs, on 0.1.6
+
+These cover work that the first pairs leave out. A crowd leaves a maze through
+one gate, one walker to a cell. Fast shots stop at the first moving disc on
+their way. Heroes gain and lose boosts, which recalculates a small table each
+time. A checksum goes over every byte of a state. A state is packed into bytes
+with variable-length numbers, read back and compared.
+
+`python3 bench/gap.py --time --seeds 48 --trials 6 crowd discs boosts checksum packing`,
+one core of a Ryzen 9 9950X with other work on the machine. Two runs agreed
+within 2%, except for the time of packing, given as a range.
+
+| Workload | Rust MI | Built / Rust MI | Live / Rust MI | Rust µs | Built / Rust time | Live / Rust time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| crowd | 2.84 | 2.00 | 4.42 | 409 | 1.25 | 1.82 |
+| discs | 20.21 | 1.17 | 1.42 | 1711 | 0.92 | 0.98 |
+| boosts | 2.06 | 2.78 | 4.09 | 235 | 1.50 | 2.03 |
+| checksum | 0.53 | 2.67 | 5.48 | 78 | 1.98 | 2.78 |
+| packing | 2.39 | 1.43 | 1.79 | 160 to 240 | 0.82 to 0.93 | 1.09 to 1.24 |
+
+Koob loses `checksum` because a product past 64 bits stops the program, so the
+hash multiplies in parts. It loses `boosts` because each small table is a list
+on the heap, where Rust keeps an array of eight on the stack.
+
 ## Which work to tackle first
 
 These are the five largest **starting** gaps, taking the larger instruction

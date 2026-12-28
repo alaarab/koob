@@ -210,7 +210,7 @@ impl<'a> View<'a> {
         places.dedup();
         places
     }
-    fn rename(&self, symbol: Symbol, new: &str) -> Result<Value, String> {
+    fn rename(&self, symbol: Symbol, new: &str, preview: &mut HashMap<PathBuf, String>) -> Result<Value, String> {
         if !valid_name(new) {
             return Err(format!("`{new}` isn't a valid name"));
         }
@@ -227,6 +227,7 @@ impl<'a> View<'a> {
         }
         let mut changes = json!({});
         let mut visited = HashSet::new();
+        let mut replacements = Vec::new();
         for place in self.occurrences(symbol, true) {
             let doc = &self.docs[place.doc];
             if matches!(def.role, Role::FieldDefinition(_)) && self.field_targets(place).nth(1).is_some() {
@@ -253,9 +254,20 @@ impl<'a> View<'a> {
                 (true, _) => format!("{old}: {new}"),
                 _ => new.into(),
             };
+            replacements.push((place, replacement.clone()));
             let edits = &mut changes[uri_of(doc.path)];
             if edits.is_null() { *edits = json!([]); }
             edits.as_array_mut().unwrap().push(json!({"range": self.range(place), "newText": replacement}));
+        }
+        // Apply the same edits from the end, so earlier offsets stay valid.
+        for (place, replacement) in replacements.into_iter().rev() {
+            let doc = &self.docs[place.doc];
+            let text = preview.entry(doc.path.to_owned()).or_insert_with(|| doc.text.to_owned());
+            let from = self.site(place).byte;
+            let old = self.spelling(place);
+            let range = from..from + old.len();
+            if text.get(range.clone()) != Some(old) { return Err("The edits overlap".into()); }
+            text.replace_range(range, &replacement);
         }
         Ok(json!({"changes": changes}))
     }
@@ -327,8 +339,109 @@ impl Program {
                 .filter(|&p| p != def || q["context"]["includeDeclaration"] == true)
                 .map(|p| view.location(p)).collect(),
             "textDocument/prepareRename" if self.checked => json!({"range": view.range(place), "placeholder": view.spelling(place)}),
-            "textDocument/rename" if self.checked => return view.rename(symbol, q["newName"].as_str().unwrap_or("")),
             _ => Value::Null,
         })
+    }
+}
+
+/// Use a fresh snapshot. A closed file can change without a notification,
+/// and an imported file can be open in a different program.
+impl Server {
+    pub(super) fn rename(&mut self, path: &Path, q: &Value) -> Result<Value, String> {
+        let root = self.program(path).ok_or("Open the program folder first")?.project.dir.clone();
+        let top = self.top.as_deref().filter(|t| path.starts_with(t)).ok_or("Open the workspace folder before renaming")?;
+        let mut p = Program::new(&root, false);
+        for program in self.programs.values() {
+            p.project.open.extend(program.project.open.clone());
+        }
+        let mut dirs = vec![top.to_owned()];
+        while let Some(dir) = dirs.pop() {
+            let unread = |e| format!("Can't read {}: {e}", dir.display());
+            for entry in std::fs::read_dir(&dir).map_err(unread)? {
+                let entry = entry.map_err(unread)?;
+                let file = entry.path();
+                let meta = entry.metadata().map_err(unread)?;
+                if meta.is_symlink() {
+                    return Err(format!("{} is a link. Rename by hand to cover every path", file.display()));
+                }
+                if meta.is_dir() {
+                    dirs.push(file);
+                } else if file.extension().is_some_and(|x| x == NAME || x == "play") {
+                    #[cfg(unix)]
+                    if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+                        return Err(format!("{} has hard links. Rename by hand to cover every path", file.display()));
+                    }
+                    if !meta.is_file() || file.to_str().is_none() {
+                        return Err(format!("Can't read {} as a source file", file.display()));
+                    }
+                    if !p.project.open.contains_key(&file) {
+                        let text = std::fs::read_to_string(&file).map_err(|e| format!("Can't read {}: {e}", file.display()))?;
+                        p.project.open.insert(file, text);
+                    }
+                }
+            }
+        }
+        let mut paths: Vec<_> = p.project.open.keys().filter(|f| f.starts_with(&root) && f.extension().is_some_and(|x| x == NAME)).cloned().collect();
+        paths.sort();
+        p.project.refresh_files(paths.clone()).map_err(|e| format!("Can't read the program: {e}"))?;
+        if let Some((file, _)) = p.project.source_hashes().find(|(f, _)| !f.starts_with(top)) {
+            return Err(format!("{} is outside the workspace. Open a folder containing both programs", file.display()));
+        }
+        p.project.checked(|checked| record_fields(checked, &p.project.names, &mut p.fields))
+            .map_err(|e| format!("Fix the program before renaming: {e}"))?;
+        p.checked = true;
+        let view = View::new(&p);
+        let symbol = view.at(path, &q["position"]).and_then(|at| view.resolve(at)).ok_or("Can't find the definition here")?;
+        view.check_callers(symbol)?;
+        let mut preview = HashMap::new();
+        let edits = view.rename(symbol, q["newName"].as_str().unwrap_or(""), &mut preview)?;
+        p.project.open.extend(preview);
+        p.project.refresh_files(paths).map_err(|e| format!("Can't check the rename: {e}"))?;
+        p.project.checked(|_| {}).map_err(|e| format!("This rename would break the program: {e}"))?;
+        Ok(edits)
+    }
+}
+
+impl View<'_> {
+    fn check_callers(&self, symbol: Symbol) -> Result<(), String> {
+        let def = symbol.definition;
+        let site = self.site(def);
+        let home = &self.docs[def.doc];
+        if symbol.alias.is_some() { return Ok(()); }
+        let name = self.spelling(def);
+        if site.role == Role::Definition && (matches!(name, "main" | "start" | "update" | "draw" | "step" | "view" | "result")
+            || home.file.funcs.iter().any(|f| f.name == site.name && f.declared)) {
+            return Err(format!("Other code can call `{name}` by name. Rename it by hand"));
+        }
+        // A component's parameter can also occur as an attribute in a caller.
+        if matches!(site.role, Role::Local(_)) && !home.file.funcs.iter().any(|f|
+            self.names.get(f.name).starts_with(|c: char| c.is_ascii_uppercase()) && f.params.iter().any(|p| p.name == site.name)
+        ) { return Ok(()); }
+        let files: HashSet<_> = self.docs.iter().map(|d| d.path).collect();
+        for (path, text) in &self.program.project.open {
+            if files.contains(path.as_path()) { continue; }
+            if path.extension().is_some_and(|x| x == "play") {
+                if text.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| syntax::sites::mentions(l, name) != Some(false)) {
+                    return Err(format!("The replay {} may use `{name}`. Rename it by hand", path.display()));
+                }
+                continue;
+            }
+            let mut names = Names::default();
+            let (_, file) = syntax::parse(text, &mut names, &Default::default());
+            let file = file.map_err(|e| format!("Can't read {} at line {}: {}", path.display(), e.line, e.msg))?;
+            let imported = file.imports.iter().any(|i| {
+                let to = modules::target(path, &i.from);
+                if site.role != Role::Definition || self.names.get(site.name).contains('.') {
+                    files.contains(to.as_path())
+                } else {
+                    to == home.path && i.names.iter().any(|&(n, _)| names.get(n) == name)
+                }
+            });
+            if imported || file.imports.is_empty() && path.starts_with(home.path.parent().unwrap())
+                && syntax::sites::mentions(text, name) != Some(false) {
+                return Err(format!("{} belongs to another program that may use `{name}`. Rename it by hand", path.display()));
+            }
+        }
+        Ok(())
     }
 }

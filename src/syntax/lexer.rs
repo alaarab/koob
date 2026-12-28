@@ -293,18 +293,18 @@ pub(crate) fn identifier(src: &str, line: u32, word: &str) -> Option<usize> {
 
 /// The start column of each identifier or punctuation token, counting UTF-16 code units. All these
 /// names are slices of the input, in order, including code in templates.
-pub(super) fn columns(src: &str, toks: &[(Tok, u32)]) -> Vec<u32> {
+pub(super) fn columns(src: &str, toks: &[(Tok, u32)]) -> Vec<(u32, usize)> {
     let (mut previous, mut column) = (0, 0);
     toks.iter().map(|(tok, _)| {
         let name = match tok {
             Tok::Ident(n) | Tok::Open(n) | Tok::Attr(n) | Tok::Close(n) | Tok::P(n) => n,
-            _ => return 0,
+            _ => return (0, 0),
         };
         let at = name.as_ptr() as usize - src.as_ptr() as usize;
         for c in src[previous..at].chars() {
             column = if c == '\n' { 0 } else { column + c.len_utf16() as u32 };
         }
         previous = at;
-        column
+        (column, at)
     }).collect()
 }

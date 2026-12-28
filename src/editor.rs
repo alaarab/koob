@@ -181,22 +181,7 @@ impl Server {
                 root = up;
             }
         }
-        Some(self.programs.entry(root.into()).or_insert_with(|| Program {
-            project: {
-                let mut project = Project::open(&root.to_string_lossy(), false);
-                project.names.locate = true;
-                project
-            },
-            changed: true,
-            marked: HashSet::new(),
-            checked: false,
-            baseline: None,
-            types: HashMap::new(),
-            fields: HashMap::new(),
-            hints: HashMap::new(),
-            can_refresh: self.can_refresh,
-            fixes: HashMap::new(),
-        }))
+        Some(self.programs.entry(root.into()).or_insert_with(|| Program::new(root, self.can_refresh)))
     }
     fn handle(&mut self, m: &Value) {
         // The client acknowledges inlay refresh requests. A response needs no reply.
@@ -239,8 +224,12 @@ impl Server {
                 self.programs.values_mut().for_each(|p| p.changed = true);
                 Value::Null
             }
+            ("textDocument/rename", Some(f)) => match self.rename(f, q) {
+                Ok(result) => result,
+                Err(message) => return send(json!({"id": m["id"], "error": {"code": -32602, "message": message}})),
+            },
             (method @ ("textDocument/definition" | "textDocument/hover" | "textDocument/references" |
-                "textDocument/prepareRename" | "textDocument/rename"), Some(f)) => {
+                "textDocument/prepareRename"), Some(f)) => {
                 let Some(p) = self.program(f) else { return send(json!({"id": m["id"], "result": null})) };
                 if p.changed && method == "textDocument/definition" {
                     if let Some(result) = p.first_definition(f, &q["position"]) {
@@ -297,6 +286,25 @@ impl Server {
 }
 
 impl Program {
+    fn new(root: &Path, can_refresh: bool) -> Self {
+        Program {
+            project: {
+                let mut project = Project::open(&root.to_string_lossy(), false);
+                project.names.locate = true;
+                project
+            },
+            changed: true,
+            marked: HashSet::new(),
+            checked: false,
+            baseline: None,
+            types: HashMap::new(),
+            fields: HashMap::new(),
+            hints: HashMap::new(),
+            can_refresh,
+            fixes: HashMap::new(),
+        }
+    }
+
     /// All of a line, without the spaces before and after it.
     fn range(&self, file: usize, line: u32) -> Value {
         let line = line.saturating_sub(1);
@@ -333,16 +341,7 @@ impl Program {
                     self.fields.clear();
                 }
             }
-            if let Some(fields) = &p.fields {
-                for &(file, id, owner, name) in fields.borrow().iter() {
-                    if let Some(n) = self.project.names.find(&p.names.plain(name)) {
-                        let targets = self.fields.entry((file, id)).or_default();
-                        if !targets.contains(&(owner, n)) {
-                            targets.push((owner, n));
-                        }
-                    }
-                }
-            }
+            record_fields(p, &self.project.names, &mut self.fields);
             if let Some(locals) = &p.locals {
                 for &(file, mut local, ty) in locals.borrow().iter() {
                     if let Local::Line(line, name) = local {
@@ -424,6 +423,19 @@ impl Program {
             static NEXT: AtomicUsize = AtomicUsize::new(1);
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             send(json!({ "id": format!("inlay-{id}"), "method": "workspace/inlayHint/refresh" }));
+        }
+    }
+}
+
+fn record_fields(p: &crate::check::Program, names: &syntax::Names, targets_by_site: &mut HashMap<(usize, usize), Vec<(usize, syntax::Sym)>>) {
+    if let Some(fields) = &p.fields {
+        for &(file, id, owner, name) in fields.borrow().iter() {
+            if let Some(n) = names.find(&p.names.plain(name)) {
+                let targets = targets_by_site.entry((file, id)).or_default();
+                if !targets.contains(&(owner, n)) {
+                    targets.push((owner, n));
+                }
+            }
         }
     }
 }

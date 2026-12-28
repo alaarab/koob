@@ -64,6 +64,7 @@ impl Unit {
         let bytes = 8 * (args.len() + results.len()).max(1) as u32;
         let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
         for (i, &arg) in args.iter().enumerate() {
+            let arg = resize(b, arg, F64);
             b.ins().stack_store(I64, arg, slot, i as i32 * 8);
         }
         let from = b.ins().stack_addr(I64, slot, 0);
@@ -75,7 +76,9 @@ impl Unit {
         let sig = b.import_signature(signature);
         b.ins().call_indirect(sig, entry, &[from, to, heap, location]);
         let values: Vec<_> = results.iter().enumerate().map(|(i, r)| {
-            b.ins().stack_load(I64, r.value_type, slot, (args.len() + i) as i32 * 8)
+            let kind = if r.value_type == F32 { F64 } else { r.value_type };
+            let v = b.ins().stack_load(I64, kind, slot, (args.len() + i) as i32 * 8);
+            resize(b, v, r.value_type)
         }).collect();
         b.ins().return_(&values);
 

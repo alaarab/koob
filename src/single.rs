@@ -34,6 +34,9 @@ fn body(b: &mut Body, rounded: &[bool]) {
                 // Register zero is the argument area in cores::chunk.
                 Inst::Load(_, 0, s) if s.cell == Cell::Float && rounded.get(s.from as usize / 8) == Some(&true) => {}
                 Inst::Load(r, _, s) if s.cell != Cell::Single => wide(r),
+                Inst::Bin(Bin::FMin | Bin::FMax, r, x, y, _) => if !single[*x as usize] || !single[*y as usize] {
+                    changed |= std::mem::replace(&mut single[*r as usize], false);
+                },
                 Inst::Bin(_, r, ..) | Inst::Runtime(Some(r), ..) | Inst::Un(Un::Sqrt | Un::ToFloat, r, _) => wide(r),
                 Inst::Cores { outs, .. } => outs.iter().for_each(wide),
                 Inst::Copy(r, a) | Inst::Un(Un::FNeg | Un::FAbs | Un::Floor | Un::Ceil, r, a) if !single[*a as usize] => {

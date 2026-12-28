@@ -54,6 +54,7 @@ const old = start.slice(0, -8);
 assert.equal(old[5], 2);
 old[5] = 1;
 assert.throws(() => a.state.restore(signed(old)), /another format/);
+assert.throws(() => a.state.restore(signed(old), { allowLoss: true }), /version 1, expected 2.*No values were restored/);
 assert.deepEqual(a.state.save(), start);
 const corrupt = start.slice(0, -8);
 corrupt[corrupt.length - 1] = 2;

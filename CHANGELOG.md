@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `koob new` starts a playable puzzle. `koob guide --short` prints the [cheat sheet](docs/cheatsheet.md) included in new projects.
+  `koob check PATH` reports mistakes without running tests or calling `main`.
+- The editor can rename symbols across files, find uses, suggest fixes and show test results beside the code.
+- The compiler now packs independent numeric updates into vectors. On Linux, frequently called loops can compile in the background.
+- Saves identify types by module, so an unrelated type with the same name cannot replace a saved value.
+  Rust and browser restores report losses before applying changes. They reject development saves from format 1.
+- Replay checks now compare enum cases by name and detect changes in drawing. Recordings keep the initial random seed.
+  A recording that cannot be read or parsed fails the test and names the file.
 - A top-level `const` can hold a list, record, map or enum and call functions without effects.
   The compiler evaluates it once. Edits to an inferred type invalidate cached tests that use the constant.
 - `koob map PATH NAME --tests` shows callers, tests and recordings that use a definition.

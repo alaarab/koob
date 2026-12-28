@@ -253,6 +253,9 @@ fn damaged() {
     assert_eq!(&b[..6], b"state\x02");
     b[5] = 1;
     assert!(a.restore(&signed(&b)).unwrap_err().contains("another format"));
+    assert_eq!(a.restore_report(&signed(&b), None).unwrap_err(),
+        "this value was saved in another format (version 1, expected 2). No values were restored");
+    assert_eq!(w.save().unwrap(), bytes);
     // And on purpose, with the right sum: an error, or a value that works.
     let mut r = Random(std::env::var("SAVE_SEED").map_or(1, |s| s.parse().unwrap()));
     let (mut fine, mut wrong) = (0, 0);

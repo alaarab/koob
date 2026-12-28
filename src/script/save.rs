@@ -876,7 +876,7 @@ impl Script {
             return Err("these bytes are no saved value".into());
         }
         if bytes[start] != START[start] {
-            return Err("this value was saved in another format, by another version of the compiler".into());
+            return Err(format!("this value was saved in another format (version {}, expected {}). No values were restored", bytes[start], START[start]));
         }
         if bytes.len() > MAX_BYTES {
             return Err(TOO_BIG.into());

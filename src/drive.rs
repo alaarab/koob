@@ -6,6 +6,7 @@ use crate::bots::{self, Game, STEPS};
 use crate::check::Program;
 use crate::jit::{self, Outcome};
 use crate::picture::{Canvas, Draw};
+use crate::replay::{Schema, Trace};
 use crate::project::{entry, reachable, Project};
 use crate::syntax::{Names, MADE, RULE};
 use crate::{hash, page, web, NAME};
@@ -47,8 +48,6 @@ pub struct Played {
     slowest: i64,
 }
 extern "C" {
-    static mut jit_sample_count: i64;
-    fn jit_samples() -> *const [i64; 2];
     static mut jit_played: Played;
     static mut jit_picture: Option<extern "C" fn(*const c_char, i64, *const Draw, i64)>;
 }
@@ -318,7 +317,13 @@ fn translate(script: &str, game: &Game, track: bool, prefix: &str) -> Result<(St
     }
     let mut w = Writer { prefix: prefix.into(), update: game.update(), held: game.held().into(), input: game.input.clone(), draws: game.draws, ..Writer::default() };
     if track {
-        w.sample = format!("Play.sample({}(world)); ", Names::written("hash"));
+        w.sample = format!("{MADE}.sample(0, [world]); ");
+        if game.result {
+            w.sample += &format!("{MADE}.sample(1, [result(world)]); ");
+        }
+        if game.draws {
+            w.sample += "Play.record(); draw(world); Play.picture(\"\"); ";
+        }
     }
     w.now = Some(0);
     if game.keys {
@@ -437,7 +442,7 @@ pub(crate) fn checked_scripts(
 /// for diagnostics and a separate entry so the heap, seed and timer start fresh.
 fn play(
     p: &mut Project, game: &Game, scripts: &[(&str, &str)], timeout_ms: i64, track: bool,
-    mut each: impl FnMut(usize, Outcome) -> bool,
+    mut each: impl FnMut(usize, Outcome, Option<Result<Trace, String>>) -> bool,
 ) -> Result<bool, String> {
     let first = p.file_names().len() - page::FILES.len();
     let driver = first + scripts.len();
@@ -450,11 +455,16 @@ fn play(
         let roots: Vec<_> = entries.iter().map(|e| entry(prog, &e.name).unwrap()).collect();
         let h = hash::hash(prog);
         let code = jit::compile(prog, &reachable(&h.func_calls, roots.iter()), &[], true, None);
+        let schema = track.then(|| Schema::new(prog));
         for (i, root) in roots.into_iter().enumerate() {
-            if track {
-                unsafe { jit_sample_count = 0 };
-            }
-            let mut result = code.run(code.func(root), &[(0, 0), (1, 0)], timeout_ms, crate::cli::MEMORY);
+            let run = || code.run(code.func(root), &[(0, 0), (1, 0)], timeout_ms, crate::cli::MEMORY);
+            let (mut result, trace) = match &schema {
+                Some(schema) => {
+                    let (r, t) = Trace::run(schema.clone(), run);
+                    (r, Some(t))
+                }
+                None => (run(), None),
+            };
             // A single replay has one script file followed by one driver.
             // Report traps in generated code at the same place in either mode.
             if let Outcome::Failed(_, Some((file, line))) = &mut result {
@@ -467,7 +477,7 @@ fn play(
                     *file -= scripts.len() - 1;
                 }
             }
-            if !each(i, result) {
+            if !each(i, result, trace) {
                 complete = false;
                 break;
             }
@@ -507,7 +517,7 @@ fn outcome(game: &Game, names: &[String], name: &str, r: Outcome) -> Result<(), 
 fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) -> Result<(), Wrong> {
     let names = p.file_names();
     let mut result = Ok(());
-    play(p, game, &[(name, text)], timeout_ms, false, |_, r| {
+    play(p, game, &[(name, text)], timeout_ms, false, |_, r, _| {
         result = outcome(game, &names, name, r);
         true
     }).map_err(|e| (None, e))?;
@@ -517,7 +527,7 @@ fn run(p: &mut Project, game: &Game, name: &str, text: &str, timeout_ms: i64) ->
 /// Whether a script that nobody has seen yet runs, and something goes wrong in it.
 pub fn shows(p: &mut Project, game: &Game, text: &str) -> bool {
     let mut failed = false;
-    play(p, game, &[("the replay", text)], crate::cli::TIMEOUT_MS, false, |_, r| {
+    play(p, game, &[("the replay", text)], crate::cli::TIMEOUT_MS, false, |_, r, _| {
         failed = !matches!(r, Outcome::Done(0, _));
         true
     }).is_ok() && failed
@@ -527,25 +537,25 @@ pub fn shows(p: &mut Project, game: &Game, text: &str) -> bool {
 /// shouldn't prevent its neighbours from running or change their diagnostics.
 pub(crate) fn samples(
     p: &mut Project, game: &Game, scripts: &[(&str, &str)],
-    each: &mut impl FnMut(Vec<[i64; 2]>, Result<(), String>) -> bool,
+    each: &mut impl FnMut(Option<Trace>, Result<(), String>) -> bool,
 ) -> bool {
     let names = p.file_names();
-    let ran = play(p, game, scripts, crate::cli::TIMEOUT_MS, true, |i, r| {
+    let ran = play(p, game, scripts, crate::cli::TIMEOUT_MS, true, |i, r, trace| {
         let name = scripts[i].0;
-        let n = unsafe { jit_sample_count };
-        if n < 0 {
-            return each(vec![], Err(format!("{name}: too many samples in one replay")));
-        }
+        let trace = match trace.unwrap() {
+            Ok(trace) => trace,
+            Err(e) => return each(None, Err(format!("{name}: {e}"))),
+        };
         let result = outcome(game, &names, name, r).map_err(|(at, e)| match at {
             Some((file, line)) => format!("{}:{line}: {e}", names[file]),
             None => e,
         });
         // A later assertion can fail long after the states first diverged.
-        each(unsafe { std::slice::from_raw_parts(jit_samples(), n as usize) }.to_vec(), result)
+        each(Some(trace), result)
     });
     match ran {
         Ok(complete) => complete,
-        Err(e) if scripts.len() == 1 => each(vec![], Err(e)),
+        Err(e) if scripts.len() == 1 => each(None, Err(e)),
         Err(_) => {
             // Only compilation can fail here. No script has run yet.
             let (left, right) = scripts.split_at(scripts.len() / 2);

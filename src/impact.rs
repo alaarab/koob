@@ -1,20 +1,14 @@
 //! Replay the same scripts on each save. Compare against the first successful
 //! run so that a broken edit or an undo cannot silently move the baseline.
-use crate::{drive, project::Project, syntax::RULE, NAME};
+use crate::{drive, project::Project, replay::Trace, syntax::RULE, NAME};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
-type Trace = Vec<[i64; 2]>;
 #[derive(Default)]
 pub(crate) struct Baseline {
     replays: BTreeMap<OsString, (blake3::Hash, Trace)>,
     // Relative file, title and occurrence (test names can repeat).
     definitions: BTreeMap<(String, String, usize), ([u8; 32], String)>,
-}
-
-fn first(a: &[[i64; 2]], b: &[[i64; 2]]) -> Option<i64> {
-    let same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    a.get(same).or_else(|| b.get(same)).map(|x| x[0])
 }
 
 // A command to paste in the same directory. Declaration names are
@@ -107,7 +101,7 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
         println!("no baseline, need a replay in replays/*.play");
         return 2;
     }
-    let mut total = 0;
+    let (mut total, mut bytes_kept) = (0, 0);
     let mut paths = paths.iter().peekable();
     while paths.peek().is_some() {
         // Bound the amount of generated code held at once. Stop at an
@@ -142,27 +136,36 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
         if !scripts.is_empty() && !drive::samples(p, &game, &scripts, &mut |now, result| {
             let &(key, ref name, _, hash, before) = items.next().unwrap();
             if let Err(e) = result {
-                if let Some((_, old)) = before {
+                if let (Some((_, old)), Some(now)) = (before, now) {
                     // A truncated run says nothing about the missing steps.
-                    let n = old.len().min(now.len());
-                    if let Some(tick) = first(&old[..n], &now[..n]) {
-                        println!("{name}: first difference at tick {tick}, replay failed");
+                    if let Ok(Some((tick, change, _))) = old.difference(&now, true) {
+                        println!("{name}: first difference at tick {tick}, replay failed\n  {change}");
                     }
                 }
                 println!("FAIL {name}\n  {e}");
                 skipped += 1;
                 return true;
             }
+            let now = now.unwrap();
             if let Some((_, old)) = before {
+                let difference = match old.difference(&now, false) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        println!("FAIL {name}\n  {e}");
+                        skipped += 1;
+                        return true;
+                    }
+                };
                 compared += 1;
-                if let Some(tick) = first(old, &now) {
-                    let end = if old.last().map(|x| x[1]) == now.last().map(|x| x[1]) { "same" } else { "different" };
-                    println!("{name}: first difference at tick {tick}, {end} final state");
+                if let Some((tick, change, same_end)) = difference {
+                    let end = if same_end { "same" } else { "different" };
+                    println!("{name}: first difference at tick {tick}, {end} final state\n  {change}");
                     changed += 1;
                 }
             } else {
                 total += now.len();
-                if total > 4_000_000 {
+                bytes_kept += now.size();
+                if total > 4_000_000 || bytes_kept > 512 << 20 {
                     println!("too many samples for a baseline");
                     return false;
                 }

@@ -15,7 +15,7 @@ macro_rules! modules {
 modules!(feature = "build": cgen check cores grow hash ir modules opt page project single syntax tables web);
 // What compiles them into memory, and the command around it. Phones and browsers don't have it.
 modules!(host_jit: jit);
-modules!(live: bots drive editor impact live objects picture);
+modules!(live: bots drive editor impact live objects picture replay);
 #[cfg(live)]
 pub mod cli;
 #[cfg(live)]

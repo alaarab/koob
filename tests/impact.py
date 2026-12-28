@@ -14,6 +14,76 @@ function step(w: int, input: int): int {
 }
 """
 
+def difference(before, after, command, tick, path, left, right):
+    with tempfile.TemporaryDirectory() as folder:
+        old, new = (Path(folder) / name for name in ("old", "new"))
+        for at, text in [(old, before), (new, after)]:
+            (at / "replays").mkdir(parents=True)
+            (at / ("main." + Path(compiler).stem)).write_text(text)
+            (at / "replays" / "a.play").write_text(command)
+        r = subprocess.run([compiler, "impact", new, "--against", old], capture_output=True, text=True, timeout=20)
+        out = r.stdout + r.stderr
+        assert r.returncode == 1 and "1 of 1 replays changed" in out, out
+        assert f"first difference at tick {tick}" in out and f"{path}: {left} -> {right}" in out, out
+
+
+# An enum's first case can change its meaning while retaining the value 0.
+outcome = """enum Result { Win, Lose }
+type World = { result: Result }
+function start(): World { return { result: Result.Win } }
+function step(w: World, input: int): World { return w }
+"""
+difference(outcome, outcome.replace("Win, Lose", "Lose, Win").replace("Result.Win", "Result.Lose"),
+           "input 0\n1\n", 0, "world.result", "Result.Win", "Result.Lose")
+mode = """enum Mode { Calm, Mad }
+function start(): Mode { return Mode.Calm }
+function step(w: Mode, input: int): Mode { return w }
+"""
+difference(mode, mode.replace("Calm, Mad", "Mad, Calm").replace("Mode.Calm", "Mode.Mad"),
+           "input 0\n1\n", 0, "world", "Mode.Calm", "Mode.Mad")
+
+# A game can expose its result separately, or only show it on the canvas.
+base = source.replace("RATE", "1")
+result = base + """enum Result { Win, Lose }
+function result(w: int): Result { return w == 3 ? Result.Win : Result.Lose }
+"""
+difference(result, result.replace("Result.Win", "Result.Lose"),
+           "input 1\n1\n", 3, "result", "Result.Win", "Result.Lose")
+draw = base + """function draw(w: int) uses Canvas {
+  clear(0)
+  if (w == 4) label(10, 20, 8, 0, "Win")
+}
+"""
+difference(draw, draw.replace("Win", "Lose"),
+           "input 1\n1\n", 4, "draw[1].label.text", '"Win"', '"Lose"')
+difference(draw, draw.replace("clear(0)", "clear(3)"),
+           "input 1\n1 draw\n", 0, "draw[0].clear.color", "0", "3")
+nested = """enum Answer { One(string), Other(int) }
+type World = { table: Record<string, Answer[]> }
+function start(): World { return { table: { hello: [Answer.Other(3), Answer.One("Win")] } } }
+function step(w: World, input: int): World { return w }
+"""
+difference(nested, nested.replace("Win", "Lose"),
+           "input 0\n1\n", 0, 'world.table["hello"][1].One[0]', '"Win"', '"Lose"')
+number = """function start(): number { return -0.0 }
+function step(w: number, input: int): number { return w }
+"""
+difference(number, number.replace("-0.0", "0.0"), "input 0\n1\n", 0, "world", "-0.0", "0.0")
+
+
+difference(result, base, "input 1\n1\n", 0, "result", "Result.Lose", "<missing>")
+difference(draw, base, "input 1\n1\n", 0, "draw[0]", "clear(0)", "<missing>")
+empty = """type World = { ready: boolean }
+function start(): World { return { ready: true } }
+function step(w: World, input: int): World { return w }
+"""
+difference(nested, empty, "input 0\n1\n", 0, 'world.table["hello"][0]', 'Answer.Other', '<missing>')
+recursive = """enum Tree { Leaf(int), Branch(Tree) }
+function start(): Tree { return Tree.Leaf(1) }
+function step(w: Tree, input: int): Tree { return Tree.Branch(w) }
+"""
+difference(recursive, recursive.replace("Leaf(1)", "Leaf(9)"), "input 0\n7\n", 0, "world.Leaf[0]", "1", "9")
+
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     code = root / ("main." + Path(compiler).stem)
@@ -53,7 +123,7 @@ with tempfile.TemporaryDirectory() as folder:
             report = until("2 of 3 replays changed")
             assert "reset.play: first difference at tick 31, same final state" in report, report
             assert "run.play: first difference at tick 1, different final state" in report, report
-            assert "idle.play" not in report, report
+            assert "idle.play" not in report and report.count("world: 1 -> 2") == 2, report
             save("missing")
             until("missing")
             save("1")

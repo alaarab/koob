@@ -2846,7 +2846,13 @@ static void as_it_is(FILE *f) {
 #else
 #define as_it_is(f) ((void)0)
 #endif
+#ifdef JIT
+static int sample_output(int64_t s);
+#endif
 RT void rt_print(int64_t s) {
+#ifdef JIT
+    if (sample_output(s)) return;
+#endif
     if (FAKED(3)) return;
     go_away();
     PRINTING(1);
@@ -3153,7 +3159,102 @@ struct { int64_t game, step, all_steps, nanoseconds, slowest; } jit_played;
 static int64_t step_start;
 void (*jit_picture)(const char *path, int64_t len, const Draw *draws, int64_t count);
 
+// The replay comparison owns this scratch buffer while the timed game runs.
+// No callback or allocation here. A timer can interrupt any instruction, so
+// publish the end offset only after a whole value or event has been written.
+typedef struct { int64_t tick, start, end; } Sample;
+static LOCAL Sample *samples;
+static LOCAL unsigned char *sample_bytes;
+static LOCAL int64_t sample_capacity, sample_room, used;
+static LOCAL volatile int64_t sample_count;
+static LOCAL uint64_t draw_seed;
+static LOCAL int64_t draw_clock;
+static LOCAL int observing;
+
+void jit_sample_start(Sample *frames, int64_t capacity, unsigned char *buffer, int64_t room) {
+    samples = frames, sample_capacity = capacity;
+    sample_bytes = buffer, sample_room = room;
+    sample_count = used = observing = 0;
+}
+int64_t jit_sample_stop(void) {
+    sample_bytes = NULL, samples = NULL;
+    observing = 0;
+    return sample_count;
+}
+static void sample_put(const void *p, int64_t n) {
+    if (n > sample_room - used) {
+        sample_count = -2;
+        rt_fail(MEMORY, -1);
+    }
+    memcpy(sample_bytes + used, p, n);
+    used += n;
+}
+static void sample_int(int64_t x) { sample_put(&x, sizeof x); }
+static void sample_text(Obj *o) {
+    sample_int(o->len);
+    sample_put(BYTES(o), o->len);
+}
+// A scalar takes one word. A reference has its byte length in front, so
+// another case's unused slots can be passed over without visiting children.
+static void sample_list(Obj *o, int depth) {
+    if (depth > 500) {
+        sample_count = -2;
+        rt_fail(MEMORY, -1);
+    }
+    int64_t from = used;
+    sample_int(0);
+    sample_int(o->len);
+    const Desc *d = o->desc;
+    if (o->len && d->slots) {
+        for (int64_t i = 0; i < o->len; i++) {
+            for (int64_t k = 0; k < d->slots; k++) {
+                SlotKind slot = d->kinds[k];
+                int64_t x = cell_get(ITEM(o, d, i) + slot.at, slot.kind);
+                if (slot.kind == 3) sample_list(OBJ(x), depth + 1);
+                else if (slot.kind == 2) sample_text(OBJ(x));
+                else sample_int(x);
+            }
+        }
+    }
+    int64_t n = used - from - 8;
+    memcpy(sample_bytes + from, &n, sizeof n);
+}
+RT void rt_play_sample(int64_t result, int64_t list) {
+    if (!sample_bytes) return;
+    if (result) {
+        sample_int(8);
+        sample_list(OBJ(list), 0);
+        samples[sample_count - 1].end = used;
+        return;
+    }
+    if (sample_count >= sample_capacity) {
+        sample_count = -1;
+        rt_fail(TIMEOUT, -1);
+    }
+    int64_t start = used;
+    sample_list(OBJ(list), 0);
+    samples[sample_count] = (Sample){jit_played.step, start, used};
+    sample_count++;
+}
+static int sample_output(int64_t s) {
+    if (sample_bytes && sample_count > 0) {
+        sample_int(7);
+        sample_text(OBJ(s));
+        samples[sample_count - 1].end = used;
+    }
+    return observing;
+}
 static void drawn(int64_t kind, double a, double b, double c, double d, double e, double f, int64_t color, int64_t text) {
+    if (sample_bytes && sample_count > 0) {
+        static const int counts[] = {0, 4, 3, 5, 5, 3, 5};
+        double args[] = {a, b, c, d, e};
+        sample_int(kind);
+        sample_put(args, counts[kind] * sizeof(double));
+        if (kind != 6) sample_int(color);
+        if (kind >= 5) sample_text(OBJ(text));
+        samples[sample_count - 1].end = used;
+        return;
+    }
     if (!recording) return;
     if (draw_count == draw_room) draws = realloc(draws, (draw_room = 2 * draw_room + 256) * sizeof *draws);
     char *copy = NULL;
@@ -3174,21 +3275,20 @@ RT void rt_play_step(void) {
     if (took > jit_played.slowest) jit_played.slowest = took;
     step_start = now;
 }
-// Only instrumented replays sample the state. Keep allocation out of the
-// timed step, which can be interrupted at any instruction.
-static int64_t samples[65536][2];
-int64_t jit_sample_count;
-RT void rt_play_sample(int64_t hash) {
-    if (jit_sample_count < 0 || jit_sample_count == (int64_t)(sizeof samples / sizeof *samples)) {
-        jit_sample_count = -1;
-        rt_fail(TIMEOUT, -1);
+RT void rt_play_record(void) {
+    // Observing a frame must not consume the replay's next random number
+    // or advance its fake clock. Explicit draw commands still do both.
+    if (sample_bytes) {
+        observing = 1, draw_seed = seed, draw_clock = fake_state[0];
+        return;
     }
-    samples[jit_sample_count][0] = jit_played.step;
-    samples[jit_sample_count++][1] = hash;
+    recording = 1, draw_count = 0;
 }
-const int64_t *jit_samples(void) { return samples[0]; }
-RT void rt_play_record(void) { recording = 1, draw_count = 0; }
 RT void rt_play_picture(int64_t path) {
+    if (sample_bytes) {
+        observing = 0, seed = draw_seed, fake_state[0] = draw_clock;
+        return;
+    }
     recording = 0;
     fflush(stdout);
     jit_picture(BYTES(OBJ(path)), OBJ(path)->len, draws, draw_count);

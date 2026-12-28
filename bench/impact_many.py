@@ -55,6 +55,9 @@ with tempfile.TemporaryDirectory() as folder:
                     end = "same" if j % 2 else "different"
                     line = watcher.stdout.readline().strip()
                     assert line.endswith(f"{j:03}.play: first difference at tick {0 if rocks else 31}, {end} final state"), line
+                    detail = watcher.stdout.readline().strip()
+                    expected = "world.score: 1 -> -1" if rocks else f"world: {j + 1} -> {-j - 1}"
+                    assert detail == expected, detail
                 assert watcher.stdout.readline().strip() == f"{changed} of 500 replays changed, 0 not compared"
                 print(f"save {i + 1}: {(time.perf_counter() - start) * 1000:.1f} ms", flush=True)
         finally:

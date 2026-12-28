@@ -51,6 +51,7 @@ pub struct Game {
     at: (usize, u32),
     pub size: (f32, f32),
     pub draws: bool,
+    pub result: bool,
     /// Whether drawing uses chance.
     chance: bool,
     /// Whether there is a `bot`, and whether it takes a number for chance.
@@ -142,6 +143,7 @@ impl Game {
             at: (p.funcs[func].0, p.funcs[func].1.line),
             size,
             draws: entry(p, "draw").is_some_and(|f| types(f) == [world] && p.signatures[f].gives() == Some(Ty::Unit)),
+            result: crate::replay::result(p, world).is_some(),
             bot,
             parts,
             fields,

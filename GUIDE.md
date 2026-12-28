@@ -82,7 +82,8 @@ function main() uses Console {
   Guard invalid indexes and missing keys to avoid stopping, e.g. `m[k] ?? fallback`.
 - **Large objects use the same syntax as small ones.** Group fields by what belongs together, as in TypeScript.
   A value, a call's arguments and its results can each use up to 65,535 slots, including nested fields. A list takes one slot,
-  a map takes two, and a result includes the new values of `ref` parameters. Lists are useful for many items of the same type.
+  a map takes two, and a result includes the new values of `ref` parameters. Swapping two large objects in a loop can take
+  about four times as long to compile when you double their slot count. Use a list for many items of the same type.
 - A `const` outside a function can hold any value, including a table like `const COLORS = [1, 2]`.
   As in TypeScript, give the name a type when the value alone doesn't say enough, as in
   `const COST: Record<string, int> = { tea: 5 }`. The compiler computes it once. It can call functions

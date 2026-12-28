@@ -100,6 +100,17 @@ function shareRounds(text: string, n: int): int {
   return xs.length
 }
 
+// A text deep in a list grows in place, and is copied after each round that keeps it.
+function nestedRounds(text: string, n: int, keep: boolean): int {
+  let g = [["", text]]
+  let old = g
+  for (let i = 0; i < n; i++) {
+    if (keep) old = g
+    g[0][1] += "x"
+  }
+  return g[0][1].length + old.length
+}
+
 function copyRounds(text: string, n: int): int {
   let size = 0
   for (let i = 0; i < n; i++) size += (text + "x").length

@@ -331,3 +331,179 @@ fn passing_text_is_free_and_copying_bytes_counts() {
         }
     }
 }
+
+/// The smallest limit with which `name` gets to its end.
+fn needs(s: &mut Script, name: &str, args: [koob::Value; 2]) -> i64 {
+    let (mut low, mut high) = (0, 400_000_000);
+    while low < high {
+        s.limit = (low + high) / 2;
+        match s.call(name, args.clone()) {
+            Ok(_) => high = s.limit,
+            Err(e) => {
+                assert!(e.contains("too long"), "{name}: {e}");
+                low = s.limit + 1;
+            }
+        }
+    }
+    low
+}
+
+/// Each round copies the whole text once, whichever way two places came to share it.
+#[test]
+fn a_text_that_is_kept_somewhere_else_costs_its_copy() {
+    let path = std::env::temp_dir().join(format!("{NAME}-kept-elsewhere-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, r#"
+        type Two = { a: string, b: string }
+        function swp(ref s: string, ref k: string) { k = s; s += "x" }
+        function pushed(t: string, n: int): int {
+            let xs = [t]
+            let old = xs
+            for (let i = 0; i < n; i++) { old = xs; xs.push(""); xs[0] += "x"; xs.pop() }
+            return xs[0].length - t.length + old.length - 1
+        }
+        function twice(t: string, n: int): int {
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys: string[] = []; ys.push(t); ys.push(t); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function literal(t: string, n: int): int {
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = [t, t]; ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function fields(t: string, n: int): int {
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys: Two[] = [{ a: t, b: t }]; ys[0].a += "x"; k += ys[0].a.length - t.length }
+            return k
+        }
+        function filtered(t: string, n: int): int {
+            const xs = [t]
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = xs.filter(x => true); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function mapped(t: string, n: int): int {
+            const xs = [t]
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = xs.map(x => x); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function sliced(t: string, n: int): int {
+            const xs = [t, ""]
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = xs.slice(0, 1); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function reversed(t: string, n: int): int {
+            const xs = ["", t]
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = xs.reverse(); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function sorted(t: string, n: int): int {
+            const xs = ["", t]
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = xs.sortBy(x => -x.length); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function swapped(t: string, n: int): int {
+            const u = t + "y"
+            let a = t + "x"
+            let b = ""
+            for (let i = 0; i < n; i++) { swp(a, b); b = u + "x"; a += "x"; a += "x" }
+            return a.length + b.length - 2 * t.length - 3 - 2 * n
+        }
+        function swappedLists(t: string, n: int): int {
+            let a = [t]
+            let b = [t]
+            for (let i = 0; i < n; i++) { b = a; a[0] += "x" }
+            return a[0].length - t.length + b.length - 1
+        }
+    "#).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    const SIZE: i64 = 100_000;
+    let text: koob::Value = "a".repeat(SIZE as usize).as_str().into();
+    let blocks = SIZE / 256;
+    for name in ["pushed", "twice", "literal", "fields", "filtered", "mapped", "sliced", "reversed", "sorted", "swapped", "swappedLists"] {
+        s.limit = 100_000_000;
+        assert_eq!(s.call(name, [text.clone(), 200.into()]).unwrap().int(), 200, "{name}");
+        let (one, two) = (needs(&mut s, name, [text.clone(), 200.into()]), needs(&mut s, name, [text.clone(), 400.into()]));
+        assert!(two - one >= 200 * blocks, "{name}: 200 more rounds copy {} blocks and took {} steps", 200 * blocks, two - one);
+    }
+}
+
+/// Where nothing else holds a text, only what is added counts, however deep it is.
+#[test]
+fn a_nested_text_that_stays_in_place_costs_what_is_added() {
+    let path = std::env::temp_dir().join(format!("{NAME}-nested-growth-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, r#"
+        type Section = { body: string }
+        type Doc = { sections: Section[] }
+        type State = { docs: Doc[], n: int }
+        type Line = { words: string[] }
+        function empty(): State { return { docs: [{ sections: [{ body: "" }] }], n: 0 } }
+        function grid(n: int): int {
+            let g = [["", ""]]
+            for (let i = 0; i < n; i++) g[0][1] += "x"
+            return g[0][1].length
+        }
+        function write(ref s: State, line: string) { s.docs[0].sections[0].body += line }
+        function docs(n: int): int {
+            let s = empty()
+            for (let i = 0; i < n; i++) s.docs[0].sections[0].body += "a line of 24 characters\n"
+            return Math.floor(s.docs[0].sections[0].body.length / 24)
+        }
+        function byRef(n: int): int {
+            let s = empty()
+            for (let i = 0; i < n; i++) write(s, "a line of 24 characters\n")
+            return Math.floor(s.docs[0].sections[0].body.length / 24)
+        }
+        function lines(n: int): int {
+            let all = [""]
+            for (let i = 0; i < n; i++) {
+                if (i % 100 == 0) all.push("")
+                all[all.length - 1] += "x"
+            }
+            return all.map(x => x.length).sum()
+        }
+        function lastOf(n: int): int {
+            let all: string[] = []
+            all.push("")
+            for (let i = 0; i < n; i++) all[all.length - 1] += "x"
+            return all[0].length
+        }
+        function goOn(s: State, n: int): State {
+            for (let i = 0; i < n; i++) s.docs[0].sections[0].body += "a line of 24 characters\n"
+            return s
+        }
+    "#).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    let other = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for (name, n, bytes) in [("grid", 240_000, 240_000), ("docs", 60_000, 1_440_000), ("byRef", 60_000, 1_440_000), ("lines", 100_000, 100_000), ("lastOf", 100_000, 100_000)] {
+        s.limit = 2 * n + bytes / 64 + 2000;
+        let got = s.call(name, [n.into()]).unwrap_or_else(|e| panic!("{name}({n}): {e}"));
+        assert_eq!(got.int(), n, "{name}");
+    }
+    // Each call pays once for a text that was there before. A copy, a saved one and one from
+    // other code cost the same.
+    s.limit = 1_000_000;
+    let e = s.call("empty", []).unwrap();
+    let state = s.call("goOn", [e, 4000.into()]).unwrap();
+    let kept = state.clone();
+    let bytes = state.save().unwrap();
+    let old = { let e = other.call("empty", []).unwrap(); other.call("goOn", [e, 4000.into()]).unwrap() };
+    let cost = needs(&mut s, "goOn", [state.clone(), 100.into()]);
+    assert!((100 + 375..=110 + 375 + 10).contains(&cost), "{cost}");
+    let (restored, adopted) = (s.restore(&bytes).unwrap(), s.adopt(&old).unwrap());
+    for v in [kept, restored, adopted] {
+        assert_eq!(needs(&mut s, "goOn", [v, 100.into()]), cost);
+    }
+    // Without a second holder it is changed in place, and costs the same.
+    for limit in [cost - 1, cost] {
+        let alone = s.restore(&bytes).unwrap();
+        s.limit = limit;
+        assert_eq!(s.call("goOn", [alone, 100.into()]).is_ok(), limit == cost);
+    }
+}

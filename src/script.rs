@@ -58,6 +58,7 @@ pub(crate) struct Run {
     pub steps: i64,
     pub stack_end: usize,
     given: *const i64,
+    call: i64,
 }
 
 /// What the runtime says about a call that failed.
@@ -1868,5 +1869,90 @@ function apply(n: int): int {
     assert!(s.reload().unwrap());
     assert_eq!(s.call("apply", [1.into()]).unwrap().int(), 43);
     assert_eq!(apply.call(1).unwrap(), 42);
+    std::fs::remove_file(file).unwrap();
+}
+
+/// Random changes of texts that lists, objects and other texts share. Who else holds a state, and
+/// whether it was saved, restored or carried over to an edit, must not show in the steps, and
+/// neither must the faster code that comes later.
+#[cfg(all(live, test))]
+#[test]
+fn random_text_changes_take_the_same_steps_for_equal_states() {
+    const CHANGES: [&str; 24] = [
+        "w.a += T", "w.b += T", "w.a = w.b + T", "w.b = w.a", "w.a = T + w.a", "w.xs.push(w.a)", "w.xs.push(\"\")",
+        "w.xs[k % w.xs.length] += T", "w.g[k % w.g.length][0] += T", "w.g.push(w.xs)", "w.xs = w.g[k % w.g.length]",
+        "w.rows.push({ s: w.a, ts: w.xs })", "w.rows[k % w.rows.length].ts[0] += T", "w.rows[k % w.rows.length].s += T",
+        "w.xs = w.xs.reverse()", "w.xs = [...w.xs.filter(x => x.length % 5 != 1), w.b].slice(0, 3)", "w = { ...w, b: w.b + T }",
+        "old = w", "w = old", "let p = w.a; let q = w.b; swp(p, q); w.a = p; w.b = q", "extend(w.xs[0], T)", "w = passed(w, T)", "let t = w.a; t += T; t += T; w.b = t",
+        "for (const x of w.xs) x += T",
+    ];
+    let file = std::env::temp_dir().join(format!("text-steps-{}.{}", std::process::id(), crate::NAME));
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for program in 0..120 {
+        let changes: String = (0..3 + below(8)).map(|_| {
+            let one = CHANGES[below(CHANGES.len())].replace('T', ["\"x\"", "\"abc\".repeat(50)", "\"y\".repeat(256)", "`${k},`"][below(4)]);
+            if below(3) == 0 { format!("    if (k % {} == 0) {{ {one} }}\n", 2 + below(3)) } else { format!("    {{ {one} }}\n") }
+        }).collect();
+        // With `w` in it from the start, no text in there would ever have only one holder.
+        let start = ["start()", "start()", "w"][below(3)];
+        let source = format!("type Row = {{ s: string, ts: string[] }}
+type W = {{ a: string, b: string, xs: string[], g: string[][], rows: Row[] }}
+function start(): W {{
+  const a = \"start\".repeat(100)
+  const xs = [a, a, \"\"]
+  return {{ a, b: a, xs, g: [xs, xs], rows: [{{ s: a, ts: xs }}] }}
+}}
+function swp(ref s: string, ref k: string) {{ k = s; s += \"x\" }}
+function extend(ref s: string, t: string) {{ s += t }}
+function passed(w: W, t: string): W {{ w.xs[0] += t; return w }}
+function change(w: W, rounds: int): W {{
+  let old = {start}
+  for (let k = 0; k < rounds; k++) {{
+{changes}    if (w.xs.length == 0 || w.xs.length > 8) w.xs = [w.b]
+    if (w.rows.length > 5) w.rows = w.rows.slice(3)
+    if (w.g.length > 5) w.g = w.g.slice(3)
+  }}
+  return w
+}}\n");
+        std::fs::write(&file, &source).unwrap();
+        let mut s = Script::load(&file).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        let change = |s: &Script, w: Value| {
+            let next = s.call("change", [w, 7.into()]).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            (next.hash(), s.taken(), next)
+        };
+        let mut w = s.call("start", []).unwrap();
+        for _ in 0..3 {
+            let bytes = w.save().unwrap();
+            let (hash, steps, next) = change(&s, w.clone());
+            for (way, same) in [("restored", s.restore(&bytes).unwrap()), ("copied and alone", s.adopt(&w).unwrap())] {
+                let (h, n, _) = change(&s, same);
+                assert_eq!((h, n), (hash, steps), "{way}, program {program}:\n{source}");
+            }
+            let alone = std::mem::replace(&mut w, next);
+            let (h, n, _) = change(&s, alone);
+            assert_eq!((h, n), (hash, steps), "nothing else holds it, program {program}:\n{source}");
+        }
+        let (hash, steps, _) = change(&s, w.clone());
+        std::fs::write(&file, format!("function other(): int {{ return 1 }}\n{source}")).unwrap();
+        assert!(s.reload().unwrap());
+        let mut edited = s.adopt(&w).unwrap();
+        assert_eq!(change(&s, edited.clone()).1, steps, "after an edit, program {program}:\n{source}");
+        // One in ten waits until its loop was compiled in the background.
+        if program % 10 == 0 {
+            for _ in 0..40 {
+                let (h, n, _) = change(&s, edited.clone());
+                assert_eq!((h, n), (hash, steps), "program {program}:\n{source}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        edited = s.restore(&edited.save().unwrap()).unwrap();
+        assert_eq!(change(&s, edited).1, steps, "saved after an edit, program {program}:\n{source}");
+    }
     std::fs::remove_file(file).unwrap();
 }

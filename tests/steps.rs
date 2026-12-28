@@ -538,3 +538,61 @@ fn a_choice_without_checks_takes_the_same_steps() {
     }
     std::fs::remove_file(&path).unwrap();
 }
+
+/// Rounds, each way out and the last step that is one too few, with and without the faster code.
+#[test]
+fn a_loop_that_is_left_early_takes_a_step_for_each_round_it_started() {
+    let path = std::env::temp_dir().join(format!("{NAME}-early-steps-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, "export function find(from: int, to: int, at: int): int {
+        const xs = [0, 1, 2, 3, 4, 5, 6, 7]
+        for (let i = from; i < to; i++) if (xs[i] == at) return i
+        return -1
+    }
+    export function stop(from: int, to: int, at: int): int {
+        let last = -1
+        let seen: int[] = []
+        for (let i = from; i < to; i++) {
+            if (i % 2 == 1) continue
+            if (i == at) break
+            seen.push(i)
+            last = seen.length
+        }
+        return last
+    }").unwrap();
+    let mut s = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for wait in [0, 50, 50, 50] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        for (from, to) in [(0, 0), (0, 1), (0, 8), (3, 7), (5, 2), (0, 12), (-1, 3)] {
+            for at in [0, 2, 4, 6, 7, 20] {
+                // How often the loop looks at its limit, and what comes out.
+                let (mut looks, mut found, mut out) = (0, -1, Ok(-1));
+                for i in from.. {
+                    looks += 1;
+                    if i >= to { break; }
+                    if !(0..8).contains(&i) { out = Err("outside"); break; }
+                    if i == at { found = i; break; }
+                }
+                let out = out.map(|_| found);
+                for limit in 0..=looks + 2 {
+                    s.limit = limit;
+                    match s.call("find", [from.into(), to.into(), at.into()]) {
+                        Ok(v) => assert_eq!((true, Ok(v.int())), (limit > looks, out), "{from} to {to} for {at} with {limit}"),
+                        Err(e) if e.contains("too long") => assert!(limit <= looks, "{from} to {to} for {at} with {limit}: {e}"),
+                        Err(e) => assert!(limit > looks && out.is_err(), "{from} to {to} for {at} with {limit}: {e}"),
+                    }
+                }
+                let left = (from..to).find(|&i| i % 2 == 0 && i == at);
+                let looks = left.map_or((to - from).max(0) + 1, |i| i - from + 1);
+                let kept = (from..left.unwrap_or(to)).filter(|i| i % 2 != 1).count() as i64;
+                for limit in 0..=looks + 2 {
+                    s.limit = limit;
+                    match s.call("stop", [from.into(), to.into(), at.into()]) {
+                        Ok(v) => assert_eq!((true, v.int()), (limit > looks, if kept == 0 { -1 } else { kept }), "{from} to {to} until {at} with {limit}"),
+                        Err(e) => assert!(limit <= looks && e.contains("too long"), "{from} to {to} until {at} with {limit}: {e}"),
+                    }
+                }
+            }
+        }
+    }
+}

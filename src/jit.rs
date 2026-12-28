@@ -689,6 +689,8 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
                     continue;
                 }
             }
+            let once = if watch == Watch::Count { crate::budget::body(body) } else { None };
+            let body = once.as_ref().unwrap_or(body);
             let vars: Vec<Variable> = (0..body.regs.len()).map(|k| b.declare_var(if body.is_single(k as R) { F32 } else if body.regs[k] { F64 } else { I64 })).collect();
             let output = row.then(|| b.block_params(entry)[1]);
             for k in 0..body.params {
@@ -704,7 +706,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
             let guards = optimize && profile.is_none();
-            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, uses: None, guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, uses: None, guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, until: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -820,6 +822,8 @@ struct Gen<'x, 'p, 'a> {
     quick_push: bool,
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
+    /// Whether the next loop counts its steps where it is left.
+    until: bool,
     run: *mut Run,
     profile: Option<&'x mut Profile>,
     /// Where the thread keeps the number of the runtime call that it is in, if this function can run on any.
@@ -904,6 +908,10 @@ impl Gen<'_, '_, '_> {
         };
         let over = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
         self.stop_if(over, "out_of_steps", line);
+    }
+    fn steps(&mut self) -> Value {
+        let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
+        self.b.ins().load(I64, MemFlagsData::trusted(), at, 0)
     }
     /// Counts all rounds of a loop, and the look at its limit after the last one.
     fn rounds(&mut self, i: Value, end: Value) {
@@ -1355,14 +1363,38 @@ impl Gen<'_, '_, '_> {
                     self.rounds(i, end);
                 }
             }
+            Inst::Until(r, i, end) => {
+                self.until = true;
+                let (i, end) = (self.get(*i), self.get(*end));
+                let steps = self.steps();
+                let n = self.bin(ir::Bin::Distance, end, i);
+                let over = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, n, steps);
+                let last = self.b.ins().iadd(i, steps);
+                let v = self.b.ins().select(over, last, end);
+                self.set(*r, v);
+            }
+            Inst::Spent(first, i, limit, at) => {
+                let (first, i) = (self.get(*first), self.get(*i));
+                let steps = self.steps();
+                let n = self.b.ins().isub(i, first);
+                let left = self.b.ins().isub(steps, n);
+                let left = self.b.ins().iadd_imm_s(left, -1);
+                let run = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).steps } as i64);
+                self.b.ins().store(MemFlagsData::trusted(), left, run, 0);
+                if *limit {
+                    let over = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, left, 0);
+                    self.stop_if(over, "out_of_steps", at.map(i64::from).or(self.line).unwrap_or(-1));
+                }
+            }
             Inst::Loop(code, at) => {
+                let until = std::mem::take(&mut self.until);
                 if self.profile.is_none() && !self.scan(code) {
                     self.wide(code);
                 }
                 let (head, after) = (self.b.create_block(), self.b.create_block());
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
-                if !std::mem::take(&mut self.counted) {
+                if !std::mem::take(&mut self.counted) && !until {
                     self.step(*at);
                 }
                 self.loops.push((head, after));

@@ -11,6 +11,7 @@ use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc};
+use crate::cgen::choices::Facts;
 use crate::opt;
 pub(crate) use crate::script::Call;
 use crate::script::{Report, Run};
@@ -683,7 +684,8 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             // From 0, no location is that.
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
-            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
+            let choices = if optimize && profile.is_none() { Facts::new(body) } else { None };
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, reads: None, choices, loops: vec![], line, watch, quick_push, counted: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -784,6 +786,7 @@ struct Gen<'x, 'p, 'a> {
     body: &'x Body,
     literals: Option<Vec<Option<i64>>>,
     reads: Option<Vec<usize>>,
+    choices: Option<Facts>,
     /// Where `continue` and `break` go.
     loops: Vec<(Block, Block)>,
     /// The location of the function, if its steps count.
@@ -1282,6 +1285,8 @@ impl Gen<'_, '_, '_> {
                 }
                 self.b.set_srcloc(previous);
             }
+            // An operand before this one may jump straight to an arm, so only a whole condition fits.
+            Inst::If(..) if prefix.is_empty() && self.guarded(i) => {}
             Inst::If(c, a, z) => {
                 let (x, y, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 // What comes after it runs as often as what came before, and an arm perhaps never.
@@ -1345,6 +1350,38 @@ impl Gen<'_, '_, '_> {
                 self.dead();
             }
         }
+    }
+    /// A small choice in a loop does the work of both arms and selects one result, if one test of its number
+    /// shows that neither arm can fail. Otherwise only the chosen arm runs, with its checks where they were.
+    fn guarded(&mut self, i: &Inst) -> bool {
+        if self.loops.is_empty() {
+            return false;
+        }
+        let Some(choice) = self.choices.as_ref().and_then(|f| f.choice(i)) else { return false };
+        if self.body.regs[choice.dst as usize] {
+            return false;
+        }
+        // The slow way writes the same instructions again. This time they are not a choice to look at.
+        let facts = self.choices.take();
+        let (fast, slow, after) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let (x, low) = (self.get(choice.x), self.b.ins().iconst(I64, choice.low));
+        let from = self.b.ins().isub(x, low);
+        let width = self.b.ins().iconst(I64, choice.high.abs_diff(choice.low) as i64);
+        let fits = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, from, width);
+        self.b.set_cold_block(slow);
+        self.b.ins().brif(fits, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        self.code(&choice.fast);
+        let (test, yes, no) = (self.get(choice.test), self.get(choice.yes), self.get(choice.no));
+        let one = self.b.ins().select(test, yes, no);
+        self.set(choice.dst, one);
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(slow);
+        self.inst(i, &[]);
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(after);
+        self.choices = facts;
+        true
     }
     fn constant(&self, v: Value) -> Option<i64> {
         let dfg = &self.b.func.dfg;

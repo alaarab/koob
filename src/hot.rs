@@ -277,7 +277,13 @@ impl Library {
         let fd = unsafe { memfd_create(c"live".as_ptr(), MFD_CLOEXEC) };
         if fd < 0 { return None; }
         let file = unsafe { File::from_raw_fd(fd) };
+        // This code only ever runs on this computer. The same instructions as in an executable, if it has them.
+        #[cfg(target_arch = "x86_64")]
+        let newer = is_x86_feature_detected!("sse4.2") && is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("popcnt") && is_x86_feature_detected!("cmpxchg16b");
+        #[cfg(not(target_arch = "x86_64"))]
+        let newer = false;
         let mut child = Command::new(std::env::var_os("CLANG").unwrap_or_else(|| "clang".into()))
+            .args(newer.then_some("-march=x86-64-v2"))
             .args(["-O3", "-std=gnu11", "-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing",
                    "-fno-omit-frame-pointer", "-fPIC", "-shared", "-nostdlib", "-x", "c", "-", "-o", "/proc/self/fd/1"])
             .stdin(Stdio::piped()).stdout(file.try_clone().ok()?).stderr(if cfg!(test) { Stdio::inherit() } else { Stdio::null() }).spawn().ok()?;

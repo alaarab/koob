@@ -108,11 +108,11 @@ extern "C" {
     fn rt_release(x: i64);
     fn rt_find_int(keys: i64, key: i64) -> i64;
     fn rt_find_text(keys: i64, key: i64) -> i64;
-    fn rt_text_eq(x: i64, y: i64) -> i64;
+    fn jit_text_eq(x: i64, y: i64) -> i64;
     fn jit_list_eq(x: i64, y: i64) -> i64;
     fn rt_hash_int(h: i64, x: i64) -> i64;
     fn rt_hash_float(h: i64, x: f64) -> i64;
-    fn rt_hash_text(h: i64, x: i64) -> i64;
+    fn jit_hash_text(h: i64, x: i64) -> i64;
     fn jit_hash_list(h: i64, x: i64, left: *mut i64) -> i64;
 }
 
@@ -624,7 +624,7 @@ impl Value {
                 (t[0], t[1]) = (-1, s.len() as i64);
                 unsafe {
                     std::ptr::copy_nonoverlapping(s.as_ptr(), (t.as_mut_ptr() as *mut u8).add(HEADER), s.len());
-                    rt_hash_text(0, t.as_ptr() as i64)
+                    jit_hash_text(0, t.as_ptr() as i64)
                 }
             }
             Value::List(_) | Value::Case(..) => return None,
@@ -639,7 +639,7 @@ impl Value {
                             Slot::Float => h = rt_hash_float(h, f64::from_bits(x as u64)),
                             Slot::Text => {
                                 charge(&mut left, len_of(x).div_ceil(8))?;
-                                h = rt_hash_text(h, x);
+                                h = jit_hash_text(h, x);
                             }
                             Slot::List(_) => {
                                 h = walked(jit_hash_list(h, x, left.as_mut().map_or(std::ptr::null_mut(), |n| n)));
@@ -1033,7 +1033,7 @@ impl PartialEq for Object {
                 match k {
                     Slot::Int | Slot::Byte => a == b,
                     Slot::Float => f64::from_bits(a as u64) == f64::from_bits(b as u64),
-                    Slot::Text => rt_text_eq(a, b) != 0,
+                    Slot::Text => jit_text_eq(a, b) != 0,
                     Slot::List(_) => walked(jit_list_eq(a, b)) != 0,
                 }
             })
@@ -1094,8 +1094,8 @@ pub struct Script {
     #[cfg_attr(not(live), allow(dead_code))]
     path: Option<PathBuf>,
     version: Arc<Version>,
-    /// How many steps one `call` may take before it fails. Calls, rounds of loops and
-    /// hashing lists count towards this limit, the same on every machine.
+    /// How many steps one `call` may take before it fails. Calls, loop rounds and bulk
+    /// work such as formatting values, hashing and sorting count towards this limit.
     pub limit: i64,
     stamps: Vec<Stamp>,
     #[cfg_attr(not(live), allow(dead_code))]

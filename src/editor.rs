@@ -181,22 +181,7 @@ impl Server {
                 root = up;
             }
         }
-        Some(self.programs.entry(root.into()).or_insert_with(|| Program {
-            project: {
-                let mut project = Project::open(&root.to_string_lossy(), false);
-                project.names.locate = true;
-                project
-            },
-            changed: true,
-            marked: HashSet::new(),
-            checked: false,
-            baseline: None,
-            types: HashMap::new(),
-            fields: HashMap::new(),
-            hints: HashMap::new(),
-            can_refresh: self.can_refresh,
-            fixes: HashMap::new(),
-        }))
+        Some(self.programs.entry(root.into()).or_insert_with(|| Program::new(root, self.can_refresh)))
     }
     fn handle(&mut self, m: &Value) {
         // The client acknowledges inlay refresh requests. A response needs no reply.
@@ -212,6 +197,7 @@ impl Server {
                 json!({
                     "capabilities": {
                         "textDocumentSync": { "openClose": true, "change": 1, "save": true },
+                        "completionProvider": {"triggerCharacters": ["."]},
                         "definitionProvider": true,
                         "referencesProvider": true,
                         "renameProvider": { "prepareProvider": true },
@@ -239,8 +225,14 @@ impl Server {
                 self.programs.values_mut().for_each(|p| p.changed = true);
                 Value::Null
             }
+            ("textDocument/completion", Some(f)) => self.program(f)
+                .and_then(|p| p.members(f, &q["position"])).unwrap_or_else(|| json!([])),
+            ("textDocument/rename", Some(f)) => match self.rename(f, q) {
+                Ok(result) => result,
+                Err(message) => return send(json!({"id": m["id"], "error": {"code": -32602, "message": message}})),
+            },
             (method @ ("textDocument/definition" | "textDocument/hover" | "textDocument/references" |
-                "textDocument/prepareRename" | "textDocument/rename"), Some(f)) => {
+                "textDocument/prepareRename"), Some(f)) => {
                 let Some(p) = self.program(f) else { return send(json!({"id": m["id"], "result": null})) };
                 if p.changed && method == "textDocument/definition" {
                     if let Some(result) = p.first_definition(f, &q["position"]) {
@@ -297,6 +289,25 @@ impl Server {
 }
 
 impl Program {
+    fn new(root: &Path, can_refresh: bool) -> Self {
+        Program {
+            project: {
+                let mut project = Project::open(&root.to_string_lossy(), false);
+                project.names.locate = true;
+                project
+            },
+            changed: true,
+            marked: HashSet::new(),
+            checked: false,
+            baseline: None,
+            types: HashMap::new(),
+            fields: HashMap::new(),
+            hints: HashMap::new(),
+            can_refresh,
+            fixes: HashMap::new(),
+        }
+    }
+
     /// All of a line, without the spaces before and after it.
     fn range(&self, file: usize, line: u32) -> Value {
         let line = line.saturating_sub(1);
@@ -333,16 +344,7 @@ impl Program {
                     self.fields.clear();
                 }
             }
-            if let Some(fields) = &p.fields {
-                for &(file, id, owner, name) in fields.borrow().iter() {
-                    if let Some(n) = self.project.names.find(&p.names.plain(name)) {
-                        let targets = self.fields.entry((file, id)).or_default();
-                        if !targets.contains(&(owner, n)) {
-                            targets.push((owner, n));
-                        }
-                    }
-                }
-            }
+            record_fields(p, &self.project.names, &mut self.fields);
             if let Some(locals) = &p.locals {
                 for &(file, mut local, ty) in locals.borrow().iter() {
                     if let Local::Line(line, name) = local {
@@ -425,5 +427,70 @@ impl Program {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             send(json!({ "id": format!("inlay-{id}"), "method": "workspace/inlayHint/refresh" }));
         }
+    }
+}
+
+fn record_fields(p: &crate::check::Program, names: &syntax::Names, targets_by_site: &mut HashMap<(usize, usize), Vec<(usize, syntax::Sym)>>) {
+    if let Some(fields) = &p.fields {
+        for &(file, id, owner, name) in fields.borrow().iter() {
+            if let Some(n) = names.find(&p.names.plain(name)) {
+                let targets = targets_by_site.entry((file, id)).or_default();
+                if !targets.contains(&(owner, n)) {
+                    targets.push((owner, n));
+                }
+            }
+        }
+    }
+}
+
+impl Program {
+    /// Check a copy without running tests or changing marks on the real file.
+    fn members(&self, path: &Path, pos: &Value) -> Option<Value> {
+        use crate::check::Ty;
+        use std::rc::Rc;
+        let text = self.project.open.get(path).cloned().or_else(|| std::fs::read_to_string(path).ok())?;
+        let (at, full, prefix) = syntax::member_source(&text, pos["line"].as_u64()? as usize, pos["character"].as_u64()? as usize)?;
+        let mut project = Project::open(self.project.dir.to_str()?, false);
+        project.names.locate = true;
+        project.open.clone_from(&self.project.open);
+        for source in [full, prefix] {
+            project.open.insert(path.into(), source);
+            project.refresh().ok()?;
+            let target = project.documents().find(|d| d.1 == path).and_then(|(file, _, _, sites, _)| {
+                let index = sites.all.iter().position(|s| s.byte == at && s.role == syntax::sites::Role::Field)?;
+                Some((file, index as u32 + 1))
+            });
+            let Some((file, site)) = target else { continue };
+            let result = Rc::new(std::cell::RefCell::new(None));
+            let out = result.clone();
+            project.names.member = Some((file, site, Rc::new(move |p, ty| {
+                let mut items = vec![];
+                let methods: &[&str] = match ty {
+                    Ty::List(l) => {
+                        items.push(json!({"label": "length", "kind": 10}));
+                        if p.types.item(l) == Ty::Text { items.push(json!({"label": "join", "kind": 2})); }
+                        &["at", "push", "pop", "shift", "splice", "slice", "map", "filter", "reduce", "forEach",
+                          "sort", "sortBy", "reverse", "findIndex", "indexOf", "includes", "some", "every", "sum"]
+                    }
+                    Ty::Map(_) => {
+                        for name in ["length", "keys", "values"] { items.push(json!({"label": name, "kind": 10})); }
+                        &["get", "has"]
+                    }
+                    Ty::Struct(s) => {
+                        for field in &p.types.structs[s as usize].fields {
+                            items.push(json!({"label": p.names.plain(field.0), "kind": 5}));
+                        }
+                        &[]
+                    }
+                    _ => &[],
+                };
+                items.extend(methods.iter().map(|name| json!({"label": name, "kind": 2})));
+                *out.borrow_mut() = Some(Value::Array(items));
+            })));
+            // The surrounding expression may still be incomplete or expect another type.
+            let _ = project.problems(|_| {});
+            if let Some(items) = result.take() { return Some(items); }
+        }
+        None
     }
 }

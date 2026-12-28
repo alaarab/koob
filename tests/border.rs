@@ -151,6 +151,7 @@ fn hashing_a_shared_tree_respects_work_limits() {
             return t
         }
         function digest(t: Tree): int { return hash(t) }
+        function show(t: Tree): string { return `${t}` }
     "#);
     let mut s = rules.load();
     s.limit = 1000;
@@ -158,10 +159,14 @@ fn hashing_a_shared_tree_respects_work_limits() {
     let large = s.call("tree", [14.into()]).unwrap();
     assert_eq!(small.try_hash(1000), Some(small.hash()));
     assert_eq!(large.try_hash(1000), None);
-    assert!(s.call("digest", [large]).unwrap_err().contains("took too long"));
+    assert!(s.call("show", [large.clone()]).err().is_some_and(|e| e.contains("took too long")));
+    assert!(s.call("show", [small.clone()]).unwrap().text().starts_with("{ kids: ["));
+    assert!(s.call("digest", [large.clone()]).unwrap_err().contains("took too long"));
     assert_eq!(s.call("digest", [small.clone()]).unwrap().int(), small.hash());
     let tree = rules.load().adopt(&s.call("tree", [40.into()]).unwrap()).unwrap();
     assert_eq!(tree.try_hash(1000), None);
+    s.limit = 1_000_000;
+    assert!(s.call("show", [large]).unwrap().text().len() > 100_000);
 }
 
 #[test]
@@ -698,4 +703,30 @@ fn boolean_sharing_a_slot_with_an_enum_must_be_a_boolean() {
         // Any value the call accepts and returns must survive a round trip.
         assert_eq!(s.restore(&flag.save().unwrap()).unwrap(), flag);
     }
+}
+
+#[test]
+fn long_operations_respect_work_limits() {
+    let rules = Rules::new("work", r#"
+        function twice(s: string): string { return s + s }
+        function equal(s: string, t: string): boolean { return s == t }
+        function search(s: string): boolean { return s.includes("missing") }
+        function digest(s: string): int { return hash(s) }
+        function ordered(xs: int[]): int[] { return xs.sort() }
+        function same(xs: int[], ys: int[]): boolean { return xs == ys }
+    "#);
+    let mut s = rules.load();
+    let text = "a".repeat(256_000);
+    let items = || Value::List((0..4096).rev().map(Value::Int).collect());
+    s.limit = 1000;
+    for name in ["twice", "search", "digest"] {
+        assert!(s.call(name, [text.as_str().into()]).err().is_some_and(|e| e.contains("took too long")), "{name}");
+        s.call(name, ["abc".into()]).unwrap();
+    }
+    assert!(s.call("equal", [text.as_str().into(), text.as_str().into()]).unwrap_err().contains("took too long"));
+    assert!(s.call("ordered", [items()]).err().is_some_and(|e| e.contains("took too long")));
+    assert!(s.call("same", [items(), items()]).unwrap_err().contains("took too long"));
+    s.limit = 100_000;
+    assert_eq!(s.call("twice", [text.as_str().into()]).unwrap().text(), text.repeat(2));
+    assert!(s.call("same", [items(), items()]).unwrap().bool());
 }

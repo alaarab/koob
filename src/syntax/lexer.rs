@@ -50,7 +50,7 @@ const DEEPEST: u32 = 100;
 
 /// Each token, and the line that it is on. A text in quotes ends on the line where it starts.
 pub(super) fn lex(src: &str) -> Res<Vec<(Tok<'_>, u32)>> {
-    let mut l = Lexer { src, at: 0, line: 1, out: Vec::with_capacity(src.len() / 4), depth: 0 };
+    let mut l = Lexer::new(src);
     l.code(None)?;
     l.push(Tok::End);
     Ok(l.out)
@@ -67,6 +67,10 @@ pub(super) struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, at: 0, line: 1, out: Vec::with_capacity(src.len() / 4), depth: 0 }
+    }
+
     // ---- The characters ----
 
     /// The next character, which stays. The bytes of one that isn't ASCII are never equal to an
@@ -293,18 +297,76 @@ pub(crate) fn identifier(src: &str, line: u32, word: &str) -> Option<usize> {
 
 /// The start column of each identifier or punctuation token, counting UTF-16 code units. All these
 /// names are slices of the input, in order, including code in templates.
-pub(super) fn columns(src: &str, toks: &[(Tok, u32)]) -> Vec<u32> {
+pub(super) fn columns(src: &str, toks: &[(Tok, u32)]) -> Vec<(u32, usize)> {
     let (mut previous, mut column) = (0, 0);
     toks.iter().map(|(tok, _)| {
         let name = match tok {
             Tok::Ident(n) | Tok::Open(n) | Tok::Attr(n) | Tok::Close(n) | Tok::P(n) => n,
-            _ => return 0,
+            _ => return (0, 0),
         };
         let at = name.as_ptr() as usize - src.as_ptr() as usize;
         for c in src[previous..at].chars() {
             column = if c == '\n' { 0 } else { column + c.len_utf16() as u32 };
         }
         previous = at;
-        column
+        (column, at)
     }).collect()
+}
+
+/// Put a field at the cursor for a temporary check. A comment or a string
+/// swallows the probe, so it cannot be mistaken for a member access.
+/// The prefix alone also works while the enclosing blocks are unfinished.
+#[cfg(live)]
+pub(crate) fn member_source(src: &str, line: usize, col: usize) -> Option<(usize, String, String)> {
+    let mut lines = src.split_inclusive('\n');
+    let mut at = 0;
+    for _ in 0..line { at += lines.next()?.len(); }
+    let mut units = 0;
+    for c in lines.next()?.chars() {
+        if units >= col || c == '\n' { break; }
+        units += c.len_utf16();
+        at += c.len_utf8();
+    }
+    if units != col { return None; }
+    let probe = format!("{}_member", &src[..at]);
+    // An open template reports an error at the end. Only keep the tokens
+    // if the lexer got all the way to the probe and read it as a name.
+    let mut lexer = Lexer::new(&probe);
+    let _ = lexer.code(None);
+    let [before @ .., (Tok::P("."), _), (Tok::Ident(word), _)] = lexer.out.as_slice() else { return None };
+    let start = word.as_ptr() as usize - probe.as_ptr() as usize;
+    if start + word.len() != probe.len() { return None; }
+    let mut close = Vec::new();
+    // Supply the missing parts of the enclosing expressions in the
+    // temporary source. Only semicolons in the loop header count here.
+    let mut previous = Tok::End;
+    for &(token, _) in before {
+        match token {
+            Tok::P("(") => close.push(match previous {
+                Tok::Ident("if" | "while") => ") {}",
+                Tok::Ident("for") => ";;) {}",
+                Tok::Ident("match") => ") { _ => 0 }",
+                _ => ")",
+            }),
+            Tok::Ident("of") if close.last() == Some(&";;) {}") => *close.last_mut()? = ") {}",
+            Tok::P(";") => {
+                if let Some(end) = close.last_mut() {
+                    if let Some(rest) = end.strip_prefix(';') { *end = rest; }
+                }
+            }
+            Tok::P("?") => close.push(": 0"),
+            Tok::P(":") if close.last() == Some(&": 0") => { close.pop(); }
+            Tok::P("[") => close.push("]"),
+            Tok::P("{") => close.push("}"),
+            Tok::Tick => close.push("`"),
+            Tok::P(")" | "]" | "}") | Tok::Tock => { close.pop()?; }
+            _ => {}
+        }
+        previous = token;
+    }
+    let mut prefix = format!("{}length", &src[..start]);
+    while src.as_bytes().get(at).is_some_and(|&b| IN_NAME[b as usize]) { at += 1; }
+    let full = format!("{prefix}{}", &src[at..]);
+    prefix.extend(close.into_iter().rev());
+    Some((start, full, prefix))
 }

@@ -1,6 +1,6 @@
 """Random programs with enums, `match` and loops, in each other's conditions, indices, arguments and assignments, and with
 `break`, `continue` and `return` in the middle of them. An interpreter in here, whose values never change, says what is right:
-for the optimizer, without it, and now and then after clang. A program that goes wrong is made smaller first.
+for the optimizer, without it, and sometimes as an executable. A program that goes wrong is made smaller first.
 
 usage: fuzz_match.py COMPILER SEED SECONDS"""
 import copy, json, os, pathlib, random, re, subprocess, sys, tempfile
@@ -60,7 +60,7 @@ def text(v, inside=False):
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, str):
-        return json.dumps(v) if inside else v
+        return json.dumps(v, ensure_ascii=False) if inside else v
     if isinstance(v, tuple):
         return "[" + ", ".join(text(x, True) for x in v) + "]"
     if isinstance(v, En):
@@ -68,6 +68,15 @@ def text(v, inside=False):
     if isinstance(v, St):
         return "{ " + ", ".join(f"{k}: {text(x, True)}" for k, x in v.fields.items()) + " }"
     return str(v)
+
+def cut(s):
+    # A slice includes every character that starts in the first twelve bytes.
+    data = s.encode()
+    end = 12
+    while end < len(data) and data[end] & 0xc0 == 0x80:
+        end += 1
+    return data[:end].decode()
+
 def size(e):
     return 1 + sum(size(x) for a in e.args for x in (a if isinstance(a, tuple) else [a]) if isinstance(x, En))
 def rest(a, b):
@@ -182,9 +191,9 @@ class Run:
             got = [self.inside({e[3]: v}, lambda: self.x(e[4])) for v in self.x(e[2])]
             return tuple(got) if k == "map" else rest(sum(got), 1000)
         if k == "cat":
-            return (self.x(e[2]) + self.x(e[3]))[:12]
+            return cut(self.x(e[2]) + self.x(e[3]))
         if k == "text":
-            return text(self.x(e[2]))[:12]
+            return cut(text(self.x(e[2])))
         if k == "call":
             return self.call(e[2], [self.x(a) for a in e[3]])
         if k == "match":
@@ -426,7 +435,7 @@ class Maker:
         if ty == "boolean":
             return X(["lit", ty, rnd.random() < 0.5])
         if ty == "string":
-            return X(["lit", ty, rnd.choice(["", "a", "b", "ab", "t"])])
+            return X(["lit", ty, rnd.choice(["", "a", "b", "ab", "t", "é𝄞a"])])
         if ty == "E":
             return X(["case", ty, "No", B()]) if rnd.random() < 0.3 else X(["case", ty, "Num", B([self.simple("int")])])
         if ty == "S":
@@ -634,8 +643,11 @@ class Maker:
             step = X(["arith", "int", "+", self.head("int", 1), X(["lit", "int", 1])]) if rnd.random() < 0.3 else None
             return T(["for", name, limit, step, self.loop(name, "int", False, d)])
         if r < 0.95:
-            t = rnd.choice(["int", "E", "S"])
-            return T(["of", name := rnd.choice(NAMES), self.head(t + "[]", d), self.loop(name, t, False, d)])
+            t = rnd.choice(["int", "E", "S", "string", "string"])
+            name = rnd.choice(NAMES)
+            self.used["characters"] += t == "string"
+            source = self.head(t if t == "string" else t + "[]", d)
+            return T(["of", name, source, self.loop(name, t, False, d)])
         t = rnd.choice(["int", "E", "S"])
         xs, name = self.head(t + "[]", 0), rnd.choice("ghk")
         # A list whose place needs a variable with the name of the item can't change in its loop.
@@ -739,7 +751,7 @@ WAYS = {"the optimizer": {}, "no optimizer": {"SKIP_OPTIMIZER": "1"}}
 
 def main():
     enough = Enough(seconds, programs=60)
-    count = clang = 0
+    count = built = 0
     used = Counter()
     with tempfile.TemporaryDirectory() as d:
         path = pathlib.Path(d) / f"main.{ext}"
@@ -777,13 +789,14 @@ def main():
                 if got.stdout + got.stderr != want:
                     keep = pathlib.Path(tempfile.gettempdir()) / f"fuzz_match_{seed}_{count}.{ext}"
                     keep.write_text(path.read_text())
-                    sys.exit(f"seed {seed}, program {count}, after clang: it is in {keep}\nwanted {want[-600:]}\ngot    {(got.stdout + got.stderr)[-600:]}")
-                clang += 1
+                    sys.exit(f"seed {seed}, program {count}, as an executable: it is in {keep}\nwanted {want[-600:]}\ngot    {(got.stdout + got.stderr)[-600:]}")
+                built += 1
             used += m.used
             count += 1
     rare = [k for k in ("match", "leaves a value", "break", "continue", "return", "hidden", "each", "items") if used[k] * 4 < count]
+    assert used["characters"], "no loops over characters"
     assert not rare, f"rare: {rare} in {used}"
-    print(f"seed {seed}: {count} programs did what they should, {clang} also after clang, with {used['match']} times `match`, {used['leaves a value']} arms that leave instead of giving a value and {used['break'] + used['continue']} times `break` and `continue` {enough}")
+    print(f"seed {seed}: {count} programs did what they should, {built} also as executables, with {used['match']} times `match`, {used['leaves a value']} arms that leave instead of giving a value, {used['characters']} loops over characters and {used['break'] + used['continue']} times `break` and `continue` {enough}")
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ pub struct Site {
     pub owner: usize,
     pub line: u32,
     pub column: u32,
+    pub byte: usize,
     pub role: Role,
     /// Renaming the value in {x} must preserve the key.
     pub shorthand: bool,
@@ -43,7 +44,7 @@ pub struct Sites {
     pub named: HashMap<Sym, Vec<usize>>,
     /// Only used while parsing.
     pub(super) owner: usize,
-    columns: Vec<u32>,
+    columns: Vec<(u32, usize)>,
     locals: Vec<(Sym, usize, bool)>,
 }
 
@@ -67,7 +68,7 @@ impl Parser<'_, '_> {
     /// The token at `pos` is a name just recognized by the parser.
     fn record(&mut self, pos: usize, name: Sym, role: Role, shorthand: bool) {
         if let Some(sites) = &mut self.sites {
-            sites.all.push(Site { name, owner: sites.owner, line: self.toks[pos].1, column: sites.columns[pos], role, shorthand });
+            sites.all.push(Site { name, owner: sites.owner, line: self.toks[pos].1, column: sites.columns[pos].0, byte: sites.columns[pos].1, role, shorthand });
         }
     }
     pub(super) fn top(&mut self, name: Sym, dotted: bool) {
@@ -80,14 +81,14 @@ impl Parser<'_, '_> {
     pub(super) fn constant(&mut self, id: usize) {
         if let Some(s) = &mut self.sites {
             let pos = self.pos - 2;
-            s.constants.insert(id, (self.toks[pos].1, s.columns[pos]));
+            s.constants.insert(id, (self.toks[pos].1, s.columns[pos].0));
         }
     }
     pub(super) fn signature(&mut self, name: Sym) {
         if let Some(s) = &mut self.sites {
             let pos = self.pos - 1;
             let (Tok::P(token) | Tok::Ident(token), line) = self.toks[pos] else { return };
-            s.signatures.insert(name, (line, s.columns[pos] + token.len() as u32));
+            s.signatures.insert(name, (line, s.columns[pos].0 + token.len() as u32));
         }
     }
     pub(super) fn component_name(&mut self, name: Sym) {
@@ -159,6 +160,15 @@ pub fn valid_name(name: &str) -> bool {
     !KEYWORDS.contains(&name) && !INSTEAD.iter().any(|i| i.0 == name)
         && !name.contains(Names::TAG)
         && matches!(lex(name).as_deref(), Ok([(Tok::Ident(s), _), (Tok::End, _)]) if *s == name)
+}
+
+/// Include uses in templates and tags, but skip comments and ordinary text.
+#[cfg(live)]
+pub fn name_line(src: &str, name: &str) -> Option<u32> {
+    lex(src).ok()?.into_iter().find_map(|(tok, line)| match tok {
+        Tok::Ident(n) | Tok::Open(n) | Tok::Attr(n) | Tok::Close(n) if n == name => Some(line),
+        _ => None,
+    })
 }
 
 /// Before the first full check, a plain top-level definition can only be

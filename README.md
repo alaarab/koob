@@ -441,7 +441,15 @@ its subfolders. Koob checks your changes while you type, using unsaved edits in 
 
 - Hover over a name for its type or signature. Jump to the definition, list uses, or rename
   across files. Renaming an import alias keeps the exported name. Renaming an export keeps
-  existing aliases. Rename needs a successful check. Review the edits in your editor.
+  existing aliases. Open a folder that includes all callers. For a shared name, the editor
+  checks each program that reads a changed file before and after the proposed edits. For a local
+  variable, it checks just that program. A local can have the same name as an unrelated field.
+  If a name would refer to a different definition, a caller would break or a link or unreadable
+  file prevents a safe check, the editor stops and tells you where. Review callers outside the
+  workspace separately.
+- Type a dot to see list operations, map members or the fields of a record. For example,
+  `names.` on a list of strings offers `join`, and `counts.` on a map offers `keys` and `values`.
+  Suggestions work inside `${...}` and while writing a loop condition such as `for (let i = 0; i < names.`
 - Use Quick Fix on a marked mistake. Where the compiler can identify the edit, it can fix
   a typo, add an import or a missing effect, change `const` to `let`, or add `ref`.
 - Turn on inlay hints to see **passed** or **failed** next to a test. A failure also marks
@@ -471,7 +479,20 @@ steps on every machine. `save` turns a value into bytes for a file or another co
 after the code has changed. Each `Script` has memory of its own, so a server can run one for each match, all
 at once on several threads.
 
+Calls and loop rounds count against `limit`. Some long operations count too, including formatting,
+text search, text concatenation, list comparison and sorting. Comparing equal lists or texts costs the
+same after a save and restore. Parsing an integer, moving map entries and copying a shared list on
+a write can still take time without using steps. A call that runs out of steps reports `took too long`.
+The next call starts with the full budget.
+
+Passing, returning or storing a text costs no extra steps. When the compiler can reuse a text,
+appending to it costs one step for every 256 bytes added. Otherwise it counts both parts and
+rounds down to whole blocks of 256 bytes. Putting a piece in front, returning `s + x`
+from a function, writing `xs[0] = xs[0] + x` and returning `{ ...b, out: b.out + x }` from a
+function all copy the growing text. In a long loop, use `s += x` or gather the pieces and join once.
+
 A shared tree can have many more paths than nodes. Adoption copies each shared list once.
+Formatting writes each occurrence and counts eight steps per 64 bytes of output.
 Hashing visits every path, and each item of a list counts as a step of `limit`, as does each
 eight bytes of a text in one. In Rust,
 `value.try_hash(limit)` returns `None` if the budget runs out. `value.hash()` has no limit.
@@ -651,7 +672,7 @@ browser each time, and varies by 20% from run to run:
   order takes a second.
 - A program can't mix 32-bit and 64-bit decimals.
 - No real phone has run it yet, only Android's emulator and the iPhone simulator.
-- No debugger or packages. The editor still lacks completion and formatting.
+- No debugger or packages. The editor offers member completion. It still lacks formatting.
 
 `./rename.sh NAME` renames the language.
 

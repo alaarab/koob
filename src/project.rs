@@ -70,13 +70,24 @@ pub fn find(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         out.push(dir.into());
         return Ok(());
     }
+    find_with(dir, out, &mut |_, _| Ok(()))
+}
+
+/// Use the same source discovery for the editor. The visitor also sees
+/// links and replay files, which are not ordinary source files.
+pub(crate) fn find_with(dir: &Path, out: &mut Vec<PathBuf>,
+    visit: &mut impl FnMut(&Path, std::fs::FileType) -> std::io::Result<()>) -> std::io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let p = e.path();
-        if e.file_type()?.is_dir() {
-            find(&p, out)?;
-        } else if p.extension().is_some_and(|x| x == NAME) {
-            out.push(p);
+        let kind = e.file_type()?;
+        if kind.is_dir() {
+            find_with(&p, out, visit)?;
+        } else {
+            visit(&p, kind)?;
+            if p.extension().is_some_and(|x| x == NAME) {
+                out.push(p);
+            }
         }
     }
     Ok(())
@@ -170,6 +181,11 @@ impl Project {
             passed.extend(bytes.chunks_exact(32).map(|c| Hash::try_from(c).unwrap()));
         }
         Project { dir, names, prelude, files: vec![], missed: false, imported: HashSet::new(), open: HashMap::new(), passed, references: false }
+    }
+
+    #[cfg(live)]
+    pub(crate) fn library_line(&self, name: &str) -> Option<u32> {
+        self.prelude.funcs.iter().find(|f| self.names.get(f.name) == name).map(|f| f.line)
     }
 
     /// Reads the files that changed since the last call, and those that they import. Returns whether

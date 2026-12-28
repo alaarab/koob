@@ -65,7 +65,8 @@ impl<'a> View<'a> {
         let col = u32::try_from(pos["character"].as_u64()?).ok()?;
         let doc = self.docs.iter().position(|d| d.path == path)?;
         let index = self.docs[doc].sites.all.iter().enumerate().position(|(index, s)| {
-            s.line == line && s.column <= col && col - s.column <= self.spelling(Place { doc, index }).len() as u32
+            // In {x}, select the value. The field can be renamed at its definition.
+            !(s.shorthand && s.role == Role::Field) && s.line == line && s.column <= col && col - s.column <= self.spelling(Place { doc, index }).len() as u32
         })?;
         Some(Place { doc, index })
     }
@@ -180,6 +181,16 @@ impl<'a> View<'a> {
         d.text.lines().nth((site.line - 1) as usize).unwrap_or("").trim().to_string()
     }
 
+    // A component parameter can be named as an attribute in another file,
+    // even through an import alias.
+    fn local(&self, at: Place) -> bool {
+        let Role::Local(index) = self.site(at).role else { return false };
+        let doc = &self.docs[at.doc];
+        let def = &doc.sites.all[index];
+        !doc.sites.annotations.contains_key(&index) || !doc.file.exports.iter().any(|n| {
+            doc.sites.definitions.get(n).is_some_and(|&i| doc.sites.all[i].owner == def.owner)
+        })
+    }
     /// Only look through occurrences of the source spelling and its local aliases.
     fn occurrences(&self, symbol: Symbol, rename: bool) -> Vec<Place> {
         let def = symbol.definition;
@@ -210,40 +221,49 @@ impl<'a> View<'a> {
         places.dedup();
         places
     }
-    fn rename(&self, symbol: Symbol, new: &str) -> Result<Value, String> {
+    fn rename(&self, symbol: Symbol, new: &str, preview: &mut HashMap<PathBuf, String>) -> Result<Value, String> {
         if !valid_name(new) {
             return Err(format!("`{new}` isn't a valid name"));
         }
         let def = self.site(symbol.definition);
-        let local = matches!(def.role, Role::Local(_));
-        // Module linking allows a file to give a library function a private
-        // meaning. Without imports the whole program has one namespace.
-        if def.role == Role::Definition && !self.names.get(def.name).contains('.')
-            && (check::builtin_type(new) || !self.modules && (
-                check::BUILTINS.iter().any(|b| b.0 == new) ||
-                check::SPECIALS.iter().any(|&(n, s)| n == new && !s.replaceable())
-            )) {
-            return Err(check::belongs(new));
-        }
-        let mut changes = json!({});
-        let mut visited = HashSet::new();
-        for place in self.occurrences(symbol, true) {
-            let doc = &self.docs[place.doc];
-            if matches!(def.role, Role::FieldDefinition(_)) && self.field_targets(place).nth(1).is_some() {
-                return Err("This field is shared by several types in generic code. Renaming only one would break the others".into());
+        let home = &self.docs[symbol.definition.doc];
+        let name = self.spelling(symbol.definition);
+        if symbol.alias.is_none() && def.role == Role::Definition {
+            if matches!(name, "main" | "start" | "update" | "draw" | "step" | "view" | "result")
+                || home.file.funcs.iter().any(|f| f.name == def.name && f.declared) {
+                return Err(format!("{}:{}: other code can call `{name}` by name. Rename it by hand", home.path.display(), def.line));
             }
-            let old = self.spelling(place);
-            if old != new && visited.insert(place.doc) {
-                if let Some(n) = self.names.find(new) {
-                    let conflict = doc.sites.named.get(&n).into_iter().flatten().any(|&i| {
-                        let s = &doc.sites.all[i];
-                        !local || s.owner == def.owner
-                    });
-                    if conflict || !local && self.global(place.doc, n).is_some() {
-                        return Err(format!("`{new}` is already used here"));
+            if let Some(line) = self.program.project.library_line(new) {
+                for doc in &self.docs {
+                    if let Some(at) = syntax::sites::name_line(doc.text, new) {
+                        return Err(format!("{}:{at} already uses `{new}`", doc.path.display()));
+                    }
+                }
+                return Err(format!("prelude:{line} defines the library function `{new}`"));
+            }
+            if check::builtin_type(new) || check::BUILTINS.iter().any(|b| b.0 == new)
+                || check::SPECIALS.iter().any(|&(n, s)| n == new && !s.replaceable()) {
+                return Err(format!("{}:{}: {}", home.path.display(), def.line, check::belongs(new)));
+            }
+        }
+        if symbol.alias.is_none() && !matches!(def.role, Role::Local(_)) {
+            for (path, text) in &self.program.project.open {
+                if path.extension().is_some_and(|x| x == "play") {
+                    if let Some(i) = text.lines().position(|l| !l.trim_start().starts_with('#') && syntax::sites::mentions(l, name) != Some(false)) {
+                        return Err(format!("The replay {}:{} may use `{name}`. Rename it by hand", path.display(), i + 1));
                     }
                 }
             }
+        }
+        let mut changes = json!({});
+        let mut replacements = Vec::new();
+        for place in self.occurrences(symbol, true) {
+            let doc = &self.docs[place.doc];
+            if matches!(def.role, Role::FieldDefinition(_)) && self.field_targets(place).nth(1).is_some() {
+                return Err(format!("{}:{}: this field is shared by several types in generic code. Renaming only one would break the others",
+                    doc.path.display(), self.site(place).line));
+            }
+            let old = self.spelling(place);
             let site = self.site(place);
             if matches!(site.role, Role::Component | Role::Pattern(_)) && !new.starts_with(|c: char| c.is_ascii_uppercase()) {
                 return Err("This name needs to start with an uppercase letter here".into());
@@ -253,9 +273,20 @@ impl<'a> View<'a> {
                 (true, _) => format!("{old}: {new}"),
                 _ => new.into(),
             };
+            replacements.push((place, replacement.clone()));
             let edits = &mut changes[uri_of(doc.path)];
             if edits.is_null() { *edits = json!([]); }
             edits.as_array_mut().unwrap().push(json!({"range": self.range(place), "newText": replacement}));
+        }
+        // Apply the same edits from the end, so earlier offsets stay valid.
+        for (place, replacement) in replacements.into_iter().rev() {
+            let doc = &self.docs[place.doc];
+            let text = preview.entry(doc.path.to_owned()).or_insert_with(|| doc.text.to_owned());
+            let from = self.site(place).byte;
+            let old = self.spelling(place);
+            let range = from..from + old.len();
+            if text.get(range.clone()) != Some(old) { return Err("The edits overlap".into()); }
+            text.replace_range(range, &replacement);
         }
         Ok(json!({"changes": changes}))
     }
@@ -327,8 +358,198 @@ impl Program {
                 .filter(|&p| p != def || q["context"]["includeDeclaration"] == true)
                 .map(|p| view.location(p)).collect(),
             "textDocument/prepareRename" if self.checked => json!({"range": view.range(place), "placeholder": view.spelling(place)}),
-            "textDocument/rename" if self.checked => return view.rename(symbol, q["newName"].as_str().unwrap_or("")),
             _ => Value::Null,
         })
+    }
+}
+
+// A rename can move columns, but the files and the order of their name
+// sites stay the same. Even {x} already has two sites, one for each role.
+#[derive(PartialEq, Eq)]
+enum Binding {
+    Defined(Place),
+    Fields(Vec<Place>),
+    Other(String),
+}
+
+impl View<'_> {
+    fn binding(&self, place: Place) -> Binding {
+        let site = self.site(place);
+        if matches!(site.role, Role::Field | Role::Method(_) | Role::Pattern(_) | Role::Constraint(_)) {
+            let fields: Vec<_> = self.field_targets(place).collect();
+            if !fields.is_empty() { return Binding::Fields(fields); }
+        }
+        match self.resolve(place) {
+            Some(s) => Binding::Defined(s.definition),
+            None => Binding::Other(self.names.plain(site.name)),
+        }
+    }
+    fn bindings(&self) -> Vec<(PathBuf, Vec<Binding>)> {
+        self.docs.iter().enumerate().map(|(doc, d)| {
+            let sites = (0..d.sites.all.len()).map(|index| self.binding(Place { doc, index })).collect();
+            (d.path.to_owned(), sites)
+        }).collect()
+    }
+}
+
+impl Program {
+    fn check_names(&mut self) -> Result<(), String> {
+        self.fields.clear();
+        self.project.checked(|checked| record_fields(checked, &self.project.names, &mut self.fields))?;
+        self.checked = true;
+        Ok(())
+    }
+    fn prove_rename(&mut self, paths: &[PathBuf], edits: &HashMap<PathBuf, String>) -> Result<(), String> {
+        let before = View::new(self).bindings();
+        let mut original = Vec::new();
+        for (path, text) in edits {
+            let old = self.project.open.insert(path.clone(), text.clone()).ok_or_else(|| format!("Can't check {}", path.display()))?;
+            original.push((path.clone(), old));
+        }
+        self.project.refresh_files(paths.to_vec()).map_err(|e| e.to_string())?;
+        self.check_names()?;
+        let after = View::new(self);
+        if before.len() != after.docs.len() { return Err("The set of files changed".into()); }
+        for (doc, (path, sites)) in before.iter().enumerate() {
+            let d = &after.docs[doc];
+            if path != d.path || sites.len() != d.sites.all.len() {
+                return Err(format!("The names in {} no longer line up", path.display()));
+            }
+            for (index, old) in sites.iter().enumerate() {
+                if old != &after.binding(Place { doc, index }) {
+                    let s = &d.sites.all[index];
+                    return Err(format!("{}:{}: `{}` would refer to a different definition", path.display(), s.line, after.names.plain(s.name)));
+                }
+            }
+        }
+        self.project.open.extend(original);
+        Ok(())
+    }
+}
+
+impl Server {
+    pub(super) fn rename(&mut self, path: &Path, q: &Value) -> Result<Value, String> {
+        let workspace = self.top.clone().filter(|t| path.starts_with(t)).ok_or("Open the workspace folder before renaming")?;
+        let mut files = HashMap::new();
+        for program in self.programs.values() {
+            files.extend(program.project.open.clone());
+        }
+        // Check a local in its own program. A broken file or a link in
+        // another program cannot affect the names in this scope.
+        let mut probe = Program::new(path, false);
+        probe.project.open = files;
+        probe.project.refresh_files(vec![path.to_owned()]).map_err(|e| format!("Can't read {}: {e}", path.display()))?;
+        let view = View::new(&probe);
+        let local = view.at(path, &q["position"]).is_some_and(|at| view.local(at));
+        let mut files = probe.project.open;
+        let top = if local {
+            &self.program(path).ok_or("Can't find this program")?.project.dir
+        } else { &workspace };
+        // Keep logical paths for relative imports. Discover linked folders
+        // separately, since opening a parent program does not include them.
+        let mut pending = vec![top.to_owned()];
+        let mut visited = HashMap::new();
+        let mut links = Vec::new();
+        let mut sources = Vec::new();
+        let mut replays = Vec::new();
+        while let Some(dir) = pending.pop() {
+            let unread = |e| format!("Can't read {}: {e}", dir.display());
+            let target = dir.canonicalize().map_err(unread)?;
+            // The same relative import can mean different things through
+            // two directory links. Never silently skip the second caller.
+            match visited.get(&target) {
+                Some(true) => return Err(format!("{} is another link to a source folder. Check its imports by hand", dir.display())),
+                Some(false) => continue,
+                None => {}
+            }
+            let before = (sources.len(), pending.len(), replays.len());
+            crate::project::find_with(&dir, &mut sources, &mut |file, kind| {
+                if local { return Ok(()); }
+                if kind.is_symlink() {
+                    links.push(file.to_owned());
+                    match std::fs::metadata(file) {
+                        Ok(m) if m.is_dir() => pending.push(file.to_owned()),
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(std::io::Error::new(e.kind(), format!("{}: {e}", file.display())));
+                        }
+                        _ => {}
+                    }
+                }
+                if file.extension().is_some_and(|x| x == "play") { replays.push(file.to_owned()); }
+                Ok(())
+            }).map_err(unread)?;
+            visited.insert(target, before != (sources.len(), pending.len(), replays.len()));
+        }
+        for file in sources.into_iter().chain(replays) {
+            let unread = |e| format!("Can't read {}: {e}", file.display());
+            let meta = std::fs::metadata(&file).map_err(unread)?;
+            if !meta.is_file() || file.to_str().is_none() {
+                return Err(format!("Can't read {} as a source file", file.display()));
+            }
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 { links.push(file.clone()); }
+            if !files.contains_key(&file) {
+                let text = std::fs::read_to_string(&file).map_err(unread)?;
+                files.insert(file, text);
+            }
+        }
+
+        // As when opening a file, the highest folder holding code is the
+        // program root. A directory link starts a separate search.
+        let code = || files.keys().filter(|f| f.starts_with(top) && f.extension().is_some_and(|x| x == NAME));
+        let dirs: HashSet<_> = code().filter_map(|f| f.parent()).collect();
+        let roots: HashSet<_> = links.iter().map(|p| p.as_path()).collect();
+        let mut programs: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        for file in code() {
+            let mut root = file.parent().unwrap();
+            for dir in root.ancestors() {
+                if dirs.contains(dir) { root = dir; }
+                if dir == top || roots.contains(dir) { break; }
+            }
+            programs.entry(root.to_owned()).or_default().push(file.clone());
+        }
+        let root = programs.iter().find(|(_, files)| files.iter().any(|p| p == path))
+            .map(|(dir, _)| dir.clone()).ok_or_else(|| format!("Can't find {}", path.display()))?;
+        let mut paths = programs.remove(&root).unwrap();
+        paths.sort();
+        let mut p = Program::new(&root, false);
+        p.project.open = files;
+        p.project.refresh_files(paths.clone()).map_err(|e| format!("Can't read {}: {e}", root.display()))?;
+        if let Some((file, _)) = p.project.source_hashes().find(|(f, _)| !f.starts_with(&workspace)) {
+            return Err(format!("{} is outside the workspace. Open a folder containing both programs", file.display()));
+        }
+        p.check_names().map_err(|e| format!("Fix the program before renaming: {e}"))?;
+        let view = View::new(&p);
+        let at = view.at(path, &q["position"]).ok_or("Can't find the name here")?;
+        if local && !view.local(at) { return Err("The file changed. Try again".into()); }
+        let symbol = view.resolve(at).ok_or("Can't find the definition here")?;
+        let mut preview = HashMap::new();
+        let edits = view.rename(symbol, q["newName"].as_str().unwrap_or(""), &mut preview)?;
+        if !links.is_empty() {
+            let real: Vec<_> = preview.keys().filter_map(|p| p.canonicalize().ok()).collect();
+            for link in links {
+                if preview.keys().any(|p| p.starts_with(&link))
+                    || link.canonicalize().is_ok_and(|to| real.iter().any(|p| p.starts_with(&to))) {
+                    return Err(format!("{} is a link to code that would change. Rename by hand to cover every path", link.display()));
+                }
+            }
+        }
+        p.prove_rename(&paths, &preview).map_err(|e| format!("This rename would change the program: {e}"))?;
+        // Imports can reach the edited files indirectly. Let the compiler
+        // load them before deciding which other programs need both checks.
+        let mut files = p.project.open;
+        for (dir, mut paths) in programs {
+            paths.sort();
+            let mut other = Program::new(&dir, false);
+            other.project.open = files;
+            other.project.refresh_files(paths.clone()).map_err(|e| format!("Can't read {}: {e}", dir.display()))?;
+            if other.project.source_hashes().any(|(f, _)| preview.contains_key(&f))
+                || other.project.documents().count() != other.project.source_hashes().count() {
+                other.check_names().and_then(|_| other.prove_rename(&paths, &preview))
+                    .map_err(|e| format!("Can't rename safely in another program at {}: {e}", dir.display()))?;
+            }
+            files = other.project.open;
+        }
+        Ok(edits)
     }
 }

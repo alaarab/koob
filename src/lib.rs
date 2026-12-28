@@ -13,7 +13,7 @@ macro_rules! modules {
     ($when:meta: $($name:ident)*) => { $(#[cfg($when)] mod $name;)* };
 }
 // What turns source files into C.
-modules!(feature = "build": cgen check cores grow hash ir modules opt page project single syntax web);
+modules!(feature = "build": cgen check cores grow hash ir kernel modules opt page project single syntax web);
 // What compiles them into memory, and the command around it. Phones and browsers don't have it.
 modules!(live: bots drive editor impact jit live objects picture);
 #[cfg(live)]
@@ -22,7 +22,7 @@ pub mod cli;
 pub use built::Built;
 pub use declarations::Declarations;
 pub use row::{Row, RowField, RowScalar};
-pub use script::{Args, Batch, Engine, Flat, Gives, List, Object, Quick, Script, UncheckedCase, Value};
+pub use script::{Args, Batch, Engine, Flat, Gives, List, Object, Quick, RowRule, Script, UncheckedCase, Value};
 #[doc(hidden)]
 pub use layout::Cell;
 #[doc(hidden)]

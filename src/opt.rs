@@ -165,7 +165,7 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             f(a, false);
             f(r, true);
         }
-        Inst::Bin(_, r, a, b, _) | Inst::Item(r, a, b, ..) | Inst::KnownItem(r, a, b, _) => {
+        Inst::Bin(_, r, a, b, _) | Inst::Item(r, a, b, ..) | Inst::Row(r, a, b, ..) | Inst::KnownItem(r, a, b, _) => {
             f(a, false);
             f(b, false);
             f(r, true);
@@ -800,6 +800,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 let v = self.len(self.get(a));
                 self.give(out, r, v, Inst::Len(r, self.best(a)));
             }
+            Inst::Row(..) => unreachable!("borrowed addresses are introduced after optimization"),
             Inst::Item(r, l, i, n, loc) => {
                 let (list, index) = (self.get(l), self.get(i));
                 let v = self.number(Key::Item(list, index, n));

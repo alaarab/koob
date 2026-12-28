@@ -1,0 +1,17 @@
+function pick(units: Unit[], near: int[], i: int): int {
+  const me = units[i]
+  let best = -1
+  let score = 1e30
+  for (const id of near) {
+    const other = units[id]
+    if (other.team == me.team) continue
+    const dx = me.x - other.x
+    const dy = me.y - other.y
+    const cost = dx * dx + dy * dy + other.health
+    if (cost < score) {
+      score = cost
+      best = other.id
+    }
+  }
+  return best
+}

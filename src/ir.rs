@@ -60,6 +60,8 @@ pub enum Inst {
     Len(R, R),
     /// The address of an item, given the list or text, the index and the bytes per item.
     Item(R, R, R, u32, u32),
+    /// Checked item in a borrowed [data address, length] pair. Only after optimization.
+    Row(R, R, R, u32, u32),
     /// The same without a check, for an index that is known to be good.
     KnownItem(R, R, R, u32),
     /// The last number on both sorts of calls remembers who called whom.

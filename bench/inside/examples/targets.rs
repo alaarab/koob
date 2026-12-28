@@ -159,3 +159,38 @@ fn offsets_and_declarations_come_from_the_host() {
     assert_eq!(Padded::FIELDS[2].offset, std::mem::offset_of!(Padded, r#move));
     assert_eq!(Padded::FIELDS[1].kind, koob::Cell::Single);
 }
+
+const PICK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/rules/pick.koob");
+
+#[cfg(feature = "live")]
+#[test]
+fn live_borrows() {
+    let rule = koob::RowRule::<Unit>::load(PICK, "pick").unwrap();
+    let wave = start(1);
+    assert!(rule.one(&wave.units, &[200], 0).unwrap_err().contains("there is no item"));
+    assert_eq!(rule.one(&wave.units, &[1], 0).unwrap(), 1);
+}
+
+#[cfg(feature = "live")]
+#[test]
+fn rejected_while_compiling_the_rule() {
+    let path = std::env::temp_dir().join(format!("reject-{}.{}", std::process::id(), koob::NAME));
+    let run = |body: &str| {
+        let source = format!("function count(a: Unit[]): int {{ return a.length }}\nfunction pick(a: Unit[], b: int[], i: int): int {{ {body} }}");
+        std::fs::write(&path, source).unwrap();
+        koob::RowRule::<Unit>::load(&path, "pick")
+    };
+    run("return a.length + b.length").unwrap();
+    for body in [
+        "a[i].id = 4; return i",
+        "b.push(i); return i",
+        "return count(a)",
+        "return pick(a, b, i)",
+        "const pair = { rows: a }; return pair.rows.length",
+        "return a[i].velocity",
+        "return a",
+    ] {
+        assert!(run(body).is_err(), "{body}");
+    }
+    std::fs::remove_file(path).unwrap();
+}

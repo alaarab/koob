@@ -116,6 +116,11 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target) -> (String, Locs) 
         _ => Lower::func(p, &mut locs, i),
     }).collect();
     let (bodies, funcs) = opt::program(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false);
+    emit(p, target, crate::kernel::Kernel { bodies, funcs, locs })
+}
+
+pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel) -> (String, Locs) {
+    let crate::kernel::Kernel { bodies, funcs, mut locs } = kernel;
     let funcs = &funcs;
     let mut o = Out::new(p);
     if let Target::Page(p) = &target {
@@ -684,6 +689,9 @@ impl Out {
             Inst::Load(r, at, s) => format!("r{r} = *({} *){}(r{at} + {});", cell_type(s.cell), self.cast(*at), s.from),
             Inst::Store(at, s, r) => format!("*({} *){}(r{at} + {}) = r{r};", cell_type(s.cell), self.cast(*at), s.from),
             Inst::Len(r, a) => format!("r{r} = OBJ(r{a})->len;"),
+            Inst::Row(r, l, i, n, loc) => format!(
+                "{{ const int64_t *slice = (const int64_t *)(uintptr_t)r{l}; if (__builtin_expect((uint64_t)r{i} >= (uint64_t)slice[1], 0)) rt_fail_index(r{i}, slice[1], {loc}); r{r} = VAL((const char *)(uintptr_t)slice[0] + r{i} * {n}); }}"
+            ),
             Inst::Item(r, l, i, n, loc) => format!(
                 "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)OBJ(r{l})->len, 0)) rt_fail_index(r{i}, OBJ(r{l})->len, {loc}); r{r} = {}(BYTES(OBJ(r{l})) + r{i} * {n});", self.value(*r)
             ),

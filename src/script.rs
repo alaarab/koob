@@ -37,6 +37,8 @@ use {
 };
 
 mod flat;
+mod rows;
+pub use rows::RowRule;
 pub use flat::{names_of_cases, names_within, Args, Batch, Big, Bigs, Engine, Gives, Flat, List, Part, Quick, Rows, Sink, Source, Takes, UncheckedCase};
 #[cfg(any(target_family = "wasm", windows))]
 mod host;

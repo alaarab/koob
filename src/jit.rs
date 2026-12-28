@@ -314,6 +314,7 @@ fn param(float: bool) -> AbiParam {
 
 /// What a program that runs the code from inside itself needs.
 pub struct Embed {
+    pub(crate) kernel: Option<crate::kernel::Kernel>,
     /// The heap that the code uses. It has to stay as long as the code.
     pub(crate) run: *mut Run,
     /// Functions of that program that take the place of some of these, by address.
@@ -371,6 +372,8 @@ pub fn compile(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, em
 
 fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, embed: Option<Embed>, mut profile: Option<&mut Profile>) -> Code {
     let callable = embed.is_some();
+    let mut embed = embed;
+    let kernel = embed.as_mut().and_then(|e| e.kernel.take());
     let (run, given) = embed.map_or_else(|| (unsafe { jit_first() }, HashMap::new()), |e| (e.run, e.given));
     let mut flags = settings::builder();
     let mut set = |k, v| flags.set(k, v).unwrap();
@@ -451,7 +454,12 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         }
     }
     let called = funcs;
-    let (bodies, kept) = opt::program(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable);
+    let (bodies, kept) = if let Some(kernel) = kernel {
+        locs = kernel.locs;
+        (kernel.bodies, kernel.funcs)
+    } else {
+        opt::program(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable)
+    };
     if let Some(pr) = &mut profile { pr.first_call = locs.0.len() as u32; }
     let funcs = &kept[..];
     debug_assert!(!profiling || bodies.iter().chain(&test_bodies).all(|b| b.origins.is_empty() || b.origins.len() == b.regs.len()));
@@ -898,8 +906,9 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().load(I64, flags, a, 8);
                 self.set(*r, v);
             }
-            Inst::Item(r, list, i, slots, loc) => {
-                let (list, i) = (self.get(*list), self.get(*i));
+            Inst::Item(r, list, index, slots, loc) | Inst::Row(r, list, index, slots, loc) => {
+                let borrowed = matches!(i, Inst::Row(..));
+                let (list, i) = (self.get(*list), self.get(*index));
                 let len = self.b.ins().load(I64, flags, list, 8);
                 let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
                 let (bad, after) = (self.b.create_block(), self.b.create_block());
@@ -912,7 +921,13 @@ impl Gen<'_, '_, '_> {
                 self.b.set_srcloc(SourceLoc::default());
                 self.b.ins().trap(TrapCode::unwrap_user(1));
                 self.b.switch_to_block(after);
-                let v = self.item(list, i, *slots);
+                let v = if borrowed {
+                    let data = self.b.ins().load(I64, flags, list, 0);
+                    let offset = self.b.ins().imul_imm_s(i, *slots as i64);
+                    self.b.ins().iadd(data, offset)
+                } else {
+                    self.item(list, i, *slots)
+                };
                 self.set(*r, v);
             }
             Inst::KnownItem(r, list, i, slots) => {

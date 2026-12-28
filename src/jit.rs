@@ -844,10 +844,13 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().load(I64, flags, a, 8);
                 self.set(*r, v);
             }
-            Inst::Array { out, values, index, put, loc } => {
+            Inst::Bounds(index, n, loc) => {
                 let i = self.get(*index);
-                let len = self.b.ins().iconst(I64, values.len() as i64);
+                let len = self.b.ins().iconst(I64, *n as i64);
                 self.bounds(i, len, *loc, "fail_array");
+            }
+            Inst::Array { out, values, index, put } => {
+                let i = self.get(*index);
                 let bytes = 8 * values.len() as u32;
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
                 let start = self.b.ins().stack_addr(I64, slot, 0);

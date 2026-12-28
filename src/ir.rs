@@ -50,8 +50,10 @@ pub enum Inst {
     Text(R, Rc<str>),
     /// One slot of an outside constant, by declaration and position.
     Table(R, usize, usize),
+    /// Check once per source access, even when the item has no slots at all.
+    Bounds(R, usize, u32),
     /// One column of an inline array. Read one slot or replace it and return the column.
-    Array { out: Vec<R>, values: Vec<R>, index: R, put: Option<R>, loc: u32 },
+    Array { out: Vec<R>, values: Vec<R>, index: R, put: Option<R> },
     /// The address of the description of a list type.
     Desc(R, u32),
     Copy(R, R),
@@ -340,8 +342,8 @@ struct Head {
 /// Where a changeable value is.
 #[derive(Clone)]
 enum Home {
-    /// Parent storage, array type, index, first slot within the item, source location.
-    Array(Box<Home>, u32, R, usize, u32),
+    /// Parent storage, array type, index, first slot within the item.
+    Array(Box<Home>, u32, R, usize),
     Regs(Vec<R>),
     /// The address of an item, the type of its list, and which of its slots is the first.
     Memory(R, u32, u32),
@@ -975,7 +977,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             l.emit(Inst::If(more, vec![], vec![Inst::Break]));
             let regs = match v.ty {
                 Ty::Array(a) => {
-                    let at = Home::Array(Box::new(Home::Regs(regs.clone())), a, i, 0, loc);
+                    let at = Home::Array(Box::new(Home::Regs(regs.clone())), a, i, 0);
                     l.read(&at, item).regs
                 }
                 Ty::List(kind) => {
@@ -1104,7 +1106,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     /// The parts of a map at `h`: its keys and its values.
     fn map_part(h: &Home, k: usize) -> Home {
         match h {
-            Home::Array(base, a, i, first, loc) => Home::Array(base.clone(), *a, *i, first + k, *loc),
+            Home::Array(base, a, i, first) => Home::Array(base.clone(), *a, *i, first + k),
             Home::Regs(r) => Home::Regs(vec![r[k]]),
             Home::Memory(r, l, o) => Home::Memory(*r, *l, o + k as u32),
         }
@@ -1231,7 +1233,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let (ty, at) = self.p.types.field(s, *f).unwrap();
                 let len = self.p.types.slots(ty).len();
                 (match h {
-                    Home::Array(base, a, i, first, loc) => Home::Array(base, a, i, first + at, loc),
+                    Home::Array(base, a, i, first) => Home::Array(base, a, i, first + at),
                     Home::Regs(r) => Home::Regs(r[at..at + len].to_vec()),
                     Home::Memory(r, l, o) => Home::Memory(r, l, o + at as u32),
                 }, ty)
@@ -1283,20 +1285,22 @@ impl<'p, 'a> Lower<'p, 'a> {
             return match h {
                 Home::Regs(r) => Home::Regs(r[start..start + width].to_vec()),
                 Home::Memory(r, l, at) => Home::Memory(r, l, at + start as u32),
-                Home::Array(base, a, i, first, loc) => Home::Array(base, a, i, first + start, loc),
+                Home::Array(base, a, i, first) => Home::Array(base, a, i, first + start),
             };
         }
-        Home::Array(Box::new(h), a, index, 0, self.loc(line))
+        let loc = self.loc(line);
+        self.emit(Inst::Bounds(index, array.len, loc));
+        Home::Array(Box::new(h), a, index, 0)
     }
     fn read(&mut self, h: &Home, ty: Ty) -> Val {
         let regs = match h {
-            Home::Array(base, a, index, first, loc) => {
+            Home::Array(base, a, index, first) => {
                 let all = self.read(base, Ty::Array(*a));
                 let width = self.p.types.slots(self.p.types.array(*a).item).len();
                 let regs = self.fresh(ty);
                 for (k, &r) in regs.iter().enumerate() {
                     let values = all.regs.iter().skip(first + k).step_by(width).copied().collect();
-                    self.emit(Inst::Array { out: vec![r], values, index: *index, put: None, loc: *loc });
+                    self.emit(Inst::Array { out: vec![r], values, index: *index, put: None });
                 }
                 regs
             }
@@ -1312,7 +1316,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         Val { ty, regs, owned: false }
     }
     fn write(&mut self, h: &Home, from: &[R]) {
-        if let Home::Array(base, a, index, first, loc) = h {
+        if let Home::Array(base, a, index, first) = h {
             let mut all = self.read(base, Ty::Array(*a)).regs;
             let width = self.p.types.slots(self.p.types.array(*a).item).len();
             for (k, &r) in from.iter().enumerate() {
@@ -1323,7 +1327,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     *cell = self.reg(self.regs[r as usize]);
                     out.push(*cell);
                 }
-                self.emit(Inst::Array { out, values, index: *index, put: Some(r), loc: *loc });
+                self.emit(Inst::Array { out, values, index: *index, put: Some(r) });
             }
             return self.write(base, &all);
         }
@@ -1919,7 +1923,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let (ty, at) = self.p.types.field(s, *f).unwrap();
                 let len = self.p.types.slots(ty).len();
                 (match h {
-                    Home::Array(base, a, i, first, loc) => Home::Array(base, a, i, first + at, loc),
+                    Home::Array(base, a, i, first) => Home::Array(base, a, i, first + at),
                     Home::Regs(r) => Home::Regs(r[at..at + len].to_vec()),
                     Home::Memory(r, l, o) => Home::Memory(r, l, o + at as u32),
                 }, ty, holder)
@@ -2160,14 +2164,14 @@ impl<'p, 'a> Lower<'p, 'a> {
         let (code, _) = self.inside(|m| {
             let more = m.bin(Bin::Lt, i, len, loc);
             m.emit(Inst::If(more, vec![], vec![Inst::Break]));
-            let at = Home::Array(Box::new(Home::Regs(xs.regs.clone())), a, i, 0, loc);
+            let at = Home::Array(Box::new(Home::Regs(xs.regs.clone())), a, i, 0);
             let x = m.read(&at, array.item);
             m.live.push(Live { name: each.map(|e| e.0), ty: x.ty, regs: x.regs.clone(), owned: false });
             let v = each.map_or(x, |e| m.expr(e.1, made));
             match ty {
                 Ty::Array(to) => {
                     let v = m.own(v);
-                    let place = Home::Array(Box::new(Home::Regs(out.clone())), to, i, 0, loc);
+                    let place = Home::Array(Box::new(Home::Regs(out.clone())), to, i, 0);
                     m.write(&place, &v.regs);
                 }
                 Ty::Bool => {

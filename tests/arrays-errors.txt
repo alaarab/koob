@@ -74,3 +74,11 @@ const I = size()
 function size(): int { return 2 }
 function f(a: int[2]): int { return a[I] }
 => 3: index 2 is outside int[2]. Its indexes go from 0 to 1
+---
+type Empty = {}
+function bad(i: int): Empty {
+  let a: Empty[2] = fill({})
+  return a[i]
+}
+const BAD = bad(3)
+=> 4: while computing `BAD`: there is no item 3 in an array of 2

@@ -173,7 +173,8 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             f(a, false);
             f(b, false);
         }
-        Inst::Array { out, values, index, put, .. } => {
+        Inst::Bounds(index, ..) => f(index, false),
+        Inst::Array { out, values, index, put } => {
             f(index, false);
             values.iter_mut().chain(put).for_each(|r| f(r, false));
             out.iter_mut().for_each(|r| f(r, true));
@@ -302,7 +303,7 @@ fn inside(code: &mut [Inst], site: u32, locs: &mut Locs, last: &mut (u32, u32)) 
             Inst::Loop(x, _) => inside(x, site, locs, last),
             Inst::Runtime(_, _, _, at) if *at == NO_CALL => *at = site,
             Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, _, _, _, at)
-            | Inst::Array { loc: at, .. } | Inst::Item(_, _, _, _, at) | Inst::Call(_, _, _, at) | Inst::Runtime(_, _, _, at) => {
+            | Inst::Bounds(_, _, at) | Inst::Item(_, _, _, _, at) | Inst::Call(_, _, _, at) | Inst::Runtime(_, _, _, at) => {
                 if last.0 != *at {
                     *last = (*at, locs.add(locs.0[*at as usize], Site::Inside(*at, site)));
                 }
@@ -852,7 +853,8 @@ impl<'p, 'a> Opt<'p, 'a> {
             Inst::If(c, x, y) => self.branch(out, c, x, y),
             Inst::Loop(code, at) => self.repeat(out, code, at),
             Inst::Break | Inst::Continue => out.push(i),
-            Inst::Array { out: results, values, index, put, loc } => {
+            Inst::Bounds(index, n, loc) => out.push(Inst::Bounds(self.best(index), n, loc)),
+            Inst::Array { out: results, values, index, put } => {
                 let index = self.best(index);
                 let put = put.map(|r| self.best(r));
                 let values: Vec<_> = values.into_iter().map(|r| self.best(r)).collect();
@@ -860,7 +862,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                     let v = self.value();
                     self.set(r, v);
                 }
-                out.push(Inst::Array { out: results, values, index, put, loc });
+                out.push(Inst::Array { out: results, values, index, put });
             }
             Inst::Given(outs, f, args) => {
                 let args = args.into_iter().map(|a| self.best(a)).collect();

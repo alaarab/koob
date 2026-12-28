@@ -1222,6 +1222,7 @@ jobs["numbers as text"] = needs_node(lambda: run("node", "tests/numbers.mjs", co
 jobs["Rust documentation examples"] = lambda: run("cargo", "test", "-q", "--release", "--doc").strip().splitlines()[-1]
 jobs["typing in an editor"] = lambda: run(sys.executable, "tests/editor.py", compiler).strip()
 jobs["shared rename"] = lambda: run(sys.executable, "tests/shared_rename.py", compiler).strip()
+jobs["member completion"] = lambda: run(sys.executable, "tests/completion.py", compiler).strip()
 jobs["borrowed rows"] = borrowed_rows
 jobs["code that is built into a program"] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()

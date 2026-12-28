@@ -197,6 +197,7 @@ impl Server {
                 json!({
                     "capabilities": {
                         "textDocumentSync": { "openClose": true, "change": 1, "save": true },
+                        "completionProvider": {"triggerCharacters": ["."]},
                         "definitionProvider": true,
                         "referencesProvider": true,
                         "renameProvider": { "prepareProvider": true },
@@ -224,6 +225,8 @@ impl Server {
                 self.programs.values_mut().for_each(|p| p.changed = true);
                 Value::Null
             }
+            ("textDocument/completion", Some(f)) => self.program(f)
+                .and_then(|p| p.members(f, &q["position"])).unwrap_or_else(|| json!([])),
             ("textDocument/rename", Some(f)) => match self.rename(f, q) {
                 Ok(result) => result,
                 Err(message) => return send(json!({"id": m["id"], "error": {"code": -32602, "message": message}})),
@@ -437,5 +440,57 @@ fn record_fields(p: &crate::check::Program, names: &syntax::Names, targets_by_si
                 }
             }
         }
+    }
+}
+
+impl Program {
+    /// Check a copy without running tests or changing marks on the real file.
+    fn members(&self, path: &Path, pos: &Value) -> Option<Value> {
+        use crate::check::Ty;
+        use std::rc::Rc;
+        let text = self.project.open.get(path).cloned().or_else(|| std::fs::read_to_string(path).ok())?;
+        let (at, full, prefix) = syntax::member_source(&text, pos["line"].as_u64()? as usize, pos["character"].as_u64()? as usize)?;
+        let mut project = Project::open(self.project.dir.to_str()?, false);
+        project.names.locate = true;
+        project.open.clone_from(&self.project.open);
+        for source in [full, prefix] {
+            project.open.insert(path.into(), source);
+            project.refresh().ok()?;
+            let target = project.documents().find(|d| d.1 == path).and_then(|(file, _, _, sites, _)| {
+                let index = sites.all.iter().position(|s| s.byte == at && s.role == syntax::sites::Role::Field)?;
+                Some((file, index as u32 + 1))
+            });
+            let Some((file, site)) = target else { continue };
+            let result = Rc::new(std::cell::RefCell::new(None));
+            let out = result.clone();
+            project.names.member = Some((file, site, Rc::new(move |p, ty| {
+                let mut items = vec![];
+                let methods: &[&str] = match ty {
+                    Ty::List(l) => {
+                        items.push(json!({"label": "length", "kind": 10}));
+                        if p.types.item(l) == Ty::Text { items.push(json!({"label": "join", "kind": 2})); }
+                        &["at", "push", "pop", "shift", "splice", "slice", "map", "filter", "reduce", "forEach",
+                          "sort", "sortBy", "reverse", "findIndex", "indexOf", "includes", "some", "every", "sum"]
+                    }
+                    Ty::Map(_) => {
+                        for name in ["length", "keys", "values"] { items.push(json!({"label": name, "kind": 10})); }
+                        &["get", "has"]
+                    }
+                    Ty::Struct(s) => {
+                        for field in &p.types.structs[s as usize].fields {
+                            items.push(json!({"label": p.names.plain(field.0), "kind": 5}));
+                        }
+                        &[]
+                    }
+                    _ => &[],
+                };
+                items.extend(methods.iter().map(|name| json!({"label": name, "kind": 2})));
+                *out.borrow_mut() = Some(Value::Array(items));
+            })));
+            // The surrounding expression may still be incomplete or expect another type.
+            let _ = project.problems(|_| {});
+            if let Some(items) = result.take() { return Some(items); }
+        }
+        None
     }
 }

@@ -2871,6 +2871,10 @@ impl<'p, 'a> Checker<'p, 'a> {
                     }
                 }
                 let t = self.expr(x, Ty::Unit)?;
+                #[cfg(live)]
+                if let Some((file, site, report)) = &p.names.member {
+                    if *file == self.file && *site == e.site { report(p, t); }
+                }
                 if *f == p.len && matches!(t, Ty::Text | Ty::List(_) | Ty::Map(_)) {
                     return Ok(Ty::Int);
                 }

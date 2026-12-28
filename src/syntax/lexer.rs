@@ -308,3 +308,40 @@ pub(super) fn columns(src: &str, toks: &[(Tok, u32)]) -> Vec<(u32, usize)> {
         (column, at)
     }).collect()
 }
+
+/// Put a field at the cursor for a temporary check. A comment or a string
+/// swallows the probe, so it cannot be mistaken for a member access.
+/// The prefix alone also works while the enclosing blocks are unfinished.
+#[cfg(live)]
+pub(crate) fn member_source(src: &str, line: usize, col: usize) -> Option<(usize, String, String)> {
+    let mut lines = src.split_inclusive('\n');
+    let mut at = 0;
+    for _ in 0..line { at += lines.next()?.len(); }
+    let mut units = 0;
+    for c in lines.next()?.chars() {
+        if units >= col || c == '\n' { break; }
+        units += c.len_utf16();
+        at += c.len_utf8();
+    }
+    if units != col { return None; }
+    let probe = format!("{}_member", &src[..at]);
+    let tokens = lex(&probe).ok()?;
+    let [before @ .., (Tok::P("."), _), (Tok::Ident(word), _), (Tok::End, _)] = tokens.as_slice() else { return None };
+    let start = word.as_ptr() as usize - probe.as_ptr() as usize;
+    if start + word.len() != probe.len() { return None; }
+    let mut close = Vec::new();
+    for (token, _) in before {
+        match token {
+            Tok::P("(") => close.push(')'),
+            Tok::P("[") => close.push(']'),
+            Tok::P("{") => close.push('}'),
+            Tok::P(")" | "]" | "}") => { close.pop()?; }
+            _ => {}
+        }
+    }
+    let mut prefix = format!("{}length", &src[..start]);
+    while src.as_bytes().get(at).is_some_and(|&b| IN_NAME[b as usize]) { at += 1; }
+    let full = format!("{prefix}{}", &src[at..]);
+    prefix.extend(close.into_iter().rev());
+    Some((start, full, prefix))
+}

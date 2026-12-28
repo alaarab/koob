@@ -10,7 +10,7 @@ pub mod sites;
 pub mod rewrite;
 mod lexer;
 #[cfg(live)]
-pub(crate) use lexer::identifier;
+pub(crate) use lexer::{identifier, member_source};
 use lexer::{lex, Lexer, Tok};
 
 pub type Sym = u32;
@@ -19,6 +19,9 @@ pub type Sym = u32;
 pub struct Names {
     /// Only the editor needs source positions and inferred local types.
     pub locate: bool,
+    /// A temporary editor check asks for the receiver at one field site.
+    #[cfg(live)]
+    pub member: Option<(usize, u32, Rc<dyn Fn(&crate::check::Program, Ty)>)>,
     /// Functions in checked files outside the current editor check. Their names
     /// still take part in spelling suggestions.
     pub suggestions: Vec<Sym>,

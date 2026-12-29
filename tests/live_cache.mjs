@@ -170,7 +170,7 @@ case "${tool} $*" in
   "wasm-ld "*) echo link >> "$LOG"; exec "$REAL_LINKER" "$@" ;;
   "clang "*--export=__stack_pointer*)
     if test -n "$INTERRUPT" && ! test -e "$INTERRUPT"; then
-      touch "$INTERRUPT"
+      : > "$INTERRUPT"
       kill -TERM $$
     fi
     echo whole >> "$LOG" ;;

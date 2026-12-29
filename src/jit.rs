@@ -336,7 +336,7 @@ impl Code {
             let more = count - sites.len().min(12);
             let last = if more > 0 { sites.len() - 6 } else { sites.len() };
             for (k, &site) in sites.iter().enumerate() {
-                if (6..last).contains(&k) { continue }
+                if more > 0 && (6..last).contains(&k) { continue }
                 if k == last {
                     why += &format!("\n  ... {more} call{} omitted ...", if more == 1 { "" } else { "s" });
                 }

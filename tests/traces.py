@@ -191,6 +191,13 @@ function press(n: int): int {
         call = "  in press, called from FILE:5"
         last = "  in press, called from FILE:7"
         check("page run " + mode, page + 'function main() { const n = press(0) }', [failure, last], **env)
+        for depth in range(5, 20):
+            frames = [call] * depth + [last]
+            if len(frames) > 12:
+                missing = len(frames) - 12
+                frames[6:-6] = [f"  ... {missing} call{'s' if missing > 1 else ''} omitted ..."]
+            check(None, page + f'test("calls", () => {{ const n = press({depth}) }})',
+                  [failure, *frames], "test", **env)
         check("page test " + mode, page + 'test("calls", () => { const n = press(20) })',
               [failure, *([call] * 6), "  ... 9 calls omitted ...", *([call] * 5), last], "test", **env)
     check("callback", """function apply(f: (x: int) => int): int { return f(0) }

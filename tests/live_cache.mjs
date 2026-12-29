@@ -256,6 +256,19 @@ function draw(w: int) uses Canvas { clear(w) }
       await edit("x", 3, 3, 17);
       await waitFor(() => routes.split("base: optimized").length === 3, "both optimized saves");
       assert.equal(log(), started);
+      // A change that needs clang leaves a quick object in the cache.
+      // That group too should finish optimizing while the game runs.
+      await edit("int(Math.sin(x))", 3, 3, 7);
+      await waitFor(() => routes.split("base: ready").length === 3, "optimized fallback");
+      const full = log();
+      await edit("int(Math.min(Math.sin(x), 0.0))", 3, 3, 7);
+      assert(!log().slice(full.length).includes("whole"));
+      assert(log().slice(full.length).includes("link\n"));
+      await waitFor(() => routes.split("base: ready").length === 4, "optimized changed group");
+      const rebuilt = log();
+      await edit("int(Math.min(Math.sin(x), 0.0))", 4, 3, 8);
+      await waitFor(() => routes.split("base: optimized").length === 4, "save after fallback");
+      assert.equal(log(), rebuilt);
     }
     // Two callers of a small rule must both see its replacement. Even
     // after changing the code's size, settings still have their own slot.

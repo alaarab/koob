@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 struct Piece {
     code: String,
     object: OnceLock<Vec<u8>>,
+    // A fallback can need this group before the optimized copy is ready.
+    quick: OnceLock<Vec<u8>>,
     optimize: bool,
 }
 
@@ -29,12 +31,17 @@ pub(crate) struct Groups {
 }
 
 impl Piece {
+    fn available(&self) -> Option<&Vec<u8>> {
+        self.object.get().or_else(|| self.quick.get())
+    }
+
     fn compile(&self, background: Option<&Mutex<Work>>) -> Option<()> {
         let mut cmd = Command::new("clang");
         cmd.args(SHARED).args(["--target=wasm32", "-mbulk-memory", "-nostdlib", "-c", "-", "-o", "-"]);
         if background.is_some() && self.optimize { cmd.arg("-O1"); }
         let bytes = run(cmd, self.code.as_bytes(), background)?;
-        let _ = self.object.set(bytes);
+        let target = if self.optimize && background.is_none() { &self.quick } else { &self.object };
+        let _ = target.set(bytes);
         Some(())
     }
 }
@@ -119,7 +126,9 @@ impl Groups {
 
     pub(crate) fn start(&mut self) {
         if std::mem::replace(&mut self.work.lock().unwrap().started, true) { return; }
-        let missing: Vec<_> = self.pieces.iter().rev().filter(|p| p.object.get().is_none()).cloned().collect();
+        let missing: Vec<_> = self.pieces.iter().rev().filter(|p| {
+            p.object.get().is_none() && (self.linker.is_some() || p.quick.get().is_none())
+        }).cloned().collect();
         let finish = self.finish.take();
         if missing.is_empty() { return; }
         let work = self.work.clone();
@@ -157,18 +166,18 @@ impl Groups {
         self.pieces = files.into_iter().enumerate().map(|(i, code)| {
             let runtime = i + 1 == count;
             if let Some(p) = self.pieces.get(i).filter(|p| same && p.code == code) {
-                if p.object.get().is_some() { return p.clone(); }
+                if p.available().is_some() { return p.clone(); }
             } else {
                 changed += 1;
                 whole |= runtime;
             }
-            Arc::new(Piece { code, optimize: !runtime, object: OnceLock::new() })
+            Arc::new(Piece { code, optimize: !runtime, quick: OnceLock::new(), object: OnceLock::new() })
         }).collect();
         // On the tower game six groups still cost fewer instructions than
         // a whole compile. Seven cost more. Rebuild a changed runtime with
         // the game, since a change of state usually affects both.
         if whole || changed > 6 || count == 0 { return false; }
-        let missing: Vec<_> = self.pieces.iter().rev().filter(|p| p.object.get().is_none()).collect();
+        let missing: Vec<_> = self.pieces.iter().rev().filter(|p| p.available().is_none()).collect();
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(missing.len());
         let queue = Mutex::new(missing.into_iter());
         let ready = std::thread::scope(|s| {
@@ -187,7 +196,7 @@ impl Groups {
         self.pieces.iter().enumerate().all(|(i, p)| {
             let path = dir.join(format!("{i}.o"));
             cmd.arg(&path);
-            std::fs::write(path, p.object.get().unwrap()).is_ok()
+            std::fs::write(path, p.available().unwrap()).is_ok()
         }) && cmd.arg("-o").arg(wasm).status().is_ok_and(|s| s.success())
     }
 }

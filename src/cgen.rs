@@ -290,7 +290,7 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
             o.line = locs.0.len().to_string();
             locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
         }
-        if groups.as_ref().is_some_and(|g| g.direct) && b.rule() {
+        if groups.as_ref().is_some_and(|g| g.direct) && b.params <= 998 {
             writeln!(o.code, "__attribute__((noinline, export_name(\"rule{i}\")))").unwrap();
         }
         o.func(i, b);

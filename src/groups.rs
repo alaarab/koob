@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 struct Piece {
     code: String,
     object: OnceLock<Vec<u8>>,
-    runtime: bool,
+    optimize: bool,
 }
 
 #[derive(Default)]
@@ -33,7 +33,7 @@ impl Piece {
         // Spend time optimizing only while idle.
         // A caller must not learn anything about a replaceable function
         // from its current definition, even when clang could fold the call.
-        if background.is_some() && !self.runtime && !self.code.contains("noinline, export_name") { cmd.arg("-O1"); }
+        if background.is_some() && self.optimize { cmd.arg("-O1"); }
         if background.is_some() {
             #[cfg(unix)]
             {
@@ -110,7 +110,7 @@ impl Groups {
         }
     }
 
-    pub(super) fn build(&mut self, tool: blake3::Hash, files: Vec<String>, linker: &Path, wasm: &Path) -> bool {
+    pub(super) fn build(&mut self, tool: blake3::Hash, direct: bool, files: Vec<String>, linker: &Path, wasm: &Path) -> bool {
         self.stop();
         let count = files.len();
         let same = self.tool.replace(tool) == Some(tool) && self.pieces.len() == count;
@@ -126,7 +126,7 @@ impl Groups {
                 changed += 1;
                 whole |= runtime;
             }
-            Arc::new(Piece { code, runtime, object: OnceLock::new() })
+            Arc::new(Piece { code, optimize: !runtime && !direct, object: OnceLock::new() })
         }).collect();
         // On the tower game six groups still cost fewer instructions than
         // a whole compile. Seven cost more. Rebuild a changed runtime with
@@ -147,6 +147,7 @@ impl Groups {
         if !ready { return false; }
         let dir = wasm.parent().unwrap();
         let mut cmd = super::wasm_linker(linker);
+        if direct { cmd.arg("--export=__stack_pointer"); }
         self.pieces.iter().enumerate().all(|(i, p)| {
             let path = dir.join(format!("{i}.o"));
             cmd.arg(&path);

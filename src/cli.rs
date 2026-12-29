@@ -504,7 +504,9 @@ impl Page {
 
     pub(crate) fn build(mut self, dir: &Path, level: &str, live: bool, cache: &mut Wasm) -> Result<(String, web::Parts), String> {
         let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib"];
-        let link = ["-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
+        let mut link = vec!["-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }];
+        if self.groups.direct { link.push("-Wl,--export=__stack_pointer"); }
+        link.push("-o");
         let tools = if live && matches!(self.edit, Edit::Clang(_)) { wasm_key(&self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
         let mut key = tools.as_ref().map(|t| t.0);
         let array = self.settings();
@@ -539,13 +541,13 @@ impl Page {
                     let program = clang_name();
                     let compile = [&SHARED[..], &flags, &["-c"]].concat();
                     objects::build(own, &program, &compile, std::slice::from_ref(&self.code), |files| {
-                        start_clang(std::process::Command::new(&program).args(files).args(flags).args(link).arg(&wasm))
+                        start_clang(std::process::Command::new(&program).args(files).args(flags).args(&link).arg(&wasm))
                     })
                 } else {
                     let linked = tools.as_ref().is_some_and(|(_, linker, tool)| {
                         if std::env::var_os("CLANG").is_some() { return false; }
                         let (code, settings) = self.code.split_at(end);
-                        cache.groups.build(*tool, self.groups.sources(code, settings), linker, &wasm)
+                        cache.groups.build(*tool, self.groups.direct, self.groups.sources(code, settings), linker, &wasm)
                     });
                     let c = own.join("game.c");
                     linked || std::fs::write(&c, &self.code).is_ok() && clang(&[&flags[..], &link, &[wasm.to_str().unwrap()]].concat(), &c)

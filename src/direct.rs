@@ -60,6 +60,7 @@ impl GameCode {
 #[derive(Default)]
 pub(super) struct Symbols {
     imports: usize,
+    stack: Option<usize>,
     names: HashMap<String, usize>,
 }
 
@@ -144,7 +145,9 @@ impl Symbols {
                 let name = std::str::from_utf8(take(&mut input)?).ok()?;
                 let kind = byte(&mut input)?;
                 let index = number(&mut input)?;
-                if kind == 0 && name.starts_with("rule") {
+                if kind == 3 && name == "__stack_pointer" {
+                    symbols.stack = Some(index);
+                } else if kind == 0 && name.starts_with("rule") {
                     symbols.names.insert(name.to_owned(), index);
                 } else {
                     public.push(&before[..before.len() - input.len()]);
@@ -158,8 +161,8 @@ impl Symbols {
         Some(symbols)
     }
 
-    fn emit(&self, code: &[Inst], out: &mut Vec<u8>) -> Option<()> {
-        let local = |out: &mut Vec<u8>, r| { out.push(0x20); uint(out, r as usize); };
+    fn emit(&self, code: &[Inst], out: &mut Vec<u8>, first: usize) -> Option<()> {
+        let local = |out: &mut Vec<u8>, r| { out.push(0x20); uint(out, first + r as usize); };
         let call = |out: &mut Vec<u8>, name: &str| {
             out.push(0x10);
             uint(out, *self.names.get(name)?);
@@ -201,21 +204,65 @@ impl Symbols {
                 Inst::If(r, ref yes, ref no) => {
                     local(out, r);
                     out.extend([0x50, 0x04, 0x40]); // i64.eqz, if
-                    self.emit(no, out)?;
+                    self.emit(no, out, first)?;
                     out.push(0x05);
-                    self.emit(yes, out)?;
+                    self.emit(yes, out, first)?;
                     out.push(0x0b);
                     continue;
                 }
-                Inst::Return(ref values) if values.len() == 1 => {
-                    local(out, values[0]);
+                Inst::Call(ref results, f, ref args, _) => {
+                    // A struct result is an extra first argument. Give the
+                    // callee a fresh aligned area even on a recursive call.
+                    let frame = results.len() > 1;
+                    let size = (results.len() * 8).next_multiple_of(16) as i64;
+                    if frame {
+                        out.push(0x23);
+                        uint(out, self.stack?);
+                        out.push(0x41);
+                        signed(out, size);
+                        out.extend([0x6b, 0x24]);
+                        uint(out, self.stack?);
+                        out.push(0x23);
+                        uint(out, self.stack?);
+                    }
+                    for &r in args { local(out, r); }
+                    call(out, &format!("rule{f}"))?;
+                    for (k, &r) in results.iter().enumerate() {
+                        if frame {
+                            out.push(0x23);
+                            uint(out, self.stack?);
+                            out.extend([0x29, 3]);
+                            uint(out, k * 8);
+                        }
+                        out.push(0x21);
+                        uint(out, first + r as usize);
+                    }
+                    if frame {
+                        out.push(0x23);
+                        uint(out, self.stack?);
+                        out.push(0x41);
+                        signed(out, size);
+                        out.extend([0x6a, 0x24]);
+                        uint(out, self.stack?);
+                    }
+                    continue;
+                }
+                Inst::Return(ref values) => {
+                    for (k, &r) in values.iter().enumerate() {
+                        if first != 0 { out.extend([0x20, 0]); }
+                        local(out, r);
+                        if first != 0 {
+                            out.extend([0x37, 3]);
+                            uint(out, k * 8);
+                        }
+                    }
                     out.push(0x0f);
                     continue;
                 }
                 _ => return None,
             };
             out.push(0x21);
-            uint(out, dest as usize);
+            uint(out, first + dest as usize);
         }
         Some(())
     }
@@ -227,14 +274,18 @@ impl Symbols {
             // Includes every location operand. If one shifts in a function
             // we can't encode, rebuild instead of keeping a stale failure.
             if a == b { continue; }
-            if !a.rule() || !b.rule() || a.params != b.params || b.regs.contains(&true) {
-                return Err("function or signature");
+            if a.params != b.params || a.returns != b.returns || a.regs[..a.params] != b.regs[..b.params]
+                || (0..a.params as u32).any(|r| a.is_single(r) != b.is_single(r)) {
+                return Err("signature");
+            }
+            if b.params > 998 || b.regs.contains(&true) || b.returns.contains(&true) {
+                return Err("packed or float");
             }
             let index = self.names.get(&format!("rule{i}")).and_then(|n| n.checked_sub(self.imports)).ok_or("symbol")?;
             let mut code = vec![1];
             uint(&mut code, b.regs.len() - b.params);
             code.push(0x7e);
-            self.emit(&b.code, &mut code).ok_or("instruction")?;
+            self.emit(&b.code, &mut code, usize::from(b.returns.len() > 1)).ok_or("instruction")?;
             code.extend([0, 0x0b]); // unreachable after a return, end
             changes.insert(index, code);
         }
@@ -295,11 +346,11 @@ mod tests {
     fn checked_arithmetic_needs_its_helper() {
         let mut symbols = Symbols::default();
         let code = [Inst::Bin(Bin::Sub, 2, 0, 1, 64)];
-        assert!(symbols.emit(&code, &mut vec![]).is_none());
+        assert!(symbols.emit(&code, &mut vec![], 0).is_none());
         symbols.names.insert("rule_sub".into(), 129);
         let mut bytes = vec![];
-        symbols.emit(&code, &mut bytes).unwrap();
+        symbols.emit(&code, &mut bytes, 0).unwrap();
         assert_eq!(bytes, [0x20, 0, 0x20, 1, 0x41, 0xc0, 0, 0x10, 0x81, 1, 0x21, 2]);
-        assert!(symbols.emit(&[Inst::Bin(Bin::Div, 2, 0, 1, 0)], &mut vec![]).is_none());
+        assert!(symbols.emit(&[Inst::Bin(Bin::Div, 2, 0, 1, 0)], &mut vec![], 0).is_none());
     }
 }

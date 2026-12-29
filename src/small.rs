@@ -184,6 +184,7 @@ pub fn body(p: &Program, b: &mut Body, all: &Reads) {
     if !any {
         return;
     }
+    filters(&mut b.code);
     if let Some(plan) = plan(p, b, all) {
         let mut code = Vec::with_capacity(b.code.len() + plan.start.len());
         code.extend(plan.start.iter().cloned());
@@ -192,6 +193,43 @@ pub fn body(p: &Program, b: &mut Body, all: &Reads) {
         b.code = code;
         b.new_origins();
         remove_unused(b);
+    }
+}
+
+/// In `row.xs = row.xs.filter(...)`, the store through the very same address means the row
+/// is already writable. Nothing between the load and the store may see the old items except
+/// the filter itself. As it goes forward, it only writes at or behind the item just read.
+/// `reuse` still allocates if another owner holds the list or its items contain references.
+fn filters(code: &mut [Inst]) {
+    for k in 0..code.len() {
+        match &mut code[k] {
+            Inst::If(_, x, y) => {
+                filters(x);
+                filters(y);
+            }
+            Inst::Loop(x, _) => filters(x),
+            Inst::Runtime(_, "cut", ..) if k >= 8 => {
+                use Inst::*;
+                let [Load(xs, row, field), Len(n, a), Desc(d, _), Runtime(Some(out), name @ "list", args, _),
+                    Int(_, 1), Copy(i, _), Copy(_, _), Loop(body, _), Runtime(Some(result), _, cut, _),
+                    Runtime(None, "release", old, _), Store(to, slot, value), ..] = &mut code[k - 8..] else { continue };
+                if row != to || field != slot || result != value || xs != a || old[0] != *xs || args != &[*d, *n] || cut[0] != *out {
+                    continue;
+                }
+                // A predicate that looks up even one other item could read an overwritten value.
+                let [Bin(_, _, _, _, _), If(_, yes, no), KnownItem(item, list, index, _), rest @ ..] = body.as_slice() else { continue };
+                if list == xs && index == i && yes.is_empty() && matches!(no.as_slice(), [Break]) && rest.iter().all(|op| match op {
+                    Load(_, at, _) => at == item,
+                    KnownItem(_, list, ..) => list == out,
+                    Int(..) | Float(..) | Bin(..) | Un(..) | Copy(..) | Store(..) => true,
+                    _ => false,
+                }) {
+                    *name = "reuse";
+                    *args = vec![*xs, *d];
+                }
+            }
+            _ => {}
+        }
     }
 }
 

@@ -32,11 +32,13 @@ pub fn run(seed: i64) -> i64 {
         rng = (rng * 48271) % 2147483647;
         rng
     };
-    let mut discs: [Disc; 64] = std::array::from_fn(|_| {
-        let r = next();
-        let at = Point { x: (r % 1024) as f64, y: ((r >> 10) % 1024) as f64 };
-        Disc { at, radius: 4.0 + ((r >> 20) % 16) as f64, hp: 20 }
-    });
+    let mut discs: Vec<Disc> = (0..64)
+        .map(|_| {
+            let r = next();
+            let at = Point { x: (r % 1024) as f64, y: ((r >> 10) % 1024) as f64 };
+            Disc { at, radius: 4.0 + ((r >> 20) % 16) as f64, hp: 20 }
+        })
+        .collect();
     let mut result = 0;
     for _ in 0..24 {
         for _ in 0..64 {
@@ -50,7 +52,7 @@ pub fn run(seed: i64) -> i64 {
                 let mut first: Option<(usize, f64)> = None;
                 for (i, disc) in discs.iter().enumerate().filter(|(_, d)| d.hp > 0) {
                     if let Some(t) = touch(at, step, disc) {
-                        if first.is_none_or(|(_, best)| t < best) {
+                        if first.map_or(true, |(_, best)| t < best) {
                             first = Some((i, t));
                         }
                     }

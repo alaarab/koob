@@ -1395,6 +1395,18 @@ def guide():
     return f"{len(blocks)} guide programs and {len(programs)} README examples"
 
 
+def mingw_runtime():
+    if not shutil.which("clang"):
+        return "skipped, because it needs clang"
+    check = ["clang", "--target=x86_64-w64-mingw32", "-fsyntax-only"]
+    probe = subprocess.run([*check, "-x", "c", "-"], input=b"#include <_mingw.h>\n#include <windows.h>\n", capture_output=True, timeout=15)
+    if probe.returncode:
+        return "skipped, because clang needs the MinGW headers"
+    for flags in ([], ["-DHOSTED"], ["-DJIT"]):
+        run(*check, *flags, "src/runtime.c", timeout=15)
+    return "clang accepts the Windows runtime for built programs, hosts and the JIT"
+
+
 def runtime_work(test="runtime"):
     with tempfile.TemporaryDirectory() as d:
         program = pathlib.Path(d) / f"{test}.exe"
@@ -1636,6 +1648,7 @@ def windows_lines():
 jobs["line breaks of Windows"] = windows_lines
 jobs["speed of an executable"] = speed
 jobs["runtime work"] = runtime_work
+jobs["MinGW runtime"] = mingw_runtime
 jobs["saving in a web page"] = needs_node(save_web)
 jobs["numbers as text"] = needs_node(lambda: run("node", "tests/numbers.mjs", compiler, name).strip())
 jobs["Rust documentation examples"] = lambda: run("cargo", "test", "-q", "--release", "--doc").strip().splitlines()[-1]

@@ -32,6 +32,7 @@ typedef unsigned long uintptr_t;
 #if defined(_MSC_VER) && !defined(JIT) && !defined(HOSTED)
 #pragma comment(lib, "shell32")
 #endif
+#include <errno.h>
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>

@@ -199,6 +199,20 @@ test("extra", () => { expect(true) })`;
   writeFileSync(file, app);
   await tab.waitForFunction(() => document.getElementById("error").hidden);
   assert(await tab.evaluate(() => window.kept === document.querySelector("main")));
+  // Another server counts from the start again, so a tab that lost its server asks for the game.
+  await tab.route("**/next?after=*", (route, i) => route.abort(), { times: 1 });
+  writeFileSync(file, app.replace("expect(true)", "expect(1 == 1)"));
+  await tab.waitForFunction(() => !window.kept && document.querySelector("main"));
+  // A page that stopped works again after any save, also one that changes only a test.
+  const stops = app.replace("<main>{app.n}</main>", `<main><p>{app.n}</p>
+  <button onClick={() => app.n = [8][app.n]}>stop</button><button onClick={() => app.n = app.n + 1}>up</button></main>`);
+  writeFileSync(file, stops);
+  await tab.getByText("stop").click();
+  await tab.waitForFunction(() => document.getElementById("error").textContent.includes("The page stopped"));
+  writeFileSync(file, stops.replace("expect(true)", "expect(2 == 2)"));
+  await tab.waitForFunction(() => document.getElementById("error").hidden);
+  await tab.getByText("up").click();
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "2");
   writeFileSync(folder + "/style.css", "main { color: rgb(11, 22, 33) }");
   await tab.waitForFunction(() => document.querySelector("main") && getComputedStyle(document.querySelector("main")).color === "rgb(11, 22, 33)");
   await browser.close();

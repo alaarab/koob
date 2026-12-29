@@ -573,8 +573,10 @@ impl Page {
         // A new small rule has no slot in this game. Let the normal
         // optimizer put it into its callers, which we compare on every save.
         let previous = cache.base.as_ref().filter(|(id, _, game)| Some(*id) == tool && game.same_entries(&roots, prog.single));
-        let kernel = cgen::lower(prog, &funcs, &target, live.then_some(&mut numbers), |i| {
-            separate && previous.is_none_or(|(_, symbols, _)| symbols.has_rule(i))
+        let kernel = cgen::lower(prog, &funcs, &target, live.then_some(&mut numbers), |i, body| {
+            // A recursive rule will need a slot anyway. Inlining one level
+            // only on its first save would change the next identical build.
+            separate && previous.is_none_or(|(_, symbols, _)| symbols.has_rule(i) || crate::opt::recursive(body, i))
         });
         let mut game = None;
         let mut edit = Edit::Clang(if app { "html" } else if !separate { "compiler options" } else { "no integer rules" });

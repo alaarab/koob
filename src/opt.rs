@@ -50,7 +50,7 @@ const NO_EFFECT: [&str; 4] = ["list_eq", "rows_eq", "hash_list", "last"];
 /// Optimizes all of a program's functions, and leaves out the ones that no code calls any
 /// more. `needed` says which have to stay.
 pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body], needed: impl Fn(usize) -> bool, share: bool) -> (Vec<Body>, Vec<usize>) {
-    let (mut bodies, funcs) = with_memo(p, locs, funcs, bodies, tests, needed, share, None, |_| false);
+    let (mut bodies, funcs) = with_memo(p, locs, funcs, bodies, tests, needed, share, None, |_, _| false);
     // Only native executables get a second version of a relative window.
     // Live code expands short loops directly while emitting instructions.
     if share && std::env::var_os("SKIP_OPTIMIZER").is_none() {
@@ -61,7 +61,7 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
 
 pub fn with_memo(
     p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body],
-    needed: impl Fn(usize) -> bool, share: bool, memo: Option<&HashSet<usize>>, separate: impl Fn(usize) -> bool,
+    needed: impl Fn(usize) -> bool, share: bool, memo: Option<&HashSet<usize>>, separate: impl Fn(usize, &Body) -> bool,
 ) -> (Vec<Body>, Vec<usize>) {
     // The tests compare each random program with what it does without this.
     if std::env::var_os("SKIP_OPTIMIZER").is_some() {
@@ -90,7 +90,7 @@ pub fn with_memo(
                 // allowance. In an embedded script every remaining call
                 // consumes a step, so both backends keep the usual limit.
                 let slots = if share && b.returns.len() > 2 { b.params + b.returns.len() } else { 0 };
-                small[k] = !(b.rule() && separate(funcs[k])) && !RARE.contains(&&*p.names.get(p.funcs[funcs[k]].1.name))
+                small[k] = !(b.rule() && separate(funcs[k], &b)) && !RARE.contains(&&*p.names.get(p.funcs[funcs[k]].1.name))
                     && size(&b.code) <= SMALL + slots.min(SMALL / 2);
                 done[k] = Some(b);
                 in_order.push(k);
@@ -344,6 +344,12 @@ fn calls(code: &[Inst], f: &mut impl FnMut(usize)) {
         }
     });
 }
+pub fn recursive(body: &Body, i: usize) -> bool {
+    let mut found = false;
+    calls(&body.code, &mut |f| found |= f == i);
+    found
+}
+
 /// Whether the code calls another function of the program.
 pub fn has_calls(code: &[Inst]) -> bool {
     let mut any = false;

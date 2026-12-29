@@ -100,7 +100,7 @@ async function server(direct, initial) {
   mkdirSync(folder);
   const file = join(folder, "game." + parse(compiler).name);
   writeFileSync(file, initial);
-  const env = { ...process.env, NO_OPEN: "1", KOOB_LIVE_ROUTE: "1", CLANG: direct ? undefined : process.env.CLANG || "clang", KEEP_NAMES: undefined };
+  const env = { ...process.env, KOOB_TEST_PRIORITY: "1", NO_OPEN: "1", KOOB_LIVE_ROUTE: "1", CLANG: direct ? undefined : process.env.CLANG || "clang", KEEP_NAMES: undefined };
   const child = spawn(resolve(compiler), ["play", "."], { cwd: folder, env });
   servers.push(child);
   const routes = [];

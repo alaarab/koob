@@ -50,6 +50,8 @@ impl Piece {
 
 fn run(mut cmd: Command, data: &[u8], background: Option<&Mutex<Work>>, file: Option<&Path>) -> Option<Vec<u8>> {
     if background.is_some() {
+        // Tests wait for this work on the same footing as other test jobs.
+        let idle = std::env::var_os("KOOB_TEST_PRIORITY").is_none();
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -59,7 +61,7 @@ fn run(mut cmd: Command, data: &[u8], background: Option<&Mutex<Work>>, file: Op
             // the compiler if play is killed without a chance to cancel.
             unsafe {
                 cmd.pre_exec(move || {
-                    libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                    if idle { libc::setpriority(libc::PRIO_PROCESS, 0, 19); }
                     #[cfg(target_os = "linux")]
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() as u32 != parent {
                         return Err(std::io::Error::from_raw_os_error(libc::EINTR));
@@ -69,7 +71,7 @@ fn run(mut cmd: Command, data: &[u8], background: Option<&Mutex<Work>>, file: Op
             }
         }
         #[cfg(windows)]
-        {
+        if idle {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x40); // IDLE_PRIORITY_CLASS
         }

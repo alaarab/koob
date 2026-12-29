@@ -49,7 +49,7 @@ async function play(id, env = {}, initial) {
   mkdirSync(folder);
   if (initial) writeFileSync(join(folder, "main." + name), initial);
   else write(folder, "9007199254740993", "1.5");
-  const server = spawn(compiler, ["play", folder], { env: { ...process.env, XDG_CACHE_HOME: cache, ...env } });
+  const server = spawn(compiler, ["play", folder], { env: { ...process.env, KOOB_TEST_PRIORITY: "1", XDG_CACHE_HOME: cache, ...env } });
   servers.push(server);
   const [line] = await once(server.stdout, "data", { signal: AbortSignal.timeout(30000) });
   const url = /http:\S+/.exec(line)[0];
@@ -349,6 +349,38 @@ exec "$REAL_LINKER" "$@"
       renameSync(waveFile + ".tmp", waveFile);
       await waveGame(expected);
       assert.equal(readFileSync(waveLog, "utf8"), sine);
+    }
+    const base = `function start(): int { return 10 }
+function update(w: int, input: Input, dt: number): int { return w }
+function draw(w: int) uses Canvas { clear(a(w) + b(w)) }
+function a(x: int): int { return x + 1 }
+function b(x: int): int { return x * 2 }
+`;
+    const fact = base.replace("a(w) + b(w)", "fact(5)") +
+      "function fact(n: int): int { return n < 2 ? 1 : n * fact(n - 1) }\n";
+    const insert = (rule, call) => base.replace("function b", rule + "\nfunction b")
+      .replace("a(w) + b(w)", "a(w) + b(w) + " + call);
+    for (const [id, code, color] of [
+      ["recursive", fact, 120],
+      ["middle", insert("function n(x: int): int { return x - 3 }", "n(w)"), 38],
+      ["signature", insert("function n(x: number): number { return x / 4.0 }", "int(n(w))"), 33],
+    ]) {
+      const game = await play(id, { ...options, LOG: join(root, id + "-log"), KOOB_LIVE_ROUTE: "1" }, base);
+      let events = "";
+      servers.at(-1).stderr.on("data", chunk => events += chunk);
+      await game(31);
+      const file = join(root, id, "main." + name);
+      const edit = async (source, route) => {
+        await waitFor(() => events.includes("base: ready"), id);
+        events = "";
+        writeFileSync(file + ".tmp", source);
+        renameSync(file + ".tmp", file);
+        await game(color);
+        await waitFor(() => events.includes("route: "), id);
+        assert.match(events, route);
+      };
+      await edit(code, id === "middle" ? /route: (direct|clang)/ : /route: clang/);
+      if (id === "recursive") await edit(fact + "// unchanged\n", /route: same/);
     }
     const adaptive = await play("adaptive", { ...options, KOOB_LIVE_ROUTE: "1" });
     let events = "";

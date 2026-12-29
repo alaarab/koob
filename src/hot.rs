@@ -139,7 +139,8 @@ pub(super) fn prepare(p: &Program, funcs: &[usize], bodies: &[Body], calls: Opti
     cache.retain(|_, unit| unit.strong_count() != 0);
     drop(cache);
     let indices: HashMap<_, _> = funcs.iter().enumerate().map(|(k, &f)| (f, k)).collect();
-    bodies.iter().zip(funcs).enumerate().map(|(k, (body, &i))| {
+    let mut uses = vec![0usize; bodies.len()];
+    let groups: Vec<_> = bodies.iter().zip(funcs).enumerate().map(|(k, (body, &i))| {
         // Parallel loop bodies use a different calling convention.
         if i >= p.funcs.len() || body.params + body.returns.len() > 128 {
             return None;
@@ -155,6 +156,7 @@ pub(super) fn prepare(p: &Program, funcs: &[usize], bodies: &[Body], calls: Opti
                 if matches!(calls.and_then(|c| c.sites.get(*site as usize)), Some(Site::Inside(..))) => eligible = false,
             Inst::Call(_, f, ..) if calls.is_none() && *f != i => {
                 let next = indices[f];
+                uses[next] += 1;
                 if !group.contains(&next) {
                     if group.len() < 9 { group.push(next); } else { eligible = false; }
                 }
@@ -162,10 +164,19 @@ pub(super) fn prepare(p: &Program, funcs: &[usize], bodies: &[Body], calls: Opti
             Inst::Call(..) | Inst::Given(..) | Inst::Cores { .. } => eligible = false,
             _ => {}
         });
-        if !loops || !eligible { return None; }
+        (loops && eligible).then_some(group)
+    }).collect();
+    groups.iter().map(|candidate| {
+        let mut group = candidate.as_ref()?.clone();
+        // A loop with a single call site can use the space of all eight
+        // helpers. Keep its own entry too: the caller may run for a long
+        // time before it gets called again.
+        let pair = group.len() == 2 && uses[group[1]] == 1
+            && groups[group[1]].as_ref().is_some_and(|g| g.len() == 1)
+            && opt::size(&bodies[group[1]].code) <= 8 * 256;
         // A command handler may call a second helper for rare actions.
         // Collect leaves first, then reverse to put the driver at index 0.
-        if group.len() > 1 {
+        if group.len() > 1 && !pair {
             let mut helpers = vec![];
             for &j in &group[1..] {
                 if !handler(j, &indices, bodies, &mut helpers, 2) { return None; }
@@ -214,6 +225,114 @@ fn handlers_are_defined_once_before_their_callers() {
     assert!(!handler(2, &indices, &bodies, &mut vec![], 2));
     bodies[1] = body(&[10]);
     assert!(!handler(0, &indices, &bodies, &mut vec![], 2));
+}
+
+#[test]
+fn a_large_loop_can_be_compiled_with_its_only_caller() {
+    let mix = "x = (x * 31 + i) % 10007\n".repeat(96);
+    let mut project = crate::project::Project::open("", false);
+    project.add("loops", &format!("function mix(ref x: int) {{
+        for (let i = 0; i < 2; i++) {{ {mix} }}
+    }}
+    function run(n: int): int {{
+        let x = n
+        for (let i = 0; i < n; i++) mix(x)
+        return x
+    }}"));
+    project.checked(|p| {
+        let funcs = ["run", "mix"].map(|name| crate::project::entry(p, name).unwrap());
+        let mut locs = Locs::default();
+        let bodies = funcs.iter().map(|&i| Lower::with_host(p, &mut locs, i, None)).collect();
+        let (mut bodies, funcs) = opt::program(p, &mut locs, &funcs, bodies, &mut [], |_| true, false);
+        assert!(opt::size(&bodies[1].code) > 256);
+        let lines = [Some(7), Some(9)];
+        let hot = prepare(p, &funcs, &bodies, None, &lines);
+        assert_eq!(&*hot[0].as_ref().unwrap().lines, &[7, 9]);
+        assert_eq!(&*hot[1].as_ref().unwrap().lines, &[9]);
+        let command = prepare(p, &funcs, &bodies, Some(&Calls::default()), &lines);
+        assert!(command[0].is_none());
+
+        bodies[1].params = 129;
+        assert!(prepare(p, &funcs, &bodies, None, &lines)[0].is_none());
+        bodies[1].params = 1;
+        bodies[0].code.push(Inst::Call(vec![], funcs[1], vec![], NO_CALL));
+        assert!(prepare(p, &funcs, &bodies, None, &lines)[0].is_none());
+    }).unwrap();
+}
+
+#[test]
+fn a_loop_and_its_large_helper_keep_their_steps_after_edits() {
+    use crate::{Script, NAME};
+    use std::time::{Duration, Instant};
+    let path = std::env::temp_dir().join(format!("{NAME}-caller-{}.{NAME}", std::process::id()));
+    // Keep the helper above 256 instructions after optimization.
+    let mix = "x = (x * 31 + i) % 10007\n".repeat(96);
+    let source = |add: i64, start| format!("function mix(ref x: int, n: int) {{
+        for (let i = 0; i < 1; i++) {{ {mix} }}
+        x = (x + {add}) % n
+    }}
+    function run(n: int): int {{
+        let x = {start}
+        for (let j = 0; j < 1; j++) mix(x, n)
+        return x % (n + 1)
+    }}");
+    std::fs::write(&path, source(1, 7)).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    for (add, start) in [(1, 7), (2, 7), (2, 9)] {
+        if (add, start) != (1, 7) {
+            std::fs::write(&path, source(add, start)).unwrap();
+            assert!(s.reload().unwrap());
+        }
+        let want = (0..96).fold(start, |x, _| x * 31 % 10007) + add;
+        // Two function entries and two loop tests in each function.
+        let check = |s: &mut Script| {
+            (0..=6).map(|limit| {
+                s.limit = limit;
+                let got = s.call("run", [10009.into()]).map(|v| v.int());
+                if limit < 6 {
+                    assert!(got.as_ref().unwrap_err().contains("too long"), "{got:?}");
+                } else {
+                    assert_eq!(got, Ok(want));
+                }
+                got
+            }).collect::<Vec<_>>()
+        };
+        // A second copy finds the same unit in the cache. Only the
+        // running script can warm it, even if the helper finishes first.
+        let mut project = crate::project::Project::open("", false);
+        project.add("loops", &source(add, start));
+        let mut joined = None;
+        project.checked(|p| {
+            let heap = crate::script::Heap::new().unwrap();
+            let embed = Embed { kernel: None, run: heap.run, given: HashMap::new() };
+            let funcs: Vec<_> = p.runtime_functions().collect();
+            let code = script(p, &funcs, embed, true);
+            let k = funcs.iter().position(|&i| p.entry_name(i) == Some("run")).unwrap();
+            let binding = code._hot[k].as_ref().unwrap();
+            assert_eq!(binding.lines.len(), 2);
+            joined = Some(binding.unit.clone());
+            code.free();
+        }).unwrap();
+        let unit = joined.unwrap();
+        assert!(unit.address().is_none());
+        let first = check(&mut s);
+        assert_eq!(s.taken(), 6);
+        let error = s.call("run", [0.into()]).unwrap_err();
+        assert!(error.contains(":99:"), "{error}");
+        let caller = s.call("run", [(-1).into()]).unwrap_err();
+        assert!(caller.contains(":104:"), "{caller}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for _ in 0..1000 {
+            if unit.address().is_some() || Instant::now() >= deadline { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(unit.address().is_some(), "timed out compiling the caller");
+        assert_eq!(check(&mut s), first);
+        assert_eq!(s.taken(), 6);
+        assert_eq!(s.call("run", [0.into()]).unwrap_err(), error);
+        assert_eq!(s.call("run", [(-1).into()]).unwrap_err(), caller);
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 fn intern(source: String) -> Option<Arc<Unit>> {

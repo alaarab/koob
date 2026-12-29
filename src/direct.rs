@@ -29,7 +29,7 @@ pub(super) enum Edit {
 pub(super) struct GameCode {
     layout: Layout,
     bodies: Vec<Body>,
-    // PartialEq on f64 treats the two zeros as equal.
+    // Only the bits take part in comparisons. Emit from the original kernel.
     floats: Vec<Vec<u64>>,
 }
 
@@ -44,18 +44,29 @@ impl GameCode {
             single: p.single, tables: p.tables.values.clone(), objects: p.tables.objects.clone(),
             settings, funcs: k.funcs.clone(),
         };
-        let floats = k.bodies.iter().map(|b| {
-            let mut floats = vec![];
-            crate::opt::each(&b.code, &mut |i| match i {
-                Inst::Float(_, n) => floats.push(n.to_bits()),
-                Inst::Wide { ops, .. } => for op in ops {
-                    if let crate::ir::Packed::Number(n) = op { floats.push(n.to_bits()); }
-                },
-                _ => {}
-            });
-            floats
+        let mut bodies = k.bodies.clone();
+        let floats = bodies.iter_mut().map(|b| {
+            let mut bits = vec![];
+            constants(&mut b.code, &mut bits);
+            bits
         }).collect();
-        Self { layout, bodies: k.bodies.clone(), floats }
+        Self { layout, bodies, floats }
+    }
+}
+
+// A NaN differs from itself and the two zeros compare equal. Move the
+// constants out of the copy used as a key, preserving even NaN payloads.
+fn constants(code: &mut [Inst], bits: &mut Vec<u64>) {
+    for inst in code {
+        match inst {
+            Inst::Float(_, n) => bits.push(std::mem::take(n).to_bits()),
+            Inst::Wide { ops, .. } => for op in ops {
+                if let crate::ir::Packed::Number(n) = op { bits.push(std::mem::take(n).to_bits()); }
+            },
+            Inst::If(_, yes, no) => { constants(yes, bits); constants(no, bits); }
+            Inst::Loop(body, _) => constants(body, bits),
+            _ => {}
+        }
     }
 }
 
@@ -462,13 +473,14 @@ impl Symbols {
         Some(())
     }
 
-    pub fn patch(&self, old: &GameCode, new: &GameCode, bytes: &[u8]) -> Result<Edit, &'static str> {
+    pub fn patch(&self, old: &GameCode, new: &GameCode, kernel: &Kernel, bytes: &[u8]) -> Result<Edit, &'static str> {
         if old.layout != new.layout { return Err("layout or constants"); }
         let mut changes = HashMap::new();
         for (k, ((i, a), b)) in old.layout.funcs.iter().zip(&old.bodies).zip(&new.bodies).enumerate() {
             // Includes every location operand. If one shifts in a function
             // we can't encode, rebuild instead of keeping a stale failure.
             if a == b && old.floats[k] == new.floats[k] { continue; }
+            let b = &kernel.bodies[k];
             if a.params != b.params || a.returns != b.returns || a.regs[..a.params] != b.regs[..b.params]
                 || (0..a.params as u32).any(|r| a.is_single(r) != b.is_single(r)) {
                 return Err("signature");
@@ -518,6 +530,19 @@ fn checked(bytes: Vec<u8>) -> Result<Edit, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_bits() {
+        let key = |n| {
+            let mut code = vec![Inst::Loop(vec![Inst::If(0, vec![Inst::Float(1, n)], vec![])], None)];
+            let mut bits = vec![];
+            constants(&mut code, &mut bits);
+            (code, bits)
+        };
+        assert_eq!(key(f64::NAN), key(f64::NAN));
+        assert_ne!(key(f64::NAN), key(f64::from_bits(f64::NAN.to_bits() + 1)));
+        assert_ne!(key(0.0), key(-0.0));
+    }
 
     #[test]
     fn wrong_conversion_falls_back() {

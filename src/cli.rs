@@ -544,7 +544,7 @@ impl Page {
                 cache.take_optimized(&next, &numbers);
                 let result = cache.base.as_ref().ok_or("no base").and_then(|(tool, symbols, old)| {
                     if wasm_key("", 0, &[]).map(|t| t.2) != Some(*tool) { return Err("tools"); }
-                    symbols.patch(old, &next, &cache.bytes)
+                    symbols.patch(old, &next, &kernel, &cache.bytes)
                 });
                 edit = result.unwrap_or_else(Edit::Clang);
                 game = Some(next);

@@ -7,28 +7,33 @@ use crate::web::{picture_files, quote, style_files};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-/// The last good page and its game outlive a failed save. A client may
-/// have missed several saves, or be asking for its first game.
+/// The last good page and its game outlive a failed save.
 struct State {
+    /// Starts at the time in milliseconds, so a page from an earlier server never has a number of this one.
     version: u64,
+    /// Whether the last save compiled.
+    built: bool,
+    /// A hash of the page with its game. A client says which one it shows, so it gets another one
+    /// only if that differs, no matter which saves it missed or which server it comes from.
+    id: String,
     page: String,
     game: String,
-    changed: u64,
     results: String,
     problem: String,
 }
 
 impl State {
-    fn news(&self, after: u64) -> String {
-        let game = if after < self.changed { &self.game } else { "null" };
-        format!(r#"{{"version":{},{},"game":{game}}}"#, self.version, self.results)
+    /// A client that shows something keeps it while the code doesn't compile. A new one gets the last good game.
+    fn news(&self, shown: &str) -> String {
+        let game = if shown != self.id && (self.built || shown.is_empty()) { &self.game } else { "null" };
+        format!(r#"{{"version":{},"id":"{}",{},"game":{game}}}"#, self.version, self.id, self.results)
     }
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    version: 0, page: String::new(), game: String::new(), changed: 0, results: String::new(), problem: String::new(),
+    version: 0, built: false, id: String::new(), page: String::new(), game: String::new(), results: String::new(), problem: String::new(),
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -76,21 +81,20 @@ pub fn play(p: &mut Project) -> Result<(), String> {
         let text = if ok && !problem.is_empty() { &problem } else { &text };
         let shown = if ok && problem.is_empty() { "\"\"".into() } else { quote(text.trim_end()) };
         let mut s = STATE.lock().unwrap();
-        s.version += 1;
+        s.version = if s.version == 0 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |t| t.as_millis() as u64) } else { s.version + 1 };
+        s.built = page.is_some();
         if let Some(page) = page {
-            // Compare the complete output before substituting the changing
+            // This is the complete output before substituting the changing
             // version and test results. This also covers styles and pictures.
-            if page != s.page || code != s.game {
-                s.changed = s.version;
-                s.page = page;
-                s.game = code;
-            }
+            s.id = blake3::Hasher::new().update(page.as_bytes()).update(code.as_bytes()).finalize().to_hex()[..32].into();
+            s.page = page;
+            s.game = code;
         }
-        s.results = format!(r#""ok":{},"text":{}"#, ok && problem.is_empty(), quote(text.trim_end()));
+        s.results = format!(r#""ok":{},"built":{},"text":{}"#, ok && problem.is_empty(), s.built, quote(text.trim_end()));
         s.problem = shown;
         if s.page.is_empty() || s.page.starts_with(WAITING) {
             let text = text.replace('&', "&amp;").replace('<', "&lt;");
-            s.page = format!("{WAITING}{text}<script>fetch('/next?after={}').then(() => location.reload())</script>", s.version);
+            s.page = format!("{WAITING}{text}<script>const look = () => fetch('/next?after={}').then(r => r.json()).then(x => x ? location.reload() : look()).catch(() => setTimeout(look, 500)); look()</script>", s.version);
         }
         CHANGED.notify_all();
     })
@@ -113,13 +117,14 @@ fn answer(mut c: TcpStream) {
     let (status, kind, body) = if !known {
         ("403 Forbidden", "text/plain", String::new())
     } else if let Some(n) = path.strip_prefix("/next?after=") {
-        let after = n.parse().unwrap_or(0);
+        let (after, shown) = n.split_once("&game=").unwrap_or((n, ""));
+        let after = after.parse().unwrap_or(0);
         // The page asks again after a while, so a closed page doesn't keep a thread forever.
-        s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.version <= after).unwrap().0;
-        ("200 OK", "application/json", if s.version > after { s.news(after) } else { "null".into() })
+        s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.version == 0 || s.version == after).unwrap().0;
+        ("200 OK", "application/json", if s.version != 0 && s.version != after { s.news(shown) } else { "null".into() })
     } else if path == "/" {
         s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.version == 0).unwrap().0;
-        ("200 OK", "text/html; charset=utf-8", s.page.replace("{{VERSION}}", &s.version.to_string()).replace("{{PROBLEM}}", &s.problem))
+        ("200 OK", "text/html; charset=utf-8", s.page.replace("{{VERSION}}", &s.version.to_string()).replace("const shown = \"{{GAME}}\";", &format!("const shown = \"{}\";", s.id)).replace("{{PROBLEM}}", &s.problem))
     } else {
         ("404 Not Found", "text/plain", String::new())
     };

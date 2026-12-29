@@ -565,9 +565,10 @@ pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut the
     let mut seen = None;
     let mut error = None;
     let mut outside = std::collections::HashSet::new();
+    let mut replays = Default::default();
     loop {
         let start = Instant::now();
-        let now = (p.replay_stamps(), also(&p.dir));
+        let now = (p.replay_stamps(&mut replays), also(&p.dir));
         let read = p.refresh();
         for f in p.outside() {
             let dir = f.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
@@ -575,11 +576,10 @@ pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut the
                 let _ = w.watch(&dir, notify::RecursiveMode::NonRecursive);
             }
         }
-        let pause = Duration::from_millis(500).max(start.elapsed().saturating_mul(100));
+        let pause = start.elapsed().saturating_mul(100).clamp(Duration::from_millis(500), Duration::from_secs(2));
         match read {
             Ok(code) => {
-                error = None;
-                if code || seen.as_ref() != Some(&now) {
+                if error.take().is_some() || code || seen.as_ref() != Some(&now) {
                     seen = Some(now);
                     then(p, start);
                 }

@@ -2,12 +2,14 @@
 
 ## 0.1.9
 
-- **`koob play` shows an edit sooner.** The page keeps its compiled functions in groups, and an edit compiles only the groups that it changes.
+- **`koob play` shows an edit sooner.** The page keeps its compiled functions in groups, and a small edit compiles only the groups that it changes. A large change still compiles everything.
   A new number in a function without parameters that returns just that number goes into the finished page without the C compiler.
   In a tower defence game of 783 lines, on a busy computer with 32 threads, the median time from a save until the change could be seen went from 133 to 35 ms for a number
   and from 108 to 74 ms for a rule. A new field in the state takes as long as before. After the start and after such an edit, play prepares the groups in the background with low priority.
 - **`koob watch`, `koob play` and `koob impact` rest between saves on Linux.** Reading the files no longer wakes them, and a file that isn't UTF-8 gives one error instead of hundreds a second.
-  About twice a second they also look by themselves for changes that the system didn't report, such as in a linked folder.
+  They also look for changes the system didn't report, such as in a linked folder, up to twice a second and at least every few seconds if looking takes long.
+  A folder that can't be watched no longer ends `koob watch`.
+- With `CLANG` set, Koob no longer keeps compiled pieces between builds. A script in place of the compiler can change its flags, so Koob compiles the pieces again and repeated builds take longer.
 - Saving a file by putting a new one in its place no longer says for a moment that there are no `.koob` files.
 - If a file can't be read, a file that it had imported no longer stays part of the program as if it were in the folder.
 - A command whose output nobody reads any more, as in `koob run . | head`, ends quietly. If output can't be written for another reason, such as a full disk, it says why and fails.

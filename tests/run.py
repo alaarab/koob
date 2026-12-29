@@ -550,6 +550,12 @@ def watch_replays(link=False):
                 os.utime(replacement, ns=(saved.st_atime_ns, saved.st_mtime_ns))
                 replacement.replace(replay)
                 assert "1 failed" in results.get(timeout=15)
+                replay.write_text("expect 1 == 1\n")
+                os.utime(replay, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+                assert "0 failed" in results.get(timeout=15)
+                replay.write_text("expect 1 == 2\n")
+                os.utime(replay, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+                assert "1 failed" in results.get(timeout=15)
                 replay.unlink()
                 assert "0 failed" in results.get(timeout=15)
             finally:
@@ -655,7 +661,7 @@ def watch_sources(case):
                 raise
         elif case == "bad import":
             source.write_bytes(b"\xff")
-        elif case in ("replacement", "parent", "folder link", "bad saves"):
+        elif case in ("replacement", "parent", "folder link", "bad saves", "returning folder"):
             save(1)
         elif case == "during refresh":
             # Reading the last source blocks after the missing import was looked up.
@@ -690,6 +696,13 @@ def watch_sources(case):
                         pipe.unlink()
                         pipe.write_text("")
                     wait_for(results, "1 passed")
+                elif case == "returning folder":
+                    wait_for(results, "1 passed")
+                    away = root / "away"
+                    app.rename(away)
+                    wait_for(results, "os error")
+                    away.rename(app)
+                    wait_for(results, "0 failed")
                 elif case == "bad saves":
                     wait_for(results, "1 passed")
                     source.write_bytes(b"\xff")
@@ -705,8 +718,13 @@ def watch_sources(case):
                 elif case in ("parent", "folder link"):
                     wait_for(results, "1 passed")
                     if case == "parent":
-                        lib.parent.rename(root / "old")
-                        lib.mkdir(parents=True)
+                        try:
+                            lib.parent.rename(root / "old")
+                        except PermissionError:
+                            if sys.platform != "win32":
+                                raise
+                        else:
+                            lib.mkdir(parents=True)
                     else:
                         (root / "second").mkdir()
                         lib.unlink()
@@ -1552,7 +1570,7 @@ jobs["watch rests between saves"] = lambda: watch_rest(False)
 jobs["watching replays"] = watch_replays
 jobs["watching replays through a link"] = lambda: watch_replays(True)
 jobs["imports that change"] = imports
-for case in ("missing file", "missing folder", "bad import", "replacement", "link", "parent", "folder link", "bad saves"):
+for case in ("missing file", "missing folder", "bad import", "replacement", "link", "parent", "folder link", "bad saves", "returning folder"):
     jobs["watch sources " + case] = lambda case=case: watch_sources(case)
 if sys.platform == "linux":
     jobs["watch sources during refresh"] = lambda: watch_sources("during refresh")

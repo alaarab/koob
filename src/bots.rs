@@ -5,7 +5,7 @@
 use crate::check::{Global, Program, Ty};
 use crate::drive;
 use crate::hash::{self, Hash};
-use crate::project::{entry, Project};
+use crate::project::{entry, settled, Project, Stamp};
 use crate::script::{Script, Value};
 use crate::syntax::{Names, MADE, RULE};
 use crate::{web, NAME};
@@ -755,6 +755,43 @@ pub(crate) fn read_recording(path: &std::path::Path) -> std::io::Result<String> 
     std::fs::read_to_string(path)
 }
 
+type ReplayCache = std::collections::HashMap<PathBuf, (Stamp, blake3::Hash)>;
+
+// Read once more when the time settles. Keeping the hash then doesn't change the result.
+fn replay_hash(path: &std::path::Path, stamp: Stamp, cache: &mut ReplayCache) -> std::io::Result<blake3::Hash> {
+    if let Some((_, hash)) = cache.get(path).filter(|(old, _)| *old == stamp) {
+        return Ok(*hash);
+    }
+    cache.remove(path);
+    let stable = settled(stamp.0);
+    let hash = blake3::hash(read_recording(path)?.as_bytes());
+    if stable {
+        cache.insert(path.to_owned(), (stamp, hash));
+    }
+    Ok(hash)
+}
+
+#[test]
+fn two_replays_in_one_clock_step() {
+    crate::objects::temporary(|dir| {
+        let path = dir.join("a.play");
+        let mut cache = ReplayCache::new();
+        std::fs::write(&path, "expect 1 == 1").unwrap();
+        let mut stamp = crate::project::stamp(&path.metadata().unwrap()).unwrap();
+        stamp.0 = std::time::SystemTime::now();
+        let first = replay_hash(&path, stamp, &mut cache).unwrap();
+        std::fs::write(&path, "expect 1 == 2").unwrap();
+        let second = replay_hash(&path, stamp, &mut cache).unwrap();
+        assert_ne!(first, second);
+        stamp.0 = std::time::SystemTime::UNIX_EPOCH;
+        std::fs::write(&path, [0xff; 13]).unwrap();
+        assert!(replay_hash(&path, stamp, &mut cache).is_err());
+        std::fs::write(&path, "expect 1 == 2").unwrap();
+        assert_eq!(second, replay_hash(&path, stamp, &mut cache).unwrap());
+        assert!(cache.contains_key(&path));
+    }).unwrap();
+}
+
 impl Project {
     fn replays(&self) -> PathBuf {
         let dir = if self.dir.is_dir() { &self.dir } else { self.dir.parent().unwrap() };
@@ -780,11 +817,12 @@ impl Project {
         Ok(paths)
     }
 
-    /// Check for a replacement even when the size and modification time stayed the same.
-    pub(crate) fn replay_stamps(&self) -> Result<Vec<(PathBuf, Result<crate::project::Stamp, std::io::ErrorKind>)>, String> {
-        Ok(self.replay_paths()?.into_iter().map(|path| {
-            let stamp = path.metadata().and_then(|m| crate::project::stamp(&m)).map_err(|e| e.kind());
-            (path, stamp)
+    pub(crate) fn replay_stamps(&self, cache: &mut ReplayCache) -> Result<Vec<(PathBuf, Result<blake3::Hash, std::io::ErrorKind>)>, String> {
+        let paths = self.replay_paths()?;
+        cache.retain(|path, _| paths.binary_search(path).is_ok());
+        Ok(paths.into_iter().map(|path| {
+            let hash = path.metadata().and_then(|m| replay_hash(&path, crate::project::stamp(&m)?, cache));
+            (path, hash.map_err(|e| e.kind()))
         }).collect())
     }
 

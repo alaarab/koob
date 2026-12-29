@@ -186,7 +186,7 @@ impl Locs {
 }
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 50] = [
+const INTERNAL: [(&str, &str, &str); 51] = [
     ("slice", "iii", "i"),
     ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
@@ -230,6 +230,7 @@ const INTERNAL: [(&str, &str, &str); 50] = [
     ("float_text", "f", "i"),
     ("single_text", "f", "i"),
     ("list_eq", "ii", "i"),
+    ("rows_eq", "ii", "i"),
     ("hash_int", "ii", "i"),
     ("hash_float", "if", "i"),
     ("hash_text", "ii", "i"),
@@ -466,6 +467,35 @@ fn only_a_whole_list_can_share_its_slice() {
             let b = Lower::func(p, &mut Locs::default(), i);
             let slices = b.code.iter().filter(|i| matches!(i, Inst::Runtime(_, "slice_list", ..))).count();
             assert_eq!(slices, copies, "{name}");
+        }
+    }).unwrap();
+}
+
+#[test]
+fn only_plain_records_and_one_integer_list_use_rows_eq() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("rows", "
+        type Row = { ok: boolean, a: int, xs: int[], b: int }
+        type Flat = { ok: boolean, n: int }
+        type Pair = { left: int[], right: int[] }
+        type Float = { xs: number[] }
+        enum Choice { No, Yes(int) }
+        type Tagged = { x: Choice }
+        function rows(a: Row[], b: Row[]): boolean { return a != b }
+        function flat(a: Flat[], b: Flat[]): boolean { return a == b }
+        function pair(a: Pair[], b: Pair[]): boolean { return a == b }
+        function decimal(a: Float[], b: Float[]): boolean { return a == b }
+        function tagged(a: Tagged[], b: Tagged[]): boolean { return a == b }
+        function text(a: string[], b: string[]): boolean { return a == b }");
+    project.checked(|p| {
+        for name in ["rows", "flat", "pair", "decimal", "tagged", "text"] {
+            let i = p.funcs.iter().position(|f| p.names.get(f.1.name) == name).unwrap();
+            let b = Lower::func(p, &mut Locs::default(), i);
+            let mut calls = vec![];
+            crate::opt::each(&b.code, &mut |i| {
+                if let Inst::Runtime(_, f @ ("list_eq" | "rows_eq"), ..) = i { calls.push(*f); }
+            });
+            assert_eq!(calls, [if matches!(name, "rows" | "flat") { "rows_eq" } else { "list_eq" }], "{name}");
         }
     }).unwrap();
 }
@@ -2103,6 +2133,21 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.emit(Inst::If(some, code, vec![]));
         out
     }
+    /// A record of integers and flags, optionally with one list of integers.
+    /// Only these fields are always live and comparable by their stored bits.
+    fn list_comparison(&self, list: u32) -> &'static str {
+        let types = &self.p.types;
+        let Ty::Struct(s) = types.item(list) else { return "list_eq" };
+        let mut nested = false;
+        for &(_, ty, _) in types.structs[s as usize].fields.iter() {
+            match ty {
+                Ty::Int | Ty::Bool => {}
+                Ty::List(l) if !nested && types.item(l) == Ty::Int => nested = true,
+                _ => return "list_eq",
+            }
+        }
+        "rows_eq"
+    }
     fn compare(&mut self, op: Op, a: &Val, b: &Val, line: u32) -> R {
         let loc = self.loc(line);
         let k = op as usize - Op::Eq as usize;
@@ -2127,7 +2172,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Slot::Int | Slot::Byte => l.bin(Bin::Eq, x, y, loc),
                     Slot::Float => l.bin(Bin::FEq, x, y, loc),
                     Slot::Text => l.runtime("text_eq", vec![x, y], false),
-                    Slot::List(_) => l.runtime("list_eq", vec![x, y], false),
+                    Slot::List(k) => l.runtime(l.list_comparison(*k), vec![x, y], false),
                 };
                 l.emit(Inst::Copy(out, same));
             });

@@ -11,6 +11,28 @@ const compiler = process.argv[2], name = parse(compiler).name;
 const root = mkdtempSync(join(tmpdir(), "live-")), cache = join(root, "cache");
 const servers = [];
 
+// objects::keep appends a BLAKE3 checksum of the name and object.
+function splitKept(bytes) {
+  return { object: bytes.subarray(0, -32), checksum: bytes.subarray(-32) };
+}
+
+function compareKept(file, before, after, rebuilt) {
+  // Recompiling changes the COFF timestamp and thus the checksum.
+  // A cache hit must preserve both.
+  const coff = rebuilt && process.platform === "win32" && Math.min(before.length, after.length) >= 40;
+  const a = coff ? splitKept(before).object : before;
+  const b = coff ? splitKept(after).object : after;
+  const first = [];
+  let differences = 0;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if (coff && i >= 4 && i < 8) continue;
+    if (a[i] === b[i]) continue;
+    differences++;
+    if (first.length < 10) first.push(`${i}: ${a[i] ?? "missing"} -> ${b[i] ?? "missing"}`);
+  }
+  if (differences) assert.fail(`${file} (${before.length} and ${after.length} bytes), ${differences} differing bytes at ${first.join(", ")}`);
+}
+
 function write(folder, n, scale, extra = "") {
   const tmp = folder + ".tmp";
   writeFileSync(tmp, `function amount(): int { return ${n} }
@@ -87,9 +109,14 @@ try {
   // that uses the disk cache must restore them.
   const source = join(root, "main." + name);
   writeFileSync(source, "function main() uses Console { for (let i = 0; i < 10; i++) console.log(i * i) }");
-  const build = () => execFileSync(compiler, ["build", source, "-o", join(root, "app")], {
-    env: { ...process.env, CLANG: undefined, XDG_CACHE_HOME: cache, PIECE: "1" }, timeout: 30000,
-  });
+  const app = join(root, process.platform === "win32" ? "app.exe" : "app");
+  const build = () => {
+    execFileSync(compiler, ["build", source, "-o", app], {
+      env: { ...process.env, CLANG: undefined, XDG_CACHE_HOME: cache, PIECE: "1" }, timeout: 30000,
+    });
+    const output = execFileSync(app, { encoding: "utf8", timeout: 30000 });
+    assert.equal(output.replaceAll("\r\n", "\n"), "0\n1\n4\n9\n16\n25\n36\n49\n64\n81\n");
+  };
   build();
   const files = () => readdirSync(dir).filter(f => f.endsWith(".o")).sort();
   const kept = files();
@@ -104,11 +131,13 @@ try {
   for (const f of kept) assert.equal(readFileSync(join(dir, f), "utf8"), "broken");
   build();
   const rebuilt = kept.map(f => readFileSync(join(dir, f)));
-  if (process.platform === "win32") {
-    // The COFF header records the time of compilation in bytes 4 through 7.
-    for (const object of [...objects, ...rebuilt]) object.fill(0, 4, 8);
-  }
-  assert.deepEqual(rebuilt, objects);
+  assert.deepEqual(files(), kept);
+  kept.forEach((f, i) => compareKept(f, objects[i], rebuilt[i], true));
+  // A fresh COFF timestamp would reveal a rejected checksum.
+  if (process.platform === "win32") await delay(1150);
+  build();
+  assert.deepEqual(files(), kept);
+  kept.forEach((f, i) => compareKept(f, rebuilt[i], readFileSync(join(dir, f)), false));
   // This wrapper changes flags only for actual compilations. Both the
   // driver command and the preprocessed source look exactly the same.
   if (process.platform !== "win32") {

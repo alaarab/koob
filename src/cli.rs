@@ -554,7 +554,8 @@ impl Page {
         let mut groups = cgen::Groups::default();
         let separate = live && !app && std::env::var_os("CLANG").is_none() && std::env::var_os("KEEP_NAMES").is_none();
         let tool = if separate { wasm_key(cache, "", 0, &[]).map(|t| t.2) } else { None };
-        let separate = separate && cache.rejected != Some(tool);
+        // Without a linker there is no base to patch. Keep ordinary inlining.
+        let separate = tool.is_some() && cache.rejected != Some(tool);
         let kernel = cgen::lower(prog, &funcs, &target, live.then_some(&mut numbers), separate);
         let mut game = None;
         let mut edit = Edit::Clang(if app { "html" } else if !separate { "compiler options" } else { "no integer rules" });
@@ -564,9 +565,8 @@ impl Page {
                 groups.settings = !numbers.is_empty();
                 let next = direct::GameCode::new(prog, inside, g, &kernel, numbers.len());
                 cache.take_optimized(&next, &numbers);
-                let identity = tool;
-                let result = cache.base.as_ref().ok_or("no base").and_then(|(tool, symbols, old)| {
-                    if Some(*tool) != identity { return Err("tools"); }
+                let result = cache.base.as_ref().ok_or("no base").and_then(|(previous, symbols, old)| {
+                    if Some(*previous) != tool { return Err("tools"); }
                     symbols.patch(old, &next, &kernel, &cache.bytes)
                 });
                 edit = result.unwrap_or_else(Edit::Clang);

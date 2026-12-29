@@ -57,11 +57,12 @@ async function play(id, env = {}, initial) {
 try {
   const which = tool => process.env.PATH.split(":").map(dir => join(dir, tool)).find(existsSync);
   let driver, linker, prefix;
-  if (process.platform !== "win32" && !process.env.CLANG) {
-    driver = which("clang");
+  if (process.platform !== "win32") {
+    const clang = process.env.CLANG || "clang";
+    driver = clang.includes("/") ? clang : which(clang);
     const real = realpathSync(driver);
     const answer = execFileSync(driver, ["--target=wasm32", "-print-prog-name=wasm-ld"], { encoding: "utf8", timeout: 10000 }).trim();
-    linker = [answer, join(dirname(driver), "wasm-ld"), join(dirname(real), "wasm-ld"), which("wasm-ld")].find(p => p && existsSync(p));
+    linker = [answer.includes("/") && answer, join(dirname(driver), "wasm-ld"), join(dirname(real), "wasm-ld"), which("wasm-ld")].find(p => p && existsSync(p));
     assert(linker, "cannot find clang's wasm-ld");
     // A wrapper outside clang's directory loses the nearby linker when clang reports only its name.
     if (answer === "wasm-ld") prefix = dirname(linker);
@@ -153,14 +154,6 @@ esac
       const path = join(bin, tool);
       writeFileSync(path, `#!/bin/sh
 export PATH="$ORIGINAL"
-case "$*" in
-  *--export=__stack_pointer*)
-    if test -n "$REFUSE"; then
-      echo rejected >> "$REFUSE"
-      echo "unsupported stack export" >&2
-      exit 1
-    fi ;;
-esac
 case "${tool} $*" in
   "clang --target=wasm32 -print-prog-name=wasm-ld") echo "$TEST_LINKER"; exit 0 ;;
   "wasm-ld "*--whole-archive*)
@@ -186,12 +179,13 @@ case "${tool} $*" in
     exit 0 ;;
   *) echo whole >> "$LOG" ;;
 esac
+if test -n "$REFUSE"; then set -- -fuse-ld="$TEST_LINKER" "$@"; fi
 exec clang "$@"
 `);
       chmodSync(path, 0o755);
     }
     const waitFor = async (condition, message) => {
-      for (let i = 0; i < 300; i++) {
+      for (let i = 0; i < 600; i++) {
         if (condition()) return;
         await delay(50);
       }
@@ -213,8 +207,41 @@ function draw(w: int) uses Canvas { clear(w) }
       writeFileSync(file + ".tmp", small(op));
       renameSync(file + ".tmp", file);
     };
+    // This driver can build a whole game but never tells us which
+    // linker it uses. Keep ordinary inlining and omit the stack export.
+    const hidden = join(root, "hidden");
+    mkdirSync(hidden);
+    writeFileSync(join(hidden, "clang"), `#!/bin/sh
+case "$*" in
+  *-print-prog-name=wasm-ld*) exit 1 ;;
+  *--export=__stack_pointer*) echo unexpected >> "$LOG" ;;
+esac
+export PATH="$ORIGINAL"
+exec "$REAL" "$@"
+`, { mode: 0o755 });
+    const plain = await play("plain-rule", { ...options, CLANG: driver }, small("+"));
+    const unknown = await play("unknown", { ...options, PATH: hidden, REAL: driver }, small("+"));
+    assert.equal(await unknown(12), await plain(12));
+    saveSmall("unknown", "-");
+    saveSmall("plain-rule", "-");
+    assert.equal(await unknown(8), await plain(8));
+    assert.equal(log(), "");
     const refused = join(root, "refused");
-    const ordinary = await play("ordinary", { ...options, LOG: join(root, "ordinary-log"), REFUSE: refused }, small("+"));
+    const tools = join(root, "rejecting"), replacement = join(tools, "wasm-ld");
+    mkdirSync(tools);
+    writeFileSync(replacement, `#!/bin/sh
+case "$*" in
+  *--export=__stack_pointer*)
+    echo rejected >> "$REFUSE"
+    echo "unsupported stack export" >&2
+    exit 1 ;;
+esac
+exec "$REAL_LINKER" "$@"
+`, { mode: 0o755 });
+    const ordinary = await play("ordinary", {
+      ...options, LOG: join(root, "ordinary-log"), REFUSE: refused,
+      TEST_LINKER: replacement, KOOB_LIVE_ROUTE: "1",
+    }, small("+"));
     let errors = "";
     servers.at(-1).stderr.on("data", chunk => errors += chunk);
     await ordinary(12);
@@ -222,6 +249,16 @@ function draw(w: int) uses Canvas { clear(w) }
     await ordinary(8);
     assert.equal(readFileSync(refused, "utf8"), "rejected\n");
     assert(!errors.includes("unsupported stack export"));
+    // Replacing a tool invalidates the remembered failure.
+    writeFileSync(replacement + ".new", '#!/bin/sh\nexec "$REAL_LINKER" "$@"\n', { mode: 0o755 });
+    renameSync(replacement + ".new", replacement);
+    saveSmall("ordinary", "+");
+    await ordinary(12);
+    await waitFor(() => errors.includes("base: ready"), "replacement linker");
+    saveSmall("ordinary", "-");
+    await ordinary(8);
+    await waitFor(() => errors.includes("route: direct"), "direct after linker replacement");
+    assert.equal(readFileSync(refused, "utf8"), "rejected\n");
     for (const id of ["files", "retry"]) {
       let events = "";
       const game = await play(id, {
@@ -432,5 +469,5 @@ function draw(w: int) uses Canvas {
     s.kill();
     return done;
   }));
-  rmSync(root, { recursive: true });
+  rmSync(root, { recursive: true, maxRetries: 20 });
 }

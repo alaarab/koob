@@ -30,16 +30,12 @@ let version = {{VERSION}};
       const next = await (await fetch("/next?after=" + version)).json();
       if (!next) continue;
       version = next.version;
-      // A page that stopped has to come again, also if only a test changed.
-      if (next.game || stopped) {
+      // A page that stopped comes again with the next code that compiles, also if only a test changed.
+      if (next.game || stopped && next.built) {
         sessionStorage.setItem(AGAIN, 1);
         return location.reload();
       }
       problem(next.ok ? "" : next.text);
-    } catch {
-      // The next server counts from the start again.
-      version = 0;
-      await new Promise(r => setTimeout(r, 500));
-    }
+    } catch { await new Promise(r => setTimeout(r, 500)); }
   }
 })();

@@ -199,10 +199,21 @@ test("extra", () => { expect(true) })`;
   writeFileSync(file, app);
   await tab.waitForFunction(() => document.getElementById("error").hidden);
   assert(await tab.evaluate(() => window.kept === document.querySelector("main")));
-  // Another server counts from the start again, so a tab that lost its server asks for the game.
-  await tab.route("**/next?after=*", (route, i) => route.abort(), { times: 1 });
-  writeFileSync(file, app.replace("expect(true)", "expect(1 == 1)"));
-  await tab.waitForFunction(() => !window.kept && document.querySelector("main"));
+  // One request that gets lost changes nothing on the page.
+  await tab.waitForFunction(() => document.querySelector("main"));
+  await tab.evaluate(() => window.kept = document.querySelector("main"));
+  let lost = 0;
+  await tab.route("**/next?after=*", route => { lost++; return route.abort(); }, { times: 1 });
+  writeFileSync(file, app.replace("expect(true)", "expect(false)"));
+  await tab.waitForFunction(() => document.getElementById("error").textContent.includes("extra"));
+  writeFileSync(file, app);
+  await tab.waitForFunction(() => document.getElementById("error").hidden);
+  assert.equal(lost, 1);
+  assert(await tab.evaluate(() => window.kept === document.querySelector("main")));
+  // A tab from an earlier server has a smaller number, or a larger one if the clock went back. Both get the game.
+  const number = await tab.evaluate(() => version);
+  assert(number > 1e12);
+  for (const other of [1, number - 5000, number + 5000]) assert((await (await fetch(await address + "/next?after=" + other)).json()).game, other);
   // A page that stopped works again after any save, also one that changes only a test.
   const stops = app.replace("<main>{app.n}</main>", `<main><p>{app.n}</p>
   <button onClick={() => app.n = [8][app.n]}>stop</button><button onClick={() => app.n = app.n + 1}>up</button></main>`);
@@ -213,6 +224,13 @@ test("extra", () => { expect(true) })`;
   await tab.waitForFunction(() => document.getElementById("error").hidden);
   await tab.getByText("up").click();
   await tab.waitForFunction(() => document.querySelector("p").textContent === "2");
+  // Code that doesn't compile leaves the page and its clicks for the repair.
+  await tab.getByText("stop").click();
+  await tab.waitForFunction(() => document.getElementById("error").textContent.includes("The page stopped"));
+  writeFileSync(file, stops + "\nfunction");
+  await tab.waitForFunction(() => { const e = document.getElementById("error"); return !e.hidden && !e.textContent.includes("The page stopped"); });
+  writeFileSync(file, stops.replace("[8][app.n]", "app.n + 10"));
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "12");
   writeFileSync(folder + "/style.css", "main { color: rgb(11, 22, 33) }");
   await tab.waitForFunction(() => document.querySelector("main") && getComputedStyle(document.querySelector("main")).color === "rgb(11, 22, 33)");
   await browser.close();

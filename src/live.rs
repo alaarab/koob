@@ -7,11 +7,12 @@ use crate::web::{picture_files, quote, style_files};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// The last good page and its game outlive a failed save. A client may
 /// have missed several saves, or be asking for its first game.
 struct State {
+    /// Starts at the time in milliseconds, so a page from an earlier server never has a number of this one.
     version: u64,
     page: String,
     game: String,
@@ -22,7 +23,8 @@ struct State {
 
 impl State {
     fn news(&self, after: u64) -> String {
-        let game = if after < self.changed { &self.game } else { "null" };
+        let missing = after < self.changed || after > self.version;
+        let game = if missing && !self.game.is_empty() { &self.game } else { "null" };
         format!(r#"{{"version":{},{},"game":{game}}}"#, self.version, self.results)
     }
 }
@@ -76,7 +78,8 @@ pub fn play(p: &mut Project) -> Result<(), String> {
         let text = if ok && !problem.is_empty() { &problem } else { &text };
         let shown = if ok && problem.is_empty() { "\"\"".into() } else { quote(text.trim_end()) };
         let mut s = STATE.lock().unwrap();
-        s.version += 1;
+        s.version = if s.version == 0 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |t| t.as_millis() as u64) } else { s.version + 1 };
+        let built = page.is_some();
         if let Some(page) = page {
             // Compare the complete output before substituting the changing
             // version and test results. This also covers styles and pictures.
@@ -86,11 +89,11 @@ pub fn play(p: &mut Project) -> Result<(), String> {
                 s.game = code;
             }
         }
-        s.results = format!(r#""ok":{},"text":{}"#, ok && problem.is_empty(), quote(text.trim_end()));
+        s.results = format!(r#""ok":{},"built":{built},"text":{}"#, ok && problem.is_empty(), quote(text.trim_end()));
         s.problem = shown;
         if s.page.is_empty() || s.page.starts_with(WAITING) {
             let text = text.replace('&', "&amp;").replace('<', "&lt;");
-            s.page = format!("{WAITING}{text}<script>fetch('/next?after={}').then(() => location.reload())</script>", s.version);
+            s.page = format!("{WAITING}{text}<script>const look = () => fetch('/next?after={}').then(r => r.json()).then(x => x ? location.reload() : look()).catch(() => setTimeout(look, 500)); look()</script>", s.version);
         }
         CHANGED.notify_all();
     })
@@ -115,8 +118,8 @@ fn answer(mut c: TcpStream) {
     } else if let Some(n) = path.strip_prefix("/next?after=") {
         let after = n.parse().unwrap_or(0);
         // The page asks again after a while, so a closed page doesn't keep a thread forever.
-        s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.version <= after).unwrap().0;
-        ("200 OK", "application/json", if s.version > after { s.news(after) } else { "null".into() })
+        s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.version == 0 || s.version == after).unwrap().0;
+        ("200 OK", "application/json", if s.version != 0 && s.version != after { s.news(after) } else { "null".into() })
     } else if path == "/" {
         s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.version == 0).unwrap().0;
         ("200 OK", "text/html; charset=utf-8", s.page.replace("{{VERSION}}", &s.version.to_string()).replace("{{PROBLEM}}", &s.problem))

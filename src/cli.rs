@@ -4,8 +4,7 @@ use crate::project::{entry, reachable, Problem, Project};
 use crate::syntax::Test;
 use crate::{bots, cgen, check, drive, editor, hash, live, objects, page, web, NAME};
 use std::io::IsTerminal;
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = concat!(
@@ -552,105 +551,57 @@ fn build_web(p: &mut Project, out: &str) -> bool {
     saved.is_ok()
 }
 
-/// A link can change at either end, including when its target is missing.
-fn watch_folders(file: &Path, folders: &mut HashSet<PathBuf>) {
-    let mut path = file.to_owned();
-    for _ in 0..40 {
-        let Some(parent) = path.parent() else { break };
-        let dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-        if let Ok(dir) = std::path::absolute(dir) {
-            folders.insert(dir);
-        }
-        let Ok(target) = path.read_link() else { break };
-        path = parent.join(target);
-    }
-}
-
-/// A folder replaced under the same name needs a new watch.
-type FolderId = (u64, u64, Option<std::time::SystemTime>);
-
-fn folder_id(dir: &Path) -> Option<FolderId> {
-    let m = dir.metadata().ok().filter(|m| m.is_dir())?;
-    #[cfg(unix)]
-    let (device, number) = {
-        use std::os::unix::fs::MetadataExt;
-        (m.dev(), m.ino())
-    };
-    #[cfg(not(unix))]
-    let (device, number) = (0, 0);
-    Some((device, number, m.created().ok()))
-}
-
-/// Keep a watch on the nearest parent that can be watched, even if the file
-/// or its folder is missing. Return whether any watch is new.
-fn watch_outside(w: &mut impl notify::Watcher, root: &Path, folders: HashSet<PathBuf>, outside: &mut HashMap<PathBuf, FolderId>) -> bool {
-    let mut next = HashMap::new();
-    let mut added = false;
-    for folder in folders {
-        for parent in folder.ancestors() {
-            let Ok(dir) = parent.canonicalize() else { continue };
-            if dir.starts_with(root) || next.contains_key(&dir) {
-                break;
-            }
-            let Some(id) = folder_id(&dir) else { continue };
-            let old = outside.remove(&dir);
-            if old != Some(id) {
-                if old.is_some() {
-                    let _ = w.unwatch(&dir);
-                }
-                if w.watch(&dir, notify::RecursiveMode::NonRecursive).is_err() {
-                    continue;
-                }
-                added = true;
-            }
-            next.insert(dir, id);
-            break;
-        }
-    }
-    for dir in outside.keys() {
-        let _ = w.unwatch(dir);
-    }
-    *outside = next;
-    added
-}
-
 /// Calls `then` at the start, and after each save of the code or of what `also` looks at.
 pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut then: impl FnMut(&mut Project, Instant)) -> std::io::Result<()> {
     use notify::{Config, EventKindMask, RecommendedWatcher, Watcher};
     let (tx, rx) = std::sync::mpsc::channel();
     // A refresh opens the files itself. Only a close after a write can mean another save.
-    let config = Config::default().with_follow_symlinks(false).with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
+    let config = Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
     let mut w = RecommendedWatcher::new(tx, config).map_err(std::io::Error::other)?;
     // A single source file has a replays folder next to it.
     let dir = if p.dir.is_file() { p.dir.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")) } else { &p.dir };
-    let root = dir.canonicalize()?;
-    w.watch(&root, notify::RecursiveMode::Recursive).map_err(std::io::Error::other)?;
+    // Events make saves fast. A periodic look also catches missing watches and moved links.
+    let _ = w.watch(dir, notify::RecursiveMode::Recursive);
     let mut seen = None;
-    let mut outside = HashMap::new();
+    let mut error = None;
+    let mut outside = std::collections::HashSet::new();
     loop {
         let start = Instant::now();
-        let now = Some((p.replay_hashes(), also(&p.dir)));
-        let mut changed = std::mem::replace(&mut seen, now) != seen;
-        loop {
-            let mut folders = HashSet::new();
-            let read = p.refresh_with(|path| watch_folders(path, &mut folders));
-            let added = watch_outside(&mut w, &root, folders, &mut outside);
-            // Read again before reporting anything. A save may have preceded the new watch.
-            changed |= matches!(read, Ok(true));
-            if !added {
-                match read {
-                    Ok(_) if changed => then(p, start),
-                    Ok(_) => {}
-                    Err(e) => println!("{e}"),
-                }
-                break;
+        let now = (p.replay_stamps(), also(&p.dir));
+        let read = p.refresh();
+        for f in p.outside() {
+            let dir = f.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+            if outside.insert(dir.clone()) {
+                let _ = w.watch(&dir, notify::RecursiveMode::NonRecursive);
             }
         }
-        if rx.recv().is_err() {
-            return Ok(());
+        let pause = Duration::from_millis(500).max(start.elapsed().saturating_mul(100));
+        match read {
+            Ok(code) => {
+                error = None;
+                if code || seen.as_ref() != Some(&now) {
+                    seen = Some(now);
+                    then(p, start);
+                }
+            }
+            Err(e) => {
+                let file = p.missed.as_ref().map(|path| (path.clone(), path.metadata().and_then(|m| crate::project::stamp(&m)).ok()));
+                let key = (file, e.to_string());
+                if error.as_ref() != Some(&key) {
+                    println!("{e}");
+                    error = Some(key);
+                }
+            }
         }
-        // Saving a file is often two steps, so wait until nothing has happened for 1 ms.
-        while rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
+        match rx.recv_timeout(pause) {
+            Ok(_) => {
+                // Wait for the parts of one save, but not forever on a busy folder.
+                let first = Instant::now();
+                while first.elapsed() < Duration::from_millis(20) && rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
     }
 }
 

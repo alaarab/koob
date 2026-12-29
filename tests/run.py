@@ -513,14 +513,26 @@ def copy_coverage():
     return "require memory checks where supported"
 
 
-def watch_replays():
+def watch_replays(link=False):
     """Changing only a replay must update the test result."""
     import queue, threading
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
+        if link:
+            shared = d / "shared"
+            shared.mkdir()
+            d = d / "app"
+            d.mkdir()
+            try:
+                (d / "replays").symlink_to(shared, target_is_directory=True)
+            except OSError as e:
+                if sys.platform == "win32":
+                    return f"skipped. Cannot make a link: {e}"
+                raise
         (d / f"main.{name}").write_text(COUNTER.replace("LINE", "").replace("RULE", 'never("nothing", (s: State) => false)'))
         replay = d / "replays/check.play"
-        replay.parent.mkdir()
+        if not link:
+            replay.parent.mkdir()
         replay.write_text("expect 1 == 1\n")
         results = queue.Queue()
         with subprocess.Popen([compiler, "watch", d], stdout=subprocess.PIPE, text=True) as watcher:
@@ -610,7 +622,18 @@ def watch_sources(case):
         root = pathlib.Path(d)
         app, lib = root / "app", root / "lib"
         app.mkdir()
-        if case != "missing folder":
+        if case == "parent":
+            lib = root / "shared/lib"
+            lib.parent.mkdir()
+        elif case == "folder link":
+            (root / "first").mkdir()
+            try:
+                lib.symlink_to(root / "first", target_is_directory=True)
+            except OSError as e:
+                if sys.platform == "win32":
+                    return f"skipped. Cannot make a link: {e}"
+                raise
+        if case not in ("missing folder", "folder link"):
             lib.mkdir()
         source = lib / f"x.{name}"
         main = app / f"main.{name}"
@@ -619,7 +642,8 @@ def watch_sources(case):
         def save(n):
             source.write_text(f"export const x = {n}\n")
 
-        main.write_text('import { x } from "../lib/x"\n' + code)
+        folder = lib.relative_to(root).as_posix()
+        main.write_text(f'import {{ x }} from "../{folder}/x"\n' + code)
         if case == "link":
             save(1)
             main.write_text(code)
@@ -631,7 +655,7 @@ def watch_sources(case):
                 raise
         elif case == "bad import":
             source.write_bytes(b"\xff")
-        elif case == "replacement":
+        elif case in ("replacement", "parent", "folder link", "bad saves"):
             save(1)
         elif case == "during refresh":
             # Reading the last source blocks after the missing import was looked up.
@@ -665,6 +689,31 @@ def watch_sources(case):
                         save(1)
                         pipe.unlink()
                         pipe.write_text("")
+                    wait_for(results, "1 passed")
+                elif case == "bad saves":
+                    wait_for(results, "1 passed")
+                    source.write_bytes(b"\xff")
+                    wait_for(results, "UTF-8")
+                    time.sleep(2)
+                    assert results.empty(), "one save printed more than one error"
+                    source.write_bytes(b"\xff")
+                    wait_for(results, "UTF-8")
+                    save(2)
+                    wait_for(results, "1 failed")
+                    source.write_bytes(b"\xff")
+                    wait_for(results, "UTF-8")
+                elif case in ("parent", "folder link"):
+                    wait_for(results, "1 passed")
+                    if case == "parent":
+                        lib.parent.rename(root / "old")
+                        lib.mkdir(parents=True)
+                    else:
+                        (root / "second").mkdir()
+                        lib.unlink()
+                        lib.symlink_to(root / "second", target_is_directory=True)
+                    save(2)
+                    wait_for(results, "1 failed")
+                    save(3)
                     wait_for(results, "1 passed")
                 elif case == "replacement":
                     wait_for(results, "1 passed")
@@ -1501,8 +1550,9 @@ jobs["replay impact"] = lambda: run(sys.executable, "tests/impact.py", compiler)
 jobs["watch rests after a bad save"] = lambda: watch_rest(True)
 jobs["watch rests between saves"] = lambda: watch_rest(False)
 jobs["watching replays"] = watch_replays
+jobs["watching replays through a link"] = lambda: watch_replays(True)
 jobs["imports that change"] = imports
-for case in ("missing file", "missing folder", "bad import", "replacement", "link"):
+for case in ("missing file", "missing folder", "bad import", "replacement", "link", "parent", "folder link", "bad saves"):
     jobs["watch sources " + case] = lambda case=case: watch_sources(case)
 if sys.platform == "linux":
     jobs["watch sources during refresh"] = lambda: watch_sources("during refresh")

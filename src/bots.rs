@@ -780,11 +780,11 @@ impl Project {
         Ok(paths)
     }
 
-    /// Watch the contents too, since a quick edit can keep both the size and timestamp.
-    pub fn replay_hashes(&self) -> Result<Vec<(PathBuf, Result<blake3::Hash, std::io::ErrorKind>)>, String> {
+    /// Check for a replacement even when the size and modification time stayed the same.
+    pub(crate) fn replay_stamps(&self) -> Result<Vec<(PathBuf, Result<crate::project::Stamp, std::io::ErrorKind>)>, String> {
         Ok(self.replay_paths()?.into_iter().map(|path| {
-            let hash = read_recording(&path).map(|text| blake3::hash(text.as_bytes())).map_err(|e| e.kind());
-            (path, hash)
+            let stamp = path.metadata().and_then(|m| crate::project::stamp(&m)).map_err(|e| e.kind());
+            (path, stamp)
         }).collect())
     }
 

@@ -603,6 +603,93 @@ def watch_rest(bad):
     return "saw the next save"
 
 
+def watch_sources(case):
+    """A save outside the project must be enough on its own."""
+    import queue
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        app, lib = root / "app", root / "lib"
+        app.mkdir()
+        if case != "missing folder":
+            lib.mkdir()
+        source = lib / f"x.{name}"
+        main = app / f"main.{name}"
+        code = 'test("x", () => { expect(x % 2 == 1) })\n'
+
+        def save(n):
+            source.write_text(f"export const x = {n}\n")
+
+        main.write_text('import { x } from "../lib/x"\n' + code)
+        if case == "link":
+            save(1)
+            main.write_text(code)
+            try:
+                (app / source.name).symlink_to(source)
+            except OSError as e:
+                if sys.platform == "win32":
+                    return f"skipped. Cannot make a link: {e}"
+                raise
+        elif case == "bad import":
+            source.write_bytes(b"\xff")
+        elif case == "replacement":
+            save(1)
+        elif case == "during refresh":
+            # Reading the last source blocks after the missing import was looked up.
+            # The pipe and the save are both outside the folder being watched.
+            pipe = lib / "pipe"
+            os.mkfifo(pipe)
+            (app / f"z.{name}").symlink_to(pipe)
+
+        results = queue.Queue()
+        with subprocess.Popen([compiler, "watch", app], stdout=subprocess.PIPE, text=True) as watcher:
+            def listen():
+                for line in watcher.stdout:
+                    results.put(line)
+
+            threading.Thread(target=listen, daemon=True).start()
+            try:
+                if case == "during refresh":
+                    import errno
+                    end = time.monotonic() + 15
+                    while time.monotonic() < end:
+                        try:
+                            writer = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+                            break
+                        except OSError as e:
+                            if e.errno != errno.ENXIO:
+                                raise
+                            time.sleep(0.01)
+                    else:
+                        raise AssertionError("timed out waiting for the last source")
+                    with os.fdopen(writer, "w"):
+                        save(1)
+                        pipe.unlink()
+                        pipe.write_text("")
+                    wait_for(results, "1 passed")
+                elif case == "replacement":
+                    wait_for(results, "1 passed")
+                    for n in (2, 4):
+                        if n == 2:
+                            shutil.rmtree(lib)
+                        else:
+                            lib.rename(root / "old")
+                        wait_for(results, "there is no file")
+                        lib.mkdir()
+                        save(n)
+                        wait_for(results, "1 failed")
+                        save(n + 1)
+                        wait_for(results, "1 passed")
+                else:
+                    wait_for(results, {"link": "1 passed", "bad import": "UTF-8"}.get(case, "there is no file"))
+                    lib.mkdir(exist_ok=True)
+                    save(2)
+                    wait_for(results, "1 failed")
+            finally:
+                watcher.kill()
+                watcher.wait(timeout=5)
+    return "saw the outside save"
+
+
 def imports():
     """What a test imports can change by its name alone, or in a file outside of the folder."""
     import queue, threading
@@ -1415,6 +1502,10 @@ jobs["watch rests after a bad save"] = lambda: watch_rest(True)
 jobs["watch rests between saves"] = lambda: watch_rest(False)
 jobs["watching replays"] = watch_replays
 jobs["imports that change"] = imports
+for case in ("missing file", "missing folder", "bad import", "replacement", "link"):
+    jobs["watch sources " + case] = lambda case=case: watch_sources(case)
+if sys.platform == "linux":
+    jobs["watch sources during refresh"] = lambda: watch_sources("during refresh")
 
 
 def page(path, script="page.cjs"):

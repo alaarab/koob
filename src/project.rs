@@ -209,6 +209,11 @@ impl Project {
     /// Reads the files that changed since the last call, and those that they import. Returns whether
     /// any did.
     pub fn refresh(&mut self) -> std::io::Result<bool> {
+        self.refresh_with(|_| {})
+    }
+
+    /// A watcher needs even the names that are missing or cannot be read yet.
+    pub(crate) fn refresh_with(&mut self, visit: impl FnMut(&Path)) -> std::io::Result<bool> {
         let mut paths = vec![];
         find(&self.dir, &mut paths)?;
         // An editor can open a named buffer before creating it on disk.
@@ -224,10 +229,17 @@ impl Project {
                 }
             }
         }
-        self.refresh_files(paths)
+        self.read_files(paths, visit)
     }
 
     pub(crate) fn refresh_files(&mut self, paths: Vec<PathBuf>) -> std::io::Result<bool> {
+        self.read_files(paths, |_| {})
+    }
+
+    fn read_files(&mut self, paths: Vec<PathBuf>, mut visit: impl FnMut(&Path)) -> std::io::Result<bool> {
+        for path in &paths {
+            visit(path);
+        }
         let mut seen: HashSet<PathBuf> = paths.iter().map(|p| modules::normal(p)).collect();
         let mut old: HashMap<_, _> = self.files.drain(..).collect();
         let mut changed = false;
@@ -249,7 +261,11 @@ impl Project {
             changed |= new;
             for i in &s.shared.imports {
                 let to = modules::target(&p, &i.from);
-                if !seen.contains(&to) && (self.open.contains_key(&to) || to.is_file()) {
+                if seen.contains(&to) {
+                    continue;
+                }
+                visit(&to);
+                if self.open.contains_key(&to) || to.is_file() {
                     seen.insert(to.clone());
                     self.imported.insert(to.clone());
                     paths.push_back(to);

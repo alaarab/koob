@@ -254,13 +254,18 @@ esac
 export PATH="$ORIGINAL"
 exec "$REAL" "$@"
 `, { mode: 0o755 });
-    const plain = await play("plain-rule", { ...options, CLANG: driver }, small("+"));
+    // Homebrew's clang finds its linker in PATH, so it can call our wrapper here.
+    const plainLog = join(root, "plain-log");
+    writeFileSync(plainLog, "");
+    const plain = await play("plain-rule", { ...options, CLANG: driver, LOG: plainLog }, small("+"));
     const unknown = await play("unknown", { ...options, PATH: hidden, REAL: driver }, small("+"));
     assert.equal(await unknown(12), await plain(12));
     saveSmall("unknown", "-");
     saveSmall("plain-rule", "-");
     assert.equal(await unknown(8), await plain(8));
     assert.equal(log(), "");
+    // At most one ordinary link for each build, and no compiled pieces.
+    assert.match(readFileSync(plainLog, "utf8"), /^(link\nlink\n)?$/);
     // A compiler interrupted on the first build can try again on the next save.
     const interrupted = join(root, "interrupted");
     const retry = await play("interrupted-game", {

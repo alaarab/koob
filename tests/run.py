@@ -660,6 +660,57 @@ def optimized(file):
     return f"{count} tests"
 
 
+def cached_runtime():
+    """Two simultaneous builds, an edit and damage to the saved WebAssembly runtime."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        cache = d / "cache"
+        env = dict(os.environ, XDG_CACHE_HOME=str(cache))
+        src = d / f"main.{name}"
+        def write(n):
+            src.write_text(f"""type Game = {{ xs: int[] }}
+function start(): Game {{ return {{ xs: [{n}] }} }}
+function update(ref g: Game, input: Input, seconds: number) {{ g.xs.push(1) }}
+function draw(g: Game) uses Canvas {{ clear(g.xs[0]) }}
+""")
+        def build(out="page"):
+            subprocess.run([compiler, "web", src, "-o", d / out], check=True, env=env, timeout=60)
+            return (d / out / "index.html").read_bytes()
+        def files():
+            return set(cache.glob("*/objects/*.o"))
+        write(1)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            a, b = [pool.submit(build, out) for out in ("a", "b")]
+            first = a.result(timeout=90)
+            assert first == b.result(timeout=90)
+        piece, = files()
+        data = piece.read_bytes()
+        inode = piece.stat().st_ino
+        write(2)
+        second = build()
+        assert first != second and files() == {piece} and piece.stat().st_ino == inode
+        broken = [data[:10], bytes(len(data))]
+        if os.name == "posix":
+            env["CCC_OVERRIDE_OPTIONS"] = "# +-DOTHER"
+            assert build() == second
+            other, = files() - {piece}
+            broken.append(other.read_bytes())
+            del env["CCC_OVERRIDE_OPTIONS"]
+        for bad in broken:
+            piece.write_bytes(bad)
+            assert build() == second and piece.read_bytes() == data
+        if os.name == "posix":
+            piece.unlink()
+            piece.parent.chmod(0o555)
+            try:
+                assert build() == second
+            finally:
+                piece.parent.chmod(0o755)
+        env["XDG_CACHE_HOME"] = str(src)
+        assert build() == second
+    return "the same page with and without a saved runtime"
+
+
 def in_pieces():
     """A large executable is compiled in pieces, and only what an edit changed is compiled again."""
     with tempfile.TemporaryDirectory() as d:
@@ -1211,6 +1262,7 @@ jobs["what errors say"] = errors
 jobs["long sum"] = long_sum
 jobs["shared conditions"] = conditions
 jobs["a match with many arms"] = many_arms
+jobs["cached runtime"] = cached_runtime
 jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
 jobs["a program that runs out of memory"] = memory

@@ -379,8 +379,17 @@ pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, we
             let funcs = reachable(&h.func_calls, roots.iter());
             let (code, locs) = cgen::generate(prog, &funcs, target, &inside);
             let wasm = std::env::temp_dir().join(format!("{NAME}-{}.wasm", std::process::id()));
-            let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib", "-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
-            let ok = with_source(&code, |c| clang(&[&flags[..], &[wasm.to_str().unwrap()]].concat(), c));
+            let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib"];
+            let link = ["-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
+            let ok = if level == "-O3" && !live && !is_app {
+                let program = clang_name();
+                let compile = [&SHARED[..], &flags, &["-c"]].concat();
+                objects::build(&program, &compile, &[code], |files| {
+                    start_clang(std::process::Command::new(&program).args(files).args(flags).args(link).arg(&wasm))
+                })
+            } else {
+                with_source(&code, |c| clang(&[&flags[..], &link, &[wasm.to_str().unwrap()]].concat(), c))
+            };
             let bytes = std::fs::read(&wasm);
             let _ = std::fs::remove_file(&wasm);
             match bytes {

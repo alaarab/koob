@@ -73,6 +73,13 @@ typedef unsigned long uintptr_t;
 #define RT static inline __attribute__((unused))
 #endif
 #define COLD __attribute__((cold, noinline))
+// The saved WebAssembly object provides the slow paths and the list hash.
+// Both pieces use the same heap. The small helpers stay inline in each.
+#if defined(__wasm__) && defined(PIECE)
+#define SAVED
+#else
+#define SAVED RT
+#endif
 // A large executable is compiled in pieces, and each has a copy of this file. What changes while a program runs is there only once: STATE
 // says so, and START what it is at first. Anything `static` that isn't STATE has to work if each piece has its own.
 #if defined(PIECE)
@@ -156,7 +163,7 @@ typedef void (*Call)(const int64_t *args, int64_t *result, Run *run);
 static Obj rt_empty = {FOREVER, 0, 0, {NULL}};
 RT int64_t rt_empty_list(void) { return VAL(&rt_empty); }
 
-#if defined(__wasm__) && !defined(HOSTED) && !defined(PART)
+#if defined(__wasm__) && !defined(HOSTED) && !defined(PART) && !defined(PIECE)
 // WebAssembly has no instruction that multiplies to 128 bits, so clang calls this.
 __attribute__((used)) __int128 __multi3(__int128 x, __int128 y) {
     uint64_t a = x, b = y, a0 = a & 0xffffffff, a1 = a >> 32, b0 = b & 0xffffffff, b1 = b >> 32;
@@ -499,15 +506,24 @@ int memcmp(const void *a, const void *b, size_t n);
 static COLD void region_grow(size_t need) { add_region(HEAP, need); }
 #elif defined(__wasm__)
 extern char __heap_base;
+#ifdef PIECE
+void *memcpy(void *, const void *, size_t);
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+#else
 void *memcpy(void *d, const void *s, size_t n) { return __builtin_memcpy(d, s, n); }
 void *memmove(void *d, const void *s, size_t n) { return __builtin_memmove(d, s, n); }
 void *memset(void *d, int c, size_t n) { return __builtin_memset(d, c, n); }
+#endif
 static int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *x = a, *y = b;
     for (size_t i = 0; i < n; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
     return 0;
 }
-static COLD void region_grow(size_t need) {
+#ifdef PIECES
+COLD void region_grow(size_t need);
+#else
+SAVED COLD void region_grow(size_t need) {
     if (!first.region) first.region = first.region_next = (char *)(((uintptr_t)&__heap_base + 63) & ~(uintptr_t)63);
     uint64_t have = (uint64_t)__builtin_wasm_memory_size(0) << 16;
     uint64_t want = (uint64_t)(uintptr_t)first.region_next + need;
@@ -520,6 +536,7 @@ static COLD void region_grow(size_t need) {
     have = (uint64_t)__builtin_wasm_memory_size(0) << 16;
     first.region_end = (char *)(uintptr_t)(have > (size_t)-1 ? (size_t)-1 : have);
 }
+#endif
 #else
 #ifdef __linux__
 // The smallest limit on the way from the program's group to the root applies, even if
@@ -685,7 +702,10 @@ static inline void rt_put(Obj *o) { put(HEAP, o); }
 RT void rt_retain(int64_t x) { keep(OBJ(x)); }
 
 // Frees a chain of any length without recursion, by linking what is left through `count`.
-RT COLD void rt_free(int64_t x) {
+#if defined(__wasm__) && defined(PIECES)
+COLD void rt_free(int64_t x);
+#else
+SAVED COLD void rt_free(int64_t x) {
     Heap *h = HEAP;
     Obj *todo = OBJ(x);
     todo->count = 0;
@@ -709,6 +729,7 @@ RT COLD void rt_free(int64_t x) {
         put(h, o);
     }
 }
+#endif
 RT void rt_release(int64_t x) {
     if (let_go(OBJ(x))) rt_free(x);
 }
@@ -1762,7 +1783,11 @@ RT int64_t rt_list_eq(int64_t x, int64_t y) { return (!script_steps() && same_li
 RT int64_t rt_list_same(int64_t x, int64_t y) {
     return (!script_steps() && x == y) || walk_lists(OBJ(x), OBJ(y), EXACT, 0, NULL);
 }
-RT int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0, NULL); }
+#if defined(__wasm__) && defined(PIECES)
+int64_t rt_hash_list(int64_t h, int64_t x);
+#else
+SAVED int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0, NULL); }
+#endif
 #ifdef HOSTED
 int64_t jit_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 1, NULL); }
 int64_t jit_hash_list(int64_t h, int64_t x, int64_t *left) { return walk_lists(OBJ(x), NULL, h, 1, left); }
@@ -2579,6 +2604,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
 #endif
 
 // ---- The outside world ----
+#if !defined(__wasm__) || !defined(PIECE)
 
 #if defined(__wasm__) && defined(HOSTED)
 double host_now(void);
@@ -3497,6 +3523,8 @@ RT void rt_pie(double x, double y, double r, double from, double to, int64_t c) 
 RT void rt_line(double ax, double ay, double bx, double by, double w, int64_t c) { (void)ax, (void)ay, (void)bx, (void)by, (void)w, (void)c; }
 RT void rt_tone(double from, double to, double seconds, double volume) { (void)from, (void)to, (void)seconds, (void)volume; }
 RT void rt_label(double x, double y, double size, int64_t c, int64_t s) { (void)x, (void)y, (void)size, (void)c, (void)s; }
+#endif
+
 #endif
 
 // ---- Running compiled code inside a program in Rust ----

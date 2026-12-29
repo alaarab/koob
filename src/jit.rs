@@ -208,6 +208,7 @@ pub struct Code {
     spans: Vec<(usize, usize, u32)>,
     names: HashMap<usize, String>,
     locs: Locs,
+    page_start: usize,
     /// Locations in reusable script functions, ordered by their stable number.
     rows: Vec<(u32, usize, u32)>,
     /// Which thread the code is for, if it has a profile.
@@ -312,10 +313,17 @@ impl Code {
             return Outcome::Done(r.value, r.leaked);
         }
         let mut why = r.why();
+        // For a failed page operation, show the first call in the user's code.
+        let mut at = self.place(&r).filter(|&(file, _)| file < self.page_start);
         if let Some(calls) = &self.locs.1 {
             for (k, &site) in trace.sites.iter().take(trace.count as usize).enumerate() {
                 let (file, line) = self.locs.0[site as usize];
+                if file >= self.page_start { continue }
                 let Some(path) = files.get(file) else { continue };
+                if at.is_none() {
+                    at = Some((file, line));
+                    continue;
+                }
                 if k == 6 && trace.count > 12 {
                     let more = trace.count - 12;
                     why += &format!("\n  ... {more} call{} omitted ...", if more == 1 { "" } else { "s" });
@@ -325,7 +333,7 @@ impl Code {
                 why += &format!("\n  in {name}, called from {path}:{line}");
             }
         }
-        Outcome::Failed(why, self.place(&r))
+        Outcome::Failed(why, at)
     }
     fn source(&self, pc: usize) -> Option<u32> {
         let i = self.spans.partition_point(|s| s.1 <= pc);
@@ -818,6 +826,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
     Code {
         #[cfg(all(live, target_os = "linux"))]
         _hot,
+        page_start: p.page_start,
         module, rows, funcs: ids.funcs, tests: test_ids, calls, spans, names, locs, place: profile.map(|p| p.place), _texts, _kinds: data.kinds, descs: data.descs,
     }
 }

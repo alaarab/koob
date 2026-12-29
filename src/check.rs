@@ -426,6 +426,8 @@ pub struct Program<'a> {
     pub captures: RefCell<HashMap<Sym, Vec<(Sym, Ty)>>>,
     /// The name of a page's state, which is the parameter of `view`.
     pub state: Option<Sym>,
+    /// Files from here on belong to the page library. Handler bodies keep their original file.
+    pub page_start: usize,
     /// Whether each Float result is rounded to 32 bits, which `const FLOAT_BITS = 32;` asks for.
     pub single: bool,
 }
@@ -1094,6 +1096,7 @@ pub fn check_types<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>,
         counts: RefCell::default(),
         captures: RefCell::default(),
         state,
+        page_start: files.iter().position(|f| f.file.is_some()).unwrap_or(files.len()),
         single: false,
     };
     for (i, b) in BUILTINS.iter().enumerate() {

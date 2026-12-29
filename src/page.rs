@@ -106,13 +106,13 @@ pub fn check(files: &[&File], names: &Names, references: bool, then: impl FnOnce
     if f.params.len() != 1 || f.params[0].by_ref {
         return Err(wrong("`view` takes the page's state, as in `function view(app: App): Html`".into()));
     }
-    if !f.types.is_empty() || f.takes_functions() {
+    if !f.types.is_empty() {
+        return Err(wrong("`view` needs a concrete state type. Leave out the type parameters, as in `function view(app: App): Html`".into()));
+    }
+    if f.takes_functions() {
         if let Some(e) = check::handler_error(f, &names) {
             return Err(vec![(file, e)]);
         }
-    }
-    if !f.types.is_empty() {
-        return Err(wrong("`view` needs a concrete state type. Leave out the type parameters, as in `function view(app: App): Html`".into()));
     }
     let ty = type_text(&f.params[0].ty, &names).ok_or_else(|| wrong("the page's state can't contain a function. Give `view` data, as in `function view(app: App): Html`".into()))?;
     let state = State { name: f.params[0].name, ty };

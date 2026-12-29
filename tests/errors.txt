@@ -978,7 +978,7 @@ function view(app: App): Html { return <main/> }
 ---
 function start(): int { return 0 }
 function view<T>(app: T): Html { return <button onClick={() => app++}/> }
-=> 2: `view` has type parameters, so it can't have handlers
+=> 2: `view` needs a concrete state type. Leave out the type parameters
 ---
 function start(): int { return 0 }
 function view(app: Missing): Html { return <main/> }
@@ -1024,3 +1024,31 @@ function start(): int { return 0 }
 function view(app: int): Html { return <main/> }
 function Handler() {}
 => 3: `Handler` belongs to the language
+---
+function start(): int { return 0 }
+function view(app: int): Html { return <button onClick={() => app++}>Add</button> }
+const N = Page.click(start(), "Nope")
+=> 3: while computing `N`: this expectation is false
+---
+function start(): int { return 0 }
+function view(app: int): Html { return <button onClick={() => app++}>Add{T}</button> }
+const T = Page.text(view(start()))
+=> 3: the value of `T` depends on itself
+---
+function start(): int { return 0 }
+function view(app: int): Html { return <button onClick={() => app = T.length}>Add</button> }
+const T = Page.text(view(Page.click(start(), "Add")))
+=> 3: the value of `T` depends on itself
+---
+function start(): int { return 0 }
+function view(app: int): Html { return <main/> }
+const X = [1].map(x => Page.text(<b onClick={() => app++}>x</b>))
+=> 3: a handler in a constant needs a function of its own
+---
+function start(): int { return 0 }
+function view(app: int): Html {
+  return <button onClick={() => {
+    const s = [1].map(x => Page.text(<b onClick={() => app++}>x</b>))
+  }}>Add</button>
+}
+=> 4: a handler can't contain another handler

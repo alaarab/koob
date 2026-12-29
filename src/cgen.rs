@@ -328,11 +328,18 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
     }
     if let Some(g) = groups.as_ref().filter(|g| g.direct) {
         // Keep exactly the helpers that a replacement body can call.
-        for op in ["add", "sub"] {
+        for op in ["add", "sub", "mul"] {
+            let check = if op == "mul" { op.to_string() } else { format!("__builtin_{op}") };
             writeln!(s, r#"__attribute__((export_name("rule_{op}"))) int64_t rule_{op}(int64_t a, int64_t b, int loc) {{
     int64_t result;
-    if (__builtin_{op}_overflow(a, b, &result)) rt_fail(ARITHMETIC, loc);
+    if ({check}_overflow(a, b, &result)) rt_fail(ARITHMETIC, loc);
     return result;
+}}"#).unwrap();
+        }
+        for (op, sign) in [("div", "/"), ("rem", "%")] {
+            writeln!(s, r#"__attribute__((export_name("rule_{op}"))) int64_t rule_{op}(int64_t a, int64_t b, int loc) {{
+    if (b == 0 || (b == -1 && a == INT64_MIN)) rt_fail(ARITHMETIC, loc);
+    return a {sign} b;
 }}"#).unwrap();
         }
         if g.settings {

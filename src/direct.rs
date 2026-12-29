@@ -1,7 +1,7 @@
 //! Replace integer functions in the last game. Only the linker makes
 //! addresses. Temporary exports tell us which code entries to replace.
 use crate::check::{Program, Slot};
-use crate::ir::{Bin, Body, Inst};
+use crate::ir::{Bin, Body, Inst, Un};
 use crate::kernel::Kernel;
 use crate::web::Game;
 use std::collections::HashMap;
@@ -178,18 +178,46 @@ impl Symbols {
                     call(out, "rule_setting")?;
                     results[0]
                 }
+                Inst::Un(op, r, a) if op.gives_int() => {
+                    if op == Un::HighestBit { out.extend([0x42, 63]); }
+                    local(out, a);
+                    match op {
+                        Un::Not => out.extend([0x50, 0xad]),
+                        Un::LowestBit => out.push(0x7a),
+                        Un::HighestBit => out.extend([0x79, 0x7d]),
+                        Un::CountBits => out.push(0x7b),
+                        _ => return None,
+                    }
+                    r
+                }
                 Inst::Bin(op, r, a, b, loc) => {
                     local(out, a);
                     local(out, b);
                     match op {
-                        Bin::Add | Bin::Sub => {
+                        Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem => {
                             out.push(0x41);
                             signed(out, loc as i32 as i64);
-                            call(out, if op == Bin::Add { "rule_add" } else { "rule_sub" })?;
+                            call(out, match op {
+                                Bin::Add => "rule_add", Bin::Sub => "rule_sub", Bin::Mul => "rule_mul",
+                                Bin::Div => "rule_div", _ => "rule_rem",
+                            })?;
                         }
                         Bin::AddFast | Bin::AddWrap => out.push(0x7c),
                         Bin::SubFast | Bin::SubWrap => out.push(0x7d),
                         Bin::MulFast | Bin::MulWrap => out.push(0x7e),
+                        Bin::DivFast => out.push(0x7f),
+                        Bin::RemFast => out.push(0x81),
+                        Bin::And => out.push(0x83),
+                        Bin::Or => out.push(0x84),
+                        Bin::Xor => out.push(0x85),
+                        Bin::Left => out.push(0x86),
+                        Bin::Right => out.push(0x87),
+                        Bin::Distance => {
+                            out.extend([0x7d, 0x42, 0]);
+                            local(out, a);
+                            local(out, b);
+                            out.extend([0x55, 0x1b]);
+                        }
                         _ => {
                             out.push(match op {
                                 Bin::Eq => 0x51, Bin::Ne => 0x52, Bin::Lt => 0x53,

@@ -979,6 +979,10 @@ impl Gen<'_, '_, '_> {
         self.set(r, n);
         self.stop_if(over, "out_of_steps", at.map(i64::from).or(self.line).unwrap_or(-1));
     }
+    /// Takes a step for a round of a loop, where the steps are now.
+    fn round(&mut self, at: Option<u32>) {
+        if let Some(r) = self.left { self.step_in(r, at) } else { self.step(at) }
+    }
     fn set_steps(&mut self, n: Value) {
         if let Some(r) = self.left { self.set(r, n) } else { self.keep_steps(n) }
     }
@@ -1177,7 +1181,7 @@ impl Gen<'_, '_, '_> {
         #[cfg(test)]
         EXPANDED.set(EXPANDED.get() + turns);
         for turn in 0..=turns {
-            self.step(*at);
+            self.round(*at);
             self.code(&code[..head + 1]);
             if turn != turns { self.part(&code[head + 2..]); }
         }
@@ -1604,10 +1608,7 @@ impl Gen<'_, '_, '_> {
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
                 if !std::mem::take(&mut self.counted) && !until {
-                    match self.left {
-                        Some(r) => self.step_in(r, *at),
-                        None => self.step(*at),
-                    }
+                    self.round(*at);
                 }
                 self.loops.push((head, after));
                 let place = self.b.srcloc();

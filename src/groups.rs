@@ -170,16 +170,25 @@ impl Groups {
         let pieces = self.pieces.clone();
         let linker = self.linker.take();
         let _ = std::thread::Builder::new().spawn(move || {
-            // Leave time for the browser to receive the page.
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let compile = |i| {
-                for p in missing.iter().skip(i).step_by(2) {
-                    if work.lock().unwrap().stopped || p.compile(Some(&work)).is_none() { return; }
-                }
+            // A direct edit can use the optimized game only once every
+            // piece is ready. Start those jobs as soon as the page is out.
+            let workers = if linker.is_some() {
+                std::thread::available_parallelism().map_or(1, |n| n.get()).min(4)
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                2
+            };
+            let count = workers.min(missing.len());
+            let next = Mutex::new(missing.into_iter());
+            let compile = || loop {
+                let Some(p) = next.lock().unwrap().next() else { return };
+                if work.lock().unwrap().stopped || p.compile(Some(&work)).is_none() { return; }
             };
             std::thread::scope(|s| {
-                let _ = std::thread::Builder::new().spawn_scoped(s, || compile(1));
-                compile(0);
+                for _ in 1..count {
+                    let _ = std::thread::Builder::new().spawn_scoped(s, compile);
+                }
+                compile();
             });
             let (Some(path), Some(finish)) = (linker, finish) else { return };
             if work.lock().unwrap().stopped { return; }

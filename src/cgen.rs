@@ -281,7 +281,9 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
     o.part = matches!(target, Target::Part(_));
     o.live = live;
     // Stable boundaries when the size of a body changes.
-    let width = funcs.len().div_ceil(12).max(1);
+    // A direct base needs all its objects. Leave one of eight slots for the runtime.
+    let parts = if groups.as_ref().is_some_and(|g| g.direct) { 7 } else { 12 };
+    let width = funcs.len().div_ceil(parts).max(1);
     if o.part {
         o.lists = (0..p.types.list_count()).collect();
     }

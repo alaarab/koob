@@ -249,11 +249,18 @@ test("extra", () => { expect(true) })`;
   const seen = await tab.evaluate(() => version);
   await tab.getByText("stop").click();
   await tab.waitForFunction(() => document.getElementById("error").textContent.includes("The page stopped"));
-  const saves = async n => { while (!((await (await fetch(await address + "/next?after=" + (seen + n - 1))).json())?.version >= seen + n)); };
+  // Waits for a later save that compiles, or for one that does not. The server answers this at once.
+  const saved = async built => {
+    for (const end = Date.now() + 20000;; await new Promise(r => setTimeout(r, 20))) {
+      const x = await (await fetch(await address + "/next?after=0")).json();
+      if (x?.version > seen && x.built === built) return;
+      assert(Date.now() < end, "no save that " + (built ? "compiles" : "does not compile"));
+    }
+  };
   writeFileSync(file, stops.replace(">up<", ">more<"));
-  await saves(1);
+  await saved(true);
   writeFileSync(file, stops.replace(">up<", ">more<") + "\nfunction");
-  await saves(2);
+  await saved(false);
   await tab.unroute("**/next?after=*");
   await tab.waitForFunction(() => { const e = document.getElementById("error"); return !e.hidden && !e.textContent.includes("The page stopped"); });
   writeFileSync(file, stops.replace(">up<", ">more<").replace("[8][app.n]", "app.n + 10"));

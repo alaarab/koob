@@ -1013,3 +1013,14 @@ test("click", () => { expect(Page.click(start(), "Add") == 1) })
 function start(): int { return 0 }
 function view<T>(app: T): Html { return <main/> }
 => 2: `view` needs a concrete state type
+---
+type App = { n: int }
+function start(): App { return { n: 0 } }
+function view(app: App): Html { return <main/> }
+const Html = <b onClick={() => app.n++}>x</b>
+=> 4: `Html` belongs to the language
+---
+function start(): int { return 0 }
+function view(app: int): Html { return <main/> }
+function Handler() {}
+=> 3: `Handler` belongs to the language

@@ -145,7 +145,10 @@ pub fn check(files: &[&File], names: &Names, references: bool, then: impl FnOnce
         }
     }
     for (i, f) in files.iter().enumerate().skip(1) {
-        let all = f.structs.iter().map(|s| (s.name, s.line)).chain(f.enums.iter().map(|e| (e.name, e.line)));
+        let all = f.structs.iter().map(|s| (s.name, s.line))
+            .chain(f.enums.iter().map(|e| (e.name, e.line)))
+            .chain(f.consts.iter().map(|c| (c.name, c.line)))
+            .chain(f.funcs.iter().map(|g| (g.name, g.line)));
         if let Some((n, line)) = all.map(|(n, line)| (names.get(n), line)).find(|n| known(n.0)) {
             return Err(vec![(i, Error { line, msg: check::belongs(n) })]);
         }

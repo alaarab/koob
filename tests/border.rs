@@ -724,6 +724,8 @@ fn long_operations_respect_work_limits() {
         s.call(name, ["abc".into()]).unwrap();
     }
     assert!(s.call("equal", [text.as_str().into(), text.as_str().into()]).unwrap_err().contains("took too long"));
+    let ascending = Value::List((0..4096).map(Value::Int).collect());
+    assert!(s.call("ordered", [ascending]).err().is_some_and(|e| e.contains("took too long")));
     assert!(s.call("ordered", [items()]).err().is_some_and(|e| e.contains("took too long")));
     assert!(s.call("same", [items(), items()]).unwrap_err().contains("took too long"));
     s.limit = 100_000;

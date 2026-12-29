@@ -98,7 +98,7 @@ pub fn picture_files(dir: &Path) -> Vec<(PathBuf, &'static str, Option<SystemTim
     out.sort();
     out
 }
-fn pictures(dir: &Path) -> String {
+pub(crate) fn pictures(dir: &Path) -> String {
     let rows = picture_files(dir).into_iter().filter_map(|(path, kind, ..)| {
         let name = path.strip_prefix(dir).ok()?.to_string_lossy().into_owned();
         Some(format!("{}:\"data:image/{kind};base64,{}\"", quote(&name), base64(&std::fs::read(&path).ok()?)))
@@ -166,18 +166,18 @@ pub fn size(p: &Program) -> (f32, f32) {
 }
 
 /// The game can set its size with the constants WIDTH and HEIGHT, and its name with TITLE.
-pub fn parts(p: &Program, wasm: &[u8], locs: &Locs, files: &[String], dir: &Path) -> Parts {
+pub fn parts(p: &Program, locs: &Locs, files: &[String], app: bool) -> Parts {
     let constant = |n: &str, other: &str| constant(p, n).unwrap_or(other.into());
     let rows: Vec<String> = locs.0.iter().map(|l| format!("[{},{}]", l.0, l.1)).collect();
     let names: Vec<String> = files.iter().map(|f| quote(f)).collect();
     Parts {
-        title: constant("TITLE", "Game"),
+        title: constant("TITLE", if app { "Page" } else { "Game" }),
         width: constant("WIDTH", "480"),
         height: constant("HEIGHT", "640"),
         locs: format!("[{}]", rows.join(",")),
         files: format!("[{}]", names.join(",")),
-        pictures: pictures(dir),
-        wasm: base64(wasm),
+        pictures: String::new(),
+        wasm: String::new(),
     }
 }
 
@@ -213,10 +213,9 @@ pub fn page(p: &Parts, live: bool) -> String {
 
 /// One file that holds a page made of HTML, with the styles from its folder. A `live` one comes
 /// again after each save, and says so if there is a mistake.
-pub fn app(p: &Program, wasm: &[u8], locs: &Locs, files: &[String], dir: &Path, live: bool) -> String {
-    let parts = parts(p, wasm, locs, files, dir);
+pub fn app(parts: &Parts, dir: &Path, live: bool) -> String {
     let style: String = style_files(dir).iter().filter_map(|f| std::fs::read_to_string(&f.0).ok()).collect();
-    let title = constant(p, "TITLE").unwrap_or("Page".into()).replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+    let title = parts.title.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
     APP.replace("{{HOST}}", HOST)
         .replace("{{DOM}}", DOM)
         .replace("{{LIVE}}", if live { LIVE_APP } else { "const opened = () => {};" })

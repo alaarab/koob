@@ -596,3 +596,23 @@ fn a_loop_that_is_left_early_takes_a_step_for_each_round_it_started() {
         }
     }
 }
+
+#[test]
+fn record_equality_charges_long_inner_lists_even_when_shared() {
+    let path = std::env::temp_dir().join(format!("{NAME}-rows-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, "
+        type Row = { on: boolean, ids: int[], value: int }
+        function same(n: int): boolean {
+            const a: Row = { on: true, ids: [n,2,3,4,5,6,7,8], value: 1 }
+            return [a, a] == [a, a]
+        }
+    ").unwrap();
+    let mut s = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for _ in 0..24 {
+        s.limit = 18;
+        assert!(s.call("same", [1.into()]).unwrap_err().contains("too long"));
+        s.limit = 19;
+        assert!(s.call("same", [1.into()]).unwrap().bool());
+    }
+}

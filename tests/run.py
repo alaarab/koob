@@ -660,6 +660,57 @@ def optimized(file):
     return f"{count} tests"
 
 
+def cached_runtime():
+    """Two simultaneous builds, an edit and damage to the saved WebAssembly runtime."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        cache = d / "cache"
+        env = dict(os.environ, XDG_CACHE_HOME=str(cache))
+        src = d / f"main.{name}"
+        def write(n):
+            src.write_text(f"""type Game = {{ xs: int[] }}
+function start(): Game {{ return {{ xs: [{n}] }} }}
+function update(ref g: Game, input: Input, seconds: number) {{ g.xs.push(1) }}
+function draw(g: Game) uses Canvas {{ clear(g.xs[0]) }}
+""")
+        def build(out="page"):
+            subprocess.run([compiler, "web", src, "-o", d / out], check=True, env=env, timeout=60)
+            return (d / out / "index.html").read_bytes()
+        def files():
+            return set(cache.glob("*/objects/*.o"))
+        write(1)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            a, b = [pool.submit(build, out) for out in ("a", "b")]
+            first = a.result(timeout=90)
+            assert first == b.result(timeout=90)
+        piece, = files()
+        data = piece.read_bytes()
+        inode = piece.stat().st_ino
+        write(2)
+        second = build()
+        assert first != second and files() == {piece} and piece.stat().st_ino == inode
+        broken = [data[:10], bytes(len(data))]
+        if os.name == "posix":
+            env["CCC_OVERRIDE_OPTIONS"] = "# +-DOTHER"
+            assert build() == second
+            other, = files() - {piece}
+            broken.append(other.read_bytes())
+            del env["CCC_OVERRIDE_OPTIONS"]
+        for bad in broken:
+            piece.write_bytes(bad)
+            assert build() == second and piece.read_bytes() == data
+        if os.name == "posix":
+            piece.unlink()
+            piece.parent.chmod(0o555)
+            try:
+                assert build() == second
+            finally:
+                piece.parent.chmod(0o755)
+        env["XDG_CACHE_HOME"] = str(src)
+        assert build() == second
+    return "the same page with and without a saved runtime"
+
+
 def in_pieces():
     """A large executable is compiled in pieces, and only what an edit changed is compiled again."""
     with tempfile.TemporaryDirectory() as d:
@@ -883,6 +934,38 @@ os.execv(sys.argv[1], sys.argv[1:])
     return f"stops at {usual / 2**30:g} GB unless told otherwise"
 
 
+def filtered_memory():
+    """A list that a filter makes short gives its memory back, wherever it is kept."""
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / f"main.{name}").write_text("""
+type Row = { xs: int[] }
+function short(n: int): int[] {
+  let xs: int[] = []
+  for (let j = 0; j < 100000; j++) xs.push(j)
+  xs = xs.filter(x => x < n)
+  return xs
+}
+function main() uses Console {
+  for (let n = 0; n < 2; n++) {
+    let rows: Row[] = []
+    let kept: int[][] = []
+    for (let i = 0; i < 200; i++) rows.push({ xs: [] })
+    for (const row of rows) {
+      for (let j = 0; j < 100000; j++) row.xs.push(j)
+      row.xs = row.xs.filter(x => x < n)
+      kept.push(short(n))
+    }
+    console.log(rows[199].xs.length, kept[199].length, rows[0].xs == kept[0])
+  }
+}
+""")
+        run(compiler, "build", d, "-o", f"{d}/native")
+        for cmd in ([compiler, "run", d], [f"{d}/native"]):
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "MAX_MEMORY": "0.125"})
+            assert (r.returncode, r.stdout) == (0, "0 0 true\n1 1 true\n"), (cmd, r)
+    return "400 short lists that were long fit into 0.125 GB"
+
+
 def many_arms():
     """A flat match still has a long chain of branches when the compiler emits it."""
     with tempfile.TemporaryDirectory() as folder:
@@ -954,7 +1037,7 @@ def short_guide():
     page = run(compiler, "guide", "--short")
     assert page == (root / "docs/cheatsheet.md").read_text()
     blocks = re.findall(r"^```js\n(.*?)^```$", page, re.M | re.S)
-    assert len(blocks) >= 6 and page.count("```") == 2 * len(blocks)
+    assert len(blocks) >= 7 and page.count("```") == 2 * len(blocks)
     for i, block in enumerate(blocks):
         with tempfile.TemporaryDirectory() as d:
             # The imports example names each file in a comment.
@@ -968,8 +1051,10 @@ def short_guide():
             out = run(compiler, "test", d, "--no-cache", timeout=15)
             assert re.search(r"0 failed, [1-9]\d* passed", out), out
             if i == 0:
-                assert run(compiler, "run", d) == "Red 3\n"
-                assert "damage stops at zero" in run(compiler, "map", d, "hit", "--tests")
+                assert run(compiler, "run", d) == "Bread [food]\n"
+                assert "tag leaves the original alone" in run(compiler, "map", d, "tag", "--tests")
+            if i == 2:
+                assert subprocess.check_output([compiler, "run", d], input="3\n", text=True, timeout=15) == "###\n"
     rows = re.findall(r"^`([^`]+)` \| `([^`]+)` \| (.+)$", page, re.M)
     assert len(rows) == 10
     with tempfile.TemporaryDirectory() as d:
@@ -986,6 +1071,12 @@ def short_guide():
 def guide():
     """Run the guide and the complete examples in the README, including their assertions."""
     text = run(compiler, "guide")
+    assert text == (root / "GUIDE.md").read_text()
+    sections = re.split(r"(?=^## )", text, flags=re.M)[1:]
+    for word in ("Loop", "library", "numbers", "pages", "games", "and"):
+        matches = [s for s in sections if word.lower() in s.splitlines()[0].lower()]
+        assert matches and run(compiler, "guide", word) == "".join(matches)
+    run(compiler, "guide", "no-such-heading", code=2)
     blocks = re.findall(r"```js\n(.*?)```", text, re.S)
     # Check the non-finite results as written next to the operators and library calls.
     examples = re.findall(r"`([^`\n]+)` gives `(NaN|-?Infinity)`", text)
@@ -1211,9 +1302,11 @@ jobs["what errors say"] = errors
 jobs["long sum"] = long_sum
 jobs["shared conditions"] = conditions
 jobs["a match with many arms"] = many_arms
+jobs["cached runtime"] = cached_runtime
 jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
 jobs["a program that runs out of memory"] = memory
+jobs["memory of filtered lists"] = filtered_memory
 def new():
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "new", f"{d}/app")
@@ -1242,7 +1335,7 @@ jobs["borrowed rows"] = borrowed_rows
 built_check = "code that is built into a program"
 jobs[built_check] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "steps", "--test", "small", "--test", "no_memory").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "steps", "--test", "small", "--test", "hashes", "--test", "no_memory").strip().splitlines()[-1]
 
 
 def timed(name, job):

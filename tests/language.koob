@@ -739,3 +739,74 @@ test("an integer with a fallback", () => {
     expect(Number.parseIntOr(s, 9)).toBe(9)
   }
 })
+
+type Marked = { on: boolean, a: int, ids: int[], b: int }
+test("equality skips padding and compares the fields around a list", () => {
+  let a: Marked[] = [{ on: true, a: -1, ids: [], b: 0 }, { on: false, a: 3, ids: [1, 2], b: 4 }]
+  let b: Marked[] = [{ on: true, a: -1, ids: [], b: 0 }, { on: false, a: 3, ids: [1, 2], b: 4 }]
+  expect(a == b)
+  b[1].on = true
+  expect(a != b)
+  b[1].on = false
+  b[1].b++
+  expect(a != b)
+  b[1].b--
+  b[1].ids[1]++
+  expect(a != b)
+  b[1].ids.pop()
+  expect(a != b)
+  b[1].ids.push(2)
+  expect(a == b)
+  const saved = b
+  b[1].a++
+  expect(a != b && a == saved)
+  b.pop()
+  expect(a != b)
+})
+
+function candidate(x: number, bound: number, ref calls: int): number {
+  calls++
+  if (x < 0.0) return bound
+  return x
+}
+function firstBelow(xs: number[], bound: number): int {
+  let best = bound
+  let at = -1
+  let calls = 0
+  for (let i = 0; i < xs.length; i++) {
+    const value = candidate(xs[i], bound, calls)
+    if (value < best) {
+      best = value
+      at = i
+    }
+  }
+  return calls * 100 + at
+}
+test("a miss keeps effects and the first strict minimum", () => {
+  expect(firstBelow([-1.0, 3.0, -1.0, 2.0, 2.0, -9.0], 8.0) == 603)
+  expect(firstBelow([-2.0, 0.0, -0.0, 0 / 0], 0.0) == 399)
+  expect(firstBelow([0.0, -3.0, 2.0], 0 / 0) == 299)
+  expect(firstBelow([0 / 0, -1.0, -0.0, 0.0], 1 / 0) == 402)
+})
+
+type Rows = { xs: int[] }
+function grown(ref p: Rows[], ref calls: int): int {
+  calls++
+  if (p[0].xs.length < 7) { p[0].xs.push(3) }
+  return 0
+}
+test("a list is read before its index changes it, and written after", () => {
+  let p: Rows[] = [{ xs: [1, 5, 5] }]
+  let calls = 0
+  for (let j = 0; j < 2; j++) {
+    if (p[grown(p, calls)].xs.length < 7) { p[grown(p, calls)].xs.push(3) }
+  }
+  // The second condition still sees six items, although its index adds the seventh.
+  expect(calls == 4)
+  expect(p[0].xs.length == 8)
+  let xs = [1, 2]
+  expect(xs[match (xs.length) { 2 => { xs[0] = 7; 0 }, _ => 1 }] == 1)
+  xs = [1, 2]
+  xs[match (xs.length) { 2 => { xs[0] = 7; 0 }, _ => 1 }] += 10
+  expect(xs[0] == 17)
+})

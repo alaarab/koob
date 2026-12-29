@@ -245,7 +245,8 @@ class Run:
             old = self.read(at)
             self.write(at, old + self.x(s[2]))
         elif k == "push":
-            if len(self.read(self.place(s[1]))) < 7:
+            # The condition only reads, so the list comes first there too. The push works out its place again.
+            if len(self.x(s[1])) < 7:
                 at = self.place(s[1])
                 v = self.x(s[2])
                 self.write(at, self.read(at) + (v,))

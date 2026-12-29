@@ -1,0 +1,44 @@
+const WIDTH = 480
+const HEIGHT = 336
+
+function color(cell: string, i: Ink): int {
+  return match (cell) {
+    "T" => 0xff785a, "W" => 0xffbb79, "S" => 0x60dcff,
+    "*" => 0xffffff, "+" => 0x578fbc, "#" => 0xffd451,
+    "0" => 0x57da96, "1" => 0xe49553, "2" => 0xed546a,
+    "@" => sample(i), _ => 0x223046
+  }
+}
+
+function update(ref game: Game, input: Input, dt: number) {
+  if (!input.tapped) return
+  const x = Math.floor(input.x / 48)
+  const y = Math.floor(input.y / 48)
+  if (x >= 0 && x < 10 && y >= 0 && y < 6) turn(game, x, y)
+  else turn(game, -1, -1)
+}
+
+function draw(game: Game) uses Canvas {
+  clear(0x101928)
+  const cells = board(game)
+  for (let i = 0; i < 70; i++) {
+    rect(i % 10 * 48 + 2, Math.floor(i / 10) * 48 + 2, 44, 44, color(cells[i], game.ink))
+  }
+}
+
+function printBoard(game: Game) uses Console {
+  const cells = board(game)
+  for (let i = 0; i < 70; i += 10) console.log(cells.slice(i, i + 10).join(""))
+}
+
+function main() uses Console {
+  let game = start()
+  printBoard(game)
+  for (const line of readInput().lines()) {
+    const pair = line.words()
+    if (pair.length == 2) {
+      turn(game, parseInt(pair[0]), parseInt(pair[1]))
+      printBoard(game)
+    }
+  }
+}

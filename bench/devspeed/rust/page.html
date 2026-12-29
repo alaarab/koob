@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Frost shot</title>
+<style>
+  body { margin: 0; background: #0b0d12; display: grid; justify-items: center; }
+  canvas { touch-action: none; width: min(100vw, 142.857vh); }
+</style>
+<canvas width="480" height="336"></canvas>
+<script>
+const canvas = document.querySelector("canvas"), ctx = canvas.getContext("2d");
+const moves = [];
+let game;
+function paint(i, rgb) {
+  ctx.fillStyle = "#" + rgb.toString(16).padStart(6, "0");
+  ctx.fillRect(i % 10 * 48 + 2, Math.floor(i / 10) * 48 + 2, 44, 44);
+}
+async function install(bytes) {
+  const result = await WebAssembly.instantiate(bytes, {env: {paint}});
+  game = result.instance.exports;
+  for (const move of moves) game.click(...move);
+  ctx.fillStyle = "#101928";
+  ctx.fillRect(0, 0, 480, 336);
+  game.draw();
+}
+canvas.onpointerdown = e => {
+  if (!game) return;
+  const r = canvas.getBoundingClientRect();
+  const x = Math.floor((e.clientX - r.left) * 10 / r.width);
+  const y = Math.floor((e.clientY - r.top) * 7 / r.height);
+  const move = y < 6 ? [x, y] : [-1, -1];
+  moves.push(move);
+  game.click(...move);
+  game.draw();
+};
+async function watch() {
+  let version = 0;
+  const end = Date.now() + 3600000;
+  for (let request = 0; request < 10000 && Date.now() < end; request++) {
+    const response = await fetch("/next/" + version, {signal: AbortSignal.timeout(60000)});
+    if (response.status === 204) continue;
+    if (!response.ok) throw Error(response.statusText);
+    version = response.headers.get("Version");
+    await install(await response.arrayBuffer());
+  }
+  throw Error("reload session expired");
+}
+const data = "{{DATA}}";
+if (data) install(Uint8Array.from(atob(data), c => c.charCodeAt(0)));
+else watch();
+</script>

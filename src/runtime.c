@@ -73,6 +73,13 @@ typedef unsigned long uintptr_t;
 #define RT static inline __attribute__((unused))
 #endif
 #define COLD __attribute__((cold, noinline))
+// The saved WebAssembly object provides the slow paths and the list hash.
+// Both pieces use the same heap. The small helpers stay inline in each.
+#if defined(__wasm__) && defined(PIECE)
+#define SAVED
+#else
+#define SAVED RT
+#endif
 // A large executable is compiled in pieces, and each has a copy of this file. What changes while a program runs is there only once: STATE
 // says so, and START what it is at first. Anything `static` that isn't STATE has to work if each piece has its own.
 #if defined(PIECE)
@@ -156,7 +163,7 @@ typedef void (*Call)(const int64_t *args, int64_t *result, Run *run);
 static Obj rt_empty = {FOREVER, 0, 0, {NULL}};
 RT int64_t rt_empty_list(void) { return VAL(&rt_empty); }
 
-#if defined(__wasm__) && !defined(HOSTED) && !defined(PART)
+#if defined(__wasm__) && !defined(HOSTED) && !defined(PART) && !defined(PIECE)
 // WebAssembly has no instruction that multiplies to 128 bits, so clang calls this.
 __attribute__((used)) __int128 __multi3(__int128 x, __int128 y) {
     uint64_t a = x, b = y, a0 = a & 0xffffffff, a1 = a >> 32, b0 = b & 0xffffffff, b1 = b >> 32;
@@ -499,15 +506,24 @@ int memcmp(const void *a, const void *b, size_t n);
 static COLD void region_grow(size_t need) { add_region(HEAP, need); }
 #elif defined(__wasm__)
 extern char __heap_base;
+#ifdef PIECE
+void *memcpy(void *, const void *, size_t);
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+#else
 void *memcpy(void *d, const void *s, size_t n) { return __builtin_memcpy(d, s, n); }
 void *memmove(void *d, const void *s, size_t n) { return __builtin_memmove(d, s, n); }
 void *memset(void *d, int c, size_t n) { return __builtin_memset(d, c, n); }
+#endif
 static int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *x = a, *y = b;
     for (size_t i = 0; i < n; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
     return 0;
 }
-static COLD void region_grow(size_t need) {
+#ifdef PIECES
+COLD void region_grow(size_t need);
+#else
+SAVED COLD void region_grow(size_t need) {
     if (!first.region) first.region = first.region_next = (char *)(((uintptr_t)&__heap_base + 63) & ~(uintptr_t)63);
     uint64_t have = (uint64_t)__builtin_wasm_memory_size(0) << 16;
     uint64_t want = (uint64_t)(uintptr_t)first.region_next + need;
@@ -520,6 +536,7 @@ static COLD void region_grow(size_t need) {
     have = (uint64_t)__builtin_wasm_memory_size(0) << 16;
     first.region_end = (char *)(uintptr_t)(have > (size_t)-1 ? (size_t)-1 : have);
 }
+#endif
 #else
 #ifdef __linux__
 // The smallest limit on the way from the program's group to the root applies, even if
@@ -685,7 +702,10 @@ static inline void rt_put(Obj *o) { put(HEAP, o); }
 RT void rt_retain(int64_t x) { keep(OBJ(x)); }
 
 // Frees a chain of any length without recursion, by linking what is left through `count`.
-RT COLD void rt_free(int64_t x) {
+#if defined(__wasm__) && defined(PIECES)
+COLD void rt_free(int64_t x);
+#else
+SAVED COLD void rt_free(int64_t x) {
     Heap *h = HEAP;
     Obj *todo = OBJ(x);
     todo->count = 0;
@@ -709,6 +729,7 @@ RT COLD void rt_free(int64_t x) {
         put(h, o);
     }
 }
+#endif
 RT void rt_release(int64_t x) {
     if (let_go(OBJ(x))) rt_free(x);
 }
@@ -859,11 +880,13 @@ RT int64_t rt_cut(int64_t x, int64_t n) {
     Obj *o = OBJ(x);
     if (o->len == n) return x;
     o->len = n;
-    if (o->count > 1 || (n && (o->cap < 64 || n > o->cap / 4))) return x;
+    // `reuse` gives a list a second owner, who lets go of it after this. An empty one can still be small enough to stay.
+    if (o->cap < 64 ? n || o->count > 1 : n > o->cap / 4) return x;
     // Most of the memory would be wasted.
     int64_t size = o->desc->size, new = rt_list(VAL(o->desc), n);
     memcpy(BYTES(OBJ(new)), BYTES(o), n * size);
-    if (!framed(o)) rt_put(o);
+    if (o->count > 1) o->count--;
+    else if (!framed(o)) rt_put(o);
     return new;
 }
 // Makes room for one more item, which the caller fills in.
@@ -1758,11 +1781,48 @@ full:
     return h;
 }
 RT int64_t rt_list_eq(int64_t x, int64_t y) { return (!script_steps() && same_list(OBJ(x), OBJ(y))) || walk_lists(OBJ(x), OBJ(y), 0, 0, NULL); }
+// The compiler proved that the only reference, if any, is an integer list.
+// Layout puts the padding last. Compare the runs of values around that reference
+// and never its address. A script still has to pay for each visit, and a shared
+// child may need space in the table of pairs, so leave both to the usual walk.
+RT int64_t rt_rows_eq(int64_t x, int64_t y) {
+    if (script_steps()) return rt_list_eq(x, y);
+    Obj *a = OBJ(x), *b = OBJ(y);
+    if (a == b) return 1;
+    if (a->len != b->len) return 0;
+    if (!a->len) return 1;
+    const Desc *d = a->desc;
+    int64_t used = 0, at = -1;
+    for (int64_t k = 0; k < d->slots; k++) {
+        if (d->kinds[k].kind == 3) at = d->kinds[k].at;
+        used += d->kinds[k].kind == 4 ? 1 : 8;
+    }
+    if (at < 0 && used == d->size) return !memcmp(BYTES(a), BYTES(b), used * a->len);
+    for (int64_t i = 0; i < a->len; i++) {
+        char *p = ITEM(a, d, i), *q = ITEM(b, d, i);
+        if (at < 0) {
+            if (memcmp(p, q, used)) return 0;
+            continue;
+        }
+        Obj *u = OBJ(*(int64_t *)(p + at)), *v = OBJ(*(int64_t *)(q + at));
+        if (u != v) {
+            if (u->len != v->len) return 0;
+            if (u->len && (u->count != 1 || v->count != 1)) return rt_list_eq(x, y);
+            if (memcmp(BYTES(u), BYTES(v), u->len * 8)) return 0;
+        }
+        if (memcmp(p, q, at) || memcmp(p + at + 8, q + at + 8, used - at - 8)) return 0;
+    }
+    return 1;
+}
 // Whether nobody can tell them apart. `==` can't say that of numbers: 1 / x is another one for each of the two zeros.
 RT int64_t rt_list_same(int64_t x, int64_t y) {
     return (!script_steps() && x == y) || walk_lists(OBJ(x), OBJ(y), EXACT, 0, NULL);
 }
-RT int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0, NULL); }
+#if defined(__wasm__) && defined(PIECES)
+int64_t rt_hash_list(int64_t h, int64_t x);
+#else
+SAVED int64_t rt_hash_list(int64_t h, int64_t x) { return walk_lists(OBJ(x), NULL, h, 0, NULL); }
+#endif
 #ifdef HOSTED
 int64_t jit_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || walk_lists(OBJ(x), OBJ(y), 0, 1, NULL); }
 int64_t jit_hash_list(int64_t h, int64_t x, int64_t *left) { return walk_lists(OBJ(x), NULL, h, 1, left); }
@@ -1869,6 +1929,18 @@ RT int64_t rt_sort(int64_t x) {
     work(n);
     x = rt_unique(x, VAL(o->desc));
     Obj *spare = rt_alloc(n * 8, NULL, 1);
+    // Keep the same work charge, ownership and allocation limits even
+    // when the signed keys are already in order.
+    const int64_t *items = SLOTS(OBJ(x));
+    // An append can put just the last item out of order.
+    if (items[n - 2] <= items[n - 1]) {
+        int64_t i = 1;
+        while (i < n - 1 && items[i - 1] <= items[i]) i++;
+        if (i == n - 1) {
+            rt_put(spare);
+            return x;
+        }
+    }
     uint64_t *a = (uint64_t *)SLOTS(OBJ(x));
     for (int64_t i = 0; i < n; i++) a[i] ^= (uint64_t)1 << 63;
     radix_sort(a, (uint64_t *)SLOTS(spare), n, 1);
@@ -2579,6 +2651,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
 #endif
 
 // ---- The outside world ----
+#if !defined(__wasm__) || !defined(PIECE)
 
 #if defined(__wasm__) && defined(HOSTED)
 double host_now(void);
@@ -3499,6 +3572,8 @@ RT void rt_tone(double from, double to, double seconds, double volume) { (void)f
 RT void rt_label(double x, double y, double size, int64_t c, int64_t s) { (void)x, (void)y, (void)size, (void)c, (void)s; }
 #endif
 
+#endif
+
 // ---- Running compiled code inside a program in Rust ----
 
 #ifdef HOSTED
@@ -3942,7 +4017,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(keep), F(leave), F(copy_words), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
-    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
+    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(rows_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(read_line), F(args), F(read_file), F(write_file),
     F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_sample), F(play_record), F(play_picture), F(expect), F(expect_values),

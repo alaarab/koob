@@ -254,6 +254,8 @@ class Body:
         elif kind == "text":
             how = how or rnd.choice(["=", "+=", "+=", "ref"])
         elif kind == "list":
+            if not how and p.t[1] == INT and rnd.random() < 0.2:
+                how = "filter"
             how = how or rnd.choice(["push", "pop", "splice", "insert", "insert", "whole", "ref", "each", "each"])
         elif kind == "map":
             how = how or rnd.choice(["key", "key", "delete", "delete", "whole", "ref"])
@@ -283,6 +285,9 @@ class Body:
             new = value(t, 2)
             shapes["changed: to something new"] += 1
             return self.do(f"{c} = {literal(t, new)}", lambda e: p.set(e, copy.deepcopy(new)))
+        if how == "filter":
+            shapes["changed: filter"] += 1
+            return self.do(f"{c} = {c}.filter(x => x > {nc})", lambda e: p.set(e, [x for x in p.get(e) if x > n]))
         if how == "each":
             y = self.name()
             shapes["changed: in a loop over it"] += 1

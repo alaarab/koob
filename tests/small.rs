@@ -339,3 +339,67 @@ fn loops_over_small_lists_stop_at_the_right_step() {
     println!("seed {seed}: {calls} calls took the steps that they should, {early} of them ran out, and {failed} of the functions failed on the right line");
     assert!(early > calls / 5 && failed > 0);
 }
+
+#[test]
+fn filtering_a_field_keeps_the_old_items_until_the_last_read() {
+    let file = std::env::temp_dir().join(format!("{NAME}-filter-{}.{NAME}", std::process::id()));
+    std::fs::write(&file, "type Row = { xs: int[] }
+function run(n: int): int {
+  let rows: Row[] = []
+  for (let i = 0; i < n; i++) rows.push({ xs: [n, 3, 5, 4] })
+  for (const row of rows) {
+    row.xs = row.xs.filter(x => x > n)
+    row.xs = row.xs.filter(x => x > row.xs[0])
+  }
+  return rows[0].xs.length
+}
+function fail(n: int): int {
+  let rows: Row[] = []
+  for (let i = 0; i < n; i++) rows.push({ xs: [n, 3, 5, 4] })
+  for (const row of rows) row.xs = row.xs.filter(x => 5 % (x - 4) > 0)
+  return rows[0].xs.length
+}").unwrap();
+    let mut s = Script::load(&file).unwrap();
+    for _ in 0..40 {
+        s.limit = 100;
+        let error = s.call("fail", [1.into()]).unwrap_err();
+        assert!(error.contains(":14: "), "{error}");
+        // The call and the last check of each loop also take a step.
+        for limit in 1..=14 {
+            s.limit = limit;
+            let result = s.call("run", [1.into()]);
+            if limit < 14 {
+                assert!(result.unwrap_err().contains("too long"));
+            } else {
+                assert_eq!(result.unwrap().int(), 2);
+            }
+        }
+    }
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[test]
+fn filtering_records_charges_each_item_once_including_the_first_miss() {
+    let file = std::env::temp_dir().join(format!("{NAME}-prefix-{}.{NAME}", std::process::id()));
+    std::fs::write(&file, "
+        type Point = { key: int, on: boolean }
+        type Row = { ps: Point[] }
+        function run(n: int): int {
+            let rows: Row[] = []
+            for (let i = 0; i < 1; i++) rows.push({ ps: [{ key: 3, on: true }, { key: 1, on: false }, { key: 4, on: true }] })
+            for (const r of rows) r.ps = r.ps.filter(p => p.key > n)
+            return rows[0].ps.length
+        }
+    ").unwrap();
+    let mut s = Script::load(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    for _ in 0..24 {
+        for (n, kept) in [(0, 3), (1, 2), (3, 1), (4, 0)] {
+            // The call, two one-item loops and a three-item filter.
+            s.limit = 8;
+            assert!(s.call("run", [n.into()]).unwrap_err().contains("too long"));
+            s.limit = 9;
+            assert_eq!(s.call("run", [n.into()]).unwrap().int(), kept);
+        }
+    }
+}

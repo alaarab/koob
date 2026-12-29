@@ -11,6 +11,7 @@ rng = random.Random(seed)
 numbers = ["0 / 0", "1 / 0", "-1 / 0", "-0.0", "0.0", "1.5", "-1.5", "16777216.0", "16777217.0"]
 texts = ["", "a", "é", "abcdefgh", "abcdefghZ", "abcdefghé", "abcdefgha", "ab", "😀"]
 source = """
+type Label = { chosen: boolean, xs: int[], n: int }
 type Row = { key: number, text: string, items: int[] }
 enum Entry { Item(int[]) }
 function id(e: Entry): int { return match (e) { Item(xs) => xs[0] } }
@@ -29,6 +30,21 @@ function main() uses Console {
     for (const k of data.slice(3)) {
       rows.push({ key: keys[k], text: names[k], items: [rows.length] })
     }
+    let a: Label[] = []
+    let b: Label[] = []
+    for (const row of rows) {
+      const i = row.items[0]
+      a.push({ chosen: i % 2 == 0, xs: [i, i + 1], n: i })
+      b.push({ chosen: i % 2 == 0, xs: [i, i + 1], n: i })
+    }
+    console.log(a == b)
+    const at = data[2]
+    if (at >= 0 && at < rows.length) {
+      if (at % 3 == 0) b[at].chosen = !b[at].chosen
+      else if (at % 3 == 1) b[at].xs[1]++
+      else b[at].n++
+    }
+    console.log(a == b)
     // Keep a snapshot across conditional pushes, including growth with room left
     // in the previous allocation. An item can itself be shared with the input.
     let queue: Row[] = []
@@ -83,6 +99,7 @@ def program(single):
         count = rng.choice([-1, 0, 1, 2, n+1])
         needle = rng.choice([-2, -1, rng.randint(0, n)])
         lines.append(" ".join(map(str, [start, count, needle, *keys])))
+        want.extend(["true", "false" if 0 <= needle < n else "true"])
         ids = list(range(n))
         queue = [i for i in ids if keys[i] > 1]
         want.append(",".join(str(i) for i in queue if i < n // 2))

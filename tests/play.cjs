@@ -4,7 +4,7 @@
 // usage: node play.cjs KOOB FOLDER     (a copy of examples/squeeze, which this changes)
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
 const { execFileSync, spawn } = require("node:child_process");
-const { mkdirSync, readdirSync, readFileSync, writeFileSync } = require("node:fs");
+const { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } = require("node:fs");
 const assert = require("node:assert");
 
 const [koob, folder] = process.argv.slice(2);
@@ -49,12 +49,27 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
   await page.evaluate(() => seek(0));
   await same(end[0], end);
 
+  // Passing and failing tests update the message without replaying input.
+  // A new tab and a tab that missed a save must still get the game.
+  const firstGame = await page.evaluate(() => (window.originalGame = wasm, shown));
+  const assertion = "expect(a != saved)";
+  await edit(assertion, "expect(false)", () => problem.includes("going back and replaying"));
+  assert(await page.evaluate(() => wasm === window.originalGame));
+  await edit(assertion, assertion, () => !problem);
+  assert(await page.evaluate(() => wasm === window.originalGame));
+  assert.deepEqual(await state(), end);
+  const news = id => page.evaluate(async id => (await (await fetch("/next?after=0&game=" + id)).json()).game, id);
+  assert.equal(await news(firstGame), null);
+  assert((await news("")).wasm);
+  assert((await news("another")).wasm);
+
   // A new picture shows up without a change to the code.
   for (const size of [7, 9]) {
     writeFileSync(folder + "/dot.svg", `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="5"/>`);
     await page.waitForFunction(n => pictures.get("dot.svg")?.image.width === n, size, { polling: 5, timeout: 20000 });
   }
   assert.deepEqual(await state(), end);
+  assert((await news(firstGame)).pictures["dot.svg"]);
   // A new name changes nothing in the game's state.
   await edit('TITLE = "Squeeze"', 'TITLE = "Other"', () => document.title === "Other");
   assert.deepEqual(await state(), end);
@@ -159,6 +174,99 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
   const { request } = require("node:http");
   const status = await new Promise(async r => request(await address, { headers: { host: "evil.example:8000" } }, x => r(x.statusCode)).end());
   assert.equal(status, 403);
+  // An HTML page keeps its DOM on a test-only save, including when a
+  // failure clears. A style edit still has to replace the page.
+  const beforeApp = await page.evaluate(() => version);
+  await page.close();
+  unlinkSync(replay);
+  const app = `type App = { n: int }
+function start(): App { return { n: 1 } }
+function view(app: App): Html { return <main>{app.n}</main> }
+test("extra", () => { expect(true) })`;
+  writeFileSync(file, app);
+  let after = beforeApp;
+  for (;;) {
+    const update = await (await fetch(await address + "/next?after=" + after)).json();
+    if (!update) continue;
+    if (update.game) break;
+    after = update.version;
+  }
+  const tab = await browser.newPage();
+  await tab.goto(await address);
+  await tab.waitForSelector("main");
+  await tab.evaluate(() => window.kept = document.querySelector("main"));
+  writeFileSync(file, app.replace("expect(true)", "expect(false)"));
+  await tab.waitForFunction(() => document.getElementById("error").textContent.includes("extra"));
+  writeFileSync(file, app);
+  await tab.waitForFunction(() => document.getElementById("error").hidden);
+  assert(await tab.evaluate(() => window.kept === document.querySelector("main")));
+  // The page keeps a title that looks like one of its own marks.
+  writeFileSync(file, `const TITLE = "{{GAME}}"\n` + app);
+  await tab.waitForFunction(() => document.title === "{{GAME}}" && /^[0-9a-f]{32}$/.test(shown));
+  writeFileSync(file, app);
+  await tab.waitForFunction(() => document.title !== "{{GAME}}" && document.querySelector("main"));
+  // One request that gets lost changes nothing on the page.
+  await tab.evaluate(() => window.kept = document.querySelector("main"));
+  let lost = 0;
+  await tab.route("**/next?after=*", route => { lost++; return route.abort(); }, { times: 1 });
+  writeFileSync(file, app.replace("expect(true)", "expect(false)"));
+  await tab.waitForFunction(() => document.getElementById("error").textContent.includes("extra"));
+  writeFileSync(file, app);
+  await tab.waitForFunction(() => document.getElementById("error").hidden);
+  assert.equal(lost, 1);
+  assert(await tab.evaluate(() => window.kept === document.querySelector("main")));
+  // A tab from an earlier server has a smaller number, or a larger one if the clock went back. It gets
+  // an answer at once: nothing new if it shows this very page, and else the game.
+  const [number, id] = await tab.evaluate(() => [version, shown]);
+  assert(number > 1e12);
+  for (const other of [1, number - 5000, number + 5000]) for (const [shows, wants] of [[id, false], ["another", true]])
+    assert.equal(!!(await (await fetch(await address + `/next?after=${other}&game=${shows}`)).json()).game, wants);
+  // A page that stopped works again after any save, also one that changes only a test.
+  const stops = app.replace("<main>{app.n}</main>", `<main><p>{app.n}</p>
+  <button onClick={() => app.n = [8][app.n]}>stop</button><button onClick={() => app.n = app.n + 1}>up</button></main>`);
+  writeFileSync(file, stops);
+  await tab.getByText("stop").click();
+  await tab.waitForFunction(() => document.getElementById("error").textContent.includes("The page stopped"));
+  writeFileSync(file, stops.replace("expect(true)", "expect(2 == 2)"));
+  await tab.waitForFunction(() => document.getElementById("error").hidden);
+  await tab.getByText("up").click();
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "2");
+  // Code that doesn't compile leaves the page and its clicks for the repair.
+  await tab.getByText("stop").click();
+  await tab.waitForFunction(() => document.getElementById("error").textContent.includes("The page stopped"));
+  writeFileSync(file, stops + "\nfunction");
+  await tab.waitForFunction(() => { const e = document.getElementById("error"); return !e.hidden && !e.textContent.includes("The page stopped"); });
+  writeFileSync(file, stops.replace("[8][app.n]", "app.n + 10"));
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "12");
+  // The same if the page missed the last good code before that.
+  writeFileSync(file, stops);
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "2");
+  await tab.route("**/next?after=*", route => route.abort());
+  // This answers the request that is already on its way. The page gets none of the next saves.
+  const last = await tab.evaluate(() => version);
+  writeFileSync(file, stops.replace("expect(true)", "expect(3 == 3)"));
+  await tab.waitForFunction(last => version > last, last);
+  const seen = await tab.evaluate(() => version);
+  await tab.getByText("stop").click();
+  await tab.waitForFunction(() => document.getElementById("error").textContent.includes("The page stopped"));
+  // Waits for a later save that compiles, or for one that does not. The server answers this at once.
+  const saved = async built => {
+    for (const end = Date.now() + 20000;; await new Promise(r => setTimeout(r, 20))) {
+      const x = await (await fetch(await address + "/next?after=0")).json();
+      if (x?.version > seen && x.built === built) return;
+      assert(Date.now() < end, "no save that " + (built ? "compiles" : "does not compile"));
+    }
+  };
+  writeFileSync(file, stops.replace(">up<", ">more<"));
+  await saved(true);
+  writeFileSync(file, stops.replace(">up<", ">more<") + "\nfunction");
+  await saved(false);
+  await tab.unroute("**/next?after=*");
+  await tab.waitForFunction(() => { const e = document.getElementById("error"); return !e.hidden && !e.textContent.includes("The page stopped"); });
+  writeFileSync(file, stops.replace(">up<", ">more<").replace("[8][app.n]", "app.n + 10"));
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "12");
+  writeFileSync(folder + "/style.css", "main { color: rgb(11, 22, 33) }");
+  await tab.waitForFunction(() => document.querySelector("main") && getComputedStyle(document.querySelector("main")).color === "rgb(11, 22, 33)");
   await browser.close();
   server.kill();
   console.log("ok");

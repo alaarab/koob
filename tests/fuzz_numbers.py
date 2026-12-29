@@ -79,6 +79,22 @@ function fold(a: int, b: int): int {{
   for (let i = 0; i < 9; i++) sum = sum +% (a *% i -% b)
   return h ^ sum
 }}
+function value(x: number, limit: number): number {{
+  if (x < 0.0) return limit
+  return x
+}}
+function winner(xs: number[], limit: number): int {{
+  let best = limit
+  let hit = -1
+  for (let i = 0; i < xs.length; i++) {{
+    const v = value(xs[i], limit)
+    if (v < best) {{
+      best = v
+      hit = i
+    }}
+  }}
+  return hit
+}}
 function show(a: int, b: int, x: number) uses Console {{
   let v = [a, a]
   v[0] <<= b
@@ -122,6 +138,22 @@ function main() uses Console {{
         a, b, x = lines[n].split()
         source.append(f"  show({literal(int(a))}, {literal(int(b))}, {x})")
         want.extend(want[4 * n:4 * n + 4])
+    # Ties, misses, NaNs and values that tie only after rounding.
+    for _ in range(8):
+        choices = ["-1.0", "-0.0", "0.0", "0 / 0", "1 / 0", "16777216.0", "16777217.0"]
+        values = rnd.choices(choices, k=rnd.randrange(1, 24))
+        limit = rnd.choice(choices)
+        def decimal(x):
+            v = {"0 / 0": math.nan, "1 / 0": math.inf}.get(x)
+            if v is None:
+                v = float(x)
+            return struct.unpack("f", struct.pack("f", v))[0] if bits == 32 else v
+        best, hit = decimal(limit), -1
+        for i, x in enumerate(map(decimal, values)):
+            if x >= 0 and x < best:
+                best, hit = x, i
+        source.append(f"  console.log(winner([{', '.join(values)}], {limit}))")
+        want.append(str(hit))
     source.append(motion())
     want.append("true true")
     source.append(trail(bits))

@@ -1255,6 +1255,7 @@ impl Script {
         Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
     }
     /// How much of `limit` the last call took.
+    /// After a failed check it can be less: loops count where they are left, and a failure leaves out that place.
     #[cfg(live)]
     pub(crate) fn taken(&self) -> i64 {
         self.limit - unsafe { (*self.version.heap.run).steps }
@@ -1955,4 +1956,72 @@ function change(w: W, rounds: int): W {{
         assert_eq!(change(&s, edited).1, steps, "saved after an edit, program {program}:\n{source}");
     }
     std::fs::remove_file(file).unwrap();
+}
+
+/// Loops that count their steps in a register say so too when none are left. What plays games by itself asks.
+#[cfg(live)]
+#[test]
+fn a_loop_that_never_ends_took_every_step() {
+    let file = std::env::temp_dir().join(format!("{}-endless-{}.{}", crate::NAME, std::process::id(), crate::NAME));
+    std::fs::write(&file, "function one(n: int): int { let x = n; while (x != 0) x = x *% 3; return x }
+function two(n: int): int { let x = n; while (x != 0) { let y = x; while (y != 0) y = y >> 1; x = x *% 3 }; return x }").unwrap();
+    let mut s = Script::load(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    // The later rounds run what the background compiler made.
+    for _ in 0..4 {
+        for limit in [100, 101, 1000].repeat(30) {
+            s.limit = limit;
+            for name in ["one", "two"] {
+                assert!(s.call(name, [1.into()]).unwrap_err().contains("too long"));
+                assert_eq!(s.taken(), limit + 1, "{name}");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// A short loop that is written out in full counts its rounds where the loop around it does.
+#[cfg(live)]
+#[test]
+fn short_loops_inside_a_loop_take_all_their_steps() {
+    let file = std::env::temp_dir().join(format!("{}-short-{}.{}", crate::NAME, std::process::id(), crate::NAME));
+    std::fs::write(&file, "function bytes(n: int): int {
+  let x = n
+  let h = 0
+  while (x != 0) {
+    for (let i = 0; i < 64; i += 8) h = (h ^ (x >> i & 255)) *% 31
+    x--
+  }
+  return h
+}
+function nested(n: int): int {
+  let x = n
+  let h = 0
+  while (x != 0) {
+    let y = 2
+    while (y != 0) {
+      for (let i = 0; i < 6; i += 2) h = h *% 31 + i
+      y--
+    }
+    x--
+  }
+  return h
+}").unwrap();
+    let mut s = Script::load(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    // The call, and each round of each loop with the last test.
+    let steps = [("bytes", 1 + 6 + 5 * 9), ("nested", 1 + 6 + 5 * (3 + 2 * 4))];
+    // The later rounds run what the background compiler made.
+    for _ in 0..4 {
+        for (name, all) in steps.repeat(20) {
+            s.limit = all;
+            s.call(name, [5.into()]).unwrap();
+            assert_eq!(s.taken(), all, "{name}");
+            for less in [1, 2, 10, all - 1] {
+                s.limit = all - less;
+                assert!(s.call(name, [5.into()]).unwrap_err().contains("too long"), "{name} with {less} fewer");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }

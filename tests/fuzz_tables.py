@@ -121,6 +121,22 @@ class Program:
             self.put(1, "return [seen, box.n, sumInt(box.xs), sumP(box.ps), sumInt(given)]")
             self.put(0, "}")
         self.put(0, "function main() uses Console {")
+        self.put(1, "let rows: Box[] = []")
+        xs = ", ".join(str(r.randrange(50)) for _ in range(r.choice([1, 8, 32, 65])))
+        self.put(1, f"for (let i = 0; i < 3; i++) rows.push({{ n: i, xs: [i, {xs}], ps: [] }})")
+        self.put(1, f"for (const row of rows) row.ps = row.xs.map(x => ({{ a: x, w: x * 0.25, on: x % 2 == 0 }}))")
+        shared = r.choice([True, False])
+        if shared:
+            self.put(1, "const before = rows")
+        self.put(1, f"for (const row of rows) row.xs = row.xs.filter(x => x > {r.randrange(50)})")
+        self.put(1, "for (const row of rows) console.log(sumInt(row.xs))")
+        if shared:
+            self.put(1, "for (const row of before) console.log(sumInt(row.xs))")
+        limit = r.choice([-1, 50, r.randrange(50)])
+        self.put(1, f"for (const row of rows) row.ps = row.ps.filter(p => p.a > {limit})")
+        self.put(1, "for (const row of rows) console.log(sumP(row.ps))")
+        if shared:
+            self.put(1, "for (const row of before) console.log(sumP(row.ps))")
         for f in range(3):
             self.put(1, f"for (let n = 0; n < 6; n++) console.log({f}, n, sumInt(f{f}(n, [n, 2, 3])), f{f}(n, []).length)")
         self.put(0, "}")
@@ -148,6 +164,7 @@ def main():
             count += 1
             failed += want.returncode != 0
             shown = run(compiler, "run", path, SHOW_CODE="1")
+            assert '"reuse"' in shown.stderr, "the filter never tries to reuse its list"
             n = shown.stderr.count("Stack {")
             places, with_places = places + n, with_places + (n > 0)
             ways = {"live": run(compiler, "run", path), "on several cores": run(compiler, "run", path, SHARE_ALL="1")}

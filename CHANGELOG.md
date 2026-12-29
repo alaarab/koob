@@ -1,5 +1,22 @@
 # Changes
 
+## 0.1.8
+
+- **Rules are faster again**, and there is nothing to write for it. Counted in instructions over 22 pairs of the same program in Koob and Rust, and always against 0.1.7:
+  - A large loop is compiled together with the only function that calls it. `xs = xs.filter(...)` keeps the list's place in memory, also in a field of the state,
+    and gives memory back if little of a long list is left. In executables, four of the pairs take 19 to 34 percent less.
+  - In live code, short loops count their steps in a register, small fixed loops are written out, and shifts, comparisons and constant tables take less work.
+    Five of the pairs take 17 to 46 percent less.
+- **`koob play` does less after a save.** A page gets a new game only if the game changed, so a save that changes only a test leaves the page as it is.
+- **HTML pages in `koob play` keep more.** Typed text and clicks survive a lost connection, a restart with the same code and a save that doesn't compile.
+  A page that stopped works again after the next save that compiles, and one that waits for its first good code no longer loads itself every 25 seconds.
+- Building a web game again is faster, because its runtime is compiled once and kept.
+- The [short guide](docs/cheatsheet.md) shows copies, loops and text input, and its sections are found by heading.
+- **Changed for a host that reads the step count after an error:** a call that fails inside a short `while` loop can report fewer steps than it took, as one in a `for` loop already could.
+  Calls that finish count the same as before, and the limit stops them at the same place.
+- Known limits of `koob play`, both only while you develop: if a tab is frozen while the server starts again and the next save doesn't compile, a click that stopped the page can be lost.
+  A tab that shows a canvas game has to be loaded again if the program becomes an HTML page.
+
 ## 0.1.7
 
 - **Rules that do a lot of small work are faster**, most of all in live code. There is nothing to write for it:
@@ -9,6 +26,8 @@
     a field is read where it is first needed, and `&&`, `||` and `!` jump straight to their branch.
   - Small choices in a loop, such as those in Collatz, run without a branch in live code too, about 40 percent faster there.
   - Rules called from Rust count the steps of most innermost `for` loops once, where the loop ends, also if it ends early. The counts are the same as before.
+  - Hashes, checksums and random numbers: a short loop counts its steps in a register if nobody knows its number of rounds. In live code,
+    `x >> 8 & 0xffffffffffffff` is one shift, `x >= 0 && x <= 255` one comparison, and a constant table keeps its length at hand.
   - Rules built into a Rust program add to lists and take off their last item without a call into the library.
     If that program is built for x86-64-v2 or newer, its rules are too.
   - Comparing two lists of numbers with `==` is faster.

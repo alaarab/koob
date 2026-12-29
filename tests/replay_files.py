@@ -51,3 +51,39 @@ function step(w: int, input: int): int { return w + input }
     replays.rmdir()
     replays.write_text("not a folder")
     check(failures=[replays])
+
+# Compare each failure, including its original file and line, with a run
+# where the recording is alone. Neither splitting nor caching may reorder it.
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    (root / ("main." + compiler.stem)).write_text("""function start(): int { return 0 }
+function step(w: int, input: int): int {
+    if (input == -1) return [0][w + 1]
+    return w + input
+}
+""")
+    replays = root / "replays"
+    replays.mkdir()
+    scripts = [
+        b"input 2\n1 expect world == 120",
+        b"input 3\n1 expect world == 0",
+        b"expect missing()",
+        b"input -1\n1",
+        b"other",
+        b"\xff",
+        b"input 7\n1 expect world == 420",
+        b"input 5\n2 expect world == 5",
+        b"expect world == 0",
+    ]
+    files = [replays / f"{i}.play" for i in range(len(scripts))]
+    failures = [files[i] for i in (1, 2, 3, 4, 5, 7)]
+    messages = ""
+    for path, script in zip(files, scripts):
+        path.write_bytes(script)
+        if path in failures:
+            messages += check("--no-cache", failures=[path]).split("1 failed,")[0]
+        path.unlink()
+    for path, script in zip(files, scripts):
+        path.write_bytes(script)
+    assert check(failures=failures).startswith(messages + "6 failed, 3 passed, 0 cached")
+    assert check(failures=failures).startswith(messages + "6 failed, 0 passed, 3 cached")

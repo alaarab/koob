@@ -1,5 +1,6 @@
 //! Compiles the pieces of a large executable side by side, and keeps the results, so that the next build only compiles the pieces that an edit changed.
 use crate::NAME;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,9 +35,9 @@ fn start<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> blake3::Hasher {
 }
 /// Asks clang itself what it would do, as settings in the environment, files of its own and a script in its place can all change that. The first
 /// answer has its version and all arguments in the end, the second one everything that the system's headers say.
-fn tool(program: &str, flags: &[&str], own: &Path) -> Option<blake3::Hasher> {
+fn tool(program: &str, flags: &[&str], own: &Path, code: &str) -> Option<blake3::Hasher> {
     let source = own.join("runtime.c");
-    std::fs::write(&source, format!("#define PIECE\n{}", crate::cgen::RUNTIME)).ok()?;
+    std::fs::write(&source, code).ok()?;
     let ask = |more: &[&str]| {
         let out = Command::new(program).args(flags).args(more).arg(&source).args(["-o", "-"]).stdin(Stdio::null()).output().ok()?;
         out.status.success().then_some(out)
@@ -45,22 +46,23 @@ fn tool(program: &str, flags: &[&str], own: &Path) -> Option<blake3::Hasher> {
         let headers = s.spawn(|| ask(&["-E", "-P", "-dD"]));
         (ask(&["-###"]), headers.join().unwrap())
     });
-    // Each build has another folder for its files, and where it was started makes no difference.
+    // Each build has another folder for its files.
     let mut does = String::from_utf8(does?.stderr).ok()?.replace("\\\\", "\\");
-    // Look up the driver and the quoted compiler before stripping the working
-    // directory. It can be a parent of either executable.
+    // Include the driver and the compiler it runs.
     let file = |path: &str| std::fs::metadata(path).ok().map(|m| format!("{} {:?}", m.len(), m.modified().ok())).unwrap_or_default();
     let real = does.lines().find_map(|l| l.trim_start().strip_prefix('"')?.split('"').next()).map(file)?;
-    let driver = if Path::new(program).components().count() == 1 {
-        std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(program))
-            .find(|p| p.is_file()).and_then(|p| p.to_str().map(file)).unwrap_or_default()
-    } else { file(program) };
-    for dir in [Some(own.to_path_buf()), std::env::current_dir().ok()].into_iter().flatten() {
-        does = does.replace(dir.to_str()?, "");
-    }
+    let path = if Path::new(program).components().count() == 1 {
+        let program = if cfg!(windows) && Path::new(program).extension().is_none() { format!("{program}.exe") } else { program.into() };
+        std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(&program)).find(|p| p.is_file())?
+    } else { PathBuf::from(program) };
+    let path = std::path::absolute(path).ok()?;
+    let driver = file(path.to_str()?);
+    // Only the temporary source path changes between invocations. Keep compiler
+    // and include paths intact, even when they are below the working directory.
+    does = does.replace(source.to_str()?, "runtime.c");
     // A compiler wrapper can use the deployment target even when the local clang ignores it.
     let target = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_default();
-    let parts = [env!("BUILD_ID"), program, &driver, &real, &does, &target];
+    let parts = [env!("CARGO_PKG_VERSION"), env!("BUILD_ID"), program, path.to_str()?, &driver, &real, &does, &target];
     Some(start(parts.into_iter().map(|p| p.as_bytes()).chain([&headers?.stdout[..]]).chain(flags.iter().map(|f| f.as_bytes()))))
 }
 
@@ -145,21 +147,25 @@ pub fn build(program: &str, flags: &[&str], pieces: &[String], link: impl Fn(&[P
         return false;
     }
     let owner = mark(&own).ok();
-    let kept = folder().and_then(|dir| Some((dir, tool(program, flags, &own)?)));
-    let ok = objects(program, flags, pieces, &own, kept.as_ref()).is_some_and(|files| link(&files));
+    let dir = folder();
+    let ok = objects(program, flags, pieces, &own, dir.as_deref()).is_some_and(|files| link(&files));
     let _ = std::fs::remove_dir_all(&own);
     drop(owner);
-    if let Some((dir, _)) = kept {
+    if let Some(dir) = dir {
         clean(&dir);
     }
     ok
 }
 
-/// What is kept ends with its own hash, so nothing damaged gets into a program.
+// Bind the bytes to their key too. Another valid object under this name is a miss.
+fn checksum(path: &Path, object: &[u8]) -> blake3::Hash {
+    start([path.file_name().unwrap().as_encoded_bytes()]).update(object).finalize()
+}
+
 fn take(kept: &Path) -> Option<Vec<u8>> {
     let mut all = std::fs::read(kept).ok()?;
     let hash = all.split_off(all.len().checked_sub(blake3::OUT_LEN)?);
-    if blake3::hash(&all).as_bytes()[..] != hash[..] {
+    if checksum(kept, &all).as_bytes()[..] != hash[..] {
         return None;
     }
     let _ = std::fs::File::options().append(true).open(kept).and_then(|f| f.set_modified(SystemTime::now()));
@@ -168,17 +174,40 @@ fn take(kept: &Path) -> Option<Vec<u8>> {
 /// Another build can look for it at any time, so it appears all at once. If it can't be kept, only the next build is slower.
 fn keep(kept: &Path, mut object: Vec<u8>, i: usize) {
     let new = kept.with_extension(format!("{}-{i}", std::process::id()));
-    object.extend_from_slice(blake3::hash(&object).as_bytes());
-    if std::fs::write(&new, object).is_err() || std::fs::rename(&new, kept).is_err() {
+    object.extend_from_slice(checksum(kept, &object).as_bytes());
+    let Ok(mut file) = std::fs::File::create_new(&new) else { return };
+    let written = file.write_all(&object);
+    drop(file);
+    if written.is_err() || std::fs::rename(&new, kept).is_err() {
         let _ = std::fs::remove_file(&new);
     }
 }
 
-fn objects(program: &str, flags: &[&str], pieces: &[String], own: &Path, kept: Option<&(PathBuf, blake3::Hasher)>) -> Option<Vec<PathBuf>> {
+fn objects(program: &str, flags: &[&str], pieces: &[String], own: &Path, dir: Option<&Path>) -> Option<Vec<PathBuf>> {
+    // A release game has one changing piece. Start it straight away, while
+    // the other thread checks clang and looks for the saved runtime.
+    let web = pieces.len() == 1;
+    let pair;
+    let pieces = if let [game] = pieces {
+        let (settings, _) = game.split_once(crate::cgen::RUNTIME)?;
+        pair = [format!("#define PIECES\n{game}"), format!("{settings}#define PIECE\n{}", crate::cgen::RUNTIME)];
+        &pair[..]
+    } else { pieces };
+    let key = std::sync::OnceLock::new();
     let next = AtomicUsize::new(0);
     let one = |i: usize| -> Option<PathBuf> {
         let code = &pieces[i];
-        let place = kept.map(|(dir, start)| dir.join(format!("{}.o", start.clone().update(code.as_bytes()).finalize().to_hex())));
+        let place = dir.filter(|_| !web || i != 0).and_then(|dir| {
+            let start = key.get_or_init(|| {
+                let runtime;
+                let source = if web { code } else {
+                    runtime = format!("#define PIECE\n{}", crate::cgen::RUNTIME);
+                    &runtime
+                };
+                tool(program, flags, own, source)
+            }).as_ref()?;
+            Some(dir.join(format!("{}.o", start.clone().update(code.as_bytes()).finalize().to_hex())))
+        });
         let (source, object) = (own.join(format!("{i}.c")), own.join(format!("{i}.o")));
         let write = |path: &Path, what: &[u8]| std::fs::write(path, what).map_err(|e| println!("{}: {e}", path.display())).ok();
         if let Some(old) = place.as_deref().and_then(take) {
@@ -227,15 +256,15 @@ fn objects(program: &str, flags: &[&str], pieces: &[String], own: &Path, kept: O
 #[test]
 fn everything_counts_in_a_key() {
     let of = |parts: &[&str]| start(parts.iter().map(|p| p.as_bytes())).finalize();
-    // The version of the language, of clang, a setting and a flag.
-    let all = ["0.1.4", "clang 21", "", "-O3"];
+    // The versions of the language and clang, a setting, flags, path, target and source.
+    let all = ["0.1.4", "clang 21", "", "-O3", "/bin/clang", "wasm32", "source"];
     let mut keys = vec![of(&all)];
     for i in 0..all.len() {
         let mut other = all;
         other[i] = "other";
         keys.push(of(&other));
     }
-    keys.extend([of(&["0.1.4", "clang 21", "-O3", ""]), of(&["0.1.4", "clang 21-O3", "", ""]), of(&all[..3])]);
+    keys.extend([of(&all[..4]), of(&["0.1.4", "clang 21", "-O3", ""]), of(&["0.1.4", "clang 21-O3", "", ""]), of(&all[..3])]);
     let count = keys.len();
     keys.sort_unstable_by_key(|k| *k.as_bytes());
     keys.dedup();

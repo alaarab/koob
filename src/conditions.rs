@@ -78,6 +78,45 @@ impl Gen<'_, '_, '_> {
         self.uses.get_or_insert_with(|| Rc::new(Uses::new(body))).clone()
     }
 
+    /// `x >= 0 && x <= 9`, or `x < 0 || x > 9`, with one comparison: without a sign, every negative number is above 9.
+    fn within(&mut self, either: bool, a: &Test, before: &[Inst], b: &Test) -> Option<Value> {
+        use ir::Bin::{Ge, Gt, Le, Lt};
+        let (Test::Is(low), Test::Is(high), Some((Inst::Bin(op, to, x, limit, _), rest))) = (a, b, before.split_last()) else { return None };
+        let test = match (either, op) {
+            (false, Le) => IntCC::UnsignedLessThanOrEqual,
+            (false, Lt) => IntCC::UnsignedLessThan,
+            (true, Gt) => IntCC::UnsignedGreaterThan,
+            (true, Ge) => IntCC::UnsignedGreaterThanOrEqual,
+            _ => return None,
+        };
+        // The second part runs in any case now, so it can't do more than give a constant.
+        if to != high || self.body.regs[*x as usize] || rest.iter().any(|i| !matches!(i, Inst::Int(..))) {
+            return None;
+        }
+        let low = self.get(*low);
+        let dfg = &self.b.func.dfg;
+        let mut made_by = dfg.value_def(dfg.resolve_aliases(low)).inst()?;
+        if let InstructionData::Unary { opcode: Opcode::Uextend, arg } = dfg.insts[made_by] {
+            made_by = dfg.value_def(dfg.resolve_aliases(arg)).inst()?;
+        }
+        let InstructionData::IntCompare { args: [first, zero], cond, .. } = dfg.insts[made_by] else { return None };
+        if cond != (if either { IntCC::SignedLessThan } else { IntCC::SignedGreaterThanOrEqual }) || self.constant(zero) != Some(0) {
+            return None;
+        }
+        let most = match rest.iter().rev().find_map(|i| if let Inst::Int(r, n) = i { (r == limit).then_some(*n) } else { None }) {
+            Some(n) => n,
+            None => { let v = self.scalar(*limit); self.constant(v)? }
+        };
+        let x = self.get(*x);
+        let dfg = &self.b.func.dfg;
+        if most < 0 || dfg.resolve_aliases(first) != dfg.resolve_aliases(x) {
+            return None;
+        }
+        self.code(rest);
+        let most = self.b.ins().iconst(I64, most);
+        Some(self.b.ins().icmp(test, x, most))
+    }
+
     pub(super) fn jump(&mut self, test: &Test, yes: Block, no: Block) {
         match test {
             Test::Is(r) => {
@@ -86,6 +125,10 @@ impl Gen<'_, '_, '_> {
             }
             Test::Not(a) => self.jump(a, no, yes),
             Test::Two { either, a, before, b } => {
+                if let Some(c) = self.within(*either, a, before, b) {
+                    self.b.ins().brif(c, yes, &[], no, &[]);
+                    return;
+                }
                 let next = self.b.create_block();
                 if *either { self.jump(a, yes, next) } else { self.jump(a, next, no) }
                 self.b.switch_to_block(next);

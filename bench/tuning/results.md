@@ -1,5 +1,23 @@
 # Time from a save to the next decision
 
+## By kind of edit, after 0.1.8
+
+The five roads game, medians in milliseconds from the save until the change is on screen. Koob 0.1.8 and the branch
+join-0.1.9 (bb1b8a7) took turns, two runs of two passes each, on a busy computer (load about 30). Rust is compiled at level 0
+and restores the state. Its data file holds only numbers.
+
+| Kind of edit | Edits | Koob 0.1.8 | join-0.1.9 | Rust | Rust numbers file |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A number | 20 | 133 | 35 | 67 | 16 |
+| A rule | 12 | 108 | 74 | 67 | |
+| A new field | 4 | 117 | 175 | 113 | |
+
+Four edits are too few for the new field: single values went from 103 to 452. Measured alone, 20 times by turns and only until
+the page can be fetched, a new field took 92 with 0.1.8 and 96 with join-0.1.9, and a rule 94 and 36.
+In instructions, a rule went from 978 to 522 million, against 685 for Rust.
+
+## All edits together, before 0.1.8 was finished
+
 In these runs Rust showed a change and answered the tests sooner.
 Koob gave the test verdict first. The quickest way to tune a number
 was to change the data file while the Rust game was running.

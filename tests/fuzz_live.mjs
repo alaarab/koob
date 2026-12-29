@@ -18,7 +18,7 @@ function pick(n) {
 
 // The recursive calls return two values into their caller's frame.
 // Test fixed lists and lists that can outgrow the frame.
-function program(bits, round, fault, term = "0") {
+function program(bits, round, fault, term = "0", shape = "") {
   const at = 6 + pick(17), size = 4 + pick(5);
   const shift = [0, 1, 63, 64, 65, -1, 127, 128][round % 8];
   const bad = fault === "item";
@@ -66,6 +66,7 @@ function update(ref g: Game, input: Input, dt: number) {
 function draw(g: Game) uses Canvas {
   clear((g.total ^ ${term}) & 65535)
   rect(g.t, 1, 4, 7, int(1.0 / g.value) & 65535)
+  ${shape}
 }
 `;
 }
@@ -170,7 +171,8 @@ try {
     const factor = 2 + pick(200);
     for (const [i, fn] of ["sin", "cos", "sin"].entries()) {
       const term = `Math.floor(Math.${fn}(g.t) * ${factor})`;
-      const code = program(bits, round++, null, term);
+      const shape = i === 1 ? "line(g.t, 1, 4, 7, 2, 42)" : "";
+      const code = program(bits, round++, null, term, shape);
       const [direct, ordinary] = await Promise.all(both.map(save => save(code, !i, null)));
       assert.deepEqual(direct, ordinary);
     }

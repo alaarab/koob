@@ -321,6 +321,10 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
                     export(&mut o.code, "sin");
                     export(&mut o.code, "cos");
                 }
+                Inst::Runtime(_, "rect", ..) => {
+                    export(&mut o.code, "rect");
+                    export(&mut o.code, "line");
+                }
                 Inst::Runtime(_, "circle", ..) => {
                     export(&mut o.code, "circle");
                     export(&mut o.code, "rect");

@@ -177,7 +177,10 @@ frame = t => {
 };
 
 async function change(game) {
-  const next = await load(game.wasm);
+  // Decode the whole module at once in browsers that support it.
+  const next = Uint8Array.fromBase64
+    ? (await WebAssembly.instantiate(Uint8Array.fromBase64(game.wasm), { env })).instance.exports
+    : await load(game.wasm);
   await get(game.pictures);
   wasm = next;
   ({ width: WIDTH, height: HEIGHT, locs: LOCS, files: FILES } = game);

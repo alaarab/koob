@@ -45,7 +45,7 @@ pub const SAME_AGAIN: [&str; 20] = [
 /// description is their second argument.
 const COPIES: [&str; 7] = ["unique", "push", "insert", "reverse", "append", "extend", "slice_list"];
 /// The ones that can go if nothing needs their result, besides those.
-const NO_EFFECT: [&str; 3] = ["list_eq", "hash_list", "last"];
+const NO_EFFECT: [&str; 4] = ["list_eq", "rows_eq", "hash_list", "last"];
 
 /// Optimizes all of a program's functions, and leaves out the ones that no code calls any
 /// more. `needed` says which have to stay.

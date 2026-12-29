@@ -1758,6 +1758,39 @@ full:
     return h;
 }
 RT int64_t rt_list_eq(int64_t x, int64_t y) { return (!script_steps() && same_list(OBJ(x), OBJ(y))) || walk_lists(OBJ(x), OBJ(y), 0, 0, NULL); }
+// The compiler proved that the only reference, if any, is an integer list.
+// Layout puts the padding last. Compare the runs of values around that reference
+// and never its address. A script still has to pay for each visit, and a shared
+// child may need space in the table of pairs, so leave both to the usual walk.
+RT int64_t rt_rows_eq(int64_t x, int64_t y) {
+    if (script_steps()) return rt_list_eq(x, y);
+    Obj *a = OBJ(x), *b = OBJ(y);
+    if (a == b) return 1;
+    if (a->len != b->len) return 0;
+    if (!a->len) return 1;
+    const Desc *d = a->desc;
+    int64_t used = 0, at = -1;
+    for (int64_t k = 0; k < d->slots; k++) {
+        if (d->kinds[k].kind == 3) at = d->kinds[k].at;
+        used += d->kinds[k].kind == 4 ? 1 : 8;
+    }
+    if (at < 0 && used == d->size) return !memcmp(BYTES(a), BYTES(b), used * a->len);
+    for (int64_t i = 0; i < a->len; i++) {
+        char *p = ITEM(a, d, i), *q = ITEM(b, d, i);
+        if (at < 0) {
+            if (memcmp(p, q, used)) return 0;
+            continue;
+        }
+        Obj *u = OBJ(*(int64_t *)(p + at)), *v = OBJ(*(int64_t *)(q + at));
+        if (u != v) {
+            if (u->len != v->len) return 0;
+            if (u->len && (u->count != 1 || v->count != 1)) return rt_list_eq(x, y);
+            if (memcmp(BYTES(u), BYTES(v), u->len * 8)) return 0;
+        }
+        if (memcmp(p, q, at) || memcmp(p + at + 8, q + at + 8, used - at - 8)) return 0;
+    }
+    return 1;
+}
 // Whether nobody can tell them apart. `==` can't say that of numbers: 1 / x is another one for each of the two zeros.
 RT int64_t rt_list_same(int64_t x, int64_t y) {
     return (!script_steps() && x == y) || walk_lists(OBJ(x), OBJ(y), EXACT, 0, NULL);
@@ -3942,7 +3975,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 static const struct { const char *name; void *address; } table[] = {
     F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(keep), F(leave), F(copy_words), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
-    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
+    F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(rows_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(read_line), F(args), F(read_file), F(write_file),
     F(file_exists), F(text_file), F(list_files), F(print_error), F(clear), F(rect), F(circle), F(pie), F(picture), F(line), F(tone), F(label), F(play_game), F(play_step), F(play_sample), F(play_record), F(play_picture), F(expect), F(expect_values),

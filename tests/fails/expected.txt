@@ -42,11 +42,11 @@ FAIL a loop around it is on the next line
   tests/fails/grow.koob:3: integer overflow, or division by zero
   in grow, called from tests/fails/grow.koob:7
 FAIL an empty spread still runs its calls
-  tests/fails/page.koob:3: there is no item 5 in a list or string of 1
+  tests/fails/page.koob:3: integer overflow, or division by zero
   in boom, called from tests/fails/page.koob:4
   in view, called from tests/fails/page.koob:5
 FAIL empty spreads run left to right
-  tests/fails/page.koob:3: there is no item 5 in a list or string of 1
+  tests/fails/page.koob:3: integer overflow, or division by zero
   in boom, called from tests/fails/page.koob:7
-  in twoSpreads, called from tests/fails/page.koob:9
+  in twoSpreads, called from tests/fails/page.koob:10
 23 failed, 0 passed, 0 cached

@@ -1,0 +1,2 @@
+const BLUE = 0x4080ff
+type Ink = { base: int }; function ink(): Ink { return { base: BLUE } } function sample(i: Ink): int { return i.base }

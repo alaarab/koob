@@ -1,0 +1,22 @@
+type Target = { x: int, y: int }
+type Game = { targets: Target[], ink: Ink }
+
+function start(): Game {
+  return {
+    targets: [{ x: 1, y: 1 }, { x: 8, y: 2 }, { x: 4, y: 4 }, { x: 9, y: 5 }],
+    ink: ink()
+  }
+}
+
+function turn(ref game: Game, x: int, y: int) {
+  for (const t of game.targets) t.x = (t.x + 1) % 10
+}
+
+function board(game: Game): string[] {
+  let cells: string[] = []
+  for (let i = 0; i < 70; i++) cells.push(".")
+  for (const t of game.targets) cells[t.y * 10 + t.x] = "T"
+  cells[68] = "0"
+  cells[69] = "@"
+  return cells
+}

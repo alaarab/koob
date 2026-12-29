@@ -954,7 +954,7 @@ def short_guide():
     page = run(compiler, "guide", "--short")
     assert page == (root / "docs/cheatsheet.md").read_text()
     blocks = re.findall(r"^```js\n(.*?)^```$", page, re.M | re.S)
-    assert len(blocks) >= 6 and page.count("```") == 2 * len(blocks)
+    assert len(blocks) >= 7 and page.count("```") == 2 * len(blocks)
     for i, block in enumerate(blocks):
         with tempfile.TemporaryDirectory() as d:
             # The imports example names each file in a comment.
@@ -968,8 +968,10 @@ def short_guide():
             out = run(compiler, "test", d, "--no-cache", timeout=15)
             assert re.search(r"0 failed, [1-9]\d* passed", out), out
             if i == 0:
-                assert run(compiler, "run", d) == "Red 3\n"
-                assert "damage stops at zero" in run(compiler, "map", d, "hit", "--tests")
+                assert run(compiler, "run", d) == "Bread [food]\n"
+                assert "tag leaves the original alone" in run(compiler, "map", d, "tag", "--tests")
+            if i == 2:
+                assert subprocess.check_output([compiler, "run", d], input="3\n", text=True, timeout=15) == "###\n"
     rows = re.findall(r"^`([^`]+)` \| `([^`]+)` \| (.+)$", page, re.M)
     assert len(rows) == 10
     with tempfile.TemporaryDirectory() as d:
@@ -986,6 +988,12 @@ def short_guide():
 def guide():
     """Run the guide and the complete examples in the README, including their assertions."""
     text = run(compiler, "guide")
+    assert text == (root / "GUIDE.md").read_text()
+    sections = re.split(r"(?=^## )", text, flags=re.M)[1:]
+    for word in ("Loop", "library", "numbers", "pages", "games", "and"):
+        matches = [s for s in sections if word.lower() in s.splitlines()[0].lower()]
+        assert matches and run(compiler, "guide", word) == "".join(matches)
+    run(compiler, "guide", "no-such-heading", code=2)
     blocks = re.findall(r"```js\n(.*?)```", text, re.S)
     # Check the non-finite results as written next to the operators and library calls.
     examples = re.findall(r"`([^`\n]+)` gives `(NaN|-?Infinity)`", text)

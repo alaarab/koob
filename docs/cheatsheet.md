@@ -1,65 +1,127 @@
 # Koob in one page
 
+Koob looks like TypeScript. `let b = a` leaves **two independent values**. Use `let` to change one, `const` to freeze it all the way down.
+
+Save as `main.koob`. Keep blocks in separate folders.
+
 ```js
-type Unit = { hp: int, name: string }
-function hit(ref u: Unit, damage: int) {
-  u.hp = Math.max(0, u.hp - damage)
+type Book = { title: string, tags: string[] }
+
+function tag(ref book: Book, word: string) {
+  book.tags.push(word)
+}
+
+function main() uses Console {
+  let book: Book = { title: "Bread", tags: [] }
+  tag(book, "food")
+  console.log(`${book.title} [${book.tags.join(", ")}]`)
+}
+
+test("tag leaves the original alone", () => {
+  let books: Book[] = [{ title: "Bread", tags: [] }]
+  const before = books
+  tag(books[0], "food")
+  expect(books[0].tags).toBe(["food"])
+  for (const b of books) b.tags.push("new")
+  expect(books[0].tags.length == 2)
+  expect(before[0].tags.length == 0)
+})
+```
+
+- `koob check .` checks every `.koob` file under this folder. `koob run .` calls `main()` and prints `Bread [food]`.
+- `koob test .` runs affected tests. Add `--no-cache` for all tests. `koob watch .` retests on save. Tests need no main.
+- `koob map .` lists entry points. `koob map . tag --tests` finds tests that reach `tag`.
+- `koob new app` starts a project. `koob guide` prints the reference. Search headings with `koob guide numbers`, `koob guide library` or `koob guide pages`.
+
+## Changing a value
+
+- Ordinary arguments are copies too. Write `ref` **only on the parameter** to change the caller's variable, field or item. Pass a `let`, another `ref` or part of either. `book.tag("food")` means `tag(book, "food")`.
+- After `let copy = book`, writing `book = copy` undoes intervening edits to `book`.
+- Name record types with `type`. Annotate parameters and results. Omit the result type for no value. Use `return` even for the last expression.
+- Define types, enums, functions, tests and constants at file scope. Constants are computed once. Put actions and `let` inside functions or tests.
+
+## Numbers and loops
+
+```js
+function gaps(xs: int[]): int[] {
+  let out: int[] = []
+  for (let i = 1; i < xs.length; i++) {
+    out.push(Math.abs(xs[i] - xs[i - 1]))
+  }
+  return out
+}
+test("gaps", () => {
+  const sizes = gaps([4, 1, 3])
+  let at = 0
+  const first = sizes[at]
+  at++
+  expect(first == 3 && sizes[at] == 2)
+})
+```
+
+- **`++` and `--` are statements.** Read the item first, then advance. Declare one variable per `let`.
+- `0` is signed 64-bit `int`. Overflow stops. `+% -% *%` wrap. `0.0` and `a / b` are floating `number`. Use `Math.trunc(a / b)` for integer division, `%` for remainder. Also `Math.min`, `Math.max`, `Math.floor`, `Math.ceil`.
+- `if`, `while` and `ok ? a : b` need a `boolean`. Use `true`, `false`, `!`, `&&`, `||`, `break`, `continue`. Both `==` and `===` compare contents.
+
+## Text in and out
+
+```js
+function bar(line: string): string {
+  const n = Number.parseIntOr(line.trim(), 0)
+  return "#".repeat(Math.max(0, n))
 }
 function main() uses Console {
-  let u: Unit = { hp: 5, name: "Red" }
-  hit(u, 2)
-  console.log(`${u.name} ${u.hp}`)
+  for (const line of readInput().lines()) console.log(bar(line))
 }
-test("damage stops at zero", () => {
-  let team: Unit[] = [{ hp: 2, name: "Blue" }]
-  const before = team
-  hit(team[0], 3)
-  expect(team[0].hp).toBe(0)
-  expect(before[0].hp == 2)
+test("bars", () => {
+  expect(bar(" 3 ")).toBe("###")
+  expect(bar("oops")).toBe("")
 })
 ```
 
-Save as `main.koob`. Try each block separately. A folder includes every `.koob` file below it.
-At file scope use `type`, `enum`, `function`, `const`, `test`, `never` or module declarations.
-Put `let` and actions inside functions or tests. A test needs no main. Write `test("name", () => { expect(condition) })`.
+Try `echo 3 | koob run .` to see `###`. `readInput()` reads all standard input.
+`console.readLine()` flushes output and returns a line including its line break, or `""` at end.
+Declare effects after the result type on every caller, e.g. `uses Console, Files`.
 
-- `koob new app` starts a project. Run commands inside its folder. `koob run .` calls main (above prints `Red 3`).
-- `koob check .` checks types. `koob test .` runs affected tests, `koob test . --no-cache` runs all, `koob watch .` retests on save. Run tests after each edit.
-- `koob map .` shows entry points. `koob map . hit --tests` finds affected tests. `koob guide` prints the longer reference.
+- String lengths and indices count UTF-8 bytes. `for (const c of s)` reads characters. Try `s.words()`, `s.split(",")`, `s.slice(i, end)`, `s.includes("a")`, `s.startsWith("a")`.
+- Guard `parseInt(s)` with `isInt(s)`, `parseFloat(s)` with `isNumber(s)`. `Number.parseIntOr` falls back on bad input or overflow.
 
-## Values and calls
-
-- `0` is signed 64-bit `int`, overflow stops. `+% -% *%` wrap around, for hashes and random numbers. `0.0` and `a / b` are floating `number`. Use `Math.trunc(a / b)` for integer division, `%` for remainder. Keep IDs as ints.
-- `boolean` conditions, `true`, `false`, `!`, `&&`, `||`, `ok ? a : b`. `==` and `===` compare contents. Every assignment and ordinary argument copies, even nested lists. Shared memory lasts until a write.
-- `const` freezes deeply. Use `let` for changes. To edit the caller's variable or field, declare `ref` only on the parameter. `u.hit(2)` means `hit(u, 2)`. To edit a private copy, start with `let copy = u`.
-- Hot loops: reading an item is cheap, also as `const e = xs[i]`. Change it in place, `xs[i].hp--`, or through `ref`. Taking `const old = world` inside the loop copies the whole list each round. `koob guide` lists the costs.
-- Define `function inc(x: int): int { return x + 1 }`. Omit the result type for no value. Pass functions as parameters (`f: (x: int) => int`) or inline (`xs.map(x => x + 1)`). You cannot store them. Top-level constants are computed once.
-- Declare effects after the result type, e.g. `function read(): string uses Console { return readInput() }`. Callers must declare them too. Combine as `uses Console, Files`.
-
-## Choices and collections
+## Enums, match and maps
 
 ```js
-enum Move { Pass, Add(int) }
-function points(m: Move): int {
-  return match (m) { Pass => 0, Add(n) => n }
+enum Price { Unknown, Cents(int) }
+function price(menu: Record<string, int>, item: string): Price {
+  return item in menu ? Price.Cents(menu[item]) : Price.Unknown
 }
-function first<T>(xs: T[]): T { return xs[0] }
-
-test("scores", () => {
-  const moves = [Move.Pass, Move.Add(3)]
-  let scores: Record<string, int> = {}
-  for (const m of moves) scores["a"] = (scores["a"] ?? 0) + points(m)
-  expect("a" in scores && scores["a"] == 3)
-  expect(first(Object.keys(scores))).toBe("a")
-  delete scores["a"]
-  expect(scores.length == 0)
+function priceText(p: Price): string {
+  return match (p) { Unknown => "ask", Cents(n) => `${n} cents` }
+}
+test("menu", () => {
+  let menu: Record<string, int> = {}
+  menu["tea"] = (menu["tea"] ?? 0) + 50
+  expect(priceText(price(menu, "tea"))).toBe("50 cents")
+  delete menu["tea"]
+  expect(priceText(price(menu, "tea"))).toBe("ask")
 })
 ```
 
-- Cover every case or finish with `_ => value`. Also match strings or ints. Use an enum for missing data. No null or exceptions.
-- Map keys are strings, ints or enum cases without payloads. `Object.keys(m)` and `Object.values(m)` follow ascending keys. Missing keys and bad indices stop execution. Guard reads with `in` or use `??` for a missing key.
-- `for (const u of team) u.hp++` writes through to a mutable list. `xs.push(x)`, `xs.pop()`, `xs.splice(i, count)` change it. `slice(i, end)`, `filter`, `map`, `sort()`, `sortBy(x => -x.hp)` give new lists in expressions. A standalone `xs.sort()` sorts in place. `findIndex(x => x.id == id)` returns -1 on a miss. Also `some`, `every`, `includes`, `sum(x => x.hp)`, `join(",")`.
-- `string` length and indices count UTF-8 bytes. `for (const c of s)` reads characters. Use `s.lines()`, `words()`, `split(",")`, `trim()`, `startsWith`, `includes`, `slice`. Guard `parseInt(s)` with `isInt(s)`. `Number.parseIntOr(s, 0)` returns 0 on invalid text or overflow.
+- Use enums for absence or errors. No null or exceptions. Cover every case or end with `_ => value`. Also match strings, ints or booleans.
+- Keys are strings, ints or enum cases without payloads. `Object.keys(m)` and `Object.values(m)` follow ascending keys. `m.length` counts entries. Missing keys stop execution unless guarded with `in` or `??`.
+
+## Lists
+
+- Indices start at zero. Bad indices stop execution. For n equal items, use `let xs: int[] = []` then `for (let i = 0; i < n; i++) xs.push(0)`.
+- The first example’s `for` writes through to list items. `xs.pop()` removes the last item. `xs.splice(i, count)` removes a range.
+- `slice(i, end)`, `filter` and `map` give new lists. `xs.findIndex(x => x > 0)` gives -1 on a miss. Also `some`, `every`, `includes`, `sum(x => x)`.
+- `books.sortBy(b => b.title)` sorts in place. `const sorted = books.sortBy(b => b.title)` leaves the original alone. Both sorts are stable. The same statement rule applies to `sort()` and `reverse()`.
+
+## What a hot loop costs
+
+- Reading `const book = books[i]` is cheap. Edit `books[i]` directly or through `ref`.
+- Lists share storage until a write. Take snapshots before the loop or risk copying a whole list each round.
+- List indexing costs less than a map lookup. Use `minIndexBy` for the index of the least item instead of sorting.
+- Keep a queue index instead of shifting. Append text with `+=` instead of adding at the front.
+- `koob run --profile .` shows time by line. `koob guide loop` gives counts. `koob build . -o app` optimizes with clang.
 
 ## Seeds and saves
 
@@ -77,7 +139,7 @@ test("round trip", { Files: fake, Random: 7 }, () => {
 })
 ```
 
-`noise(seed)` is pure, from 0 up to but excluding 1. Use `noise(seed + i)` for successive draws. `randomInt(n)` uses Random. Tests can fake Files, Console, Clock and Random. For whole states in a Rust host use `state.save()?` then `script.restore(&bytes)?`.
+`noise(seed)` is pure, from 0 up to but excluding 1. `randomInt(n)` uses Random. Fake Files, Console, Clock or Random in tests.
 
 ## Components and input
 
@@ -102,37 +164,18 @@ test("add", () => {
 })
 ```
 
-Handlers update state. Page tests need no browser. For a canvas, update at 60 Hz. Use `koob web . -o site` to build either page.
-
-```js
-type World = { x: number }
-function start(): World { return { x: 0 } }
-function update(ref w: World, input: Input, seconds: number) {
-  if (input.right) w.x += 60 * seconds
-}
-function draw(w: World) uses Canvas {
-  clear(0)
-  rect(w.x, 10, 8, 8, 0xffffff)
-}
-test("right", () => {
-  let w = start()
-  let input = noInput()
-  input.right = true
-  update(w, input, 1 / 60)
-  expect(w.x == 1)
-})
-```
+Handlers update state. Page tests need no browser. Build with `koob web . -o site`. For canvas and live play see `koob guide games`.
 
 ## Imports
 
-All files share names until the first import. Then export and import across files, omitting the extension. These two files form one program.
+Files share names until the first import. Then export and import across files, omitting the extension.
 
 ```js
-// score.koob
-export function double(n: int): int { return n * 2 }
+// lists.koob
+export function first<T>(xs: T[]): T { return xs[0] }
 // main.koob
-import { double } from "./score"
-test("double", () => { expect(double(3)).toBe(6) })
+import { first } from "./lists"
+test("first", () => { expect(first([3, 4])).toBe(3) })
 ```
 
 ## Common mistakes

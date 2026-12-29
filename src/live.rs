@@ -63,7 +63,7 @@ pub fn play(p: &mut Project) -> Result<(), String> {
         let (ok, text, page) = prepare(p, start, &mut cache);
         println!("{text}");
         // The game comes first when only a test fails, since playing may show why.
-        let made = page.unwrap_or_else(|| Err(text.clone())).and_then(|page| page.build(&p.dir, "-O0", true, &mut cache));
+        let made = page.unwrap_or_else(|| Err(text.clone())).and_then(|page| page.build(p, "-O0", true, &mut cache));
         let (page, code, problem) = match made {
             Ok((page, x)) => {
                 let code = format!(

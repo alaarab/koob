@@ -12,6 +12,7 @@ struct Piece {
     // A fallback can need this group before the optimized copy is ready.
     quick: OnceLock<Vec<u8>>,
     optimize: bool,
+    direct: bool,
 }
 
 #[derive(Default)]
@@ -38,6 +39,7 @@ impl Piece {
     fn compile(&self, background: Option<&Mutex<Work>>) -> Option<()> {
         let mut cmd = Command::new("clang");
         cmd.args(SHARED).args(["--target=wasm32", "-mbulk-memory", "-nostdlib", "-c", "-", "-o", "-"]);
+        if self.direct { cmd.arg("-mmutable-globals"); }
         if background.is_some() && self.optimize { cmd.arg("-O1"); }
         let bytes = run(cmd, self.code.as_bytes(), background)?;
         let target = if self.optimize && background.is_none() { &self.quick } else { &self.object };
@@ -171,7 +173,7 @@ impl Groups {
                 changed += 1;
                 whole |= runtime;
             }
-            Arc::new(Piece { code, optimize: !runtime, quick: OnceLock::new(), object: OnceLock::new() })
+            Arc::new(Piece { code, direct, optimize: !runtime, quick: OnceLock::new(), object: OnceLock::new() })
         }).collect();
         // On the tower game six groups still cost fewer instructions than
         // a whole compile. Seven cost more. Rebuild a changed runtime with
@@ -192,7 +194,7 @@ impl Groups {
         if !ready { return false; }
         let dir = wasm.parent().unwrap();
         let mut cmd = super::wasm_linker(linker);
-        if direct { cmd.arg("--export=__stack_pointer"); }
+        if direct { cmd.arg("--export=__stack_pointer").stderr(Stdio::null()); }
         self.pieces.iter().enumerate().all(|(i, p)| {
             let path = dir.join(format!("{i}.o"));
             cmd.arg(&path);

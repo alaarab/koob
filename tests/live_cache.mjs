@@ -22,10 +22,11 @@ function draw(w: int) uses Canvas { clear(w + Math.trunc(scale() * 10.0)${extra}
   renameSync(tmp, join(folder, "main." + name));
 }
 
-async function play(id, env = {}) {
+async function play(id, env = {}, initial) {
   const folder = join(root, id);
   mkdirSync(folder);
-  write(folder, "9007199254740993", "1.5");
+  if (initial) writeFileSync(join(folder, "main." + name), initial);
+  else write(folder, "9007199254740993", "1.5");
   const server = spawn(compiler, ["play", folder], { env: { ...process.env, XDG_CACHE_HOME: cache, ...env } });
   servers.push(server);
   const [line] = await once(server.stdout, "data", { signal: AbortSignal.timeout(30000) });
@@ -124,6 +125,14 @@ esac
       const path = join(bin, tool);
       writeFileSync(path, `#!/bin/sh
 export PATH="$ORIGINAL"
+case "$*" in
+  *--export=__stack_pointer*)
+    if test -n "$REFUSE"; then
+      echo rejected >> "$REFUSE"
+      echo "unsupported stack export" >&2
+      exit 1
+    fi ;;
+esac
 case "${tool} $*" in
   "wasm-ld "*--whole-archive*)
     echo linking >> "$LOG"
@@ -162,6 +171,25 @@ exec ${tool} "$@"
       XDG_CACHE_HOME: calls, ORIGINAL: process.env.PATH,
       PATH: bin + ":" + process.env.PATH, LOG: calls,
     };
+    const small = op => `function score(x: int): int { return x ${op} 2 }
+function start(): int { return score(10) }
+function update(w: int, input: Input, dt: number): int { return w }
+function draw(w: int) uses Canvas { clear(w) }
+`;
+    const saveSmall = (id, op) => {
+      const file = join(root, id, "main." + name);
+      writeFileSync(file + ".tmp", small(op));
+      renameSync(file + ".tmp", file);
+    };
+    const refused = join(root, "refused");
+    const ordinary = await play("ordinary", { ...options, LOG: join(root, "ordinary-log"), REFUSE: refused }, small("+"));
+    let errors = "";
+    servers.at(-1).stderr.on("data", chunk => errors += chunk);
+    await ordinary(12);
+    saveSmall("ordinary", "-");
+    await ordinary(8);
+    assert.equal(readFileSync(refused, "utf8"), "rejected\n");
+    assert(!errors.includes("unsupported stack export"));
     const adaptive = await play("adaptive", options);
     await adaptive(16);
     assert(log().startsWith("whole\n"));

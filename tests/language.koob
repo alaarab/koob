@@ -763,3 +763,28 @@ test("equality skips padding and compares the fields around a list", () => {
   b.pop()
   expect(a != b)
 })
+
+function candidate(x: number, bound: number, ref calls: int): number {
+  calls++
+  if (x < 0.0) return bound
+  return x
+}
+function firstBelow(xs: number[], bound: number): int {
+  let best = bound
+  let at = -1
+  let calls = 0
+  for (let i = 0; i < xs.length; i++) {
+    const value = candidate(xs[i], bound, calls)
+    if (value < best) {
+      best = value
+      at = i
+    }
+  }
+  return calls * 100 + at
+}
+test("a miss keeps effects and the first strict minimum", () => {
+  expect(firstBelow([-1.0, 3.0, -1.0, 2.0, 2.0, -9.0], 8.0) == 603)
+  expect(firstBelow([-2.0, 0.0, -0.0, 0 / 0], 0.0) == 399)
+  expect(firstBelow([0.0, -3.0, 2.0], 0 / 0) == 299)
+  expect(firstBelow([0 / 0, -1.0, -0.0, 0.0], 1 / 0) == 402)
+})

@@ -120,9 +120,11 @@ pub fn with_memo(
         if share {
             inline_self(b, funcs[k], locs, &mut left);
         }
+        skip_misses(&mut b.code);
         cores::body(b, &plain, share.then_some(first), &mut chunks);
     }
     for t in tests.iter_mut() {
+        skip_misses(&mut t.code);
         cores::body(t, &plain, share.then_some(first), &mut chunks);
     }
     let mut called = HashMap::new();
@@ -234,6 +236,73 @@ fn prefix(p: &Program, code: &[Inst], regs: &mut Vec<bool>) -> Option<Vec<Inst>>
         Bin(Op::Eq, alone, count, *one, NO_CALL),
         If(alone, unique, vec![Int(*more, 1)]),
         If(*more, compact, vec![Copy(*result, *xs)])])
+}
+
+/// After inlining, a branch that returns the initial bound of a strict
+/// minimum or maximum cannot improve it. An unordered comparison cannot
+/// update the bound either, and the two zeros tie. Leave every operation up
+/// to the return in place, including the calculation of the candidate.
+fn skip_misses(code: &mut [Inst]) {
+    for k in 0..code.len() {
+        let (before, rest) = code.split_at_mut(k);
+        match &mut rest[0] {
+            Inst::If(_, x, y) => {
+                skip_misses(x);
+                skip_misses(y);
+            }
+            Inst::Loop(body, _) => {
+                skip_misses(body);
+                thread_miss(before, body);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn thread_miss(before: &[Inst], body: &mut [Inst]) {
+    // Only duplicate a short loop increment. Copy any overflow check
+    // with it, at the same source location.
+    let Some(k) = body.iter().rposition(|i| matches!(i, Inst::If(..))) else { return };
+    let (code, tail) = body.split_at_mut(k + 1);
+    if tail.len() > 3 || !tail.iter().all(|i| matches!(i, Inst::Int(..) | Inst::Copy(..) | Inst::Bin(..))) { return; }
+    let [.., Inst::If(..), Inst::Bin(Bin::FLt | Bin::FGt, test, candidate, best, _), Inst::If(c, yes, no)] = &*code else { return };
+    if test != c || !no.is_empty() || !matches!(yes.first(), Some(Inst::Copy(to, from)) if to == best && from == candidate) { return; }
+    let (best, candidate, test) = (*best, *candidate, *test);
+    // Find the initializer through straight-line code. The bound still
+    // has to be the same on entry and throughout the loop.
+    let Some(at) = before.iter().rposition(|i| matches!(i, Inst::Copy(r, _) if *r == best)) else { return };
+    let Inst::Copy(_, bound) = before[at] else { unreachable!() };
+    if !before[at + 1..].iter().all(|i| matches!(i,
+        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Copy(r, _) | Inst::Len(r, _) if *r != best && *r != bound)) { return; }
+    let (mut writes, mut fixed) = (0, true);
+    let mut check = |i: &Inst| {
+        registers(&mut cores::shallow(i), &mut |r, write| {
+            writes += (write && *r == best) as u32;
+            fixed &= !write || *r != bound;
+        });
+    };
+    each(code, &mut check);
+    each(tail, &mut check);
+    if writes != 1 || !fixed { return; }
+
+    // Only the last branch of each arm flows directly into the comparison.
+    fn route(code: &mut Vec<Inst>, value: R, bound: R, test: R, tail: &[Inst]) {
+        match code.last_mut() {
+            Some(Inst::Copy(r, a)) if (*r, *a) == (value, bound) => {
+                code.push(Inst::Int(test, 0));
+                code.extend_from_slice(tail);
+                code.push(Inst::Continue);
+            }
+            Some(Inst::If(_, a, b)) => {
+                route(a, value, bound, test, tail);
+                route(b, value, bound, test, tail);
+            }
+            _ => {}
+        }
+    }
+    let Inst::If(_, a, b) = &mut code[k - 2] else { unreachable!() };
+    route(a, candidate, bound, test, tail);
+    route(b, candidate, bound, test, tail);
 }
 
 fn body(p: &Program, b: &mut Body) {
@@ -1899,6 +1968,52 @@ fn only_a_filter_copying_its_own_plain_items_skips_the_prefix() {
             let mut loops = 0;
             each(&bs[0].code, &mut |i| loops += matches!(i, Inst::Loop(..)) as usize);
             assert_eq!(loops, match name { "keep" => 3, "nested" => 1, _ => 2 }, "{name}");
+        }
+    }).unwrap();
+}
+
+#[test]
+fn only_a_fixed_bound_can_skip_a_strict_update() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("bound", "
+        function score(x: number, bound: number): number {
+            if (x < 0.0) return bound
+            return x + 1.0
+        }
+        function minimum(xs: number[], bound: number): number {
+            let best = bound
+            for (const x of xs) {
+                const v = score(x, bound)
+                if (v < best) best = v
+            }
+            return best
+        }
+        function ties(xs: number[], bound: number): number {
+            let best = bound
+            for (const x of xs) {
+                const v = score(x, bound)
+                if (v <= best) best = v
+            }
+            return best
+        }
+        function reset(xs: number[], bound: number): number {
+            let best = bound
+            for (const x of xs) {
+                if (x < -10.0) best = 100.0
+                const v = score(x, bound)
+                if (v < best) best = v
+            }
+            return best
+        }");
+    project.checked(|p| {
+        let names = ["score", "minimum", "ties", "reset"];
+        let funcs: Vec<_> = names.iter().map(|name| p.funcs.iter().position(|f| p.names.get(f.1.name) == *name).unwrap()).collect();
+        let bodies = funcs.iter().map(|&i| crate::ir::Lower::func(p, &mut Default::default(), i)).collect();
+        let (bs, _) = program(p, &mut Default::default(), &funcs, bodies, &mut [], |_| true, false);
+        for (b, name) in bs.iter().zip(names).skip(1) {
+            let mut skips = false;
+            each(&b.code, &mut |i| skips |= matches!(i, Inst::Continue));
+            assert_eq!(skips, name == "minimum", "{name}: {:?}", b.code);
         }
     }).unwrap();
 }

@@ -432,8 +432,14 @@ impl Wasm {
         });
     }
 
-    pub(crate) fn take_optimized(&mut self) {
+    fn take_optimized(&mut self, next: &direct::GameCode, numbers: &[u64]) {
         let Some((old, receive)) = &self.pending else { return };
+        // A test-only save must keep the running instance, including
+        // its replay history. Leave the link for the next game edit.
+        if self.base.as_ref().is_some_and(|(_, _, current)| current.as_ref() == next)
+            && self.bytes[self.offset..].starts_with(&Page::settings(numbers)) {
+            return;
+        }
         let ready = match receive.try_recv() {
             Ok(ready) => ready,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -503,16 +509,16 @@ fn ambiguous_settings_are_never_replaced() {
 impl Page {
     // A fingerprint in the first four slots distinguishes these numbers
     // from any other data. WebAssembly stores each slot little endian.
-    fn settings(&self) -> Vec<u8> {
-        if self.numbers.is_empty() { return vec![]; }
+    fn settings(numbers: &[u64]) -> Vec<u8> {
+        if numbers.is_empty() { return vec![]; }
         let mut array = vec![0; blake3::OUT_LEN];
-        array.extend(self.numbers.iter().flat_map(|n| n.to_le_bytes()));
+        array.extend(numbers.iter().flat_map(|n| n.to_le_bytes()));
         let tag = blake3::hash(&array[blake3::OUT_LEN..]);
         array[..blake3::OUT_LEN].copy_from_slice(tag.as_bytes());
         array
     }
 
-    pub(crate) fn new(prog: &check::Program, h: &hash::Hashes, names: &[String], inside: &[String], live: bool, cache: &Wasm) -> Result<Self, String> {
+    pub(crate) fn new(prog: &check::Program, h: &hash::Hashes, names: &[String], inside: &[String], live: bool, cache: &mut Wasm) -> Result<Self, String> {
         let html = page::functions(prog);
         let app = html.is_some();
         let (roots, target) = match html {
@@ -534,6 +540,7 @@ impl Page {
                 groups.direct = true;
                 groups.settings = !numbers.is_empty();
                 let next = direct::GameCode::new(prog, inside, g, &kernel, numbers.len());
+                cache.take_optimized(&next, &numbers);
                 let result = cache.base.as_ref().ok_or("no base").and_then(|(tool, symbols, old)| {
                     if wasm_key("", 0, &[]).map(|t| t.2) != Some(*tool) { return Err("tools"); }
                     symbols.patch(old, &next, &cache.bytes)
@@ -558,7 +565,7 @@ impl Page {
         let identity = if self.game.is_some() && matches!(self.edit, Edit::Clang(_)) { wasm_key("", 0, &[]).map(|t| t.2) } else { None };
         let tools = if live && matches!(self.edit, Edit::Clang(_)) { wasm_key(&self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
         let mut key = tools.as_ref().map(|t| t.0);
-        let array = self.settings();
+        let array = Self::settings(&self.numbers);
         let compile = matches!(self.edit, Edit::Clang(_)) && (key.is_none() || key != cache.key);
         if live && std::env::var_os("KOOB_LIVE_ROUTE").is_some() {
             if cache.optimized && !compile { eprintln!("base: optimized"); }
@@ -634,7 +641,7 @@ impl Page {
 
 pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, web::Parts), String> {
     let mut made = Err(String::new());
-    p.checked(|prog| made = Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside(), live, &Wasm::default()))?;
+    p.checked(|prog| made = Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside(), live, &mut Wasm::default()))?;
     made?.build(&p.dir, level, live, &mut Wasm::default())
 }
 

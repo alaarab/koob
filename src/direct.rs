@@ -25,6 +25,7 @@ pub(super) enum Edit {
     Direct(Vec<u8>),
 }
 
+#[derive(PartialEq)]
 pub(super) struct GameCode {
     layout: Layout,
     bodies: Vec<Body>,

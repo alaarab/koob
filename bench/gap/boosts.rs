@@ -8,12 +8,12 @@ struct Boost {
 }
 
 struct Hero {
-    hp: i64,
+    base: [i64; TRAITS],
     boosts: Vec<Boost>,
 }
 
 fn traits(h: &Hero) -> [i64; TRAITS] {
-    let mut flat = [h.hp, 30, 12, 7, 90, 45, 3, 20];
+    let mut flat = h.base;
     let mut percent = [100; TRAITS];
     for b in &h.boosts {
         if b.percent {
@@ -27,7 +27,10 @@ fn traits(h: &Hero) -> [i64; TRAITS] {
 
 pub fn run(seed: i64) -> i64 {
     let mut rng = seed;
-    let mut heroes: [Hero; 40] = std::array::from_fn(|i| Hero { hp: 500 + i as i64, boosts: Vec::new() });
+    let mut heroes: [Hero; 40] = std::array::from_fn(|i| Hero {
+        base: [500 + i as i64, 30, 12, 7, 90, 45, 3, 20],
+        boosts: Vec::new(),
+    });
     let mut result = 0;
     for tick in 0..300 {
         for h in &mut heroes {

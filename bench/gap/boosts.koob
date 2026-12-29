@@ -1,29 +1,25 @@
 type Boost = { trait: int, percent: boolean, amount: int, until: int }
-type Hero = { hp: int, boosts: Boost[] }
+type Hero = { base: int[], boosts: Boost[] }
 
 const TRAITS = 8
 
 // Each hero's traits, worked out again whenever a boost comes or runs out:
 // flat amounts first, then percentages.
-function addTraits(h: Hero, total: int): int {
-  let flat = [h.hp, 30, 12, 7, 90, 45, 3, 20]
+function traits(h: Hero): int[] {
+  let flat = h.base
   let percent = [100, 100, 100, 100, 100, 100, 100, 100]
   for (const b of h.boosts) {
     if (b.percent) percent[b.trait] += b.amount
     else flat[b.trait] += b.amount
   }
-  let result = total
-  for (let i = 0; i < TRAITS; i++) {
-    const value = Math.max(0, Math.trunc(flat[i] * percent[i] / 100))
-    result = (result * 31 + value) % 1000000007
-  }
-  return result
+  for (let i = 0; i < TRAITS; i++) flat[i] = Math.max(0, Math.trunc(flat[i] * percent[i] / 100))
+  return flat
 }
 
 function run(seed: int): int {
   let rng = seed
   let heroes: Hero[] = []
-  for (let i = 0; i < 40; i++) heroes.push({ hp: 500 + i, boosts: [] })
+  for (let i = 0; i < 40; i++) heroes.push({ base: [500 + i, 30, 12, 7, 90, 45, 3, 20], boosts: [] })
   let result = 0
   for (let tick = 0; tick < 300; tick++) {
     for (const h of heroes) {
@@ -38,7 +34,8 @@ function run(seed: int): int {
         })
         changed = true
       }
-      if (changed) result = addTraits(h, result)
+      if (!changed) continue
+      for (const v of traits(h)) result = (result * 31 + v) % 1000000007
     }
   }
   return result

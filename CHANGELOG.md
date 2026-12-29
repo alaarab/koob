@@ -1,5 +1,9 @@
 # Changes
 
+## 0.1.10
+
+- **Fixed.** Koob reports invalid page state types without crashing and once again accepts empty collections in unreachable expressions after `return`, gives tests the right advice and shows calls there in `koob map`.
+
 ## 0.1.9
 
 **Before you update from 0.1.7**

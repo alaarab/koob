@@ -986,3 +986,6 @@ function view(app: Missing): Html { return <main/> }
 ---
 function view(app: ): Html { return <main/> }
 => 1: expected a name, found `)`
+---
+test("a", () => { return; console.log("x") })
+=> 1: `console.log` uses Console, but this test doesn't say so. Fake it with

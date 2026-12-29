@@ -480,7 +480,7 @@ impl Page {
                 self.code[0].push_str(&format!("__attribute__((used)) const volatile Slot settings[] = {{{init}}};\n"));
             }
             let wasm = std::env::temp_dir().join(format!("{NAME}-{}.wasm", std::process::id()));
-            let ok = if live || level == "-O3" && !self.app {
+            let ok = if self.code.len() > 1 || !live && level == "-O3" && !self.app {
                 let program = clang_name();
                 let compile = [&SHARED[..], &flags, &["-c"]].concat();
                 let previous = live.then_some(cache.pieces.as_slice());

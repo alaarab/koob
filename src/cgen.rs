@@ -114,7 +114,7 @@ struct Out<'a> {
     /// The place of the function that is being written.
     line: String,
     hot: bool,
-    /// Live page functions are called across pieces, with numbers supplied by the page.
+    /// A live page reads its numbers from an array.
     live: bool,
     single: bool,
     choices: Option<choices::Facts>,
@@ -254,10 +254,13 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
     o.packed.extend(funcs.iter().zip(&bodies).filter_map(|(&i, b)| (b.params > 998).then_some(i)));
     o.part = matches!(target, Target::Part(_));
     o.live = live;
+    // For a single piece one invocation of clang covers the runtime, the
+    // game and the link. Only larger games pay for separate compilations.
+    let split = live && bodies.iter().map(|b| opt::size(&b.code)).sum::<usize>() > limits().1;
     if o.part {
         o.lists = (0..p.types.list_count()).collect();
     }
-    if !live {
+    if !split {
         for (&i, b) in funcs.iter().zip(&bodies) {
             if o.part {
                 o.line = locs.0.len().to_string();
@@ -273,11 +276,28 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
         part_header(&mut s);
         s.push_str(QUICK);
     } else {
-        if live { s.push_str("#define LIVE\n"); }
+        if split { s.push_str("#define LIVE\n"); }
+        if live && !split {
+            // Skip parsing whole families of helpers when no one calls them.
+            let mut used = HashSet::new();
+            for b in &bodies {
+                opt::each(&b.code, &mut |i| if let Inst::Runtime(_, name, ..) = i { used.insert(*name); });
+            }
+            let calls = |names: &[&str]| names.iter().any(|n| used.contains(n));
+            if !calls(&["slice", "slice_eq", "find"]) { s.push_str("#define NO_TEXT_SEARCH\n"); }
+            if !calls(&["show"]) { s.push_str("#define NO_SHOW\n"); }
+            if !calls(&["sort", "sort_by"]) { s.push_str("#define NO_SORT\n"); }
+            if !calls(&["sin", "cos"]) { s.push_str("#define NO_TRIG\n"); }
+            if !calls(&["exp", "ln", "pow"]) { s.push_str("#define NO_POWERS\n"); }
+            if !calls(&["find_int", "find_text", "known", "insert"]) { s.push_str("#define NO_MAPS\n"); }
+        }
         s.push_str(RUNTIME);
+        if live && !split {
+            s.push_str("\ntypedef union { int64_t i; double f; } Slot;\nextern const volatile Slot settings[];\n");
+        }
     }
     s.push_str("\n// ---- The program ----\n\n");
-    let entries = || funcs.iter().zip(&bodies).filter(|(i, _)| !live || target.needs(**i));
+    let entries = || funcs.iter().zip(&bodies).filter(|(i, _)| !split || target.needs(**i));
     o.shapes(entries().map(|(_, b)| b), &mut s);
     let root = match &target {
         Target::Page(app) => Some(app.start),
@@ -296,7 +316,7 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
         o.declare(&mut s, i, b);
     }
     let mut files = vec![];
-    if live {
+    if split {
         // Only the entry points need the runtime itself. The other pieces only
         // need declarations, and their own literals and list descriptions.
         let mut header = String::new();
@@ -438,6 +458,10 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
 /// How many instructions a piece of an executable has at least, before the next can start, and at most, if its functions aren't larger.
 /// A program that isn't larger than one piece can be stays whole. The tests make pieces small with PIECE.
 const PIECE: (usize, usize) = (4_000, 16_000);
+
+fn limits() -> (usize, usize) {
+    std::env::var("PIECE").ok().and_then(|n| n.parse().ok()).map_or(PIECE, |n: usize| (n, 4 * n))
+}
 /// A piece has a copy of its own of what its loops call in other pieces, so that clang can put it into the loop. That's for functions with up to
 /// so many instructions, and for so many instructions in all.
 const COPIED: (usize, usize) = (200, 2_000);
@@ -509,7 +533,7 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         }
         order.push(group);
     }
-    let limits = std::env::var("PIECE").ok().and_then(|n| n.parse().ok()).map_or(PIECE, |n: usize| (n, 4 * n));
+    let limits = limits();
     let several = bodies.iter().map(|b| opt::size(&b.code)).sum::<usize>() > limits.1;
     let mut pieces: Vec<Vec<usize>> = vec![vec![]];
     let mut size = 0;

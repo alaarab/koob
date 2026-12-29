@@ -11,6 +11,9 @@ const KEEP: (Duration, u64) = (Duration::from_secs(14 * 24 * 60 * 60), 500 << 20
 
 /// The folder for this in the user's own cache. Without one, nothing is kept.
 fn folder() -> Option<PathBuf> {
+    // A wrapper can change flags only when producing an object. Neither
+    // preprocessing nor asking for the command line sees those changes.
+    if std::env::var_os("CLANG").is_some() { return None; }
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
     let system = || match std::env::consts::OS {
         "windows" => var("LOCALAPPDATA"),

@@ -1,6 +1,6 @@
 //! Replace integer functions in the last game. Only the linker makes
 //! addresses. Temporary exports tell us which code entries to replace.
-use crate::check::{Program, Slot};
+use crate::check::{Cell, Program, Slot};
 use crate::ir::{Bin, Body, Inst, Un};
 use crate::kernel::Kernel;
 use crate::web::Game;
@@ -161,7 +161,7 @@ impl Symbols {
         Some(symbols)
     }
 
-    fn emit(&self, code: &[Inst], out: &mut Vec<u8>, first: usize) -> Option<()> {
+    fn emit(&self, code: &[Inst], out: &mut Vec<u8>, first: usize, depth: Option<usize>) -> Option<()> {
         let local = |out: &mut Vec<u8>, r| { out.push(0x20); uint(out, first + r as usize); };
         let call = |out: &mut Vec<u8>, name: &str| {
             out.push(0x10);
@@ -229,14 +229,81 @@ impl Symbols {
                     }
                     r
                 }
+                Inst::Len(r, a) => {
+                    local(out, a);
+                    out.extend([0xa7, 0x29, 3, 8]);
+                    r
+                }
+                Inst::Item(r, list, i, size, _) | Inst::KnownItem(r, list, i, size) | Inst::Row(r, list, i, _, size, _) => {
+                    // Check the full signed index as unsigned before narrowing
+                    // anything to a Wasm address. Rows already point at data.
+                    if let Inst::Item(_, _, _, _, loc) | Inst::Row(_, _, _, _, _, loc) = *inst {
+                        local(out, i);
+                        if let Inst::Row(_, _, _, len, _, _) = *inst {
+                            local(out, len);
+                        } else {
+                            local(out, list);
+                            out.extend([0xa7, 0x29, 3, 8]);
+                        }
+                        out.push(0x41);
+                        signed(out, loc as i32 as i64);
+                        call(out, "rule_index")?;
+                    }
+                    local(out, list);
+                    if !matches!(inst, Inst::Row(..)) { out.extend([0x42, 32, 0x7c]); }
+                    local(out, i);
+                    out.push(0x42);
+                    signed(out, size as i64);
+                    out.extend([0x7e, 0x7c]);
+                    r
+                }
+                Inst::Load(r, at, spot) | Inst::Store(at, spot, r) => {
+                    let store = matches!(inst, Inst::Store(..));
+                    local(out, at);
+                    out.push(0xa7);
+                    if store { local(out, r); }
+                    match (store, spot.cell) {
+                        (false, Cell::Int) => out.extend([0x29, 3]),
+                        (false, Cell::Byte) => out.extend([0x31, 0]),
+                        (true, Cell::Int) => out.extend([0x37, 3]),
+                        (true, Cell::Byte) => out.extend([0x3c, 0]),
+                        _ => return None,
+                    }
+                    uint(out, spot.from as usize);
+                    if store { continue; }
+                    r
+                }
+                Inst::Rounds(..) => continue,
+                Inst::Loop(ref body, _) => {
+                    out.extend([0x02, 0x40, 0x03, 0x40]);
+                    self.emit(body, out, first, Some(0))?;
+                    out.extend([0x0c, 0, 0x0b, 0x0b]);
+                    continue;
+                }
+                Inst::Break | Inst::Continue => {
+                    out.push(0x0c);
+                    uint(out, depth? + usize::from(matches!(inst, Inst::Break)));
+                    continue;
+                }
                 Inst::If(r, ref yes, ref no) => {
                     local(out, r);
                     out.extend([0x50, 0x04, 0x40]); // i64.eqz, if
-                    self.emit(no, out, first)?;
+                    let nested = depth.map(|d| d + 1);
+                    self.emit(no, out, first, nested)?;
                     out.push(0x05);
-                    self.emit(yes, out, first)?;
+                    self.emit(yes, out, first, nested)?;
                     out.push(0x0b);
                     continue;
+                }
+                Inst::Desc(r, l) => {
+                    call(out, &format!("rule_list{l}"))?;
+                    r
+                }
+                Inst::Runtime(result, name, ref args, _) => {
+                    for &r in args { local(out, r); }
+                    call(out, &format!("rule_rt_{name}"))?;
+                    let Some(r) = result else { continue };
+                    r
                 }
                 Inst::Call(ref results, f, ref args, _) => {
                     // A struct result is an extra first argument. Give the
@@ -313,7 +380,7 @@ impl Symbols {
             let mut code = vec![1];
             uint(&mut code, b.regs.len() - b.params);
             code.push(0x7e);
-            self.emit(&b.code, &mut code, usize::from(b.returns.len() > 1)).ok_or("instruction")?;
+            self.emit(&b.code, &mut code, usize::from(b.returns.len() > 1), None).ok_or("instruction")?;
             code.extend([0, 0x0b]); // unreachable after a return, end
             changes.insert(index, code);
         }
@@ -374,11 +441,11 @@ mod tests {
     fn checked_arithmetic_needs_its_helper() {
         let mut symbols = Symbols::default();
         let code = [Inst::Bin(Bin::Sub, 2, 0, 1, 64)];
-        assert!(symbols.emit(&code, &mut vec![], 0).is_none());
+        assert!(symbols.emit(&code, &mut vec![], 0, None).is_none());
         symbols.names.insert("rule_sub".into(), 129);
         let mut bytes = vec![];
-        symbols.emit(&code, &mut bytes, 0).unwrap();
+        symbols.emit(&code, &mut bytes, 0, None).unwrap();
         assert_eq!(bytes, [0x20, 0, 0x20, 1, 0x41, 0xc0, 0, 0x10, 0x81, 1, 0x21, 2]);
-        assert!(symbols.emit(&[Inst::Bin(Bin::Div, 2, 0, 1, 0)], &mut vec![], 0).is_none());
+        assert!(symbols.emit(&[Inst::Bin(Bin::Div, 2, 0, 1, 0)], &mut vec![], 0, None).is_none());
     }
 }

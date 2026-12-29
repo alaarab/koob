@@ -342,6 +342,23 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
     return a {sign} b;
 }}"#).unwrap();
         }
+        s.push_str(r#"_Static_assert(sizeof(Obj) == 32 && __builtin_offsetof(Obj, len) == 8, "list layout");
+__attribute__((export_name("rule_index"))) void rule_index(int64_t i, int64_t n, int loc) {
+    if ((uint64_t)i >= (uint64_t)n) rt_fail_index(i, n, loc);
+}
+"#);
+        let mut used = HashSet::new();
+        for b in &bodies {
+            opt::each(&b.code, &mut |i| if let Inst::Runtime(_, name, ..) = i { used.insert(*name); });
+        }
+        for (name, params, ret) in runtime_functions() {
+            if !used.contains(name) { continue; }
+            let params = params.iter().enumerate().map(|(k, &f)| format!("{} a{k}", c_type(f))).collect::<Vec<_>>();
+            let args = (0..params.len()).map(|k| format!("a{k}")).collect::<Vec<_>>().join(", ");
+            let result = ret.map_or("void", c_type);
+            let params = if params.is_empty() { "void".into() } else { params.join(", ") };
+            writeln!(s, r#"__attribute__((export_name("rule_rt_{name}"))) {result} rule_rt_{name}({params}) {{ return rt_{name}({args}); }}"#).unwrap();
+        }
         if g.settings {
             s.push_str(r#"__attribute__((export_name("rule_setting"))) int64_t rule_setting(int i) { return settings[i + 4].i; }
 "#);
@@ -382,6 +399,13 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
         for end in &mut g.ends { *end += s.len(); }
     }
     s.push_str(&o.code);
+    // Only the runtime piece defines these accessors. Each points at
+    // permanent data already present in this build.
+    if groups.as_ref().is_some_and(|g| g.direct) {
+        for (i, l) in o.lists.iter().enumerate() {
+            writeln!(s, r#"__attribute__((export_name("rule_list{l}"))) int64_t rule_list{l}(void) {{ return VAL(&d{i}); }}"#).unwrap();
+        }
+    }
     if let Target::Page(_) = target {
         check_layouts(p);
     }

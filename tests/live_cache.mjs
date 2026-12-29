@@ -42,6 +42,7 @@ async function play(id, env = {}) {
     }
     assert(news.ok, news.text);
     after = news.version;
+    if (typeof color === "function") return color(news.game);
     let seen;
     const env = new Proxy({ frame: (_, count, c) => seen = c }, { get: (t, k) => t[k] ?? (() => { throw Error(String(k)); }) });
     const { instance } = await WebAssembly.instantiate(Buffer.from(news.game.wasm, "base64"), { env });
@@ -211,16 +212,17 @@ function draw(w: State) uses Canvas { clear(w.x + w.y) }
     }
     // Two callers of a small rule must both see its replacement. Even
     // after changing the code's size, settings still have their own slot.
-    const rule = async (op, n, expected) => {
+    const rule = async (op, n, expected, blank = "") => {
       const source = join(root, "adaptive", "main." + name);
       writeFileSync(source + ".tmp", `function amount(): int { return ${n} }
-function score(x: int): int { return x ${op} amount() }
+${blank}function score(x: int): int { return x ${op} amount() }
 function start(): int { return score(10) }
 function update(w: int, input: Input, dt: number): int { return w }
 function draw(w: int) uses Canvas { clear(score(w)) }
 `);
       renameSync(source + ".tmp", source);
       const bytes = await adaptive(expected);
+      if (typeof expected === "function") return;
       const mod = new WebAssembly.Module(Buffer.from(bytes, "base64"));
       assert(!WebAssembly.Module.exports(mod).some(e => e.name.startsWith("rule")));
     };
@@ -236,6 +238,21 @@ function draw(w: int) uses Canvas { clear(score(w)) }
     const builtRule = log();
     await rule("-", 2, 6);
     await rule("-", 3, 4);
+    // Overflow in a new body, followed by an edit that moves only lines.
+    const overflow = line => async game => {
+      const failure = new Error("stop");
+      const env = new Proxy({
+        fail(code, loc) {
+          assert.equal(code, 2);
+          assert.equal(game.locs[loc][1], line);
+          throw failure;
+        }
+      }, { get: (t, k) => t[k] ?? (() => { throw Error(String(k)); }) });
+      const { instance } = await WebAssembly.instantiate(Buffer.from(game.wasm, "base64"), { env });
+      assert.throws(() => instance.exports.start(), e => e === failure);
+    };
+    await rule("+", "9223372036854775807", overflow(2));
+    await rule("+", "9223372036854775807", overflow(4), "\n\n");
     await rule("+", 3, 16);
     assert.equal(log(), builtRule);
   }

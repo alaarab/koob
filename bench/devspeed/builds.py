@@ -66,7 +66,9 @@ def run(language, profile, source, read):
         old, new = next((e for e in edits if e[0] in original), (None, None))
         if old is None:
             raise RuntimeError(f"no first target at (1, 1) in {game}")
-        changed = original.replace(old, new, 1)
+        if original.count(old) != 1:
+            raise RuntimeError(f"{old} is in {game} more than once, so the first target isn't certain")
+        changed = original.replace(old, new)
         target = root.parent / "target"
         cargo = ["cargo", "--offline", "--quiet"]
 

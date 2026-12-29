@@ -4,6 +4,7 @@ import select
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import json
 from contextlib import contextmanager
@@ -32,6 +33,8 @@ def server(mode, options, tab=None):
         address = line(process)
         if not address.startswith("playing on "):
             raise RuntimeError(address)
+        # Read what it says about each save, or it waits as soon as the pipe is full.
+        threading.Thread(target=lambda: [None for _ in process.stdout], daemon=True).start()
         yield address.split()[-1]
         if tab is not None:
             print(json.dumps({"url": "about:blank"}), file=tab.stdin, flush=True)

@@ -233,11 +233,10 @@ fn lower(p: &Program, funcs: &[usize], target: &Target, numbers: Option<&mut Vec
 }
 
 pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String]) -> (String, Locs) {
-    let (mut pieces, locs) = pieces(p, target, kernel, inside, None);
-    (pieces.pop().unwrap(), locs)
+    pieces(p, target, kernel, inside, None)
 }
 
-pub(crate) fn live(p: &Program, funcs: &[usize], target: Target, inside: &[String], numbers: &mut Vec<u64>, groups: &mut Groups) -> (Vec<String>, Locs) {
+pub(crate) fn live(p: &Program, funcs: &[usize], target: Target, inside: &[String], numbers: &mut Vec<u64>, groups: &mut Groups) -> (String, Locs) {
     let kernel = lower(p, funcs, &target, Some(numbers));
     pieces(p, target, kernel, inside, Some(groups))
 }
@@ -271,7 +270,7 @@ impl Groups {
     }
 }
 
-fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String], mut groups: Option<&mut Groups>) -> (Vec<String>, Locs) {
+fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String], mut groups: Option<&mut Groups>) -> (String, Locs) {
     let live = groups.is_some();
     let crate::kernel::Kernel { bodies, funcs, mut locs } = kernel;
     let funcs = &funcs;
@@ -284,8 +283,6 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
     o.packed.extend(funcs.iter().zip(&bodies).filter_map(|(&i, b)| (b.params > 998).then_some(i)));
     o.part = matches!(target, Target::Part(_));
     o.live = live;
-    // PIECE also exercises the on-disk build in the cache tests.
-    let split = live && std::env::var_os("PIECE").is_some() && bodies.iter().map(|b| opt::size(&b.code)).sum::<usize>() > limits().1;
     // Stable boundaries when the size of a body changes.
     let width = funcs.len().div_ceil(12).max(1);
     if o.part {
@@ -457,8 +454,7 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
     if let Some((ty, info, desc)) = save {
         web_state(&mut s, &p.types.slots(ty), &info, &desc, page);
     }
-    let files = if split { groups.unwrap().sources(&s, "") } else { vec![s] };
-    (files, locs)
+    (s, locs)
 }
 
 /// How many instructions a piece of an executable has at least, before the next can start, and at most, if its functions aren't larger.

@@ -1,4 +1,4 @@
-//! Objects for the last live page. Only completed objects can cross a save.
+//! Objects for the last live page. A change to numbers alone keeps the work running.
 //! Background compilers read and write pipes, so stopping play leaves no files.
 use super::SHARED;
 use std::io::{Read, Write};
@@ -14,6 +14,7 @@ struct Piece {
 
 #[derive(Default)]
 struct Work {
+    started: bool,
     stopped: bool,
     running: Vec<Child>,
 }
@@ -84,7 +85,7 @@ impl Piece {
 }
 
 impl Groups {
-    pub(crate) fn stop(&mut self) {
+    fn stop(&mut self) {
         let work = std::mem::take(&mut self.work);
         let mut w = work.lock().unwrap();
         w.stopped = true;
@@ -92,13 +93,13 @@ impl Groups {
     }
 
     pub(crate) fn start(&self) {
+        if std::mem::replace(&mut self.work.lock().unwrap().started, true) { return; }
         let missing: Vec<_> = self.pieces.iter().rev().filter(|p| p.object.get().is_none()).cloned().collect();
         for i in 0..2.min(missing.len()) {
             let pieces: Vec<_> = missing.iter().skip(i).step_by(2).cloned().collect();
             let work = self.work.clone();
             let _ = std::thread::Builder::new().spawn(move || {
-                // Leave time for the browser to receive the page. A rapid
-                // series of saves can then skip starting clang altogether.
+                // Leave time for the browser to receive the page.
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 for p in pieces {
                     if work.lock().unwrap().stopped || p.compile(Some(&work)).is_none() { break; }
@@ -108,6 +109,7 @@ impl Groups {
     }
 
     pub(super) fn build(&mut self, tool: blake3::Hash, files: Vec<String>, linker: &Path, wasm: &Path) -> bool {
+        self.stop();
         let count = files.len();
         let same = self.tool.replace(tool) == Some(tool) && self.pieces.len() == count;
         // Count changes separately from compilation still outstanding. In
@@ -141,15 +143,12 @@ impl Groups {
             jobs.into_iter().all(|j| j.join().unwrap())
         });
         if !ready { return false; }
-        let dir = wasm.with_extension("groups");
-        if std::fs::create_dir(&dir).is_err() { return false; }
+        let dir = wasm.parent().unwrap();
         let mut cmd = super::wasm_linker(linker);
-        let ok = self.pieces.iter().enumerate().all(|(i, p)| {
+        self.pieces.iter().enumerate().all(|(i, p)| {
             let path = dir.join(format!("{i}.o"));
             cmd.arg(&path);
             std::fs::write(path, p.object.get().unwrap()).is_ok()
-        }) && cmd.arg("-o").arg(wasm).status().is_ok_and(|s| s.success());
-        let _ = std::fs::remove_dir_all(dir);
-        ok
+        }) && cmd.arg("-o").arg(wasm).status().is_ok_and(|s| s.success())
     }
 }

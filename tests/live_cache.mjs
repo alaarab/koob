@@ -1,9 +1,9 @@
-// Two servers share objects, but each gets its own numbers and game.
+// Two servers share a cache folder, but each gets its own numbers and game.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 
@@ -12,27 +12,34 @@ const root = mkdtempSync(join(tmpdir(), "live-")), cache = join(root, "cache");
 const servers = [];
 
 function write(folder, n, scale, extra = "") {
-  writeFileSync(join(folder, "main." + name), `function amount(): int { return ${n} }
+  const tmp = folder + ".tmp";
+  writeFileSync(tmp, `function amount(): int { return ${n} }
 function scale(): number { return ${scale} }
 function start(): int { return amount() - 9007199254740992 }
 function update(w: int, input: Input, dt: number): int { return w }
 function draw(w: int) uses Canvas { clear(w + Math.trunc(scale() * 10.0)${extra}) }
 `);
+  renameSync(tmp, join(folder, "main." + name));
 }
 
 async function play(id, env = {}) {
   const folder = join(root, id);
   mkdirSync(folder);
   write(folder, "9007199254740993", "1.5");
-  const server = spawn(compiler, ["play", folder], { env: { ...process.env, XDG_CACHE_HOME: cache, PIECE: "1", ...env } });
+  const server = spawn(compiler, ["play", folder], { env: { ...process.env, XDG_CACHE_HOME: cache, ...env } });
   servers.push(server);
   const [line] = await once(server.stdout, "data", { signal: AbortSignal.timeout(30000) });
   const url = /http:\S+/.exec(line)[0];
+  server.stdout.resume();
   let after = 0;
   return async (color, n, scale, extra) => {
     if (n) write(folder, n, scale, extra);
     const res = await fetch(url + "/next?after=" + after, { signal: AbortSignal.timeout(30000) });
     const news = await res.json();
+    if (color === null) {
+      assert(!news.ok && news.text.includes("there are no ." + name + " files"), news.text);
+      return;
+    }
     assert(news.ok, news.text);
     after = news.version;
     let seen;
@@ -46,10 +53,19 @@ async function play(id, env = {}) {
 }
 
 try {
-  const [a, b] = await Promise.all([play("a"), play("b")]);
+  const [a, b] = await Promise.all([play("a", { PIECE: "1" }), play("b")]);
   const first = await a(16);
   assert.equal(await b(16), first);
   const dir = join(cache, name, "objects");
+  assert(!existsSync(dir));
+  // Damage real objects. Play must leave them alone, and the next build
+  // that uses the disk cache must restore them.
+  const source = join(root, "main." + name);
+  writeFileSync(source, "function main() uses Console { for (let i = 0; i < 10; i++) console.log(i * i) }");
+  const build = () => execFileSync(compiler, ["build", source, "-o", join(root, "app")], {
+    env: { ...process.env, CLANG: undefined, XDG_CACHE_HOME: cache, PIECE: "1" }, timeout: 30000,
+  });
+  build();
   const files = () => readdirSync(dir).filter(f => f.endsWith(".o")).sort();
   const kept = files();
   assert(kept.length >= 2);
@@ -60,20 +76,23 @@ try {
   for (const f of kept) writeFileSync(join(dir, f), "broken");
   const c = await play("c");
   assert.equal(await c(16), first);
+  for (const f of kept) assert.equal(readFileSync(join(dir, f), "utf8"), "broken");
+  build();
   assert.deepEqual(kept.map(f => readFileSync(join(dir, f))), objects);
   // This wrapper changes flags only for actual compilations. Both the
   // driver command and the preprocessed source look exactly the same.
   if (process.platform !== "win32") {
-    const wrapper = join(root, "cc");
+    const wrapper = join(root, "clang");
     writeFileSync(wrapper, `#!/bin/sh
+export PATH="$ORIGINAL"
 echo called >> "$CALLS"
 case "$*" in
-  *".o") exec "$REAL" "$@" $OBJFLAGS ;;
+  *".o"|*".wasm") exec "$REAL" "$@" $OBJFLAGS ;;
   *) exec "$REAL" "$@" ;;
 esac
 `);
     chmodSync(wrapper, 0o755);
-    const env = { CLANG: wrapper, CALLS: join(root, "calls"), REAL: process.env.CLANG || "clang", KEEP_NAMES: "1", OBJFLAGS: "" };
+    const env = { ORIGINAL: process.env.PATH, CLANG: wrapper, CALLS: join(root, "calls"), REAL: process.env.CLANG || "clang", KEEP_NAMES: "1", OBJFLAGS: "" };
     const debug = wasm => Buffer.from(wasm, "base64").includes(".debug_info");
     const plain = await play("plain", env);
     assert(!debug(await plain(16)));
@@ -85,6 +104,12 @@ esac
     assert.equal(readFileSync(env.CALLS, "utf8"), calls);
     const fresh = await play("fresh", { ...env, XDG_CACHE_HOME: join(root, "fresh-cache") });
     assert(debug(await fresh(16)));
+    assert.deepEqual(files(), kept);
+    const path = { ...env, PIECE: "1", CLANG: undefined, PATH: root + ":" + process.env.PATH };
+    const before = await play("before", { ...path, OBJFLAGS: "" });
+    assert(!debug(await before(16)));
+    const after = await play("after", path);
+    assert(debug(await after(16)));
     assert.deepEqual(files(), kept);
   }
   if (process.platform !== "win32" && !process.env.CLANG) {
@@ -124,7 +149,7 @@ exec ${tool} "$@"
     };
     const log = () => readFileSync(calls, "utf8");
     const options = {
-      PIECE: "16000", XDG_CACHE_HOME: calls, ORIGINAL: process.env.PATH,
+      XDG_CACHE_HOME: calls, ORIGINAL: process.env.PATH,
       PATH: bin + ":" + process.env.PATH, LOG: calls,
     };
     const adaptive = await play("adaptive", options);
@@ -167,7 +192,14 @@ function draw(w: State) uses Canvas { clear(w.x + w.y) }
       await waitFor(() => pids().length >= 2, "both background compilers");
       const first = pids();
       assert.equal(first.length, 2);
-      await waiting(27, "9007199254740994", "2.5");
+      for (let i = 0; i < 12; i++) {
+        await waiting(27 + i, String(9007199254740994n + BigInt(i)), "2.5");
+        assert.deepEqual(pids(), first);
+        assert(first.every(pid => !gone(pid)));
+      }
+      // Changing the state does invalidate both workers.
+      writeFileSync(join(root, "waiting", "main." + name), readFileSync(join(root, "adaptive", "main." + name)));
+      await waiting(11);
       await waitFor(() => first.every(gone) && pids().length >= 4, "save to cancel the first pair");
       const server = servers.pop();
       const done = once(server, "close", { signal: AbortSignal.timeout(5000) });
@@ -193,7 +225,12 @@ function draw(w: int) uses Canvas {
 }
 `);
   await whole(5);
-  console.log("shared objects, number changes and a damaged cache");
+  for (let i = 0; i < 1000; i++) {
+    await a(17 + i, String(9007199254740994n + BigInt(i)), "1.5");
+  }
+  rmSync(join(root, "a", "main." + name));
+  await a(null);
+  console.log("independent games, 1000 replacements, deletion and a damaged cache");
 } finally {
   await Promise.all(servers.map(s => {
     const done = once(s, "close", { signal: AbortSignal.timeout(5000) });

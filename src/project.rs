@@ -215,6 +215,15 @@ impl Project {
         paths.extend(self.open.keys().filter(|p| p.starts_with(&self.dir)).cloned());
         paths.sort();
         paths.dedup();
+        // A directory read can miss a name during an atomic replacement.
+        // Check a missing source by name before treating it as deleted.
+        for (p, source) in &self.files {
+            if !source.added && !self.imported.contains(p) {
+                if let Err(at) = paths.binary_search(p) {
+                    if p.is_file() { paths.insert(at, p.clone()); }
+                }
+            }
+        }
         self.refresh_files(paths)
     }
 

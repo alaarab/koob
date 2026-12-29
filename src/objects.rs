@@ -107,7 +107,7 @@ fn interrupted(temp: &Path) {
                 .and_then(|n| n.split_once('-')).is_some_and(|(index, suffix)| {
                     index.parse::<usize>().is_ok() && !suffix.is_empty() && suffix.bytes().all(|x| x.is_ascii_hexdigit())
                 });
-            if part.file_name() == "runtime.c" || part.file_name() == "game.c" || partial || numbered && matches!(path.extension().and_then(|e| e.to_str()), Some("c" | "o")) {
+            if part.file_name() == "runtime.c" || part.file_name() == "game.c" || part.file_name() == "game.wasm" || partial || numbered && matches!(path.extension().and_then(|e| e.to_str()), Some("c" | "o")) {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -127,6 +127,8 @@ fn only_interrupted_builds_are_removed() {
     std::fs::create_dir(&other).unwrap();
     std::fs::write(build.join("0.o"), b"piece").unwrap();
     std::fs::write(build.join("0-39f7a5d6.o.tmp"), b"unfinished").unwrap();
+    std::fs::write(build.join("game.c"), b"source").unwrap();
+    std::fs::write(build.join("game.wasm"), b"page").unwrap();
     let owner = mark(&build).unwrap();
     interrupted(&temp);
     assert!(build.join("0.o").exists());
@@ -137,22 +139,25 @@ fn only_interrupted_builds_are_removed() {
     std::fs::remove_dir_all(temp).unwrap();
 }
 
-/// Compiles each piece with `clang FLAGS FILE.c -o FILE.o`, and calls `link` with the results.
-pub fn build(program: &str, flags: &[&str], pieces: &[String], previous: Option<&[blake3::Hash]>, link: impl Fn(&[PathBuf]) -> bool) -> bool {
+pub fn temporary<T>(run: impl FnOnce(&Path) -> T) -> std::io::Result<T> {
     // A folder that nobody else has, also if a temporary folder is shared by systems that count their processes on their own.
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
     let temp = std::env::temp_dir();
-    interrupted(&temp);
+    static CLEAN: std::sync::Once = std::sync::Once::new();
+    CLEAN.call_once(|| interrupted(&temp));
     let own = temp.join(format!("{NAME}-{}-{now}", std::process::id()));
-    if let Err(e) = std::fs::create_dir(&own) {
-        println!("{}: {e}", own.display());
-        return false;
-    }
+    std::fs::create_dir(&own)?;
     let owner = mark(&own).ok();
-    let dir = folder();
-    let ok = objects(program, flags, pieces, previous, &own, dir.as_deref()).is_some_and(|files| link(&files));
+    let result = run(&own);
     let _ = std::fs::remove_dir_all(&own);
     drop(owner);
+    Ok(result)
+}
+
+/// Compiles each piece with `clang FLAGS FILE.c -o FILE.o`, and calls `link` with the results.
+pub fn build(own: &Path, program: &str, flags: &[&str], pieces: &[String], link: impl Fn(&[PathBuf]) -> bool) -> bool {
+    let dir = folder();
+    let ok = objects(program, flags, pieces, own, dir.as_deref()).is_some_and(|files| link(&files));
     if let Some(dir) = dir {
         clean(&dir);
     }
@@ -185,11 +190,10 @@ fn keep(kept: &Path, mut object: Vec<u8>, i: usize) {
     }
 }
 
-fn objects(program: &str, flags: &[&str], pieces: &[String], previous: Option<&[blake3::Hash]>, own: &Path, dir: Option<&Path>) -> Option<Vec<PathBuf>> {
+fn objects(program: &str, flags: &[&str], pieces: &[String], own: &Path, dir: Option<&Path>) -> Option<Vec<PathBuf>> {
     // A release game has one changing piece. Start it straight away, while
     // the other thread checks clang and looks for the saved runtime.
     let web = pieces.len() == 1;
-    let live = previous.is_some();
     let pair;
     let pieces = if let [game] = pieces {
         let (settings, _) = game.split_once(crate::cgen::RUNTIME)?;
@@ -197,41 +201,23 @@ fn objects(program: &str, flags: &[&str], pieces: &[String], previous: Option<&[
         &pair[..]
     } else { pieces };
     let key = std::sync::OnceLock::new();
-    let game = std::sync::OnceLock::new();
-    // Optimize the small pieces that run on every step. Keep the large
-    // runtime and entry points cheap to rebuild when the state changes.
-    let optimized = [flags, &["-O1"]].concat();
     let next = AtomicUsize::new(0);
-    // Start the changed pieces while the others check the toolchain.
-    // A matching source alone never authorizes a cache hit.
-    let mut order: Vec<_> = (0..pieces.len()).map(|i| {
-        let changed = previous.and_then(|p| p.get(i)).is_some_and(|h| *h != blake3::hash(pieces[i].as_bytes()));
-        (i, changed)
-    }).collect();
-    if live { order.sort_by_key(|&(_, changed)| !changed); }
-    let one = |i: usize, changed: bool| -> Option<PathBuf> {
+    let one = |i: usize| -> Option<PathBuf> {
         let code = &pieces[i];
-        let runtime = live && i + 1 == pieces.len();
-        let flags = if live && !runtime { &optimized[..] } else { flags };
         let place = || dir.filter(|_| !web || i != 0).and_then(|dir| {
-            // The two optimization levels can have different compiler settings.
-            let start = if live && !runtime {
-                game.get_or_init(|| tool(program, flags, own.join("game.c"), crate::cgen::RUNTIME))
-            } else {
-                key.get_or_init(|| {
-                    let source;
-                    let text = if web || live { code } else {
-                        source = format!("#define PIECE\n{}", crate::cgen::RUNTIME);
-                        &source
-                    };
-                    tool(program, flags, own.join("runtime.c"), text)
-                })
-            }.as_ref()?;
+            let start = key.get_or_init(|| {
+                let source;
+                let text = if web { code } else {
+                    source = format!("#define PIECE\n{}", crate::cgen::RUNTIME);
+                    &source
+                };
+                tool(program, flags, own.join("runtime.c"), text)
+            }).as_ref()?;
             Some(dir.join(format!("{}.o", start.clone().update(code.as_bytes()).finalize().to_hex())))
         });
         let (source, object) = (own.join(format!("{i}.c")), own.join(format!("{i}.o")));
         let write = |path: &Path, what: &[u8]| std::fs::write(path, what).map_err(|e| println!("{}: {e}", path.display())).ok();
-        if let Some(old) = (!changed).then(place).flatten().as_deref().and_then(take) {
+        if let Some(old) = place().as_deref().and_then(take) {
             write(&object, &old)?;
             return Some(object);
         }
@@ -250,7 +236,6 @@ fn objects(program: &str, flags: &[&str], pieces: &[String], previous: Option<&[
         Some(object)
     };
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(pieces.len());
-    let cores = if live { cores.min(4) } else { cores };
     let work = || {
         let mut mine = vec![];
         loop {
@@ -258,8 +243,7 @@ fn objects(program: &str, flags: &[&str], pieces: &[String], previous: Option<&[
             if i >= pieces.len() {
                 return mine;
             }
-            let (i, changed) = order[i];
-            let made = one(i, changed);
+            let made = one(i);
             if made.is_none() {
                 // The others have no use any more.
                 next.store(pieces.len(), Ordering::Relaxed);

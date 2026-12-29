@@ -60,7 +60,6 @@ pub fn play(p: &mut Project) -> Result<(), String> {
     });
     let mut cache = Wasm::default();
     on_save(p, |d| (picture_files(d), style_files(d)), |p, start| {
-        cache.groups.stop();
         let (ok, text, page) = prepare(p, start);
         println!("{text}");
         // The game comes first when only a test fails, since playing may show why.

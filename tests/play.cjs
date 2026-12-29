@@ -9,7 +9,17 @@ const assert = require("node:assert");
 
 const [koob, folder] = process.argv.slice(2);
 const server = spawn(koob, ["play", folder]);
-const address = new Promise(r => server.stdout.on("data", d => { const m = /http:\S+/.exec(d); if (m) r(m[0]); }));
+const address = new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error("no address from play")), 20000);
+  server.stdout.on("data", d => {
+    const m = /http:\S+/.exec(d);
+    if (m) { clearTimeout(timer); resolve(m[0]); }
+  });
+});
+const next = async (query, end = Date.now() + 20000) => {
+  const url = await address + "/next?after=" + query;
+  return (await fetch(url, { signal: AbortSignal.timeout(Math.max(1, end - Date.now())) })).json();
+};
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.BROWSER });
   const page = await browser.newPage({ viewport: { width: 420, height: 700 } });
@@ -58,7 +68,7 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
   await edit(assertion, assertion, () => !problem);
   assert(await page.evaluate(() => wasm === window.originalGame));
   assert.deepEqual(await state(), end);
-  const news = id => page.evaluate(async id => (await (await fetch("/next?after=0&game=" + id)).json()).game, id);
+  const news = id => page.evaluate(async id => (await (await fetch("/next?after=0&game=" + id, { signal: AbortSignal.timeout(20000) })).json()).game, id);
   assert.equal(await news(firstGame), null);
   assert((await news("")).wasm);
   assert((await news("another")).wasm);
@@ -172,7 +182,10 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
 
   // Nobody else can read the code.
   const { request } = require("node:http");
-  const status = await new Promise(async r => request(await address, { headers: { host: "evil.example:8000" } }, x => r(x.statusCode)).end());
+  const url = await address;
+  const status = await new Promise((resolve, reject) => request(url, {
+    headers: { host: "evil.example:8000" }, signal: AbortSignal.timeout(20000)
+  }, x => resolve(x.statusCode)).on("error", reject).end());
   assert.equal(status, 403);
   // An HTML page keeps its DOM on a test-only save, including when a
   // failure clears. A style edit still has to replace the page.
@@ -185,8 +198,9 @@ function view(app: App): Html { return <main>{app.n}</main> }
 test("extra", () => { expect(true) })`;
   writeFileSync(file, app);
   let after = beforeApp;
-  for (;;) {
-    const update = await (await fetch(await address + "/next?after=" + after)).json();
+  for (const end = Date.now() + 20000;;) {
+    assert(Date.now() < end, "no update for the new page");
+    const update = await next(after, end);
     if (!update) continue;
     if (update.game) break;
     after = update.version;
@@ -220,7 +234,7 @@ test("extra", () => { expect(true) })`;
   const [number, id] = await tab.evaluate(() => [version, shown]);
   assert(number > 1e12);
   for (const other of [1, number - 5000, number + 5000]) for (const [shows, wants] of [[id, false], ["another", true]])
-    assert.equal(!!(await (await fetch(await address + `/next?after=${other}&game=${shows}`)).json()).game, wants);
+    assert.equal(!!(await next(`${other}&game=${shows}`)).game, wants);
   // A page that stopped works again after any save, also one that changes only a test.
   const stops = app.replace("<main>{app.n}</main>", `<main><p>{app.n}</p>
   <button onClick={() => app.n = [8][app.n]}>stop</button><button onClick={() => app.n = app.n + 1}>up</button></main>`);
@@ -246,14 +260,14 @@ test("extra", () => { expect(true) })`;
   const last = await tab.evaluate(() => version);
   writeFileSync(file, stops.replace("expect(true)", "expect(3 == 3)"));
   await tab.waitForFunction(last => version > last, last);
-  const seen = await tab.evaluate(() => version);
+  const [seen, displayed] = await tab.evaluate(() => [version, shown]);
   await tab.getByText("stop").click();
   await tab.waitForFunction(() => document.getElementById("error").textContent.includes("The page stopped"));
   // Waits for a later save that compiles, or for one that does not. The server answers this at once.
   const saved = async built => {
     for (const end = Date.now() + 20000;; await new Promise(r => setTimeout(r, 20))) {
-      const x = await (await fetch(await address + "/next?after=0")).json();
-      if (x?.version > seen && x.built === built) return;
+      const x = await next(0, end);
+      if (x?.version > seen && x.built === built && (!built || x.id !== displayed)) return;
       assert(Date.now() < end, "no save that " + (built ? "compiles" : "does not compile"));
     }
   };

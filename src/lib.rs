@@ -9,6 +9,37 @@ mod layout;
 mod row;
 mod script;
 
+// A command can lose its reader at any write. Stop without panicking or
+// changing how a program that loads the compiler handles signals.
+#[cfg(live)]
+fn output(result: std::io::Result<()>) {
+    if result.is_err() {
+        std::process::exit(1);
+    }
+}
+#[cfg(live)]
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        crate::output(writeln!(std::io::stdout().lock(), $($arg)*))
+    }};
+}
+#[cfg(live)]
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        crate::output(write!(out, $($arg)*).and_then(|_| out.flush()))
+    }};
+}
+#[cfg(live)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        crate::output(writeln!(std::io::stderr().lock(), $($arg)*))
+    }};
+}
+
 macro_rules! modules {
     ($when:meta: $($name:ident)*) => { $(#[cfg($when)] mod $name;)* };
 }

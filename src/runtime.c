@@ -607,36 +607,19 @@ static COLD _Noreturn void too_much(void) {
     over_limit = 1;
     rt_fail(MEMORY, -1);
 }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 STATE char *region_ready;
+#endif
 static COLD void region_grow(size_t need) {
 #ifdef JIT
     if (HEAP != &first) return add_region(HEAP, need);
 #endif
     if (!region_limit) region_limit = most_memory();
     if (!first.region) {
+#ifdef _WIN32
         first.region = VirtualAlloc(NULL, MOST_MEMORY, MEM_RESERVE, PAGE_READWRITE);
         if (!first.region) rt_fail(MEMORY, -1);
-        first.region_next = first.region_end = region_ready = first.region;
-    }
-    if (need > (size_t)(first.region + region_limit - first.region_next)) too_much();
-    size_t have = region_ready - first.region, want = first.region_next - first.region + need;
-    if (want > have) {
-        // At least half as much again, so that this doesn't happen often.
-        want += want / 2 + (1 << 20);
-        want = want < region_limit ? want : region_limit;
-        if (!VirtualAlloc(region_ready, want - have, MEM_COMMIT, PAGE_READWRITE)) rt_fail(MEMORY, -1);
-        region_ready = first.region + ((want + 0xfff) & ~(size_t)0xfff);
-    }
-    first.region_end = region_ready < first.region + region_limit ? region_ready : first.region + region_limit;
-}
 #else
-static COLD void region_grow(size_t need) {
-#ifdef JIT
-    if (HEAP != &first) return add_region(HEAP, need);
-#endif
-    if (!region_limit) region_limit = most_memory();
-    if (!first.region) {
         // Only the live runner reuses this region for programs with different limits.
 #ifdef JIT
         size_t reserve = MOST_MEMORY;
@@ -645,12 +628,37 @@ static COLD void region_grow(size_t need) {
 #endif
         first.region = mmap(NULL, reserve, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (first.region == MAP_FAILED) { first.region = NULL; rt_fail(MEMORY, -1); }
-        first.region_next = first.region;
-    }
-    first.region_end = first.region + region_limit;
-    if (need > (size_t)(first.region_end - first.region_next)) too_much();
-}
+#ifdef __linux__
+        // Leave unused addresses out of a crash dump. Include each piece as the heap grows.
+        madvise(first.region, reserve, MADV_DONTDUMP);
 #endif
+#endif
+        first.region_next = first.region;
+#if defined(_WIN32) || defined(__linux__)
+        region_ready = first.region;
+#endif
+    }
+    if (need > (size_t)(first.region + region_limit - first.region_next)) too_much();
+#if defined(_WIN32) || defined(__linux__)
+    size_t have = region_ready - first.region, want = first.region_next - first.region + need;
+    if (want > have) {
+        // At least half as much again, so that this doesn't happen often.
+        want += want / 2 + (1 << 20);
+        want = want < region_limit ? want : region_limit;
+#ifdef _WIN32
+        if (!VirtualAlloc(region_ready, want - have, MEM_COMMIT, PAGE_READWRITE)) rt_fail(MEMORY, -1);
+        region_ready = first.region + ((want + 0xfff) & ~(size_t)0xfff);
+#else
+        want = (want + 0xffff) & ~(size_t)0xffff;
+        madvise(region_ready, want - have, MADV_DODUMP);
+        region_ready = first.region + want;
+#endif
+    }
+    first.region_end = region_ready < first.region + region_limit ? region_ready : first.region + region_limit;
+#else
+    first.region_end = first.region + region_limit;
+#endif
+}
 #endif
 
 // Which power of two has room for so many bytes.
@@ -909,7 +917,12 @@ RT int64_t rt_fits_extend(int64_t x, int64_t d, int64_t n) {
     if ((uint64_t)(o->len + n) > (limit - sizeof(Obj)) / desc->size) return 0;
     int k = block_size(sizeof(Obj) + (uint64_t)(o->len + n) * desc->size);
     Heap *h = HEAP;
-    return h->free_lists[k] || (h->region_next && ((size_t)1 << k) <= (size_t)(h->region_end - h->region_next));
+    char *end = h->region_end;
+#if defined(__linux__) && (!defined(HOSTED) || defined(JIT))
+    // Changing what goes in a dump cannot run out of heap. The entire mapping is available.
+    if (h == &first && h->region) end = h->region + region_limit;
+#endif
+    return h->free_lists[k] || (h->region_next && ((size_t)1 << k) <= (size_t)(end - h->region_next));
 }
 // Makes room for n more items.
 RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
@@ -3115,6 +3128,11 @@ RT void rt_print(int64_t s) {
     as_it_is(stdout);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
     putchar('\n');
+    // A closed pipe ends the command, even if the program goes on forever.
+    // A Rust host owns its streams and decides when to stop.
+#if !defined(HOSTED) || defined(JIT)
+    if (HEAP == &first && (fflush(stdout) || ferror(stdout))) _Exit(1);
+#endif
     PRINTING(0);
     come_back();
 }
@@ -3126,6 +3144,9 @@ RT void rt_print_error(int64_t s) {
     as_it_is(stderr);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stderr);
     fputc('\n', stderr);
+#if !defined(HOSTED) || defined(JIT)
+    if (HEAP == &first && ferror(stderr)) _Exit(1);
+#endif
     PRINTING(0);
     come_back();
 }
@@ -3960,7 +3981,7 @@ int64_t jit_live(void) { return HEAP->live; }
 static void empty_heap(void) {
     memset(first.free_lists, 0, sizeof first.free_lists);
     if (first.region) first.region_next = first.region, first.region_end = first.region + region_limit;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     first.region_end = first.region_next;
 #endif
     first.live = 0;

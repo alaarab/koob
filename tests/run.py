@@ -101,6 +101,51 @@ def file_paths():
     return "real and fake files reject paths with a zero byte"
 
 
+def closed_pipe():
+    with tempfile.TemporaryDirectory() as d:
+        code = pathlib.Path(d) / f"main.{name}"
+        code.write_text('function main() uses Console { console.log("hello") }\ntest("ok", () => { expect(true) })')
+        request = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+        message = f"Content-Length: {len(request)}\r\n\r\n".encode() + request
+        for args in (["play", code], ["run", code], ["test", code, "--no-cache"], ["editor"]):
+            # Close the only reader before the command can write even its first line.
+            reader, writer = os.pipe()
+            os.close(reader)
+            with os.fdopen(writer, "wb") as out:
+                p = subprocess.run([compiler, *args], stdout=out, stderr=subprocess.PIPE, input=message, timeout=15)
+            assert p.returncode == 1 and not p.stderr, (args, p.returncode, p.stderr)
+    return "play, run, test and editor stop quietly when the reader leaves"
+
+
+def heap_dump():
+    if not pathlib.Path("/proc/self/smaps").exists():
+        return "skipped, needs Linux smaps"
+    with tempfile.TemporaryDirectory() as d:
+        code = pathlib.Path(d) / f"main.{name}"
+        code.write_text('function main() uses Console { console.log(args().length)\n console.log(console.readLine()) }')
+        with start([compiler, "run", code], stdin=subprocess.PIPE) as p, concurrent.futures.ThreadPoolExecutor(1) as pool:
+            try:
+                assert pool.submit(p.stdout.readline).result(timeout=10).strip() == "0"
+                maps = pathlib.Path(f"/proc/{p.pid}/smaps").read_text()
+            finally:
+                p.kill()
+                p.wait(timeout=10)
+        regions = {}
+        hi = None
+        for line in maps.splitlines():
+            if m := re.match(r"^([0-9a-f]+)-([0-9a-f]+) rw-p ", line):
+                lo, hi = (int(x, 16) for x in m.groups())
+            elif line.startswith("VmFlags:"):
+                if hi:
+                    regions[hi] = (lo, "dd" in line.split())
+                hi = None
+        for end, (start_at, excluded) in regions.items():
+            if end - start_at > 63 << 30:
+                assert excluded and not regions[start_at][1], (start_at, end, excluded)
+                return "a dump keeps the active heap and skips the unused reservation"
+        raise AssertionError("no large heap reservation")
+
+
 def one_line():
     """An interactive program replies while the writer still has the pipe open."""
     with tempfile.TemporaryDirectory() as d:
@@ -1254,6 +1299,8 @@ jobs["renaming the language"] = rename
 jobs["playing without a window"] = drive
 jobs["overlapping key presses"] = keys
 jobs["rules that bots try to break"] = bots
+jobs["closed pipe"] = closed_pipe
+jobs["heap in a crash dump"] = heap_dump
 jobs["one line of console input"] = one_line
 jobs["only text from outside"] = only_text
 jobs["programs with input"] = programs

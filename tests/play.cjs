@@ -200,8 +200,12 @@ test("extra", () => { expect(true) })`;
   writeFileSync(file, app);
   await tab.waitForFunction(() => document.getElementById("error").hidden);
   assert(await tab.evaluate(() => window.kept === document.querySelector("main")));
+  // The page keeps a title that looks like one of its own marks.
+  writeFileSync(file, `const TITLE = "{{GAME}}"\n` + app);
+  await tab.waitForFunction(() => document.title === "{{GAME}}" && /^[0-9a-f]{32}$/.test(shown));
+  writeFileSync(file, app);
+  await tab.waitForFunction(() => document.title !== "{{GAME}}" && document.querySelector("main"));
   // One request that gets lost changes nothing on the page.
-  await tab.waitForFunction(() => document.querySelector("main"));
   await tab.evaluate(() => window.kept = document.querySelector("main"));
   let lost = 0;
   await tab.route("**/next?after=*", route => { lost++; return route.abort(); }, { times: 1 });
@@ -245,7 +249,7 @@ test("extra", () => { expect(true) })`;
   const seen = await tab.evaluate(() => version);
   await tab.getByText("stop").click();
   await tab.waitForFunction(() => document.getElementById("error").textContent.includes("The page stopped"));
-  const saves = async n => { while ((await (await fetch(await address + "/next?after=" + (seen + n - 1))).json())?.version !== seen + n); };
+  const saves = async n => { while (!((await (await fetch(await address + "/next?after=" + (seen + n - 1))).json())?.version >= seen + n)); };
   writeFileSync(file, stops.replace(">up<", ">more<"));
   await saves(1);
   writeFileSync(file, stops.replace(">up<", ">more<") + "\nfunction");

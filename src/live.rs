@@ -124,7 +124,7 @@ fn answer(mut c: TcpStream) {
         ("200 OK", "application/json", if s.version != 0 && s.version != after { s.news(shown) } else { "null".into() })
     } else if path == "/" {
         s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.version == 0).unwrap().0;
-        ("200 OK", "text/html; charset=utf-8", s.page.replace("{{VERSION}}", &s.version.to_string()).replace("{{GAME}}", &s.id).replace("{{PROBLEM}}", &s.problem))
+        ("200 OK", "text/html; charset=utf-8", s.page.replace("{{VERSION}}", &s.version.to_string()).replace("const shown = \"{{GAME}}\";", &format!("const shown = \"{}\";", s.id)).replace("{{PROBLEM}}", &s.problem))
     } else {
         ("404 Not Found", "text/plain", String::new())
     };

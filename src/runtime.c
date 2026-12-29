@@ -67,7 +67,7 @@ typedef unsigned long uintptr_t;
 #include <unistd.h>
 #endif
 
-#ifdef HOSTED
+#if defined(HOSTED) || defined(LIVE)
 #define RT
 #else
 #define RT static inline __attribute__((unused))
@@ -201,7 +201,7 @@ STATE LOCAL int64_t fail_a, fail_b;
 
 #if defined(__wasm__) && !defined(HOSTED)
 __attribute__((import_module("env"), import_name("fail"))) _Noreturn void host_fail(int code, int loc, double a, double b);
-static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) { host_fail(code, loc, fail_a, fail_b); }
+RT COLD _Noreturn void rt_fail(int64_t code, int64_t loc) { host_fail(code, loc, fail_a, fail_b); }
 #else
 static char *put_text(char *to, const char *s) {
     while (*s) *to++ = *s++;
@@ -394,8 +394,8 @@ static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 
 #ifndef HOSTED
 // `expect` outside of tests stops the program.
-static COLD void rt_expect(int64_t loc) { rt_fail(EXPECT, loc); }
-static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b);
+RT COLD void rt_expect(int64_t loc) { rt_fail(EXPECT, loc); }
+RT COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b);
 #endif
 
 #if defined(JIT) && !defined(_WIN32)
@@ -1571,11 +1571,11 @@ RT int64_t rt_show(int64_t list, int64_t shape) {
     return s.out;
 }
 
-#ifdef __wasm__
-static void rt_print(int64_t s);
+#if defined(__wasm__) && !defined(HOSTED)
+RT void rt_print(int64_t s);
 #endif
 #ifndef HOSTED
-static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
+RT COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
     Show s = {VAL(&rt_empty), NULL};
     show_bytes(&s, "the left side is ", 17);
     show_made(&s, a);

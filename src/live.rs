@@ -38,7 +38,7 @@ pub(crate) fn prepare(p: &mut Project, start: std::time::Instant) -> (bool, Stri
     let mut page = None;
     let (names, inside) = (p.file_names(), p.inside());
     let (ok, text) = p.results_with(start, true, false, bots::WORK / 10, |prog, h| {
-        page = Some(Page::new(prog, h, &names, &inside));
+        page = Some(Page::new(prog, h, &names, &inside, true));
     });
     (ok, text, page)
 }

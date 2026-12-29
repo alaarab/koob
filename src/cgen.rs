@@ -114,6 +114,8 @@ struct Out<'a> {
     /// The place of the function that is being written.
     line: String,
     hot: bool,
+    /// Live page functions are called across pieces, with numbers supplied by the page.
+    live: bool,
     single: bool,
     choices: Option<choices::Facts>,
 }
@@ -197,18 +199,50 @@ pub(crate) fn hot_header(bindings: &str) -> String {
 
 /// Returns the C code, and the table that turns a location's number into a file and line.
 pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String]) -> (String, Locs) {
+    let kernel = lower(p, funcs, &target, None);
+    emit(p, target, kernel, inside)
+}
+
+fn lower(p: &Program, funcs: &[usize], target: &Target, numbers: Option<&mut Vec<u64>>) -> crate::kernel::Kernel {
     let mut locs = Locs::default();
-    let host = match &target {
+    let host = match target {
         Target::Part(given) => Some(given.iter().enumerate().map(|(k, &i)| (i, k as i64)).collect()),
         _ => None,
     };
-    let bodies: Vec<Body> = funcs.iter().map(|&i| Lower::with_host(p, &mut locs, i, host.as_ref())).collect();
-    let memo = if let Target::Page(page) = &target { Some(&page.memo) } else { None };
+    let mut bodies: Vec<Body> = funcs.iter().map(|&i| Lower::with_host(p, &mut locs, i, host.as_ref())).collect();
+    // In play, a function returning a number can read it from the page.
+    // Do this before inlining so a different value doesn't change its callers.
+    if let Some(numbers) = numbers {
+        for b in &mut bodies {
+            if b.params != 0 { continue; }
+            let [value, Inst::Return(out), ..] = &mut b.code[..] else { continue };
+            let (r, bits) = match *value {
+                Inst::Int(r, n) => (r, n as u64),
+                Inst::Float(r, n) => (r, n.to_bits()),
+                _ => continue,
+            };
+            if out[..] == [r] {
+                *value = Inst::Given(vec![r], numbers.len() as i64, vec![], crate::ir::NO_CALL);
+                numbers.push(bits);
+            }
+        }
+    }
+    let memo = if let Target::Page(page) = target { Some(&page.memo) } else { None };
     let (bodies, funcs) = opt::with_memo(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false, memo);
-    emit(p, target, crate::kernel::Kernel { bodies, funcs, locs }, inside)
+    crate::kernel::Kernel { bodies, funcs, locs }
 }
 
 pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String]) -> (String, Locs) {
+    let (mut pieces, locs) = pieces(p, target, kernel, inside, false);
+    (pieces.pop().unwrap(), locs)
+}
+
+pub(crate) fn live(p: &Program, funcs: &[usize], target: Target, inside: &[String], numbers: &mut Vec<u64>) -> (Vec<String>, Locs) {
+    let kernel = lower(p, funcs, &target, Some(numbers));
+    pieces(p, target, kernel, inside, true)
+}
+
+fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String], live: bool) -> (Vec<String>, Locs) {
     let crate::kernel::Kernel { bodies, funcs, mut locs } = kernel;
     let funcs = &funcs;
     let mut o = Out::new(p);
@@ -219,15 +253,18 @@ pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel, i
     // of a struct and the runtime pointer. A Part can be built into a wasm program too.
     o.packed.extend(funcs.iter().zip(&bodies).filter_map(|(&i, b)| (b.params > 998).then_some(i)));
     o.part = matches!(target, Target::Part(_));
+    o.live = live;
     if o.part {
         o.lists = (0..p.types.list_count()).collect();
     }
-    for (&i, b) in funcs.iter().zip(&bodies) {
-        if o.part {
-            o.line = locs.0.len().to_string();
-            locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
+    if !live {
+        for (&i, b) in funcs.iter().zip(&bodies) {
+            if o.part {
+                o.line = locs.0.len().to_string();
+                locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
+            }
+            o.func(i, b);
         }
-        o.func(i, b);
     }
 
     let mut s = String::from(if matches!(target, Target::Page(_)) { "#define PAGE\n" } else { "" });
@@ -236,10 +273,12 @@ pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel, i
         part_header(&mut s);
         s.push_str(QUICK);
     } else {
+        if live { s.push_str("#define LIVE\n"); }
         s.push_str(RUNTIME);
     }
     s.push_str("\n// ---- The program ----\n\n");
-    o.shapes(bodies.iter(), &mut s);
+    let entries = || funcs.iter().zip(&bodies).filter(|(i, _)| !live || target.needs(**i));
+    o.shapes(entries().map(|(_, b)| b), &mut s);
     let root = match &target {
         Target::Page(app) => Some(app.start),
         Target::Web(game) => Some(game.start),
@@ -253,19 +292,50 @@ pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel, i
         (ty, info, desc)
     });
     o.data(p, &mut s);
-    for (&i, b) in funcs.iter().zip(&bodies) {
-        if o.packed.contains(&i) {
-            let fields: String = (0..b.params).map(|k| format!("{} r{k}; ", reg_type(b, k))).collect();
-            writeln!(s, "struct args{i} {{ {fields}}};").unwrap();
-            // This also packs calls from the entry points that pass the page's state.
-            let run = if o.part { "run, " } else { "" };
-            writeln!(s, "#define f{i}({run}...) packed{i}({run}(struct args{i}){{__VA_ARGS__}})").unwrap();
+    for (&i, b) in entries() {
+        o.declare(&mut s, i, b);
+    }
+    let mut files = vec![];
+    if live {
+        // Only the entry points need the runtime itself. The other pieces only
+        // need declarations, and their own literals and list descriptions.
+        let mut header = String::new();
+        part_header(&mut header);
+        header.push_str("extern const volatile Slot settings[];\n");
+        let all: HashMap<_, _> = funcs.iter().copied().zip(&bodies).collect();
+        // Keep the boundaries independent of the size of a changed function.
+        // Limit the number of clang invocations on a first build too.
+        for group in funcs.chunks(funcs.len().div_ceil(12).max(3)) {
+            let mut piece = Out::new(p);
+            piece.live = true;
+            let mut needed = BTreeSet::new();
+            for &i in group {
+                needed.insert(i);
+                opt::each(&all[&i].code, &mut |inst| if let Inst::Call(_, f, ..) = inst { needed.insert(*f); });
+            }
+            let mut code = header.clone();
+            piece.shapes(needed.iter().map(|i| all[i]), &mut code);
+            for i in needed {
+                let b = all[&i];
+                if o.packed.contains(&i) { piece.packed.insert(i); }
+                if o.memo.contains(&i) {
+                    piece.memo.insert(i);
+                    let params = b.regs[..b.params].iter().map(|&f| c_type(f)).collect::<Vec<_>>().join(", ");
+                    writeln!(code, "{} m{i}({params});", ret_type(&b.returns)).unwrap();
+                }
+                piece.declare(&mut code, i, b);
+            }
+            for &i in group {
+                piece.func(i, all[&i]);
+            }
+            piece.data(p, &mut code);
+            code.push_str(&piece.code);
+            files.push(code);
         }
-        writeln!(s, "{};", o.head(i, b)).unwrap();
     }
     if let Target::Page(page) = &target {
         let memo = funcs.iter().zip(&bodies).filter(|(i, _)| page.memo.contains(i));
-        memo.for_each(|(&i, b)| s += &remember(p, i, b));
+        memo.for_each(|(&i, b)| s += &remember(p, i, b, live));
     }
     s.push_str(&o.code);
     if let Target::Page(_) = target {
@@ -361,7 +431,8 @@ pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel, i
     if let Some((ty, info, desc)) = save {
         web_state(&mut s, &p.types.slots(ty), &info, &desc, page);
     }
-    (s, locs)
+    files.push(s);
+    (files, locs)
 }
 
 /// How many instructions a piece of an executable has at least, before the next can start, and at most, if its functions aren't larger.
@@ -616,7 +687,7 @@ impl<'a> Out<'a> {
             tables: &p.tables, used: BTreeSet::new(),
             worker: false,
             code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, until: false, left: None, borrowed: false, places: vec![], frames: HashMap::new(), apart: vec![],
-            part: false, line: String::new(), hot: false, single: p.single, choices: None,
+            part: false, line: String::new(), hot: false, live: false, single: p.single, choices: None,
         }
     }
     fn name(&self, i: usize) -> String {
@@ -625,15 +696,26 @@ impl<'a> Out<'a> {
     /// The functions of a `Part` hand on a pointer to what they need of the heap.
     /// The runtime can also reach run->steps through the active heap while
     /// hashing or comparing lists, so this pointer must allow aliasing.
+    fn declare(&self, s: &mut String, i: usize, b: &Body) {
+        if self.packed.contains(&i) {
+            let fields: String = (0..b.params).map(|k| format!("{} r{k}; ", reg_type(b, k))).collect();
+            writeln!(s, "struct args{i} {{ {fields}}};").unwrap();
+            // This also packs calls from the entry points that pass the page's state.
+            let run = if self.part { "run, " } else { "" };
+            writeln!(s, "#define f{i}({run}...) packed{i}({run}(struct args{i}){{__VA_ARGS__}})").unwrap();
+        }
+        writeln!(s, "{};", self.head(i, b)).unwrap();
+    }
     fn head(&self, i: usize, b: &Body) -> String {
+        let local = if self.live { "" } else { "static " };
         if self.packed.contains(&i) {
             let run = if self.part { "Run *run, " } else { "" };
-            return format!("static {} packed{i}({run}struct args{i} args)", ret_type(&b.returns));
+            return format!("{local}{} packed{i}({run}struct args{i} args)", ret_type(&b.returns));
         }
         let run = if self.hot { Some("Run *run, const int64_t *lines") } else { self.part.then_some("Run *run") };
         let params: Vec<String> = run.map(String::from).into_iter().chain((0..b.params).map(|k| format!("{} r{k}", reg_type(b, k)))).collect();
         let params = if params.is_empty() { "void".into() } else { params.join(", ") };
-        format!("static {} {}({params})", ret_type(&b.returns), self.name(i))
+        format!("{local}{} {}({params})", ret_type(&b.returns), self.name(i))
     }
     /// The structs that functions return which have several results.
     fn shapes<'b>(&self, bodies: impl Iterator<Item = &'b Body>, s: &mut String) {
@@ -909,6 +991,12 @@ impl<'a> Out<'a> {
                 let how = if quick { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))
             }
+            Inst::Given(outs, f, ..) if self.live => {
+                let r = outs[0];
+                let field = if b.regs[r as usize] { "f" } else { "i" };
+                // The first four words identify the initializer in the linked module.
+                format!("r{r} = settings[{}].{field};", f + 4)
+            }
             Inst::Given(outs, f, args, site) => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
                 let n = args.len();
@@ -1031,7 +1119,8 @@ impl<'a> Out<'a> {
 
 /// A function `m` for the function `f`, which only calls it for new arguments, and a function
 /// `drop` that forgets what the page doesn't have any more.
-fn remember(p: &Program, i: usize, b: &Body) -> String {
+fn remember(p: &Program, i: usize, b: &Body, live: bool) -> String {
+    let local = if live { "" } else { "static " };
     let slots: Vec<Slot> = p.signatures[i].params.iter().flat_map(|q| p.types.slots(q.1)).collect();
     let each = |f: &dyn Fn(usize, Slot) -> String| slots.iter().enumerate().map(|(k, &s)| f(k, s)).collect::<String>();
     let fields = each(&|k, s| format!("{} a{k}; ", c_type(s == Slot::Float)));
@@ -1049,7 +1138,7 @@ fn remember(p: &Program, i: usize, b: &Body) -> String {
     format!(
         "typedef struct {{ {fields}{ret} r; }} K{i};
 static Memo k{i};
-static __attribute__((noinline)) {ret} m{i}({params}) {{
+{local}__attribute__((noinline)) {ret} m{i}({params}) {{
     K{i} *old = (K{i} *)k{i}.old.at;
     int64_t n = k{i}.old.used / sizeof(K{i});
     for (int t = 0;; t++) {{

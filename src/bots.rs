@@ -801,29 +801,50 @@ impl Project {
             }
         };
         let mut new = vec![];
-        for path in &replays {
-            let name = path.display().to_string();
-            let text = match read_recording(path) {
-                Ok(t) => t,
-                Err(e) => {
-                    out.failed.push((None, name, e.to_string()));
+        let mut paths = replays.iter().peekable();
+        while paths.peek().is_some() {
+            // Bound the generated code as in map. Stop at a read error so
+            // the failures before it still come first.
+            let mut batch = vec![];
+            let mut bytes = 0;
+            let mut unreadable = None;
+            for path in paths.by_ref().take(512) {
+                let name = path.display().to_string();
+                let text = match read_recording(path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        unreadable = Some((None, name, e.to_string()));
+                        break;
+                    }
+                };
+                let mut key = blake3::Hasher::new();
+                key.update(&game.hash).update(text.as_bytes());
+                let key = *key.update(&all).finalize().as_bytes();
+                if cached && self.passed.contains(&key) {
+                    out.cached += 1;
                     continue;
                 }
-            };
-            let mut key = blake3::Hasher::new();
-            key.update(&game.hash).update(text.as_bytes());
-            let key = *key.update(&all).finalize().as_bytes();
-            if cached && self.passed.contains(&key) {
-                out.cached += 1;
-                continue;
-            }
-            match drive::replay(self, &game, &name, &text) {
-                Ok(()) => {
-                    out.passed += 1;
-                    new.push(key);
+                bytes += text.len();
+                batch.push((name, text, key));
+                if bytes >= 256 * 1024 {
+                    break;
                 }
-                Err((at, e)) => out.failed.push((at, name, e)),
             }
+            if !batch.is_empty() {
+                let scripts: Vec<_> = batch.iter().map(|(name, text, _)| (name.as_str(), text.as_str())).collect();
+                let mut entries = batch.iter();
+                drive::replays(self, &game, &scripts, &mut |result| {
+                    let (name, _, key) = entries.next().unwrap();
+                    match result {
+                        Ok(()) => {
+                            out.passed += 1;
+                            new.push(*key);
+                        }
+                        Err((at, e)) => out.failed.push((at, name.clone(), e)),
+                    }
+                });
+            }
+            out.failed.extend(unreadable);
         }
         if game.rules.is_empty() {
             return self.keep(out, new, cached, save);

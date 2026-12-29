@@ -14,11 +14,18 @@ static void *move_items(void *to, const void *from, size_t n) {
     moves++;
     return memmove(to, from, n);
 }
+static size_t histograms;
+static void *zero(void *p, int byte, size_t n) {
+    if (n == 8 * 256 * sizeof(long long) && !byte) histograms++;
+    return memset(p, byte, n);
+}
+#define memset zero
 #define memcmp compare
 #define memmove move_items
 #include "../src/runtime.c"
 #undef memmove
 #undef memcmp
+#undef memset
 
 static void searches(void) {
     Obj *s = text_new(8192), *t = text_new(4096);
@@ -112,6 +119,34 @@ static void retained_sort(void) {
     rt_release(VAL(input));
     rt_release(VAL(keys));
     rt_release(VAL(sorted));
+}
+
+static void sorted_ints(void) {
+    const SlotKind number[] = {{0, 0, {NULL}}};
+    const Desc ints = {1, 0, 8, number};
+    for (int n = FEW; n <= FEW + 1; n++) {
+        int64_t x = rt_list(VAL(&ints), n);
+        int64_t *a = SLOTS(OBJ(x));
+        for (int i = 0; i < n; i++) a[i] = i / 2 - 10;
+        a[0] = INT64_MIN;
+        a[n - 1] = INT64_MAX;
+        rt_retain(x);
+        histograms = 0;
+        int64_t y = rt_sort(x);
+        assert(!histograms && x != y);
+        assert(!memcmp(a, SLOTS(OBJ(y)), n * sizeof *a));
+        SLOTS(OBJ(y))[n - 1] = INT64_MIN;
+        assert(a[n - 1] == INT64_MAX);
+        y = rt_sort(y);
+        assert(histograms == 1);
+        assert(SLOTS(OBJ(y))[0] == INT64_MIN && SLOTS(OBJ(y))[1] == INT64_MIN);
+        assert(!memcmp(a + 1, SLOTS(OBJ(y)) + 2, (n - 2) * sizeof *a));
+        SLOTS(OBJ(y))[n / 2] = INT64_MAX;
+        y = rt_sort(y);
+        assert(histograms == 2 && SLOTS(OBJ(y))[n - 1] == INT64_MAX);
+        rt_release(x);
+        rt_release(y);
+    }
 }
 
 static void taking_last(void) {
@@ -222,6 +257,7 @@ int main(int argc, char **argv) {
     hash_rows();
     many_loops();
     retained_sort();
+    sorted_ints();
     taking_last();
     searches();
     assert(first.live == 0);

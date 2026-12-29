@@ -117,6 +117,24 @@ thread_local! {
 
 #[cfg(live)]
 #[test]
+fn one_check_per_play_save() {
+    use crate::hash::HASHES;
+    let mut project = Project::open("no-replays/turn", false);
+    project.add("turn", r#"
+        function start(): int { return 0 }
+        function update(w: int, i: Input, dt: number): int { return w + 1 }
+        function draw(w: int) uses Canvas { clear(w) }
+        test("turn", () => { expect(false) })
+    "#);
+    CHECKS.set(0);
+    HASHES.set(0);
+    let (ok, summary, page) = crate::live::prepare(&mut project, std::time::Instant::now());
+    assert!(!ok && summary.contains("FAIL turn") && matches!(page, Some(Ok(_))), "{summary}");
+    assert_eq!((CHECKS.get(), HASHES.get()), (1, 1));
+}
+
+#[cfg(live)]
+#[test]
 fn one_check_per_test_run() {
     use crate::hash::HASHES;
     let mut project = Project::open("no-replays/turn", false);
@@ -148,12 +166,12 @@ fn one_check_per_test_run() {
         assert_eq!(ok, expected.starts_with("0 failed"));
         (CHECKS.get(), HASHES.get())
     };
-    test("0 failed, 2 passed, 0 cached");
+    assert_eq!(test("0 failed, 2 passed, 0 cached"), (2, 2));
     let cached = test("0 failed, 0 passed, 2 cached");
     std::fs::write(&a, "expect check() == 2\n").unwrap();
     test("1 failed, 0 passed, 1 cached");
     std::fs::write(source, code.replace("return 1", "return 2")).unwrap();
-    test("0 failed, 2 passed, 0 cached");
+    assert_eq!(test("0 failed, 2 passed, 0 cached"), (2, 2));
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(cached, (1, 1));
 }

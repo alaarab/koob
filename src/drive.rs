@@ -455,13 +455,14 @@ fn play(
     let dir = if p.dir.is_dir() { p.dir.clone() } else { p.dir.parent().unwrap().to_path_buf() };
     checked_scripts(p, game, scripts, track, |prog, shared_lines, entries| {
         let (width, height) = web::size(prog);
-        *CANVAS.lock().unwrap() = Some(Canvas::new(width, height, &dir));
         unsafe { jit_picture = Some(save_picture) };
         let roots: Vec<_> = entries.iter().map(|e| entry(prog, &e.name).unwrap()).collect();
         let h = hash::hash(prog);
         let code = jit::compile(prog, &reachable(&h.func_calls, roots.iter()), &[], true, None);
         let schema = track.then(|| Schema::new(prog));
         for (i, root) in roots.into_iter().enumerate() {
+            // A picture may have changed on disk during the previous recording.
+            *CANVAS.lock().unwrap() = Some(Canvas::new(width, height, &dir));
             let run = || code.run(code.func(root), &[(0, 0), (1, 0)], timeout_ms, crate::cli::MEMORY);
             let (mut result, trace) = match &schema {
                 Some(schema) => {
@@ -545,33 +546,47 @@ pub(crate) fn samples(
     each: &mut impl FnMut(Option<Trace>, Result<(), String>) -> bool,
 ) -> bool {
     let names = p.file_names();
-    let ran = play(p, game, scripts, crate::cli::TIMEOUT_MS, true, |i, r, trace| {
-        let name = scripts[i].0;
-        let trace = match trace.unwrap() {
+    batch(p, game, scripts, true, &mut |trace, result| {
+        let trace = match trace.transpose() {
             Ok(trace) => trace,
-            Err(e) => return each(None, Err(format!("{name}: {e}"))),
+            Err(e) => return each(None, Err(e)),
         };
-        let result = outcome(game, &names, name, r).map_err(|(at, e)| match at {
+        let result = result.map_err(|(at, e)| match at {
             Some((file, line)) => format!("{}:{line}: {e}", names[file]),
             None => e,
         });
         // A later assertion can fail long after the states first diverged.
-        each(Some(trace), result)
+        each(trace, result)
+    })
+}
+
+/// Split only on a compilation error, before any of the scripts has run.
+/// A failed expectation is a result just like a pass.
+fn batch(
+    p: &mut Project, game: &Game, scripts: &[(&str, &str)], track: bool,
+    each: &mut impl FnMut(Option<Result<Trace, String>>, Result<(), Wrong>) -> bool,
+) -> bool {
+    let names = p.file_names();
+    let ran = play(p, game, scripts, crate::cli::TIMEOUT_MS, track, |i, r, trace| {
+        let name = scripts[i].0;
+        let trace = trace.map(|t| t.map_err(|e| format!("{name}: {e}")));
+        each(trace, outcome(game, &names, name, r))
     });
     match ran {
         Ok(complete) => complete,
-        Err(e) if scripts.len() == 1 => each(None, Err(e)),
+        Err(e) if scripts.len() == 1 => each(None, Err((None, e))),
         Err(_) => {
-            // Only compilation can fail here. No script has run yet.
             let (left, right) = scripts.split_at(scripts.len() / 2);
-            samples(p, game, left, each) && samples(p, game, right, each)
+            batch(p, game, left, track, each) && batch(p, game, right, track, each)
         }
     }
 }
 
-/// Plays a saved script again.
-pub fn replay(p: &mut Project, game: &Game, name: &str, text: &str) -> Result<(), Wrong> {
-    run(p, game, name, text, crate::cli::TIMEOUT_MS)
+pub(crate) fn replays(p: &mut Project, game: &Game, scripts: &[(&str, &str)], each: &mut impl FnMut(Result<(), Wrong>)) {
+    batch(p, game, scripts, false, &mut |_, result| {
+        each(result);
+        true
+    });
 }
 
 pub fn script(p: &mut Project, name: &str, text: &str) -> Result<bool, String> {

@@ -1896,6 +1896,18 @@ RT int64_t rt_sort(int64_t x) {
     work(n);
     x = rt_unique(x, VAL(o->desc));
     Obj *spare = rt_alloc(n * 8, NULL, 1);
+    // Keep the same work charge, ownership and allocation limits even
+    // when the signed keys are already in order.
+    const int64_t *items = SLOTS(OBJ(x));
+    // An append can put just the last item out of order.
+    if (items[n - 2] <= items[n - 1]) {
+        int64_t i = 1;
+        while (i < n - 1 && items[i - 1] <= items[i]) i++;
+        if (i == n - 1) {
+            rt_put(spare);
+            return x;
+        }
+    }
     uint64_t *a = (uint64_t *)SLOTS(OBJ(x));
     for (int64_t i = 0; i < n; i++) a[i] ^= (uint64_t)1 << 63;
     radix_sort(a, (uint64_t *)SLOTS(spare), n, 1);

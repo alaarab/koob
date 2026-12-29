@@ -34,7 +34,7 @@ let version = {{VERSION}};
         sessionStorage.setItem(AGAIN, 1);
         return location.reload();
       }
-      problem(next.text);
+      problem(next.ok ? "" : next.text);
     } catch { await new Promise(r => setTimeout(r, 500)); }
   }
 })();

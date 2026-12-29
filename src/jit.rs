@@ -369,6 +369,7 @@ pub struct Embed {
 
 #[cfg(test)]
 thread_local! {
+    static SAVED_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -872,6 +873,30 @@ mod scan;
 
 const HEADER: i32 = 32;
 
+// Keep an extra value live across growth only in straight runs of code.
+// A loop exit is fine. Other branches can put more pressure on registers.
+fn direct_pushes(code: &[Inst]) -> bool {
+    code.iter().all(|x| match x {
+        Inst::If(_, yes, no) => matches!((&yes[..], &no[..]), ([], [Inst::Break]) | ([Inst::Break], [])),
+        _ => true,
+    })
+}
+
+// Match after reservation, which can replace the whole sequence with extend.
+// A spread may save the returned list only after writing its new item.
+fn pushed_index(new: R, rest: &[Inst]) -> Option<(R, usize)> {
+    let (saved, count) = match rest.first()? {
+        Inst::Copy(dst, src) if *src == new => (*dst, 1),
+        Inst::Store(_, _, src) if *src == new => (new, 1),
+        Inst::Runtime(_, "last", ..) => (new, 0),
+        _ => return None,
+    };
+    let [Inst::Runtime(Some(index), "last", of, _), Inst::KnownItem(_, list, slot, size), ..] = &rest[count..] else { return None };
+    // Wider records already keep several values live across the call to grow.
+    let same = |r| r == new || r == saved;
+    (same(of[0]) && same(*list) && slot == index && *size <= 8).then_some((*index, count))
+}
+
 impl Gen<'_, '_, '_> {
     /// What is in a register. A Float has 64 bits, also if the register has 32.
     fn get(&mut self, r: R) -> Value {
@@ -982,7 +1007,7 @@ impl Gen<'_, '_, '_> {
     }
     // Same guard as rt_push. A single owner and a spare slot are both
     // necessary. Shared lists, literals and full blocks go to the runtime.
-    fn push(&mut self, args: &[Value], out: R) {
+    fn push(&mut self, args: &[Value], out: R) -> Value {
         let (list, flags) = (args[0], MemFlagsData::trusted());
         let count = self.b.ins().load(I64, flags, list, 0);
         let len = self.b.ins().load(I64, flags, list, 8);
@@ -1002,6 +1027,7 @@ impl Gen<'_, '_, '_> {
         self.call(self.ids.runtime["push"], args, &[out]);
         self.b.ins().jump(after, &[]);
         self.b.switch_to_block(after);
+        len
     }
     fn item(&mut self, list: Value, i: Value, size: u32) -> Value {
         #[cfg(test)]
@@ -1027,6 +1053,7 @@ impl Gen<'_, '_, '_> {
         self.code(moved.as_deref().unwrap_or(code));
     }
     fn code(&mut self, code: &[Inst]) {
+        let direct = std::cell::LazyCell::new(|| direct_pushes(code));
         let mut tests = if self.profile.is_none() && code.iter().any(|i| matches!(i, Inst::If(..))) { self.uses().tests(code) } else { vec![] };
         let mut at = 0;
         while at < code.len() {
@@ -1036,6 +1063,26 @@ impl Gen<'_, '_, '_> {
             } else if let Some((_, end, test)) = tests.pop_if(|t| t.0 == at) {
                 self.inst(&code[end], Some(&test));
                 at = end + 1;
+            } else if let Inst::Runtime(Some(out), "push", args, site) = &code[at] {
+                // Extra blocks for individual pushes cost too much outside loops.
+                if self.quick_push && !self.loops.is_empty() {
+                    let args = self.get_all([args[0], args[1]]);
+                    let previous = self.b.srcloc();
+                    self.b.set_srcloc(SourceLoc::new(*site));
+                    let len = self.push(&args, *out);
+                    self.b.set_srcloc(previous);
+                    if let Some((index, saved)) = pushed_index(*out, &code[at + 1..]).filter(|_| *direct) {
+                        // Only the integer survives growth. Save and index the new pointer.
+                        if saved == 1 { self.inst(&code[at + 1], None); }
+                        self.set(index, len);
+                        #[cfg(test)]
+                        SAVED_INDEX.set(SAVED_INDEX.get() + 1);
+                        at += saved + 1;
+                    }
+                } else {
+                    self.inst(&code[at], None);
+                }
+                at += 1;
             } else {
                 self.inst(&code[at], None);
                 at += 1;
@@ -1329,8 +1376,7 @@ impl Gen<'_, '_, '_> {
             Inst::Runtime(out, name, args, site) => {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
                 if let ("last", Some(r)) = (*name, *out) {
-                    // A push returns the list, which may have moved. Read the
-                    // new length there instead of making another runtime call.
+                    // Pop and pushes without a saved index.
                     let len = self.b.ins().load(I64, flags, args[0], 8);
                     let last = self.b.ins().iadd_imm_s(len, -1);
                     self.set(r, last);
@@ -1371,12 +1417,7 @@ impl Gen<'_, '_, '_> {
                 }
                 let previous = self.b.srcloc();
                 if self.profile.is_none() { self.b.set_srcloc(SourceLoc::new(*site)); }
-                // Adding blocks for a long sequence of individual pushes can
-                // nearly double live compilation work. Pay for them in loops only.
-                let in_loop = self.quick_push && !self.loops.is_empty();
-                if in_loop && *name == "push" {
-                    self.push(&args, out.unwrap());
-                } else if *name == "unique" && !self.loops.is_empty() && self.profile.is_none() {
+                if *name == "unique" && !self.loops.is_empty() && self.profile.is_none() {
                     let count = self.b.ins().load(I64, flags, args[0], 0);
                     let alone = self.b.ins().icmp_imm_s(IntCC::Equal, count, 1);
                     let (copy, after) = (self.b.create_block(), self.b.create_block());
@@ -1643,4 +1684,53 @@ impl Gen<'_, '_, '_> {
         };
         self.b.ins().uextend(I64, v)
     }
+}
+
+#[test]
+fn pushed_index_requires_the_returned_list() {
+    assert!(direct_pushes(&[Inst::If(0, vec![], vec![Inst::Break])]));
+    assert!(!direct_pushes(&[Inst::If(0, vec![Inst::Continue], vec![])]));
+    assert!(!direct_pushes(&[Inst::If(0, vec![Inst::Copy(1, 2)], vec![])]));
+    let last = |r| Inst::Runtime(Some(4), "last", vec![r], NO_CALL);
+    let save = || Inst::Copy(1, 3);
+    let item = || Inst::KnownItem(5, 3, 4, 8);
+    assert_eq!(pushed_index(3, &[last(3), item()]), Some((4, 0)));
+    assert_eq!(pushed_index(3, &[last(1), item()]), None);
+    assert_eq!(pushed_index(3, &[save(), last(3), item()]), Some((4, 1)));
+    assert_eq!(pushed_index(3, &[save(), last(1), item()]), Some((4, 1)));
+    assert_eq!(pushed_index(3, &[save(), last(3), Inst::KnownItem(5, 3, 4, 24)]), None);
+    assert_eq!(pushed_index(3, &[save(), last(2), item()]), None);
+    assert_eq!(pushed_index(3, &[Inst::Copy(3, 1), last(3), item()]), None);
+    assert_eq!(pushed_index(3, &[save(), save(), last(3), item()]), None);
+}
+
+#[cfg(live)]
+#[test]
+fn pushed_index_survives_growth_and_detachment() {
+    init_script();
+    let mut project = crate::project::Project::open("", false);
+    project.add("main", "function main(): int {
+        let xs: int[] = []
+        for (let i = 0; i < 64; i++) xs.push(i)
+        let rows = [xs, xs]
+        let other: int[] = []
+        for (let i = 0; i < 4096; i++) {
+            rows[0].push(i)
+            other = [...other, i + 1]
+        }
+        return rows[0][4159] + rows[1].length + other[4095]
+    }");
+    project.checked(|p| {
+        let main = crate::project::entry(p, "main").unwrap();
+        SAVED_INDEX.set(0);
+        let code = compile(p, &[main], &[], true, None);
+        // Reservation removes the first push. The nested write and spread remain.
+        assert_eq!(SAVED_INDEX.get(), 2);
+        match code.run(code.func(main), &[], 0, 16384) {
+            Outcome::Failed(why, _) => assert!(why.contains("ran out of memory"), "{why}"),
+            _ => panic!("growth must respect the memory limit"),
+        }
+        assert!(matches!(code.run(code.func(main), &[], 0, 0), Outcome::Done(8255, 0)));
+        code.free();
+    }).unwrap();
 }

@@ -18,7 +18,7 @@ pub struct Tables {
     pub ready: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Object {
     pub list: Option<u32>,
     pub len: usize,

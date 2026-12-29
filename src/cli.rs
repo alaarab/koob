@@ -377,9 +377,15 @@ fn build(p: &mut Project, out: &str) -> bool {
 
 #[path = "groups.rs"]
 mod groups;
+#[path = "direct.rs"]
+mod direct;
+use direct::Edit;
+use std::rc::Rc;
 
 pub(crate) struct Page {
     groups: cgen::Groups,
+    game: Option<direct::GameCode>,
+    edit: Edit,
     code: String,
     numbers: Vec<u64>,
     app: bool,
@@ -391,11 +397,67 @@ pub(crate) struct Page {
 #[derive(Default)]
 pub(crate) struct Wasm {
     pub(crate) groups: groups::Groups,
+    base: Option<(blake3::Hash, direct::Symbols, Rc<direct::GameCode>)>,
+    pending: Option<(Rc<direct::GameCode>, std::sync::mpsc::Receiver<Optimized>)>,
+    optimized: bool,
+    // A linker that refused a direct game may be replaced during play.
+    rejected: Option<Option<blake3::Hash>>,
     linker: Option<(blake3::Hash, Option<PathBuf>)>,
     key: Option<blake3::Hash>,
     bytes: Vec<u8>,
     /// Where the page keeps the numbers, including their fingerprint.
     offset: usize,
+}
+
+// The running page may have changed any number of times by the time
+// these objects finish. Keep the exact inputs to this link with it.
+struct Optimized {
+    symbols: direct::Symbols,
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl Wasm {
+    fn prepare_link(&mut self, settings: Vec<u8>) {
+        let Some((tool, _, game)) = &self.base else { return };
+        let (tool, game) = (*tool, game.clone());
+        let (send, receive) = std::sync::mpsc::channel();
+        self.pending = Some((game, receive));
+        let linker = self.linker.clone();
+        self.groups.on_link(move |mut bytes| {
+            let mut cache = Wasm { linker, ..Wasm::default() };
+            if wasm_key(&mut cache, "", 0, &[]).map(|t| t.2) != Some(tool) { return groups::trace("tools changed"); }
+            let Some(symbols) = direct::Symbols::read(&mut bytes) else { return groups::trace("invalid symbols") };
+            let Some(offset) = settings_offset(&bytes, &settings) else { return groups::trace("missing settings") };
+            if wasmparser::validate(&bytes).is_err() { return groups::trace("invalid optimized game"); }
+            let ready = Optimized { symbols, bytes, offset };
+            if send.send(ready).is_ok() { groups::trace("ready"); }
+        });
+    }
+
+    fn take_optimized(&mut self, next: &direct::GameCode, numbers: &[u64]) {
+        let Some((old, receive)) = &self.pending else { return };
+        // A test-only save must keep the running instance, including
+        // its replay history. Leave the link for the next game edit.
+        if self.base.as_ref().is_some_and(|(_, _, current)| current.as_ref() == next)
+            && self.bytes[self.offset..].starts_with(&Page::settings(numbers)) {
+            return;
+        }
+        let ready = match receive.try_recv() {
+            Ok(ready) => ready,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => { self.pending = None; return; }
+        };
+        let old = old.clone();
+        self.pending = None;
+        let Some((_, symbols, game)) = &mut self.base else { return };
+        *symbols = ready.symbols;
+        *game = old;
+        self.bytes = ready.bytes;
+        self.offset = ready.offset;
+        self.key = None;
+        self.optimized = true;
+    }
 }
 
 fn wasm_linker(linker: &Path) -> std::process::Command {
@@ -468,16 +530,16 @@ fn ambiguous_settings_are_never_replaced() {
 impl Page {
     // A fingerprint in the first four slots distinguishes these numbers
     // from any other data. WebAssembly stores each slot little endian.
-    fn settings(&self) -> Vec<u8> {
-        if self.numbers.is_empty() { return vec![]; }
+    fn settings(numbers: &[u64]) -> Vec<u8> {
+        if numbers.is_empty() { return vec![]; }
         let mut array = vec![0; blake3::OUT_LEN];
-        array.extend(self.numbers.iter().flat_map(|n| n.to_le_bytes()));
+        array.extend(numbers.iter().flat_map(|n| n.to_le_bytes()));
         let tag = blake3::hash(&array[blake3::OUT_LEN..]);
         array[..blake3::OUT_LEN].copy_from_slice(tag.as_bytes());
         array
     }
 
-    pub(crate) fn new(prog: &check::Program, h: &hash::Hashes, names: &[String], inside: &[String], live: bool) -> Result<Self, String> {
+    pub(crate) fn new(prog: &check::Program, h: &hash::Hashes, names: &[String], inside: &[String], live: bool, cache: &mut Wasm) -> Result<Self, String> {
         let html = page::functions(prog);
         let app = html.is_some();
         let (roots, target) = match html {
@@ -490,21 +552,80 @@ impl Page {
         let funcs = reachable(&h.func_calls, roots.iter());
         let mut numbers = vec![];
         let mut groups = cgen::Groups::default();
-        let (code, locs) = if live {
-            cgen::live(prog, &funcs, target, inside, &mut numbers, &mut groups)
+        let separate = live && !app && std::env::var_os("CLANG").is_none() && std::env::var_os("KEEP_NAMES").is_none();
+        let tool = if separate { wasm_key(cache, "", 0, &[]).map(|t| t.2) } else { None };
+        // Without a linker there is no base to patch. Keep ordinary inlining.
+        let separate = tool.is_some() && cache.rejected != Some(tool);
+        let kernel = cgen::lower(prog, &funcs, &target, live.then_some(&mut numbers), separate);
+        let mut game = None;
+        let mut edit = Edit::Clang(if app { "html" } else if !separate { "compiler options" } else { "no integer rules" });
+        if let cgen::Target::Web(g) = &target {
+            if separate && kernel.bodies.iter().any(|b| b.rule()) {
+                groups.direct = true;
+                groups.settings = !numbers.is_empty();
+                let next = direct::GameCode::new(prog, inside, g, &kernel, numbers.len());
+                cache.take_optimized(&next, &numbers);
+                let result = cache.base.as_ref().ok_or("no base").and_then(|(previous, symbols, old)| {
+                    if Some(*previous) != tool { return Err("tools"); }
+                    symbols.patch(old, &next, &kernel, &cache.bytes)
+                });
+                edit = result.unwrap_or_else(Edit::Clang);
+                game = Some(next);
+            }
+        }
+        let (code, locs) = if !matches!(edit, Edit::Clang(_)) {
+            (String::new(), kernel.locs)
         } else {
-            cgen::generate(prog, &funcs, target, inside)
+            cgen::pieces(prog, target, kernel, inside, live.then_some(&mut groups))
         };
-        Ok(Self { groups, code, numbers, app, parts: web::parts(prog, &locs, names, app) })
+        Ok(Self { groups, game, edit, code, numbers, app, parts: web::parts(prog, &locs, names, app) })
     }
 
-    pub(crate) fn build(mut self, dir: &Path, level: &str, live: bool, cache: &mut Wasm) -> Result<(String, web::Parts), String> {
+    pub(crate) fn build(self, p: &Project, level: &str, live: bool, cache: &mut Wasm) -> Result<(String, web::Parts), String> {
+        let direct = self.groups.direct;
+        let result = self.link(&p.dir, level, live, cache);
+        if !direct || result.is_ok() { return result; }
+
+        // Retry from the program so even the attributes and extra exports
+        // are gone. Only the ordinary build should report compiler errors.
+        groups::trace("direct link failed, retrying ordinary page");
+        cache.rejected = Some(wasm_key(cache, "", 0, &[]).map(|t| t.2));
+        let mut plain = None;
+        p.checked(|prog| {
+            plain = Some(Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside(), live, cache));
+        })?;
+        plain.unwrap()?.link(&p.dir, level, live, cache)
+    }
+
+    fn link(mut self, dir: &Path, level: &str, live: bool, cache: &mut Wasm) -> Result<(String, web::Parts), String> {
         let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib"];
-        let link = ["-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
-        let tools = if live { wasm_key(cache, &self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
+        let mut link = vec!["-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }];
+        if self.groups.direct { link.extend(["-mmutable-globals", "-Wl,--export=__stack_pointer"]); }
+        link.push("-o");
+        let identity = if self.game.is_some() && matches!(self.edit, Edit::Clang(_)) { wasm_key(cache, "", 0, &[]).map(|t| t.2) } else { None };
+        let tools = if live && matches!(self.edit, Edit::Clang(_)) { wasm_key(cache, &self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
         let mut key = tools.as_ref().map(|t| t.0);
-        let array = self.settings();
-        if key.is_none() || key != cache.key {
+        let array = Self::settings(&self.numbers);
+        let compile = matches!(self.edit, Edit::Clang(_)) && (key.is_none() || key != cache.key);
+        if live && std::env::var_os("KOOB_LIVE_ROUTE").is_some() {
+            if cache.optimized && !compile { eprintln!("base: optimized"); }
+            match self.edit {
+                Edit::Direct(_) => eprintln!("route: direct"),
+                Edit::Clang(reason) if compile => eprintln!("route: clang {reason}"),
+                _ if cache.bytes[cache.offset..cache.offset + array.len()] != array => eprintln!("route: numbers"),
+                _ => eprintln!("route: same"),
+            }
+        }
+        if let Edit::Direct(mut bytes) = self.edit {
+            // Settings are in the data section, after the changing code.
+            if !array.is_empty() {
+                cache.offset = bytes.len() - (cache.bytes.len() - cache.offset);
+                bytes[cache.offset..cache.offset + array.len()].copy_from_slice(&array);
+            }
+            cache.bytes = bytes;
+            cache.key = None;
+            cache.base.as_mut().unwrap().2 = Rc::new(self.game.unwrap());
+        } else if compile {
             let end = self.code.len();
             if !array.is_empty() {
                 let init = array.chunks_exact(8).map(|b| format!("{{.i={}ULL}},", u64::from_le_bytes(b.try_into().unwrap()))).collect::<String>();
@@ -517,30 +638,40 @@ impl Page {
                     let program = clang_name();
                     let compile = [&SHARED[..], &flags, &["-c"]].concat();
                     objects::build(own, &program, &compile, std::slice::from_ref(&self.code), |files| {
-                        start_clang(std::process::Command::new(&program).args(files).args(flags).args(link).arg(&wasm))
+                        start_clang(std::process::Command::new(&program).args(files).args(flags).args(&link).arg(&wasm))
                     })
                 } else {
                     let linked = tools.as_ref().is_some_and(|(_, linker, tool)| {
                         if std::env::var_os("CLANG").is_some() { return false; }
                         let (code, settings) = self.code.split_at(end);
-                        cache.groups.build(*tool, self.groups.sources(code, settings), linker, &wasm)
+                        cache.groups.build(*tool, self.groups.direct, self.groups.sources(code, settings), linker, &wasm)
                     });
                     let c = own.join("game.c");
-                    linked || std::fs::write(&c, &self.code).is_ok() && clang(&[&flags[..], &link, &[wasm.to_str().unwrap()]].concat(), &c)
+                    if linked { true } else if std::fs::write(&c, &self.code).is_err() { false } else {
+                        let mut cmd = std::process::Command::new(clang_name());
+                        cmd.args(SHARED).arg(c).args(flags).args(&link).arg(&wasm);
+                        if self.groups.direct {
+                            cmd.stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+                        } else { start_clang(&mut cmd) }
+                    }
                 };
                 if ok { std::fs::read(wasm).ok() } else { None }
             }).map_err(|e| e.to_string())?;
             match bytes {
-                Some(bytes) => {
+                Some(mut bytes) => {
+                    let mut base = self.game.and_then(|game| {
+                        let symbols = direct::Symbols::read(&mut bytes)?;
+                        Some((identity?, symbols, Rc::new(game)))
+                    });
                     let offset = settings_offset(&bytes, &array).unwrap_or_else(|| {
                         // The linked program already has the right numbers. If the
                         // linker laid them out differently, build again next time.
+                        base = None;
                         key = None;
                         0
                     });
-                    cache.key = key;
-                    cache.bytes = bytes;
-                    cache.offset = offset;
+                    *cache = Wasm { base, key, bytes, offset, linker: cache.linker.take(), rejected: cache.rejected, groups: std::mem::take(&mut cache.groups), ..Wasm::default() };
+                    cache.prepare_link(array);
                 }
                 _ => return Err(format!("clang could not build the page{}", if cfg!(target_os = "macos") { ". Apple's can't, so install llvm and lld with Homebrew, and put them first in PATH or their clang in CLANG" } else { "" })),
             }
@@ -556,8 +687,8 @@ impl Page {
 
 pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, web::Parts), String> {
     let mut made = Err(String::new());
-    p.checked(|prog| made = Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside(), live))?;
-    made?.build(&p.dir, level, live, &mut Wasm::default())
+    p.checked(|prog| made = Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside(), live, &mut Wasm::default()))?;
+    made?.build(p, level, live, &mut Wasm::default())
 }
 
 fn build_web(p: &mut Project, out: &str) -> bool {

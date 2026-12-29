@@ -22,10 +22,11 @@ function draw(w: int) uses Canvas { clear(w + Math.trunc(scale() * 10.0)${extra}
   renameSync(tmp, join(folder, "main." + name));
 }
 
-async function play(id, env = {}) {
+async function play(id, env = {}, initial) {
   const folder = join(root, id);
   mkdirSync(folder);
-  write(folder, "9007199254740993", "1.5");
+  if (initial) writeFileSync(join(folder, "main." + name), initial);
+  else write(folder, "9007199254740993", "1.5");
   const server = spawn(compiler, ["play", folder], { env: { ...process.env, XDG_CACHE_HOME: cache, ...env } });
   servers.push(server);
   const [line] = await once(server.stdout, "data", { signal: AbortSignal.timeout(30000) });
@@ -42,6 +43,7 @@ async function play(id, env = {}) {
     }
     assert(news.ok, news.text);
     after = news.version;
+    if (typeof color === "function") return color(news.game);
     let seen;
     const env = new Proxy({ frame: (_, count, c) => seen = c }, { get: (t, k) => t[k] ?? (() => { throw Error(String(k)); }) });
     const { instance } = await WebAssembly.instantiate(Buffer.from(news.game.wasm, "base64"), { env });
@@ -55,11 +57,12 @@ async function play(id, env = {}) {
 try {
   const which = tool => process.env.PATH.split(":").map(dir => join(dir, tool)).find(existsSync);
   let driver, linker, prefix;
-  if (process.platform !== "win32" && !process.env.CLANG) {
-    driver = which("clang");
+  if (process.platform !== "win32") {
+    const clang = process.env.CLANG || "clang";
+    driver = clang.includes("/") ? clang : which(clang);
     const real = realpathSync(driver);
     const answer = execFileSync(driver, ["--target=wasm32", "-print-prog-name=wasm-ld"], { encoding: "utf8", timeout: 10000 }).trim();
-    linker = [answer, join(dirname(driver), "wasm-ld"), join(dirname(real), "wasm-ld"), which("wasm-ld")].find(p => p && existsSync(p));
+    linker = [answer.includes("/") && answer, join(dirname(driver), "wasm-ld"), join(dirname(real), "wasm-ld"), which("wasm-ld")].find(p => p && existsSync(p));
     assert(linker, "cannot find clang's wasm-ld");
     // A wrapper outside clang's directory loses the nearby linker when clang reports only its name.
     if (answer === "wasm-ld") prefix = dirname(linker);
@@ -68,7 +71,7 @@ try {
     // Only clang knows where the linker is. Keep native builds working too.
     const tools = join(root, "tools");
     mkdirSync(tools);
-    for (const tool of ["as", "ld", "sleep"]) symlinkSync(which(tool), join(tools, tool));
+    for (const tool of ["as", "ld", "sleep", "seq"]) symlinkSync(which(tool), join(tools, tool));
     process.env.DRIVER = driver;
     process.env.LINKERS = dirname(linker);
     driver = join(tools, "clang");
@@ -153,6 +156,17 @@ esac
 export PATH="$ORIGINAL"
 case "${tool} $*" in
   "clang --target=wasm32 -print-prog-name=wasm-ld") echo "$TEST_LINKER"; exit 0 ;;
+  "wasm-ld "*--whole-archive*)
+    echo linking >> "$LOG"
+    if test -n "$NO_PIPE"; then exit 1; fi
+    if test -n "$HOLD"; then
+      for i in $(seq 1 1200); do
+        test -f "$HOLD" && break
+        sleep 0.05
+      done
+      test -f "$HOLD" || { echo timeout >> "$LOG"; exit 1; }
+    fi
+    exec "$REAL_LINKER" "$@" ;;
   "wasm-ld "*) echo link >> "$LOG"; exec "$REAL_LINKER" "$@" ;;
   *" -c - "*)
     if test -n "$SLOW"; then
@@ -165,12 +179,13 @@ case "${tool} $*" in
     exit 0 ;;
   *) echo whole >> "$LOG" ;;
 esac
+if test -n "$REFUSE"; then set -- -fuse-ld="$TEST_LINKER" "$@"; fi
 exec clang "$@"
 `);
       chmodSync(path, 0o755);
     }
     const waitFor = async (condition, message) => {
-      for (let i = 0; i < 300; i++) {
+      for (let i = 0; i < 600; i++) {
         if (condition()) return;
         await delay(50);
       }
@@ -182,7 +197,86 @@ exec clang "$@"
       PATH: bin + ":" + process.env.PATH, LOG: calls,
       TEST_LINKER: join(bin, "wasm-ld"), REAL_LINKER: linker,
     };
-    const adaptive = await play("adaptive", options);
+    const small = op => `function score(x: int): int { return x ${op} 2 }
+function start(): int { return score(10) }
+function update(w: int, input: Input, dt: number): int { return w }
+function draw(w: int) uses Canvas { clear(w) }
+`;
+    const saveSmall = (id, op) => {
+      const file = join(root, id, "main." + name);
+      writeFileSync(file + ".tmp", small(op));
+      renameSync(file + ".tmp", file);
+    };
+    // This driver can build a whole game but never tells us which
+    // linker it uses. Keep ordinary inlining and omit the stack export.
+    const hidden = join(root, "hidden");
+    mkdirSync(hidden);
+    writeFileSync(join(hidden, "clang"), `#!/bin/sh
+case "$*" in
+  *-print-prog-name=wasm-ld*) exit 1 ;;
+  *--export=__stack_pointer*) echo unexpected >> "$LOG" ;;
+esac
+export PATH="$ORIGINAL"
+exec "$REAL" "$@"
+`, { mode: 0o755 });
+    const plain = await play("plain-rule", { ...options, CLANG: driver }, small("+"));
+    const unknown = await play("unknown", { ...options, PATH: hidden, REAL: driver }, small("+"));
+    assert.equal(await unknown(12), await plain(12));
+    saveSmall("unknown", "-");
+    saveSmall("plain-rule", "-");
+    assert.equal(await unknown(8), await plain(8));
+    assert.equal(log(), "");
+    const refused = join(root, "refused");
+    const tools = join(root, "rejecting"), replacement = join(tools, "wasm-ld");
+    mkdirSync(tools);
+    writeFileSync(replacement, `#!/bin/sh
+case "$*" in
+  *--export=__stack_pointer*)
+    echo rejected >> "$REFUSE"
+    echo "unsupported stack export" >&2
+    exit 1 ;;
+esac
+exec "$REAL_LINKER" "$@"
+`, { mode: 0o755 });
+    const ordinary = await play("ordinary", {
+      ...options, LOG: join(root, "ordinary-log"), REFUSE: refused,
+      TEST_LINKER: replacement, KOOB_LIVE_ROUTE: "1",
+    }, small("+"));
+    let errors = "";
+    servers.at(-1).stderr.on("data", chunk => errors += chunk);
+    await ordinary(12);
+    saveSmall("ordinary", "-");
+    await ordinary(8);
+    assert.equal(readFileSync(refused, "utf8"), "rejected\n");
+    assert(!errors.includes("unsupported stack export"));
+    // Replacing a tool invalidates the remembered failure.
+    writeFileSync(replacement + ".new", '#!/bin/sh\nexec "$REAL_LINKER" "$@"\n', { mode: 0o755 });
+    renameSync(replacement + ".new", replacement);
+    saveSmall("ordinary", "+");
+    await ordinary(12);
+    await waitFor(() => errors.includes("base: ready"), "replacement linker");
+    saveSmall("ordinary", "-");
+    await ordinary(8);
+    await waitFor(() => errors.includes("route: direct"), "direct after linker replacement");
+    assert.equal(readFileSync(refused, "utf8"), "rejected\n");
+    for (const id of ["files", "retry"]) {
+      let events = "";
+      const game = await play(id, {
+        ...options, LOG: join(root, id + "-log"), KOOB_LIVE_ROUTE: "1",
+        ...(id === "files" ? { KOOB_LIVE_FILES: "1" } : { NO_PIPE: "1" }),
+      }, small("+"));
+      servers.at(-1).stderr.on("data", chunk => events += chunk);
+      await game(12);
+      await waitFor(() => events.includes("base: ready"), id);
+      assert(events.includes("base: linking through files"), events);
+      assert.equal(events.includes("pipe link failed"), id === "retry");
+      saveSmall(id, "-");
+      await game(8);
+      await waitFor(() => events.includes("base: optimized") && events.includes("route: direct"), id + " edit");
+    }
+    const adaptive = await play("adaptive", { ...options, KOOB_LIVE_ROUTE: "1" });
+    let events = "";
+    servers.at(-1).stderr.on("data", chunk => events += chunk);
     await adaptive(16);
     assert(log().startsWith("whole\n"));
     // The two number functions inline, leaving start, update, draw and the runtime.
@@ -236,6 +330,117 @@ function draw(w: State) uses Canvas { clear(w.x + w.y) }
         /State:\s+Z/.test(readFileSync("/proc/" + pid + "/status", "utf8"))), "compilers to stop");
       assert.deepEqual(readdirSync(tmp), []);
     }
+    // Make a constant and its caller share an optimized object. Hold
+    // the first link across edits to two bodies and a setting.
+    if (process.platform === "linux") {
+      const hold = join(root, "finish"), file = join(root, "held", "main." + name);
+      const held = await play("held", { ...options, HOLD: hold, KOOB_LIVE_ROUTE: "1" });
+      let routes = "";
+      servers.at(-1).stderr.on("data", chunk => routes += chunk);
+      await held(16);
+      const edit = async (value, extra, amount, expected) => {
+        const steps = Array.from({length:24}, (_, i) =>
+          `function step${i}(x: int): int { return ${i ? "step" + (i - 1) : "caller"}(x) }`).join("\n");
+        writeFileSync(file + ".tmp", `function fixed(x: int): int { return ${value} }
+function caller(x: int): int { return fixed(x) + 1 }
+${steps}
+function bonus(): int { return ${amount} }
+function other(x: int): int { return x + ${extra} }
+function start(): int { return other(step23(10)) + bonus() }
+function update(w: int, input: Input, dt: number): int { return w }
+function draw(w: int) uses Canvas { clear(w) }
+`);
+        renameSync(file + ".tmp", file);
+        await held(expected);
+      };
+      const before = log().length;
+      await edit(4, 2, 1, 8);
+      await waitFor(() => log().slice(before).includes("linking"), "background link");
+      const started = log();
+      await edit(5, 2, 1, 9);
+      await edit(5, 3, 1, 10);
+      await edit(5, 3, 2, 11);
+      assert(!routes.includes("base: optimized"));
+      writeFileSync(hold, "");
+      await waitFor(() => routes.includes("base: ready"), "optimized game");
+      await edit(5, 3, 3, 12);
+      await edit("x", 3, 3, 17);
+      await waitFor(() => routes.split("base: optimized").length === 3, "both optimized saves");
+      assert.equal(log(), started);
+      // A change that needs clang leaves a quick object in the cache.
+      // That group too should finish optimizing while the game runs.
+      await edit("int(Math.sin(x))", 3, 3, 7);
+      await waitFor(() => routes.split("base: ready").length === 3, "optimized fallback");
+      const full = log();
+      await edit("int(Math.min(Math.sin(x), 0.0))", 3, 3, 7);
+      assert(!log().slice(full.length).includes("whole"));
+      assert(log().slice(full.length).includes("link\n"));
+      await waitFor(() => routes.split("base: ready").length === 4, "optimized changed group");
+      const rebuilt = log();
+      await edit("int(Math.min(Math.sin(x), 0.0))", 4, 3, 8);
+      await waitFor(() => routes.split("base: optimized").length === 4, "save after fallback");
+      assert.equal(log(), rebuilt);
+    }
+    // Two callers of a small rule must both see its replacement. Even
+    // after changing the code's size, settings still have their own slot.
+    const rule = async (op, n, expected, blank = "") => {
+      const source = join(root, "adaptive", "main." + name);
+      writeFileSync(source + ".tmp", `function amount(): int { return ${n} }
+${blank}function score(x: int): int { return x ${op} amount() }
+function start(): int { return score(10) }
+function update(w: int, input: Input, dt: number): int { return w }
+function draw(w: int) uses Canvas { clear(score(w)) }
+`);
+      renameSync(source + ".tmp", source);
+      const bytes = await adaptive(expected);
+      if (typeof expected === "function") return;
+      const mod = new WebAssembly.Module(Buffer.from(bytes, "base64"));
+      assert(!WebAssembly.Module.exports(mod).some(e => e.name.startsWith("rule")));
+    };
+    const readyAfter = start => waitFor(() => events.slice(start).includes("base: ready"), "optimized link");
+    const beforeRule = events.length;
+    await rule("+", 2, 14);
+    await readyAfter(beforeRule);
+    const builtRule = log();
+    await rule("-", 2, 6);
+    await rule("-", 3, 4);
+    // Overflow in a new body, followed by an edit that moves only lines.
+    const overflow = line => async game => {
+      const failure = new Error("stop");
+      const env = new Proxy({
+        fail(code, loc) {
+          assert.equal(code, 2);
+          assert.equal(game.locs[loc][1], line);
+          throw failure;
+        }
+      }, { get: (t, k) => t[k] ?? (() => { throw Error(String(k)); }) });
+      const { instance } = await WebAssembly.instantiate(Buffer.from(game.wasm, "base64"), { env });
+      assert.throws(() => instance.exports.start(), e => e === failure);
+    };
+    await rule("+", "9223372036854775807", overflow(2));
+    await rule("+", "9223372036854775807", overflow(4), "\n\n");
+    await rule("+", 3, 16);
+    assert.equal(log(), builtRule);
+    // An integer converted to f32 needs a different instruction from a
+    // double rounded to f32. Check finite values and NaN in the same game.
+    const decimal = async (expression, expected) => {
+      const source = join(root, "adaptive", "main." + name);
+      writeFileSync(source + ".tmp", `const FLOAT_BITS = 32
+function score(x: int): int { return x + 1 }
+function start(): int { return score(10) }
+function update(w: int, input: Input, dt: number): int { return w }
+function draw(w: int) uses Canvas { clear(int(${expression})) }
+`);
+      renameSync(source + ".tmp", source);
+      await adaptive(expected);
+    };
+    const beforeDecimal = events.length;
+    await decimal("w / 2", 5);
+    await readyAfter(beforeDecimal);
+    const builtDecimal = log();
+    await decimal("(w - w) / (w - w)", 0);
+    await decimal("w / 3", 3);
+    assert.equal(log(), builtDecimal);
   }
   const whole = await play("whole", { PIECE: "16000" });
   const original = await whole(16);
@@ -264,5 +469,5 @@ function draw(w: int) uses Canvas {
     s.kill();
     return done;
   }));
-  rmSync(root, { recursive: true });
+  rmSync(root, { recursive: true, maxRetries: 20 });
 }

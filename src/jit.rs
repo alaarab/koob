@@ -608,7 +608,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         locs = kernel.locs;
         (kernel.bodies, kernel.funcs)
     } else {
-        opt::with_memo(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable, None)
+        opt::with_memo(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable, None, false)
     };
     if let Some(pr) = &mut profile { pr.first_call = locs.0.len() as u32; }
     let funcs = &kept[..];

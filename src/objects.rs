@@ -107,7 +107,9 @@ fn interrupted(temp: &Path) {
                 .and_then(|n| n.split_once('-')).is_some_and(|(index, suffix)| {
                     index.parse::<usize>().is_ok() && !suffix.is_empty() && suffix.bytes().all(|x| x.is_ascii_hexdigit())
                 });
-            if part.file_name() == "runtime.c" || part.file_name() == "game.c" || part.file_name() == "game.wasm" || partial || numbered && matches!(path.extension().and_then(|e| e.to_str()), Some("c" | "o")) {
+            let linking = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("game.wasm.tmp"))
+                .is_some_and(|suffix| suffix.len() == 7 && suffix.bytes().all(|x| x.is_ascii_hexdigit()));
+            if part.file_name() == "runtime.c" || part.file_name() == "game.c" || part.file_name() == "game.wasm" || partial || linking || numbered && matches!(path.extension().and_then(|e| e.to_str()), Some("c" | "o")) {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -129,6 +131,7 @@ fn only_interrupted_builds_are_removed() {
     std::fs::write(build.join("0-39f7a5d6.o.tmp"), b"unfinished").unwrap();
     std::fs::write(build.join("game.c"), b"source").unwrap();
     std::fs::write(build.join("game.wasm"), b"page").unwrap();
+    std::fs::write(build.join("game.wasm.tmp39f7a5d"), b"unfinished").unwrap();
     let owner = mark(&build).unwrap();
     interrupted(&temp);
     assert!(build.join("0.o").exists());

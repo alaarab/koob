@@ -1639,7 +1639,16 @@ function view(app: int): Html {
             src.write_text(page + body)
             result = start([compiler, cmd, src])
             text = "".join(finish(result))
-            assert result.returncode == 1 and f"{src.name}:{line}: this expectation is false" in text and "page:" not in text, text
+            assert result.returncode == 1 and "page:" not in text, text
+            if sys.platform == "win32":
+                # A failure inside the runtime has no callers on Windows.
+                message = "this expectation is false: the left side is Nope, and the right is Add"
+                if cmd == "run":
+                    assert text.splitlines() == [message], text
+                else:
+                    assert text.splitlines()[1:-1] == [f"  {src}:7: {message}"], text
+            else:
+                assert f"{src.name}:{line}: this expectation is false" in text, text
         other = src.with_name(f"other.{name}")
         src.write_text(page)
         other.write_text('\nconst N = Page.click(start(), "Nope")')

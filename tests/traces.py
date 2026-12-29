@@ -187,19 +187,21 @@ function press(n: int): int {
   return press(n - 1)
 }
 """
-        failure = "FILE:4: this expectation is false: the left side is Nope, and the right is Add"
+        message = "this expectation is false: the left side is Nope, and the right is Add"
+        failure = "FILE:4: " + message
+        test_failure = ["FILE:7: " + message]
         call = "  in press, called from FILE:5"
         last = "  in press, called from FILE:7"
-        check("page run " + mode, page + 'function main() { const n = press(0) }', [failure, last], **env)
+        check("page run " + mode, page + 'function main() { const n = press(0) }', [message] if windows else [failure, last], **env)
         for depth in range(5, 20):
             frames = [call] * depth + [last]
             if len(frames) > 12:
                 missing = len(frames) - 12
                 frames[6:-6] = [f"  ... {missing} call{'s' if missing > 1 else ''} omitted ..."]
             check(None, page + f'test("calls", () => {{ const n = press({depth}) }})',
-                  [failure, *frames], "test", **env)
+                  test_failure if windows else [failure, *frames], "test", **env)
         check("page test " + mode, page + 'test("calls", () => { const n = press(20) })',
-              [failure, *([call] * 6), "  ... 9 calls omitted ...", *([call] * 5), last], "test", **env)
+              test_failure if windows else [failure, *([call] * 6), "  ... 9 calls omitted ...", *([call] * 5), last], "test", **env)
     check("callback", """function apply(f: (x: int) => int): int { return f(0) }
 function main() {
   const result = apply(x => parseInt("bad"))

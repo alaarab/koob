@@ -114,7 +114,24 @@ def closed_pipe():
             with os.fdopen(writer, "wb") as out:
                 p = subprocess.run([compiler, *args], stdout=out, stderr=subprocess.PIPE, input=message, timeout=15)
             assert p.returncode == 1 and not p.stderr, (args, p.returncode, p.stderr)
-    return "play, run, test and editor stop quietly when the reader leaves"
+        # Output can also get lost before a pause, a question or a message, and a program can go on for ever.
+        for body in ("console.log(\"1\")", "console.log(\"1\")\n sleep(10)", "console.log(\"1\")\n console.readLine()",
+                     "console.log(\"1\")\n console.error(\"2\")", "while (true) console.log(\"1\")"):
+            code.write_text("function main() uses Console, Clock { " + body + " }")
+            built = pathlib.Path(d) / "built"
+            run(compiler, "build", code, "-o", built)
+            for cmd in ([compiler, "run", code], [built]):
+                reader, writer = os.pipe()
+                os.close(reader)
+                with os.fdopen(writer, "wb") as out:
+                    p = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=15)
+                # Built programs can also end by the signal, as other tools do.
+                assert p.returncode in (1, -13) and p.stderr in (b"", b"2\n"), (cmd, body, p)
+                if os.path.exists("/dev/full"):
+                    with open("/dev/full", "wb") as out:
+                        p = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=15)
+                    assert p.returncode == 1 and p.stderr == b"could not write the output: No space left on device\n", (cmd, body, p)
+    return "commands and programs stop when nobody can read them, and say why unless the reader has left"
 
 
 def heap_dump():

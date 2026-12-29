@@ -633,7 +633,7 @@ static COLD void region_grow(size_t need) {
         madvise(first.region, reserve, MADV_DONTDUMP);
 #endif
 #endif
-        first.region_next = first.region;
+        first.region_next = first.region_end = first.region;
 #if defined(_WIN32) || defined(__linux__)
         region_ready = first.region;
 #endif
@@ -3083,6 +3083,18 @@ static int exists(const char *path) { return access(path, F_OK) == 0; }
 #endif
 RT int64_t rt_now(void) { return FAKED(0) ? fake_state[0] : real_now(); }
 // On a fake clock this moves time forward and returns at once.
+// Every place that writes the buffer out goes through here, so that no failure is lost and errno is still the one of the write.
+#if !defined(HOSTED) || defined(JIT)
+static COLD _Noreturn void unwritten(void) {
+    if (errno != EPIPE) fprintf(stderr, "could not write the output: %s\n", strerror(errno));
+    _Exit(1);
+}
+static void write_out(void) {
+    if ((fflush(stdout) || ferror(stdout)) && HEAP == &first) unwritten();
+}
+#else
+static void write_out(void) { fflush(stdout); }
+#endif
 RT void rt_sleep(int64_t ms) {
     if (ms < 0) ms = 0;
     if (FAKED(0)) {
@@ -3090,7 +3102,7 @@ RT void rt_sleep(int64_t ms) {
         return;
     }
     go_away();
-    fflush(stdout);
+    write_out();
     come_back();
     wait_ms(ms);
 }
@@ -3118,12 +3130,6 @@ static void as_it_is(FILE *f) {
 #ifdef JIT
 static int sample_output(int64_t s);
 #endif
-#if !defined(HOSTED) || defined(JIT)
-static COLD _Noreturn void unwritten(void) {
-    if (errno != EPIPE) fprintf(stderr, "could not write the output: %s\n", strerror(errno));
-    _Exit(1);
-}
-#endif
 RT void rt_print(int64_t s) {
 #ifdef JIT
     if (sample_output(s)) return;
@@ -3146,7 +3152,7 @@ RT void rt_print_error(int64_t s) {
     if (FAKED(3)) return;
     go_away();
     PRINTING(1);
-    fflush(stdout);
+    write_out();
     as_it_is(stderr);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stderr);
     fputc('\n', stderr);
@@ -3217,7 +3223,7 @@ static int64_t read_input(int64_t loc, int one_line) {
     // A client connected by a pipe may be waiting for our reply.
     if (one_line) {
         PRINTING(1);
-        fflush(stdout);
+        write_out();
         PRINTING(0);
     }
     int64_t s = read_stream(stdin, one_line);
@@ -4037,7 +4043,8 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
     // until the next call.
     empty_heap();
     // A program that prints little finds out only here that nobody could read it.
-    if (fflush(stdout) && !code && HEAP == &first) unwritten();
+    if (!code) write_out();
+    else fflush(stdout);
     return code;
 }
 

@@ -541,9 +541,9 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
     let left = "#ifdef CHECK_MEMORY\n    if (first.live) fprintf(stderr, \"%lld values were left in memory\\n\", (long long)first.live), exit(99);\n#endif\n";
     let call = &written[&main];
     if p.signatures[main].ret == Ty::Int {
-        writeln!(s, "    int64_t code = {call}();\n{left}    return fflush(stdout) ? 1 : (int)code;\n}}").unwrap();
+        writeln!(s, "    int64_t code = {call}();\n{left}    write_out();\n    return (int)code;\n}}").unwrap();
     } else {
-        writeln!(s, "    {call}();\n{left}    return fflush(stdout) ? 1 : 0;\n}}").unwrap();
+        writeln!(s, "    {call}();\n{left}    write_out();\n    return 0;\n}}").unwrap();
     }
     let mut all = vec![s];
     if several {

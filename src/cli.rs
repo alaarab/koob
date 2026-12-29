@@ -553,9 +553,11 @@ fn build_web(p: &mut Project, out: &str) -> bool {
 
 /// Calls `then` at the start, and after each save of the code or of what `also` looks at.
 pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut then: impl FnMut(&mut Project, Instant)) -> std::io::Result<()> {
-    use notify::Watcher;
+    use notify::{Config, EventKindMask, RecommendedWatcher, Watcher};
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut w = notify::recommended_watcher(tx).map_err(std::io::Error::other)?;
+    // A refresh opens the files itself. Only a close after a write can mean another save.
+    let config = Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
+    let mut w = RecommendedWatcher::new(tx, config).map_err(std::io::Error::other)?;
     // A single source file has a replays folder next to it.
     let dir = if p.dir.is_file() { p.dir.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")) } else { &p.dir };
     w.watch(dir, notify::RecursiveMode::Recursive).map_err(std::io::Error::other)?;
@@ -567,6 +569,7 @@ pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut the
         let changed = std::mem::replace(&mut seen, now) != seen;
         // An editor can replace a file by deleting it first, so a failed read isn't fatal.
         let read = p.refresh();
+        let watched = outside.len();
         for f in p.outside() {
             let dir = f.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
             if outside.insert(dir.clone()) {
@@ -577,6 +580,10 @@ pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut the
             Ok(code) if code || changed => then(p, start),
             Ok(_) => {}
             Err(e) => println!("{e}"),
+        }
+        // A new import could have changed between reading it and watching its folder.
+        if outside.len() != watched {
+            continue;
         }
         if rx.recv().is_err() {
             return Ok(());

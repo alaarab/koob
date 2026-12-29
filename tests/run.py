@@ -546,6 +546,63 @@ def watch_replays():
     return "noticed an edited and a deleted replay"
 
 
+def wait_for(results, want):
+    import queue
+    end = time.monotonic() + 15
+    while (left := end - time.monotonic()) > 0:
+        try:
+            line = results.get(timeout=left)
+        except queue.Empty:
+            break
+        assert "already" not in line, "an imported file became one of the program: " + line
+        if want in line:
+            return
+    raise AssertionError("timed out waiting for " + want)
+
+
+def watch_rest(bad):
+    """A refresh should never wake its own watcher."""
+    import queue
+    with tempfile.TemporaryDirectory() as d:
+        source = pathlib.Path(d) / f"main.{name}"
+        source.write_text('test("first", () => { expect(true) })')
+        results = queue.Queue()
+        with subprocess.Popen([compiler, "watch", d], stdout=subprocess.PIPE, text=True) as watcher:
+            def listen():
+                for line in watcher.stdout:
+                    results.put(line)
+
+            threading.Thread(target=listen, daemon=True).start()
+            try:
+                wait_for(results, "1 passed")
+                if bad:
+                    source.write_bytes(b"\xff")
+                    wait_for(results, "UTF-8")
+                    time.sleep(2)
+                    extra = results.qsize()
+                    assert extra <= 3, f"{extra} more lines after one bad save"
+                elif sys.platform == "linux":
+                    def ticks():
+                        fields = pathlib.Path(f"/proc/{watcher.pid}/stat").read_text().split()
+                        return int(fields[13]) + int(fields[14])
+
+                    time.sleep(0.2)
+                    before = ticks()
+                    time.sleep(2)
+                    used = ticks() - before
+                    assert used <= max(1, os.sysconf("SC_CLK_TCK") // 50), f"{used} CPU ticks while idle"
+                source.write_text('test("next", () => { expect(true) })')
+                wait_for(results, "0 failed, 1 passed")
+            finally:
+                watcher.kill()
+                watcher.wait(timeout=5)
+    if bad:
+        return f"{extra} more lines after the error, saw the next save"
+    if sys.platform == "linux":
+        return f"{used} CPU ticks in 2 s, saw the next save"
+    return "saw the next save"
+
+
 def imports():
     """What a test imports can change by its name alone, or in a file outside of the folder."""
     import queue, threading
@@ -605,11 +662,9 @@ def imports():
                     raise AssertionError("didn't see a change outside of the folder")
                 # After a file that can't be read, what it imported is still no file of this program.
                 (d / f"app/main.{name}").write_bytes(b"\xff\xfe")
-                while "UTF-8" not in results.get(timeout=15):
-                    pass
+                wait_for(results, "UTF-8")
                 write("app/main", 'const answer = 1\ntest("y", () => { expect(answer).toBe(1) })\ntest("z", () => { expect(true) })\n')
-                while "0 failed, 2 passed" not in (line := results.get(timeout=15)):
-                    assert "already" not in line, "an imported file became one of the program: " + line
+                wait_for(results, "0 failed, 2 passed")
             finally:
                 watcher.kill()
                 watcher.wait(timeout=5)
@@ -1356,6 +1411,8 @@ for case in sorted((root / "tests").glob("map*.py")):
     jobs[case.stem] = lambda case=case: run(sys.executable, case, compiler).strip()
 jobs["invalid replay recordings"] = lambda: run(sys.executable, "tests/replay_files.py", compiler).strip()
 jobs["replay impact"] = lambda: run(sys.executable, "tests/impact.py", compiler).strip()
+jobs["watch rests after a bad save"] = lambda: watch_rest(True)
+jobs["watch rests between saves"] = lambda: watch_rest(False)
 jobs["watching replays"] = watch_replays
 jobs["imports that change"] = imports
 

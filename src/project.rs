@@ -117,6 +117,24 @@ thread_local! {
 
 #[cfg(live)]
 #[test]
+fn one_check_per_play_save() {
+    use crate::hash::HASHES;
+    let mut project = Project::open("no-replays/turn", false);
+    project.add("turn", r#"
+        function start(): int { return 0 }
+        function update(w: int, i: Input, dt: number): int { return w + 1 }
+        function draw(w: int) uses Canvas { clear(w) }
+        test("turn", () => { expect(false) })
+    "#);
+    CHECKS.set(0);
+    HASHES.set(0);
+    let (ok, summary, page) = crate::live::prepare(&mut project, std::time::Instant::now());
+    assert!(!ok && summary.contains("FAIL turn") && matches!(page, Some(Ok(_))), "{summary}");
+    assert_eq!((CHECKS.get(), HASHES.get()), (1, 1));
+}
+
+#[cfg(live)]
+#[test]
 fn one_check_per_test_run() {
     use crate::hash::HASHES;
     let mut project = Project::open("no-replays/turn", false);

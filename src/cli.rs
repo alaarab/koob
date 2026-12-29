@@ -132,11 +132,23 @@ impl Project {
     /// Runs the tests, and returns whether all is well and what there is to say.
     /// `work` is how much the bots may do that try to break the program's rules.
     pub fn results(&mut self, start: Instant, cached: bool, list: bool, work: i64) -> (bool, String) {
+        self.results_with(start, cached, list, work, |_, _| {})
+    }
+
+    /// Play also needs the checked game and its call graph. Prepare the page
+    /// while both are borrowed, then run recordings before reading assets.
+    pub(crate) fn results_with(
+        &mut self, start: Instant, cached: bool, list: bool, work: i64,
+        page: impl FnOnce(&check::Program, &hash::Hashes),
+    ) -> (bool, String) {
         let names = self.file_names();
         let mut out = String::new();
         let paths = self.replay_paths();
         let mut games = Ok(None);
-        let prepare = |p: &check::Program, h: &hash::Hashes| games = bots::Games::prepare(p, h, paths);
+        let prepare = |p: &check::Program, h: &hash::Hashes| {
+            games = bots::Games::prepare(p, h, paths);
+            page(p, h);
+        };
         let ran = self.run_tests(start, cached, |t| t.uses != 0, TIMEOUT_MS, prepare, |t, failure| match failure {
             None if list => out += &format!("pass {}\n", t.name),
             None => {}
@@ -361,41 +373,84 @@ fn build(p: &mut Project, out: &str) -> bool {
     ok
 }
 
-/// The game's page, with its code inside. In a `live` page the code comes later.
-pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, web::Parts), String> {
-    let names = p.file_names();
-    let inside = p.inside();
-    let mut made = Err(String::new());
-    let dir = p.dir.clone();
-    p.checked(|prog| {
+pub(crate) struct Page {
+    code: String,
+    app: bool,
+    parts: web::Parts,
+}
+
+/// Only the last successful build in this play session. Compiler arguments
+/// and environment are fixed for the session. Check for replaced tools too.
+#[derive(Default)]
+pub(crate) struct Wasm {
+    key: Option<blake3::Hash>,
+    bytes: String,
+}
+
+fn wasm_key(code: &str, flags: &[&str]) -> Option<blake3::Hash> {
+    let mut hash = blake3::Hasher::new();
+    let path = std::env::var_os("PATH")?;
+    let find = |name: &str| {
+        let file = Path::new(name);
+        if file.components().count() > 1 {
+            return Some(file.to_owned());
+        }
+        let name = if cfg!(windows) && file.extension().is_none() { file.with_extension("exe") } else { file.to_owned() };
+        std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|f| f.is_file())
+    };
+    let driver = find(&clang_name())?;
+    let linker = driver.with_file_name(if cfg!(windows) { "wasm-ld.exe" } else { "wasm-ld" });
+    let linker = if linker.is_file() { linker } else { find("wasm-ld")? };
+    for tool in [driver, linker] {
+        let file = tool.canonicalize().ok()?;
+        let m = file.metadata().ok()?;
+        let id = (file, m.len(), m.modified().ok()?, crate::project::moved(&m));
+        hash.update(format!("{id:?}").as_bytes());
+    }
+    hash.update(format!("{SHARED:?}{flags:?}").as_bytes());
+    Some(hash.update(code.as_bytes()).finalize())
+}
+
+impl Page {
+    pub(crate) fn new(prog: &check::Program, h: &hash::Hashes, names: &[String], inside: &[String]) -> Result<Self, String> {
         let html = page::functions(prog);
-        let is_app = html.is_some();
-        let target = match html {
-            Some(p) => Ok((vec![p.start, p.view, p.next], cgen::Target::Page(p))),
-            None => web::functions(prog).map(|g| ([g.start, g.update, g.draw].into_iter().chain(g.sound).collect(), cgen::Target::Web(g))),
+        let app = html.is_some();
+        let (roots, target) = match html {
+            Some(p) => (vec![p.start, p.view, p.next], cgen::Target::Page(p)),
+            None => {
+                let g = web::functions(prog)?;
+                ([g.start, g.update, g.draw].into_iter().chain(g.sound).collect(), cgen::Target::Web(g))
+            }
         };
-        made = target.and_then(|(roots, target)| {
-            let h = hash::hash(prog);
-            let funcs = reachable(&h.func_calls, roots.iter());
-            let (code, locs) = cgen::generate(prog, &funcs, target, &inside);
+        let funcs = reachable(&h.func_calls, roots.iter());
+        let (code, locs) = cgen::generate(prog, &funcs, target, inside);
+        Ok(Self { code, app, parts: web::parts(prog, &locs, names, app) })
+    }
+
+    pub(crate) fn build(mut self, dir: &Path, level: &str, live: bool, cache: &mut Wasm) -> Result<(String, web::Parts), String> {
+        let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib", "-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
+        let key = if live { wasm_key(&self.code, &flags) } else { None };
+        if key.is_none() || key != cache.key {
             let wasm = std::env::temp_dir().join(format!("{NAME}-{}.wasm", std::process::id()));
-            let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib", "-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
-            let ok = with_source(&code, |c| clang(&[&flags[..], &[wasm.to_str().unwrap()]].concat(), c));
+            let ok = with_source(&self.code, |c| clang(&[&flags[..], &[wasm.to_str().unwrap()]].concat(), c));
             let bytes = std::fs::read(&wasm);
             let _ = std::fs::remove_file(&wasm);
             match bytes {
-                Ok(b) if ok => {
-                    let parts = web::parts(prog, &b, &locs, &names, &dir);
-                    if is_app {
-                        return Ok((web::app(prog, &b, &locs, &names, &dir, live), parts));
-                    }
-                    Ok((web::page(&parts, live), parts))
-                }
-                _ => Err(format!("clang could not build the page{}", if cfg!(target_os = "macos") { ". Apple's can't, so install llvm and lld with Homebrew, and put them first in PATH or their clang in CLANG" } else { "" })),
+                Ok(b) if ok => *cache = Wasm { key, bytes: web::base64(&b) },
+                _ => return Err(format!("clang could not build the page{}", if cfg!(target_os = "macos") { ". Apple's can't, so install llvm and lld with Homebrew, and put them first in PATH or their clang in CLANG" } else { "" })),
             }
-        });
-    })?;
-    made
+        }
+        self.parts.wasm = cache.bytes.clone();
+        self.parts.pictures = web::pictures(dir);
+        let page = if self.app { web::app(&self.parts, dir, live) } else { web::page(&self.parts, live) };
+        Ok((page, self.parts))
+    }
+}
+
+pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, web::Parts), String> {
+    let mut made = Err(String::new());
+    p.checked(|prog| made = Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside()))?;
+    made?.build(&p.dir, level, live, &mut Wasm::default())
 }
 
 fn build_web(p: &mut Project, out: &str) -> bool {

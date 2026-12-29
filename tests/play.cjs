@@ -4,7 +4,7 @@
 // usage: node play.cjs KOOB FOLDER     (a copy of examples/squeeze, which this changes)
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
 const { execFileSync, spawn } = require("node:child_process");
-const { mkdirSync, readdirSync, readFileSync, writeFileSync } = require("node:fs");
+const { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } = require("node:fs");
 const assert = require("node:assert");
 
 const [koob, folder] = process.argv.slice(2);
@@ -49,12 +49,26 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
   await page.evaluate(() => seek(0));
   await same(end[0], end);
 
+  // Passing and failing tests update the message without replaying input.
+  // A new tab and a tab that missed a save must still get the game.
+  const firstGame = await page.evaluate(() => (window.originalGame = wasm, version));
+  const assertion = "expect(a != saved)";
+  await edit(assertion, "expect(false)", () => problem.includes("going back and replaying"));
+  assert(await page.evaluate(() => wasm === window.originalGame));
+  await edit(assertion, assertion, () => !problem);
+  assert(await page.evaluate(() => wasm === window.originalGame));
+  assert.deepEqual(await state(), end);
+  const news = after => page.evaluate(async n => (await (await fetch("/next?after=" + n)).json()).game, after);
+  assert.equal(await news(firstGame), null);
+  assert((await news(0)).wasm);
+
   // A new picture shows up without a change to the code.
   for (const size of [7, 9]) {
     writeFileSync(folder + "/dot.svg", `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="5"/>`);
     await page.waitForFunction(n => pictures.get("dot.svg")?.image.width === n, size, { polling: 5, timeout: 20000 });
   }
   assert.deepEqual(await state(), end);
+  assert((await news(firstGame)).pictures["dot.svg"]);
   // A new name changes nothing in the game's state.
   await edit('TITLE = "Squeeze"', 'TITLE = "Other"', () => document.title === "Other");
   assert.deepEqual(await state(), end);
@@ -159,6 +173,34 @@ const address = new Promise(r => server.stdout.on("data", d => { const m = /http
   const { request } = require("node:http");
   const status = await new Promise(async r => request(await address, { headers: { host: "evil.example:8000" } }, x => r(x.statusCode)).end());
   assert.equal(status, 403);
+  // An HTML page keeps its DOM on a test-only save, including when a
+  // failure clears. A style edit still has to replace the page.
+  const beforeApp = await page.evaluate(() => version);
+  await page.close();
+  unlinkSync(replay);
+  const app = `type App = { n: int }
+function start(): App { return { n: 1 } }
+function view(app: App): Html { return <main>{app.n}</main> }
+test("extra", () => { expect(true) })`;
+  writeFileSync(file, app);
+  let after = beforeApp;
+  for (;;) {
+    const update = await (await fetch(await address + "/next?after=" + after)).json();
+    if (!update) continue;
+    if (update.game) break;
+    after = update.version;
+  }
+  const tab = await browser.newPage();
+  await tab.goto(await address);
+  await tab.waitForSelector("main");
+  await tab.evaluate(() => window.kept = document.querySelector("main"));
+  writeFileSync(file, app.replace("expect(true)", "expect(false)"));
+  await tab.waitForFunction(() => document.getElementById("error").textContent.includes("extra"));
+  writeFileSync(file, app);
+  await tab.waitForFunction(() => document.getElementById("error").hidden);
+  assert(await tab.evaluate(() => window.kept === document.querySelector("main")));
+  writeFileSync(folder + "/style.css", "main { color: rgb(11, 22, 33) }");
+  await tab.waitForFunction(() => document.querySelector("main") && getComputedStyle(document.querySelector("main")).color === "rgb(11, 22, 33)");
   await browser.close();
   server.kill();
   console.log("ok");

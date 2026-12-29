@@ -1,7 +1,7 @@
 //! `play`: serves a game to the browser on this computer, and sends it each new version. The
 //! page keeps the player's input, and plays it again with the new code.
 use crate::bots;
-use crate::cli::{make_page, on_save};
+use crate::cli::{on_save, Page, Wasm};
 use crate::project::Project;
 use crate::web::{picture_files, quote, style_files};
 use std::io::{BufRead, BufReader, Write};
@@ -9,12 +9,39 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-/// What the page asks for next: a number that grows with each save, the page itself, and a
-/// message in JSON.
-static STATE: Mutex<(u64, String, String)> = Mutex::new((0, String::new(), String::new()));
+/// The last good page and its game outlive a failed save. A client may
+/// have missed several saves, or be asking for its first game.
+struct State {
+    version: u64,
+    page: String,
+    game: String,
+    changed: u64,
+    results: String,
+    problem: String,
+}
+
+impl State {
+    fn news(&self, after: u64) -> String {
+        let game = if after < self.changed { &self.game } else { "null" };
+        format!(r#"{{"version":{},{},"game":{game}}}"#, self.version, self.results)
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    version: 0, page: String::new(), game: String::new(), changed: 0, results: String::new(), problem: String::new(),
+});
 static CHANGED: Condvar = Condvar::new();
 
 const WAITING: &str = "<!DOCTYPE html><meta charset=utf-8><title>Game</title><body style='background:#0b0d12;color:#fff;font:16px/1.5 ui-monospace,monospace;padding:24px;white-space:pre-wrap'>";
+
+pub(crate) fn prepare(p: &mut Project, start: std::time::Instant) -> (bool, String, Option<Result<Page, String>>) {
+    let mut page = None;
+    let (names, inside) = (p.file_names(), p.inside());
+    let (ok, text) = p.results_with(start, true, false, bots::WORK / 10, |prog, h| {
+        page = Some(Page::new(prog, h, &names, &inside));
+    });
+    (ok, text, page)
+}
 
 pub fn play(p: &mut Project) -> Result<(), String> {
     // Only this computer can connect.
@@ -26,11 +53,12 @@ pub fn play(p: &mut Project) -> Result<(), String> {
             std::thread::spawn(move || answer(c));
         }
     });
+    let mut cache = Wasm::default();
     on_save(p, |d| (picture_files(d), style_files(d)), |p, start| {
-        let (ok, text) = p.results(start, true, false, bots::WORK / 10);
+        let (ok, text, page) = prepare(p, start);
         println!("{text}");
         // The game comes first when only a test fails, since playing may show why.
-        let made = make_page(p, "-O0", true);
+        let made = page.unwrap_or_else(|| Err(text.clone())).and_then(|page| page.build(&p.dir, "-O0", true, &mut cache));
         let (page, code, problem) = match made {
             Ok((page, x)) => {
                 let code = format!(
@@ -48,16 +76,22 @@ pub fn play(p: &mut Project) -> Result<(), String> {
         let text = if ok && !problem.is_empty() { &problem } else { &text };
         let shown = if ok && problem.is_empty() { "\"\"".into() } else { quote(text.trim_end()) };
         let mut s = STATE.lock().unwrap();
-        s.0 += 1;
-        match page {
-            Some(page) => s.1 = page.replace("{{VERSION}}", &s.0.to_string()).replace("{{PROBLEM}}", &shown),
-            None if s.1.is_empty() || s.1.starts_with(WAITING) => {
-                let text = text.replace('&', "&amp;").replace('<', "&lt;");
-                s.1 = format!("{WAITING}{text}<script>fetch('/next?after={}').then(() => location.reload())</script>", s.0);
+        s.version += 1;
+        if let Some(page) = page {
+            // Compare the complete output before substituting the changing
+            // version and test results. This also covers styles and pictures.
+            if page != s.page || code != s.game {
+                s.changed = s.version;
+                s.page = page;
+                s.game = code;
             }
-            None => {}
         }
-        s.2 = format!(r#"{{"version":{},"ok":{},"text":{},"game":{code}}}"#, s.0, ok && problem.is_empty(), quote(text.trim_end()));
+        s.results = format!(r#""ok":{},"text":{}"#, ok && problem.is_empty(), quote(text.trim_end()));
+        s.problem = shown;
+        if s.page.is_empty() || s.page.starts_with(WAITING) {
+            let text = text.replace('&', "&amp;").replace('<', "&lt;");
+            s.page = format!("{WAITING}{text}<script>fetch('/next?after={}').then(() => location.reload())</script>", s.version);
+        }
         CHANGED.notify_all();
     })
     .map_err(|e| e.to_string())
@@ -81,11 +115,11 @@ fn answer(mut c: TcpStream) {
     } else if let Some(n) = path.strip_prefix("/next?after=") {
         let after = n.parse().unwrap_or(0);
         // The page asks again after a while, so a closed page doesn't keep a thread forever.
-        s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.0 <= after).unwrap().0;
-        ("200 OK", "application/json", if s.0 > after { s.2.clone() } else { "null".into() })
+        s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.version <= after).unwrap().0;
+        ("200 OK", "application/json", if s.version > after { s.news(after) } else { "null".into() })
     } else if path == "/" {
-        s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.0 == 0).unwrap().0;
-        ("200 OK", "text/html; charset=utf-8", s.1.clone())
+        s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.version == 0).unwrap().0;
+        ("200 OK", "text/html; charset=utf-8", s.page.replace("{{VERSION}}", &s.version.to_string()).replace("{{PROBLEM}}", &s.problem))
     } else {
         ("404 Not Found", "text/plain", String::new())
     };

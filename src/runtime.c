@@ -147,6 +147,8 @@ typedef struct {
     uintptr_t stack_end;
     // The functions in Rust that the code calls, by number, if it was built into the program.
     const int64_t *given;
+    // The number of the call that runs. A text that it made has this at its end, see `rt_concat`.
+    int64_t call;
 } Run;
 // A function that takes its arguments from an array, and leaves its result in another.
 typedef void (*Call)(const int64_t *args, int64_t *result, Run *run);
@@ -710,6 +712,19 @@ RT COLD void rt_free(int64_t x) {
 RT void rt_release(int64_t x) {
     if (let_go(OBJ(x))) rt_free(x);
 }
+// A list that only one function uses can start in its stack frame. Its address is 16 more than
+// a multiple of 32 there, and a block of the heap starts at a multiple of 64.
+static inline int framed(const Obj *o) { return ((uintptr_t)o & 16) != 0; }
+// Another name for such a list. In the frame nobody counts, and it only moves while it has one name.
+RT void rt_keep(int64_t x) {
+    if (!framed(OBJ(x))) rt_retain(x);
+}
+// Gives back such a list if it moved to the heap.
+RT void rt_leave(int64_t x) {
+    if (!framed(OBJ(x))) rt_release(x);
+}
+// Copies items between two lists, rounded up to whole words.
+RT void rt_copy_words(int64_t to, int64_t from, int64_t n) { memcpy(SLOTS(OBJ(to)), SLOTS(OBJ(from)), n * 8); }
 
 #ifdef HOSTED
 // ---- After a failure ----
@@ -789,15 +804,19 @@ static inline void keep_items(const char *items, const Desc *d, int64_t len) {
 }
 // Only calls from a script have a step budget. The command uses a timer,
 // and the host can inspect values between calls, even without a heap.
-static inline int64_t *script_steps(void) {
+static inline Run *script_run(void) {
 #ifdef HOSTED
 #ifdef JIT
     if (HEAP == &first) return NULL;
 #endif
-    return &HEAP->run.steps;
+    return &HEAP->run;
 #else
     return NULL;
 #endif
+}
+static inline int64_t *script_steps(void) {
+    Run *run = script_run();
+    return run ? &run->steps : NULL;
 }
 // Leave short operations alone. Eight steps cover one block of 64 text bytes.
 static inline void work(int64_t n) {
@@ -812,7 +831,7 @@ static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
     n->len = o->len;
     memcpy(SLOTS(n), SLOTS(o), o->len * unit);
     if (o->count == 1) {
-        rt_put(o);
+        if (!framed(o)) rt_put(o);
         return n;
     }
     if (d->refs) keep_items(BYTES(n), d, o->len);
@@ -844,7 +863,7 @@ RT int64_t rt_cut(int64_t x, int64_t n) {
     // Most of the memory would be wasted.
     int64_t size = o->desc->size, new = rt_list(VAL(o->desc), n);
     memcpy(BYTES(OBJ(new)), BYTES(o), n * size);
-    rt_put(o);
+    if (!framed(o)) rt_put(o);
     return new;
 }
 // Makes room for one more item, which the caller fills in.
@@ -962,32 +981,79 @@ static int64_t text_from(const char *s, int64_t len) {
     memcpy(BYTES(o), s, len);
     return VAL(o);
 }
-// A script pays for complete blocks of 256 bytes. Count the prefix
-// too unless the compiler can reuse it. Never depend on spare room
-// or on whether a save and restore has separated two equal texts.
-static inline int64_t concat(int64_t x, int64_t y, int copy) {
+// A script pays for complete blocks of 256 bytes, also for those of the text before, unless
+// this call made that text and nothing else holds it. How often a text from before the call is
+// held depends on the program around it, and on whether the state was saved and restored. So
+// that is never asked: the first change in a call counts as a copy. What the call made itself
+// is held equally often each time, since a list is copied before something goes into it.
+//
+// Such a text has the number of the call in the last 8 bytes of its block, and `cap` leaves them
+// out. A block's size is a multiple of 16, as is a header, so `cap` shows whether it is there. A
+// failure gives `cap` back all of the block, and then the text counts as one from before.
+#define MARK 8
+static inline int marked(const Obj *o) { return (o->cap & MARK) != 0; }
+static inline int64_t *mark_of(Obj *o) { return (int64_t *)(BYTES(o) + o->cap); }
+static inline void charge(Heap *h, int64_t n) {
+#ifdef JIT
+    // The command has a timer instead.
+    if (h == &first) return;
+#endif
+    if ((h->run.steps -= n) < 0) rt_fail(TIMEOUT, -1);
+}
+// Most pieces are short, and a call of memcpy takes longer than copying them.
+static inline void copy_piece(char *to, const char *from, int64_t n) {
+    if (n == 1) *to = *from;
+    else if (n > 32) memcpy(to, from, n);
+    else if (n >= 16) memcpy(to, from, 16), memcpy(to + n - 16, from + n - 16, 16);
+    else if (n >= 8) memcpy(to, from, 8), memcpy(to + n - 8, from + n - 8, 8);
+    else if (n >= 4) memcpy(to, from, 4), memcpy(to + n - 4, from + n - 4, 4);
+    else if (n) to[0] = from[0], to[n / 2] = from[n / 2], to[n - 1] = from[n - 1];
+}
+static inline int64_t concat_new(int64_t x, int64_t y, int64_t len) {
+    Obj *a = OBJ(x), *b = OBJ(y), *o = text_new(len + (a->count == 1 ? a->len : 0));
+    o->len = len;
+    copy_piece(BYTES(o), BYTES(a), a->len);
+    copy_piece(BYTES(o) + a->len, BYTES(b), b->len);
+    rt_release(x);
+    return VAL(o);
+}
+#ifdef HOSTED
+// For one that has to be copied, or that was there before the call.
+static __attribute__((noinline)) int64_t concat_marked(int64_t x, int64_t y, int64_t len, Heap *h) {
+    Obj *a = OBJ(x), *b = OBJ(y), *o = a;
+    int64_t call = h->run.call, had = a->len, cap = marked(a) ? a->cap : a->cap - MARK;
+    int alone = a->count == 1;
+    charge(h, (uint64_t)len / 256 - (alone && marked(a) && *mark_of(a) == call ? (uint64_t)had / 256 : 0));
+    if (!alone || len > cap) {
+        o = text_new(len + (alone ? had : 0) + MARK);
+        cap = o->cap - MARK;
+        memcpy(BYTES(o), BYTES(a), had);
+    }
+    memcpy(BYTES(o) + had, BYTES(b), b->len);
+    o->len = len, o->cap = cap, *mark_of(o) = call;
+    if (o != a) rt_release(x);
+    return VAL(o);
+}
+#endif
+RT int64_t rt_concat(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
     int64_t len = a->len + b->len;
-    int64_t n = (uint64_t)len / 256 - (copy ? 0 : (uint64_t)a->len / 256);
-    if (n) {
-        int64_t *left = script_steps();
-        if (left && (*left -= n) < 0) rt_fail(TIMEOUT, -1);
+#ifdef HOSTED
+    if (len >= 256) {
+        Heap *h = HEAP;
+        if (a->count != 1 || len > a->cap || !marked(a) || *mark_of(a) != h->run.call) return concat_marked(x, y, len, h);
+        int64_t n = (uint64_t)len / 256 - (uint64_t)a->len / 256;
+        if (n) charge(h, n);
+        copy_piece(BYTES(a) + a->len, BYTES(b), b->len);
+        a->len = len;
+        return x;
     }
-    if (a->count != 1 || len > a->cap) {
-        Obj *o = text_new(len + (a->count == 1 ? a->len : 0));
-        o->len = len;
-        memcpy(BYTES(o), BYTES(a), a->len);
-        memcpy(BYTES(o) + a->len, BYTES(b), b->len);
-        rt_release(x);
-        return VAL(o);
-    }
-    memcpy(BYTES(a) + a->len, BYTES(b), b->len);
+#endif
+    if (a->count != 1 || len > a->cap) return concat_new(x, y, len);
+    copy_piece(BYTES(a) + a->len, BYTES(b), b->len);
     a->len = len;
     return x;
 }
-RT int64_t rt_concat(int64_t x, int64_t y) { return concat(x, y, 0); }
-RT int64_t rt_concat_copy(int64_t x, int64_t y) { return concat(x, y, 1); }
-RT int64_t rt_concat_item(int64_t x, int64_t y) { return concat(x, y, 1); }
 RT int64_t jit_text_eq(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
     return a == b || (a->len == b->len && memcmp(BYTES(a), BYTES(b), a->len) == 0);
@@ -1571,6 +1637,18 @@ static int dense_ints(const Desc *d) {
     return 1;
 }
 
+// Whether two lists of n decimals are equal, as `==` sees each pair.
+static int same_floats(const Obj *a, const Obj *b, int64_t kind, int64_t n) {
+    if (kind == 5) {
+        const float *x = (const float *)BYTES(a), *y = (const float *)BYTES(b);
+        for (int64_t i = 0; i < n; i++) if (x[i] != y[i]) return 0;
+    } else {
+        const double *x = (const double *)BYTES(a), *y = (const double *)BYTES(b);
+        for (int64_t i = 0; i < n; i++) if (x[i] != y[i]) return 0;
+    }
+    return 1;
+}
+
 // With a second list this compares, otherwise it hashes, in the original slot order.
 // A shared subtree compares just once per pair. Its hash depends on everything that
 // preceded it, so count each visit instead: against the script's steps, or against what
@@ -1610,6 +1688,9 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
                 if ((!left || !d->refs) && (exact ? a == b : same_list(a, b))) { depth--; continue; }
                 if (d->slots == 1 && (d->kinds[0].kind == 0 || d->kinds[0].kind == 4)) {
                     if (memcmp(BYTES(a), BYTES(b), a->len * d->size)) { h = 0; break; }
+                    v->i = a->len;
+                } else if (d->slots == 1 && IS_FLOAT(d->kinds[0].kind) && !exact) {
+                    if (!same_floats(a, b, d->kinds[0].kind, a->len)) { h = 0; break; }
                     v->i = a->len;
                 }
             } else {
@@ -3670,7 +3751,7 @@ static void call_rows(const int64_t *args, int64_t *result, Run *run) {
     uint8_t *to = (uint8_t *)result;
     for (size_t i = 0; i < rows->len; i++) {
         *rows->index = i;
-        run->steps = rows->steps;
+        run->steps = rows->steps, run->call++;
         rows->call((const int64_t *)from, (int64_t *)to, run);
         from += rows->in_bytes;
         to += rows->out_bytes;
@@ -3681,7 +3762,7 @@ static void call_rows(const int64_t *args, int64_t *result, Run *run) {
 int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, int64_t *result, Report *out) {
     Run *run = &HEAP->run;
     run->given = given;
-    run->steps = steps;
+    run->steps = steps, run->call++;
 #ifdef __wasm__
     void *stack;
     __asm__("global.get __stack_pointer\nlocal.set %0" : "=r"(stack));
@@ -3747,7 +3828,7 @@ static void borrow(const int64_t *args, int64_t *result, Run *run) {
         input[1] = VAL(b->width ? b->indices + i * b->width : b->indices);
         input[2] = b->first + (int64_t)i;
         *b->item = i;
-        run->steps = b->steps;
+        run->steps = b->steps, run->call++;
         b->call(input, result + i, run);
     }
 }
@@ -3859,8 +3940,8 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
-    F(concat), F(concat_copy), F(concat_item), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(keep), F(leave), F(copy_words), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
+    F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),
     F(now), F(sleep), F(random), F(print), F(read_input), F(read_line), F(args), F(read_file), F(write_file),

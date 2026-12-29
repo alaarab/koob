@@ -70,6 +70,38 @@ never("x", (ref w: W) => w.n > 3)
 function f(a: int): boolean { return a & 1 == 0 }
 => 1: `==` comes first here, before `&`, as in JavaScript. Write `(a & b)` with parentheses
 ---
+function f(a: number): number { return a *% 2.0 }
+=> 1: `*%` doesn't work on number. Use `int(x)` to drop the fractional part first
+---
+function f(): int { let a = 1; let b = 2.0; a *%= b; return a }
+=> 1: `*%` doesn't work on number. Use `int(x)` to drop the fractional part first
+---
+function f(): int { let a = 1; let b = 2.0; a &= b; return a }
+=> 1: `&` doesn't work on number. Use `int(x)` to drop the fractional part first
+---
+function f(a: string): string { return a +% "x" }
+=> 1: `+%` doesn't work on string
+---
+function f(a: boolean, b: boolean): boolean { return a -% b }
+=> 1: `-%` doesn't work on boolean
+---
+function f(xs: int[]): int {
+  let at = 0
+  const n = xs[at++]
+  return n
+}
+=> 3: there is no `++` here: it gives no value. Write `i++` as a statement of its own, before or after this one
+---
+function f(): int {
+  let at = 3
+  const n = at--
+  return n
+}
+=> 3: there is no `--` here: it gives no value. Write `i--` as a statement of its own, before or after this one
+---
+function f(xs: int[]): string { return [...xs, 1].join(",") }
+=> 1: `...` needs string[] here, not int[]
+---
 function f(a: int): int { return a >>> 1 }
 => 1: there is no `>>>`, because an int has 64 bits. For a 32-bit number, write `(x & 0xffffffff) >> n`
 ---

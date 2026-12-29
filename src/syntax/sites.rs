@@ -171,6 +171,15 @@ pub fn name_line(src: &str, name: &str) -> Option<u32> {
     })
 }
 
+/// Whether a component's tag could give a value to the parameter `name`.
+#[cfg(live)]
+pub fn tag_names(src: &str, name: &str) -> bool {
+    let Ok(tokens) = lex(src) else { return true };
+    let component = |t: &Tok| matches!(t, Tok::Open(n) if super::html::is_component(n));
+    // What stands between the tags of a component is its `children`.
+    tokens.iter().any(|t| component(&t.0)) && (name == "children" || tokens.iter().any(|t| matches!(t.0, Tok::Attr(n) if n == name)))
+}
+
 /// Before the first full check, a plain top-level definition can only be
 /// in a file with this identifier. Imports can change that, even in a third
 /// file, so defer those projects to the ordinary check.

@@ -9,7 +9,7 @@ use crate::web::Game;
 use std::rc::Rc;
 
 #[path = "choices.rs"]
-mod choices;
+pub(crate) mod choices;
 
 pub const RUNTIME: &str = include_str!("runtime.c");
 /// What a `Part` uses of the runtime that the program around it has. Its functions follow.
@@ -38,11 +38,26 @@ void rt_free(int64_t);
     run->steps -= (end > i ? end - i : 0) + 1;
 #define COUNT_STEP(line) if (__builtin_expect(--run->steps < 0, 0)) rt_out_of_steps(line);
 "#;
-/// These do the usual case without a call.
+/// These do the usual case without a call, where the loop around it can reuse the length.
+/// The runtime still handles growth, sharing, shifting, references and errors.
 const QUICK: &str = r#"
 static inline void quick_retain(int64_t x) { keep(OBJ(x)); }
 static inline void quick_release(int64_t x) { if (let_go(OBJ(x))) rt_free(x); }
+static inline void quick_copy_words(int64_t to, int64_t from, int64_t n) { __builtin_memcpy(SLOTS(OBJ(to)), SLOTS(OBJ(from)), n * 8); }
 static inline int64_t quick_unique(int64_t x, int64_t d) { return OBJ(x)->count == 1 ? x : rt_unique(x, d); }
+static inline int64_t quick_last(int64_t x) { return OBJ(x)->len - 1; }
+static inline int64_t quick_push(int64_t x, int64_t d) {
+    Obj *o = OBJ(x);
+    if (__builtin_expect(o->count != 1 || o->len == o->cap, 0)) return rt_push(x, d);
+    o->len++;
+    return x;
+}
+static inline int64_t quick_remove(int64_t x, int64_t i, int64_t loc) {
+    Obj *o = OBJ(x);
+    if (i < 0 || i != o->len - 1 || o->desc->refs) return rt_remove(x, i, loc);
+    o->len--;
+    return x;
+}
 "#;
 
 pub enum Target {
@@ -82,8 +97,12 @@ struct Out<'a> {
     worker: bool,
     /// Whether the rounds of the next loop are counted already.
     counted: bool,
+    /// Whether the next loop counts its steps where it is left.
+    until: bool,
     /// Which registers of the function are pointers to an item.
     places: Vec<bool>,
+    /// The lists that have a place in the frame, and how many items are in it.
+    frames: HashMap<R, i64>,
     /// Those whose fields have a pointer each in the loop that is being written.
     apart: Vec<R>,
     /// Whether the code is a `Part`, which counts its steps.
@@ -169,23 +188,6 @@ pub(crate) fn hot_header(bindings: &str) -> String {
     part_header(&mut s);
     s.push_str(bindings);
     s.push_str(QUICK);
-    // Keep common operations in the loop where clang can reuse the length.
-    // The runtime still handles growth, sharing, shifting, references and errors.
-    s.push_str(r#"
-static inline int64_t quick_last(int64_t x) { return OBJ(x)->len - 1; }
-static inline int64_t quick_push(int64_t x, int64_t d) {
-    Obj *o = OBJ(x);
-    if (__builtin_expect(o->count != 1 || o->len == o->cap, 0)) return rt_push(x, d);
-    o->len++;
-    return x;
-}
-static inline int64_t quick_remove(int64_t x, int64_t i, int64_t loc) {
-    Obj *o = OBJ(x);
-    if (i < 0 || i != o->len - 1 || o->desc->refs) return rt_remove(x, i, loc);
-    o->len--;
-    return x;
-}
-"#);
     s
 }
 
@@ -197,7 +199,8 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String])
         _ => None,
     };
     let bodies: Vec<Body> = funcs.iter().map(|&i| Lower::with_host(p, &mut locs, i, host.as_ref())).collect();
-    let (bodies, funcs) = opt::program(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false);
+    let memo = if let Target::Page(page) = &target { Some(&page.memo) } else { None };
+    let (bodies, funcs) = opt::with_memo(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false, memo);
     emit(p, target, crate::kernel::Kernel { bodies, funcs, locs }, inside)
 }
 
@@ -502,8 +505,6 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
             heads.insert(k);
             heads.extend(called(k));
             let start = o.code.len();
-            // Only clang can select the result without a branch. The live
-            // compiler would keep the branch and pay extra for the guard.
             if optimize { o.choices = choices::Facts::new(&bodies[k]); }
             o.func(funcs[k], &bodies[k]);
             if seen(k) {
@@ -610,7 +611,7 @@ impl<'a> Out<'a> {
         Out {
             tables: &p.tables, used: BTreeSet::new(),
             worker: false,
-            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, places: vec![], apart: vec![],
+            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, until: false, places: vec![], frames: HashMap::new(), apart: vec![],
             part: false, line: String::new(), hot: false, single: p.single, choices: None,
         }
     }
@@ -706,6 +707,8 @@ impl<'a> Out<'a> {
         }
     }
     fn func(&mut self, i: usize, b: &Body) {
+        let once = if self.part { crate::budget::body(b) } else { None };
+        let b = once.as_ref().unwrap_or(b);
         writeln!(self.code, "{} {{", self.head(i, b)).unwrap();
         if self.packed.contains(&i) {
             for k in 0..b.params {
@@ -713,6 +716,7 @@ impl<'a> Out<'a> {
             }
         }
         self.places = places(b);
+        self.frames.clear();
         for kind in ["int64_t", "double", "float", "char"] {
             let is = |&k: &usize| kind == if self.places[k] { "char" } else { reg_type(b, k) };
             let star = if kind == "char" { "*" } else { "" };
@@ -789,6 +793,16 @@ impl<'a> Out<'a> {
                 let d = self.list(*l);
                 format!("r{r} = VAL(&d{d});")
             }
+            Inst::Stack { r, list, room, size, header, varies } => {
+                // Clang follows the address of an item back to the array, so it knows what a store can't change.
+                let (d, bytes) = (self.list(*list), (room * size + 7) / 8 * 8);
+                writeln!(self.code, "_Alignas(16) struct {{ Obj o; char b[{}]; }} s{r};", bytes + 16 * *varies as i64).unwrap();
+                if !varies {
+                    self.frames.insert(*r, *room);
+                }
+                let at = if *varies { format!("r{r} = VAL(&s{r}) | 16;") } else { format!("r{r} = VAL(&s{r});") };
+                if *header { format!("{at} *OBJ(r{r}) = (Obj){{1, {room}, {room}, {{&d{d}}}}};") } else { at }
+            }
             Inst::Copy(r, a) => format!("r{r} = r{a};"),
             Inst::Bin(op, r, x, y, loc) => {
                 let over = |f: &str| {
@@ -811,6 +825,7 @@ impl<'a> Out<'a> {
                     Bin::Distance => format!("r{r} = r{x} > r{y} ? (int64_t)((uint64_t)r{x} - (uint64_t)r{y}) : 0;"),
                     Bin::AddWrap => format!("r{r} = (int64_t)((uint64_t)r{x} + (uint64_t)r{y});"),
                     Bin::SubWrap => format!("r{r} = (int64_t)((uint64_t)r{x} - (uint64_t)r{y});"),
+                    Bin::MulWrap => format!("r{r} = (int64_t)((uint64_t)r{x} * (uint64_t)r{y});"),
                     Bin::MulFast => plain("*"),
                     Bin::DivFast => plain("/"),
                     Bin::RemFast => plain("%"),
@@ -843,6 +858,10 @@ impl<'a> Out<'a> {
                 Un::Floor => format!("r{r} = __builtin_floor(r{a});"),
                 Un::Ceil => format!("r{r} = __builtin_ceil(r{a});"),
                 Un::ToFloat => format!("r{r} = (double)r{a};"),
+                // C leaves both open for 0.
+                Un::LowestBit => format!("r{r} = r{a} ? __builtin_ctzll(r{a}) : 64;"),
+                Un::HighestBit => format!("r{r} = r{a} ? 63 - __builtin_clzll(r{a}) : -1;"),
+                Un::CountBits => format!("r{r} = __builtin_popcountll(r{a});"),
                 Un::ToSingle | Un::Round => format!("r{r} = (double)(float)r{a};"),
             },
             Inst::Load(r, at, s) if self.apart.contains(at) => format!("r{r} = *({} *)(r{at}_{} + r{at}_at);", cell_type(s.cell), s.from),
@@ -853,6 +872,11 @@ impl<'a> Out<'a> {
             Inst::Row(r, data, i, len, n, loc) => format!(
                 "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)r{len}, 0)) rt_fail_index(r{i}, r{len}, {loc}); r{r} = VAL((const char *)(uintptr_t)r{data} + r{i} * {n});"
             ),
+            Inst::KnownItem(r, l, i, n) if self.frames.contains_key(l) => format!("r{r} = {}(s{l}.b + r{i} * {n});", self.value(*r)),
+            Inst::Item(r, l, i, n, loc) if self.frames.contains_key(l) => {
+                let len = self.frames[l];
+                format!("if (__builtin_expect((uint64_t)r{i} >= {len}, 0)) rt_fail_index(r{i}, {len}, {loc}); r{r} = {}(s{l}.b + r{i} * {n});", self.value(*r))
+            }
             Inst::Item(r, l, i, n, loc) => format!(
                 "if (__builtin_expect((uint64_t)r{i} >= (uint64_t)OBJ(r{l})->len, 0)) rt_fail_index(r{i}, OBJ(r{l})->len, {loc}); r{r} = {}(BYTES(OBJ(r{l})) + r{i} * {n});", self.value(*r)
             ),
@@ -873,8 +897,7 @@ impl<'a> Out<'a> {
             },
             Inst::Runtime(out, name, args, _) => {
                 let set = out.map_or(String::new(), |r| format!("r{r} = "));
-                let quick = (self.part || self.hot) && ["retain", "release", "unique"].contains(name)
-                    || self.hot && ["last", "push", "remove"].contains(name);
+                let quick = (self.part || self.hot) && ["retain", "release", "unique", "copy_words", "last", "push", "remove"].contains(name);
                 let how = if quick { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))
             }
@@ -932,7 +955,16 @@ impl<'a> Out<'a> {
                 self.counted = true;
                 format!("COUNT_ROUNDS(r{i}, r{end}, {})", self.line)
             }
+            Inst::Until(r, i, end) => {
+                self.until = true;
+                format!("r{r} = (r{end} > r{i} ? (uint64_t)r{end} - (uint64_t)r{i} : 0) >= (uint64_t)run->steps ? r{i} + run->steps : r{end};")
+            }
+            Inst::Spent(first, i, limit, _) => {
+                let over = if *limit { format!(" if (__builtin_expect(run->steps < 0, 0)) rt_out_of_steps({});", self.line) } else { String::new() };
+                format!("run->steps -= r{i} - r{first} + 1;{over}")
+            }
             Inst::Loop(code, _) => {
+                let until = std::mem::take(&mut self.until);
                 let counted = std::mem::take(&mut self.counted);
                 let fields = if counted { apart(code, b, &self.places) } else { vec![] };
                 self.code.push_str("{\n");
@@ -957,7 +989,7 @@ impl<'a> Out<'a> {
                     }
                 }
                 self.code.push_str("for (;;) {\n");
-                if self.part && !counted {
+                if self.part && !counted && !until {
                     writeln!(self.code, "COUNT_STEP({})", self.line).unwrap();
                 }
                 self.block(code, b, true);

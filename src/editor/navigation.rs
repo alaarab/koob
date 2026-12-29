@@ -181,15 +181,16 @@ impl<'a> View<'a> {
         d.text.lines().nth((site.line - 1) as usize).unwrap_or("").trim().to_string()
     }
 
-    // A component parameter can be named as an attribute in another file,
-    // even through an import alias.
-    fn local(&self, at: Place) -> bool {
-        let Role::Local(index) = self.site(at).role else { return false };
+    /// Whether a name is local. A component's parameter can be named as an attribute in another
+    /// file, even through an import alias, so this comes with the name to look for there.
+    fn local(&self, at: Place) -> Option<Option<String>> {
+        let Role::Local(index) = self.site(at).role else { return None };
         let doc = &self.docs[at.doc];
         let def = &doc.sites.all[index];
-        !doc.sites.annotations.contains_key(&index) || !doc.file.exports.iter().any(|n| {
+        let shared = doc.sites.annotations.contains_key(&index) && doc.file.exports.iter().any(|n| {
             doc.sites.definitions.get(n).is_some_and(|&i| doc.sites.all[i].owner == def.owner)
-        })
+        });
+        Some(shared.then(|| self.names.get(def.name).to_owned()))
     }
     /// Only look through occurrences of the source spelling and its local aliases.
     fn occurrences(&self, symbol: Symbol, rename: bool) -> Vec<Place> {
@@ -427,6 +428,26 @@ impl Program {
     }
 }
 
+/// Whether an open file or one in the folder could name the parameter `name` in a component's tag. Its
+/// tokens tell, so an unfinished program is no obstacle. A file that can't be read or has no
+/// tokens could.
+fn tagged(top: &Path, open: &HashMap<PathBuf, String>, name: &str) -> bool {
+    let (mut pending, mut seen, mut sources) = (vec![top.to_owned()], HashSet::new(), vec![]);
+    while let Some(dir) = pending.pop() {
+        let Ok(target) = dir.canonicalize() else { return true };
+        if !seen.insert(target) { continue; }
+        let found = crate::project::find_with(&dir, &mut sources, &mut |file, kind| {
+            if kind.is_symlink() && file.is_dir() { pending.push(file.to_owned()); }
+            Ok(())
+        });
+        if found.is_err() { return true; }
+    }
+    // A file can be open in the editor before it is on disk.
+    let names = |text: &str| syntax::sites::tag_names(text, name);
+    open.values().any(|text| names(text)) || sources.iter().filter(|file| !open.contains_key(*file))
+        .any(|file| std::fs::read_to_string(file).map_or(true, |text| names(&text)))
+}
+
 impl Server {
     pub(super) fn rename(&mut self, path: &Path, q: &Value) -> Result<Value, String> {
         let workspace = self.top.clone().filter(|t| path.starts_with(t)).ok_or("Open the workspace folder before renaming")?;
@@ -440,7 +461,8 @@ impl Server {
         probe.project.open = files;
         probe.project.refresh_files(vec![path.to_owned()]).map_err(|e| format!("Can't read {}: {e}", path.display()))?;
         let view = View::new(&probe);
-        let local = view.at(path, &q["position"]).is_some_and(|at| view.local(at));
+        let scope = view.at(path, &q["position"]).and_then(|at| view.local(at));
+        let local = scope.as_ref().is_some_and(|name| !name.as_ref().is_some_and(|n| tagged(&workspace, &probe.project.open, n)));
         let mut files = probe.project.open;
         let top = if local {
             &self.program(path).ok_or("Can't find this program")?.project.dir
@@ -521,7 +543,7 @@ impl Server {
         p.check_names().map_err(|e| format!("Fix the program before renaming: {e}"))?;
         let view = View::new(&p);
         let at = view.at(path, &q["position"]).ok_or("Can't find the name here")?;
-        if local && !view.local(at) { return Err("The file changed. Try again".into()); }
+        if local && view.local(at) != scope { return Err("The file changed. Try again".into()); }
         let symbol = view.resolve(at).ok_or("Can't find the definition here")?;
         let mut preview = HashMap::new();
         let edits = view.rename(symbol, q["newName"].as_str().unwrap_or(""), &mut preview)?;

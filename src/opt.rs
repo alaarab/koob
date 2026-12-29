@@ -7,7 +7,7 @@
 //! value. That finds work that was already done. The walk also knows the range of each Int,
 //! and which lists nothing else holds, which makes many checks unnecessary.
 use crate::check::{Cell, Program};
-use crate::{cores, single};
+use crate::{cores, single, small};
 use crate::ir::{Bin, Body, Inst, Locs, Site, Spot, Un, NO_CALL, R};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -37,7 +37,7 @@ const RARE: [&str; 1] = ["Math.scaled"];
 const LARGE: usize = 6000;
 
 /// Runtime functions whose result depends on nothing but their arguments.
-const SAME_AGAIN: [&str; 20] = [
+pub const SAME_AGAIN: [&str; 20] = [
     "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "to_int", "text_eq", "text_cmp", "is_int", "parse_int_or", "is_float", "hash_int",
     "hash_float", "hash_text", "empty_list", "find_int", "find_text", "slice_eq",
 ];
@@ -50,6 +50,13 @@ const NO_EFFECT: [&str; 3] = ["list_eq", "hash_list", "last"];
 /// Optimizes all of a program's functions, and leaves out the ones that no code calls any
 /// more. `needed` says which have to stay.
 pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body], needed: impl Fn(usize) -> bool, share: bool) -> (Vec<Body>, Vec<usize>) {
+    with_memo(p, locs, funcs, bodies, tests, needed, share, None)
+}
+
+pub fn with_memo(
+    p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body],
+    needed: impl Fn(usize) -> bool, share: bool, memo: Option<&HashSet<usize>>,
+) -> (Vec<Body>, Vec<usize>) {
     // The tests compare each random program with what it does without this.
     if std::env::var_os("SKIP_OPTIMIZER").is_some() {
         return (bodies, funcs.to_vec());
@@ -118,6 +125,25 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
     for t in tests.iter_mut() {
         cores::body(t, &plain, share.then_some(first), &mut chunks);
     }
+    let mut called = HashMap::new();
+    for &k in &order {
+        let mut all = HashSet::new();
+        calls(&done[k].as_ref().unwrap().code, &mut |f| { all.insert(f); });
+        called.insert(funcs[k], all);
+    }
+    let (again, mut reads) = (small::recursive(&called), small::Reads::new());
+    for &k in &order {
+        let b = done[k].as_mut().unwrap();
+        let own = small::reads(b, &reads);
+        if !again.contains(&funcs[k]) {
+            small::body(p, b, &reads);
+        }
+        // The page keeps these arguments until the next render, even if the component only reads them.
+        if !memo.is_some_and(|m| m.contains(&funcs[k])) {
+            reads.insert(funcs[k], own);
+        }
+    }
+    tests.iter_mut().for_each(|t| small::body(p, t, &reads));
     if p.single {
         single::program(done.iter_mut().flatten().chain(tests), first, &mut chunks);
     }
@@ -182,7 +208,7 @@ pub fn size(code: &[Inst]) -> usize {
 /// so Early can record each write as it visits it.
 pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
     match i {
-        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) => f(r, true),
+        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Stack { r, .. } => f(r, true),
         Inst::Copy(r, a) | Inst::Un(_, r, a) | Inst::Load(r, a, _) | Inst::Len(r, a) => {
             f(a, false);
             f(r, true);
@@ -231,6 +257,12 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             f(a, false);
             f(b, false);
         }
+        Inst::Until(r, a, b) => {
+            f(a, false);
+            f(b, false);
+            f(r, true);
+        }
+        Inst::Spent(a, b, ..) => [a, b].into_iter().for_each(|r| f(r, false)),
         Inst::If(c, ..) => f(c, false),
         Inst::Return(v) => v.iter_mut().for_each(|r| f(r, false)),
         Inst::Loop(..) | Inst::Break | Inst::Continue => {}
@@ -458,7 +490,7 @@ fn without_return(code: &[Inst], outs: &[R], first: R) -> Option<Vec<Inst>> {
 
 // ---- Leaving out what nothing needs ----
 
-fn remove_unused(b: &mut Body) {
+pub fn remove_unused(b: &mut Body) {
     let mut uses = vec![0u32; b.regs.len()];
     count(&mut b.code, &mut uses);
     while sweep(&mut b.code, &mut uses) {}
@@ -655,13 +687,7 @@ struct Opt<'p, 'a> {
     descs: Map<V, u32>,
     /// Pairs where the first is known to be less than the second.
     less: HashSet<(V, V), BuildHasherDefault<Mix>>,
-    /// A list made unique by copying it can still share its items.
-    copied: HashSet<V, BuildHasherDefault<Mix>>,
-    /// A literal shorter than one step has no prefix cost on the first append.
-    short_text: HashSet<V, BuildHasherDefault<Mix>>,
-    /// Text registers that the enclosing loops only extend.
-    growing: Vec<R>,
-    /// Lists or texts that only one register holds.
+    /// Lists that only one register holds.
     mine: HashSet<V, BuildHasherDefault<Mix>>,
     /// Lists that only one item of another list holds, as long as `shares` is still the same.
     unique: Map<V, u32>,
@@ -687,7 +713,6 @@ enum Def {
     Less(R, R, bool),
     Len,
     Unique(R),
-    Concat,
     Remove(R),
     Load,
     Other,
@@ -704,8 +729,8 @@ impl<'p, 'a> Opt<'p, 'a> {
     fn new(p: &'p Program<'a>, regs: Vec<bool>, params: usize) -> Self {
         let mut o = Opt {
             p, now: vec![0; regs.len()], regs, changed: vec![], made: Map::default(), holder: vec![], range: vec![], says: vec![],
-            descs: Map::default(), less: HashSet::default(), copied: HashSet::default(), short_text: HashSet::default(),
-            growing: vec![], mine: HashSet::default(), unique: Map::default(), shares: 0,
+            descs: Map::default(), less: HashSet::default(),
+            mine: HashSet::default(), unique: Map::default(), shares: 0,
             facts: vec![], memory: Map::default(), states: 0, fields: fields::Fields::default(),
         };
         // The first value stands for a register that holds nothing yet.
@@ -866,17 +891,7 @@ impl<'p, 'a> Opt<'p, 'a> {
 
     fn block(&mut self, code: Vec<Inst>) -> Vec<Inst> {
         let mut out = Vec::with_capacity(code.len());
-        let mut known_unique = false;
-        for mut i in code {
-            // Copying a list can share its texts. Even an earlier write
-            // to a different item can leave this one shared.
-            if let Inst::Runtime(_, name, args, _) = &mut i {
-                if *name == "unique" {
-                    let list = self.get(args[0]);
-                    known_unique = self.is_unique(list) && !self.copied.contains(&list);
-                }
-                if *name == "concat_item" { *name = if known_unique { "concat" } else { "concat_copy" }; }
-            }
+        for i in code {
             self.inst(i, &mut out);
             if leaves(&out) {
                 break;
@@ -909,11 +924,16 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             Inst::Table(r, index, slot) => {
                 let v = self.number(Key::Table(index, slot));
+                // Its length never changes, so loops over it have a known number of rounds.
+                let tables = &self.p.tables;
+                if tables.ready && self.p.types.slots(tables.types[index].get().unwrap())[slot].is_ref() {
+                    let n = self.int(tables.objects[tables.values[index][slot] as usize].len as i64);
+                    self.made.insert(Key::Len(v), n);
+                }
                 self.give(out, r, v, i);
             }
             Inst::Text(r, ref s) => {
                 let v = self.number(Key::Text(s.clone()));
-                if s.len() < 256 { self.short_text.insert(v); }
                 self.give(out, r, v, i);
             }
             Inst::Desc(r, l) => {
@@ -936,6 +956,19 @@ impl<'p, 'a> Opt<'p, 'a> {
                     self.says[v as usize] = Says::Not(x);
                     let k = self.known(x).map(|n| 1 - n);
                     self.narrow(v, k.unwrap_or(0), k.unwrap_or(1));
+                } else if op.gives_int() {
+                    let ((low, high), known) = (self.range[x as usize], self.known(x));
+                    let some = low > 0 || high < 0;
+                    let (from, to) = match op {
+                        Un::LowestBit => known.map_or((0, 64 - some as i64), |n| (n.trailing_zeros() as i64, n.trailing_zeros() as i64)),
+                        Un::HighestBit => {
+                            let at = |n: i64| 63 - n.leading_zeros() as i64;
+                            // Of numbers that aren't negative, a larger one never has a lower highest bit.
+                            if low >= 0 { (at(low), at(high)) } else { (known.map_or(some as i64 - 1, at), 63) }
+                        }
+                        _ => known.map_or((some as i64, 64), |n| (n.count_ones() as i64, n.count_ones() as i64)),
+                    };
+                    self.narrow(v, from, to);
                 }
                 self.give(out, r, v, Inst::Un(op, r, a));
             }
@@ -1011,7 +1044,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 out.push(Inst::Given(outs, f, args, site));
             }
             // These come after this walk.
-            Inst::Cores { .. } | Inst::Wide { .. } | Inst::Rounds(..) => unreachable!(),
+            Inst::Cores { .. } | Inst::Wide { .. } | Inst::Rounds(..) | Inst::Until(..) | Inst::Spent(..) | Inst::Stack { .. } => unreachable!(),
             Inst::Return(v) => out.push(Inst::Return(v.into_iter().map(|r| self.best(r)).collect())),
         }
     }
@@ -1121,6 +1154,23 @@ impl<'p, 'a> Opt<'p, 'a> {
                 let fast = if op == Bin::Div { Bin::DivFast } else { Bin::RemFast };
                 (op, if safe { fast } else { op }, range)
             }
+            Bin::AddWrap if (al, ah) == (0, 0) => return same(self, out, b, y),
+            Bin::AddWrap | Bin::SubWrap if (bl, bh) == (0, 0) => return same(self, out, a, x),
+            Bin::MulWrap if (bl, bh) == (1, 1) => return same(self, out, a, x),
+            Bin::MulWrap if (al, ah) == (1, 1) => return same(self, out, b, y),
+            Bin::AddWrap | Bin::SubWrap | Bin::MulWrap => {
+                let (range, fast, one): (_, _, fn(i64, i64) -> i64) = match op {
+                    Bin::AddWrap => (wide(|a, b| a + b), Bin::AddFast, i64::wrapping_add),
+                    Bin::SubWrap => (wide(|a, b| a - b), Bin::SubFast, i64::wrapping_sub),
+                    _ => (wide(|a, b| a * b), Bin::MulFast, i64::wrapping_mul),
+                };
+                match range {
+                    // Where every result fits, what is known about ordinary sums helps here too.
+                    Some(range) => (op, fast, range),
+                    None if (al, bl) == (ah, bh) => (op, op, (one(al, bl), one(al, bl))),
+                    None => (op, op, ANY),
+                }
+            }
             Bin::And if (bl, bh) == (-1, -1) || al >= 0 && bl == bh && bl.count_ones() == bl.trailing_ones() && ah <= bl => return same(self, out, a, x),
             Bin::Or | Bin::Xor | Bin::Left | Bin::Right if (bl, bh) == (0, 0) => return same(self, out, a, x),
             Bin::Or | Bin::Xor if (al, ah) == (0, 0) => return same(self, out, b, y),
@@ -1146,7 +1196,7 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             op => (op, op, ANY),
         };
-        let (k1, k2) = if matches!(key, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor) && x > y { (y, x) } else { (x, y) };
+        let (k1, k2) = if matches!(key, Bin::Add | Bin::Mul | Bin::AddWrap | Bin::MulWrap | Bin::And | Bin::Or | Bin::Xor) && x > y { (y, x) } else { (x, y) };
         let v = self.number(Key::Bin(key, k1, k2));
         self.narrow(v, range.0, range.1);
         if self.held(v).is_none() && matches!(fast, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem) {
@@ -1178,9 +1228,6 @@ impl<'p, 'a> Opt<'p, 'a> {
     fn runtime(&mut self, out: &mut Vec<Inst>, r: Option<R>, name: &'static str, args: Vec<R>, site: u32) {
         let vals: Vec<V> = args.iter().map(|&a| self.get(a)).collect();
         let args: Vec<R> = args.iter().map(|&a| self.best(a)).collect();
-        let name = if name == "concat_copy" && (self.growing.contains(&args[0]) || self.is_unique(vals[0])) {
-            "concat"
-        } else { name };
         if name == "unique" && self.is_unique(vals[0]) {
             let r = r.unwrap();
             return self.inst(Inst::Copy(r, args[0]), out);
@@ -1206,7 +1253,6 @@ impl<'p, 'a> Opt<'p, 'a> {
         let v = self.value();
         match name {
             "unique" => {
-                self.copied.insert(v);
                 let len = self.len(vals[0]);
                 self.made.insert(Key::Len(v), len);
                 self.make_unique(v);
@@ -1224,7 +1270,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 self.made.insert(Key::Len(v), vals[1]);
                 self.make_unique(v);
             }
-            "push" | "insert" | "remove" | "cut" | "concat" | "concat_copy" | "concat_item" => self.make_unique(v),
+            "push" | "insert" | "remove" | "cut" => self.make_unique(v),
             "last" => self.narrow(v, -1, LONGEST),
             _ => {}
         }
@@ -1363,7 +1409,6 @@ impl<'p, 'a> Opt<'p, 'a> {
                 Inst::Bin(Bin::Le, r, a, b, _) | Inst::Bin(Bin::Ge, r, b, a, _) => (r, Def::Less(a, b, true)),
                 Inst::Len(r, _) => (r, Def::Len),
                 Inst::Load(r, ..) => (r, Def::Load),
-                Inst::Runtime(Some(r), "concat" | "concat_copy", ..) => (r, Def::Concat),
                 Inst::Runtime(Some(r), "unique", ref v, _) => (r, Def::Unique(v[0])),
                 Inst::Runtime(Some(r), "remove" | "shorten", ref v, _) => (r, Def::Remove(v[0])),
                 Inst::Store(_, s, _) => {
@@ -1381,7 +1426,6 @@ impl<'p, 'a> Opt<'p, 'a> {
 
         // A list that is only changed in place stays the same list, once nothing else holds it.
         let mut stable: Vec<R> = vec![];
-        let mut growing = vec![];
         let mut shorter = vec![];
         for &r in &watch {
             if self.get(r) == 0 {
@@ -1391,29 +1435,14 @@ impl<'p, 'a> Opt<'p, 'a> {
             let owned = |u| matches!(one(u), Some(Def::Unique(l)) if l == r);
             let same = |d: &Def| matches!(d, Def::Copy(u) if owned(*u));
             let remove = |d: &Def| matches!(d, Def::Copy(t) if matches!(one(*t), Some(Def::Remove(u)) if owned(u)));
-            // Every append produces a fresh text. Follow copies, including
-            // inlined calls. If nothing keeps it, the next round may reuse it.
-            let fresh = |d: &Def| {
-                let mut next = Some(*d);
-                for _ in 0..16 {
-                    match next {
-                        Some(Def::Copy(u)) => next = one(u),
-                        _ => return matches!(next, Some(Def::Concat)),
-                    }
-                }
-                false
-            };
-            let v = self.get(r);
-            if (self.is_unique(v) || self.short_text.contains(&v)) && in_loop(&defs[&r]).all(fresh) {
-                growing.push(r);
-            } else if in_loop(&defs[&r]).all(same) {
+            if in_loop(&defs[&r]).all(same) {
                 stable.push(r);
             } else if in_loop(&defs[&r]).all(|d| same(d) || remove(d)) && self.shortens(&code, r, &defs) {
                 stable.push(r);
                 shorter.push(r);
             }
         }
-        let shares = self.sharing(&code, &defs, &mut stable, &mut growing);
+        let shares = self.sharing(&code, &defs, &mut stable);
         // Those that hold other lists come first, since copying one shares what is in it.
         let order = |r: &R| !first_unique(&code, *r).is_some_and(|d| self.desc_of(d, &defs).is_none_or(|l| self.holds_refs(l)));
         stable.sort_by_key(order);
@@ -1475,11 +1504,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                     for &r in &guarded {
                         o.make_unique(o.get(r));
                     }
-                    let saved = o.growing.len();
-                    o.growing.extend(&growing);
-                    let body = o.neighbors(code, at);
-                    o.growing.truncate(saved);
-                    body
+                    o.neighbors(code, at)
                 });
                 out.extend(code);
             }
@@ -1510,7 +1535,7 @@ impl<'p, 'a> Opt<'p, 'a> {
     }
     /// Forgets that lists are unique if a loop shares them, and takes them out of `stable`.
     /// Returns whether it could share a list that is an item of another one.
-    fn sharing(&mut self, code: &[Inst], defs: &Map<R, Vec<Def>>, stable: &mut Vec<R>, growing: &mut Vec<R>) -> bool {
+    fn sharing(&mut self, code: &[Inst], defs: &Map<R, Vec<Def>>, stable: &mut Vec<R>) -> bool {
         let mut shares = false;
         let mut held = vec![];
         each(code, &mut |i| match i {
@@ -1539,7 +1564,6 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             if !matches!(defs.get(&r).map(|d| &d[..]), Some([Def::Load])) {
                 stable.retain(|&s| s != r);
-                growing.retain(|&s| s != r);
                 self.mine.remove(&self.get(r));
             }
         }
@@ -1716,7 +1740,7 @@ pub fn written(code: &[Inst]) -> Vec<R> {
     let mut v = vec![];
     each(code, &mut |i| match i {
         Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _) | Inst::Load(r, ..)
-        | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::Row(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) => v.push(*r),
+        | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::Row(r, ..) | Inst::KnownItem(r, ..) | Inst::Runtime(Some(r), ..) | Inst::Stack { r, .. } => v.push(*r),
         Inst::Call(outs, ..) | Inst::Given(outs, ..) => v.extend(outs),
         Inst::Wide { i, .. } => v.push(*i),
         _ => {}

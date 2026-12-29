@@ -331,3 +331,268 @@ fn passing_text_is_free_and_copying_bytes_counts() {
         }
     }
 }
+
+/// The smallest limit with which `name` gets to its end.
+fn needs(s: &mut Script, name: &str, args: [koob::Value; 2]) -> i64 {
+    let (mut low, mut high) = (0, 400_000_000);
+    while low < high {
+        s.limit = (low + high) / 2;
+        match s.call(name, args.clone()) {
+            Ok(_) => high = s.limit,
+            Err(e) => {
+                assert!(e.contains("too long"), "{name}: {e}");
+                low = s.limit + 1;
+            }
+        }
+    }
+    low
+}
+
+/// Each round copies the whole text once, whichever way two places came to share it.
+#[test]
+fn a_text_that_is_kept_somewhere_else_costs_its_copy() {
+    let path = std::env::temp_dir().join(format!("{NAME}-kept-elsewhere-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, r#"
+        type Two = { a: string, b: string }
+        function swp(ref s: string, ref k: string) { k = s; s += "x" }
+        function pushed(t: string, n: int): int {
+            let xs = [t]
+            let old = xs
+            for (let i = 0; i < n; i++) { old = xs; xs.push(""); xs[0] += "x"; xs.pop() }
+            return xs[0].length - t.length + old.length - 1
+        }
+        function twice(t: string, n: int): int {
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys: string[] = []; ys.push(t); ys.push(t); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function literal(t: string, n: int): int {
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = [t, t]; ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function fields(t: string, n: int): int {
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys: Two[] = [{ a: t, b: t }]; ys[0].a += "x"; k += ys[0].a.length - t.length }
+            return k
+        }
+        function filtered(t: string, n: int): int {
+            const xs = [t]
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = xs.filter(x => true); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function mapped(t: string, n: int): int {
+            const xs = [t]
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = xs.map(x => x); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function sliced(t: string, n: int): int {
+            const xs = [t, ""]
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = xs.slice(0, 1); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function reversed(t: string, n: int): int {
+            const xs = ["", t]
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = xs.reverse(); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function sorted(t: string, n: int): int {
+            const xs = ["", t]
+            let k = 0
+            for (let i = 0; i < n; i++) { let ys = xs.sortBy(x => -x.length); ys[0] += "x"; k += ys[0].length - t.length }
+            return k
+        }
+        function swapped(t: string, n: int): int {
+            const u = t + "y"
+            let a = t + "x"
+            let b = ""
+            for (let i = 0; i < n; i++) { swp(a, b); b = u + "x"; a += "x"; a += "x" }
+            return a.length + b.length - 2 * t.length - 3 - 2 * n
+        }
+        function swappedLists(t: string, n: int): int {
+            let a = [t]
+            let b = [t]
+            for (let i = 0; i < n; i++) { b = a; a[0] += "x" }
+            return a[0].length - t.length + b.length - 1
+        }
+    "#).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    const SIZE: i64 = 100_000;
+    let text: koob::Value = "a".repeat(SIZE as usize).as_str().into();
+    let blocks = SIZE / 256;
+    for name in ["pushed", "twice", "literal", "fields", "filtered", "mapped", "sliced", "reversed", "sorted", "swapped", "swappedLists"] {
+        s.limit = 100_000_000;
+        assert_eq!(s.call(name, [text.clone(), 200.into()]).unwrap().int(), 200, "{name}");
+        let (one, two) = (needs(&mut s, name, [text.clone(), 200.into()]), needs(&mut s, name, [text.clone(), 400.into()]));
+        assert!(two - one >= 200 * blocks, "{name}: 200 more rounds copy {} blocks and took {} steps", 200 * blocks, two - one);
+    }
+}
+
+/// Where nothing else holds a text, only what is added counts, however deep it is.
+#[test]
+fn a_nested_text_that_stays_in_place_costs_what_is_added() {
+    let path = std::env::temp_dir().join(format!("{NAME}-nested-growth-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, r#"
+        type Section = { body: string }
+        type Doc = { sections: Section[] }
+        type State = { docs: Doc[], n: int }
+        type Line = { words: string[] }
+        function empty(): State { return { docs: [{ sections: [{ body: "" }] }], n: 0 } }
+        function grid(n: int): int {
+            let g = [["", ""]]
+            for (let i = 0; i < n; i++) g[0][1] += "x"
+            return g[0][1].length
+        }
+        function write(ref s: State, line: string) { s.docs[0].sections[0].body += line }
+        function docs(n: int): int {
+            let s = empty()
+            for (let i = 0; i < n; i++) s.docs[0].sections[0].body += "a line of 24 characters\n"
+            return Math.floor(s.docs[0].sections[0].body.length / 24)
+        }
+        function byRef(n: int): int {
+            let s = empty()
+            for (let i = 0; i < n; i++) write(s, "a line of 24 characters\n")
+            return Math.floor(s.docs[0].sections[0].body.length / 24)
+        }
+        function lines(n: int): int {
+            let all = [""]
+            for (let i = 0; i < n; i++) {
+                if (i % 100 == 0) all.push("")
+                all[all.length - 1] += "x"
+            }
+            return all.map(x => x.length).sum()
+        }
+        function lastOf(n: int): int {
+            let all: string[] = []
+            all.push("")
+            for (let i = 0; i < n; i++) all[all.length - 1] += "x"
+            return all[0].length
+        }
+        function goOn(s: State, n: int): State {
+            for (let i = 0; i < n; i++) s.docs[0].sections[0].body += "a line of 24 characters\n"
+            return s
+        }
+    "#).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    let other = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for (name, n, bytes) in [("grid", 240_000, 240_000), ("docs", 60_000, 1_440_000), ("byRef", 60_000, 1_440_000), ("lines", 100_000, 100_000), ("lastOf", 100_000, 100_000)] {
+        s.limit = 2 * n + bytes / 64 + 2000;
+        let got = s.call(name, [n.into()]).unwrap_or_else(|e| panic!("{name}({n}): {e}"));
+        assert_eq!(got.int(), n, "{name}");
+    }
+    // Each call pays once for a text that was there before. A copy, a saved one and one from
+    // other code cost the same.
+    s.limit = 1_000_000;
+    let e = s.call("empty", []).unwrap();
+    let state = s.call("goOn", [e, 4000.into()]).unwrap();
+    let kept = state.clone();
+    let bytes = state.save().unwrap();
+    let old = { let e = other.call("empty", []).unwrap(); other.call("goOn", [e, 4000.into()]).unwrap() };
+    let cost = needs(&mut s, "goOn", [state.clone(), 100.into()]);
+    assert!((100 + 375..=110 + 375 + 10).contains(&cost), "{cost}");
+    let (restored, adopted) = (s.restore(&bytes).unwrap(), s.adopt(&old).unwrap());
+    for v in [kept, restored, adopted] {
+        assert_eq!(needs(&mut s, "goOn", [v, 100.into()]), cost);
+    }
+    // Without a second holder it is changed in place, and costs the same.
+    for limit in [cost - 1, cost] {
+        let alone = s.restore(&bytes).unwrap();
+        s.limit = limit;
+        assert_eq!(s.call("goOn", [alone, 100.into()]).is_ok(), limit == cost);
+    }
+}
+
+#[test]
+fn a_choice_without_checks_takes_the_same_steps() {
+    let path = std::env::temp_dir().join(format!("{NAME}-choice-steps-{}.{NAME}", std::process::id()));
+    let code = |odd: &str| format!("function steps(n: int, rounds: int): int {{
+        let last = 0
+        for (let r = 0; r < rounds; r++) {{
+            let x = n + r
+            for (let i = 0; i < 100; i++) x = x % 2 == 0 ? Math.trunc(x / 2) : {odd}
+            last += x
+        }}
+        return last
+    }}");
+    let rust = |odd: fn(i64) -> i64| (0..20).map(|r| (0..100).fold(100 + r, |x: i64, _| if x % 2 == 0 { x / 2 } else { odd(x) })).sum::<i64>();
+    std::fs::write(&path, code("3 * x + 1")).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    let cost = 1 + 21 + 20 * 101;
+    let edits: [(&str, fn(i64) -> i64); 4] = [("3 * x + 1", |x| 3 * x + 1), ("x + 1", |x| x + 1), ("3 * x + 5", |x| 3 * x + 5), ("3 * x + 1", |x| 3 * x + 1)];
+    // `x + 1` has only one check, so nothing guards it. The same script goes on with each edit.
+    for (odd, same) in edits {
+        std::fs::write(&path, code(odd)).unwrap();
+        s.reload().unwrap();
+        assert_eq!(least(&mut s), cost, "with {odd}");
+        s.limit = cost;
+        assert_eq!(s.call("steps", [100.into(), 20.into()]).unwrap().int(), rust(same), "{odd}");
+        // This number is outside of the range, and the loop stops where the check fails.
+        let why = s.call("steps", [i64::MAX.into(), 20.into()]).unwrap_err();
+        assert!(why.contains(":5: integer overflow"), "{why}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Rounds, each way out and the last step that is one too few, with and without the faster code.
+#[test]
+fn a_loop_that_is_left_early_takes_a_step_for_each_round_it_started() {
+    let path = std::env::temp_dir().join(format!("{NAME}-early-steps-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, "export function find(from: int, to: int, at: int): int {
+        const xs = [0, 1, 2, 3, 4, 5, 6, 7]
+        for (let i = from; i < to; i++) if (xs[i] == at) return i
+        return -1
+    }
+    export function stop(from: int, to: int, at: int): int {
+        let last = -1
+        let seen: int[] = []
+        for (let i = from; i < to; i++) {
+            if (i % 2 == 1) continue
+            if (i == at) break
+            seen.push(i)
+            last = seen.length
+        }
+        return last
+    }").unwrap();
+    let mut s = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for wait in [0, 50, 50, 50] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        for (from, to) in [(0, 0), (0, 1), (0, 8), (3, 7), (5, 2), (0, 12), (-1, 3)] {
+            for at in [0, 2, 4, 6, 7, 20] {
+                // How often the loop looks at its limit, and what comes out.
+                let (mut looks, mut found, mut out) = (0, -1, Ok(-1));
+                for i in from.. {
+                    looks += 1;
+                    if i >= to { break; }
+                    if !(0..8).contains(&i) { out = Err("outside"); break; }
+                    if i == at { found = i; break; }
+                }
+                let out = out.map(|_| found);
+                for limit in 0..=looks + 2 {
+                    s.limit = limit;
+                    match s.call("find", [from.into(), to.into(), at.into()]) {
+                        Ok(v) => assert_eq!((true, Ok(v.int())), (limit > looks, out), "{from} to {to} for {at} with {limit}"),
+                        Err(e) if e.contains("too long") => assert!(limit <= looks, "{from} to {to} for {at} with {limit}: {e}"),
+                        Err(e) => assert!(limit > looks && out.is_err(), "{from} to {to} for {at} with {limit}: {e}"),
+                    }
+                }
+                let left = (from..to).find(|&i| i % 2 == 0 && i == at);
+                let looks = left.map_or((to - from).max(0) + 1, |i| i - from + 1);
+                let kept = (from..left.unwrap_or(to)).filter(|i| i % 2 != 1).count() as i64;
+                for limit in 0..=looks + 2 {
+                    s.limit = limit;
+                    match s.call("stop", [from.into(), to.into(), at.into()]) {
+                        Ok(v) => assert_eq!((true, v.int()), (limit > looks, if kept == 0 { -1 } else { kept }), "{from} to {to} until {at} with {limit}"),
+                        Err(e) => assert!(limit <= looks && e.contains("too long"), "{from} to {to} until {at} with {limit}: {e}"),
+                    }
+                }
+            }
+        }
+    }
+}

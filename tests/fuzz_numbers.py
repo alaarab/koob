@@ -71,12 +71,26 @@ def program(bits):
     first, last = (-149, 127) if bits == 32 else (-1074, 1023)
     source = [f"""const FLOAT_BITS = {bits}
 type Unit = {{ x: number, y: number, vx: number, vy: number }}
+// FNV-1a over the bytes of b, and a sum that a loop can share between lanes or cores.
+function fold(a: int, b: int): int {{
+  let h = a
+  let sum = b
+  for (let i = 0; i < 64; i += 8) h = (h ^ (b >> i & 0xff)) *% 0x100000001b3
+  for (let i = 0; i < 9; i++) sum = sum +% (a *% i -% b)
+  return h ^ sum
+}}
 function show(a: int, b: int, x: number) uses Console {{
   let v = [a, a]
   v[0] <<= b
   v[1] >>= b
   const divisor = b == 0 || (b == -1 && a == -9223372036854775807 - 1) ? 1 : b
   console.log(v[0], v[1], remainder(a, b | 1), Math.floor(a / 64), a % 64, a % divisor)
+  let w = [a, a, a]
+  w[0] +%= b
+  w[1] -%= b
+  w[2] *%= b
+  console.log(a +% b, a -% b, a *% b, w[0] == a +% b, w[1] == a -% b, w[2] == a *% b, fold(a, b))
+  console.log(Math.lowestBit(a), Math.highestBit(a), Math.countBits(a), Math.lowestBit(a & b), Math.highestBit(a & b), Math.countBits(a & b))
   console.log(Math.sin(x), Math.cos(x), Math.hypot(x, 0), parseFloat(String(x)) == x)
 }}
 function main() uses Console {{
@@ -95,11 +109,19 @@ function main() uses Console {{
         rem = abs(a) % 64 * (-1 if a < 0 else 1)
         signed = abs(a) % abs(b or 1) * (-1 if a < 0 else 1)
         want.append(f"{left} {right} {a % abs(b | 1)} {a // 64} {rem} {signed}")
+        wrap = lambda n: (n - low) % (1 << 64) + low
+        h = a
+        for k in range(0, 64, 8):
+            h = wrap((h ^ (b >> k & 0xff)) * 0x100000001b3)
+        fold = h ^ wrap(b + sum(a * k - b for k in range(9)))
+        want.append(f"{wrap(a + b)} {wrap(a - b)} {wrap(a * b)} true true true {fold}")
+        places = lambda n: f"{(n & -n).bit_length() - 1 if n else 64} {(n % (1 << 64)).bit_length() - 1} {(n % (1 << 64)).bit_count()}"
+        want.append(f"{places(a)} {places(a & b)}")
         want.append((math.sin(x), math.cos(x), abs(x)))
     for n in rnd.sample(range(len(lines)), 6):
         a, b, x = lines[n].split()
         source.append(f"  show({literal(int(a))}, {literal(int(b))}, {x})")
-        want.extend(want[2 * n:2 * n + 2])
+        want.extend(want[4 * n:4 * n + 4])
     source.append(motion())
     want.append("true true")
     source.append(trail(bits))

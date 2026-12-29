@@ -1127,6 +1127,7 @@ jobs[f"stable sorts and nested lists {seed}"] = lambda: run(sys.executable, "tes
 jobs[f"results across builds {seed}"] = lambda: run(sys.executable, "tests/fuzz_results.py", compiler, seed).strip()
 jobs[f"numbers at both precisions {seed}"] = lambda: run(sys.executable, "tests/fuzz_numbers.py", compiler, seed, seconds).strip()
 jobs["comparing fuzz results"] = fuzz_output.check
+jobs["Python test discovery"] = lambda: run(sys.executable, "tests/review.py").strip()
 jobs["runner without Node"] = lambda: run(sys.executable, "tests/without_node.py").strip()
 if os.name == "posix":
     jobs["runner prepares the build folder"] = lambda: run(sys.executable, "tests/check_build_dirs.py").strip()
@@ -1147,9 +1148,11 @@ jobs["own functions with the library's names"] = lambda: run(sys.executable, "te
 jobs[f"ref arguments and callbacks {seed}"] = lambda: run(sys.executable, "tests/fuzz_calls.py", compiler, seed, seconds).strip()
 jobs[f"match and loops in each other {seed}"] = lambda: run(sys.executable, "tests/fuzz_match.py", compiler, seed, seconds).strip()
 jobs[f"programs split into files {seed}"] = lambda: run(sys.executable, "tests/fuzz_modules.py", compiler, seed, seconds).strip()
+jobs[f"saved values in changed code {seed}"] = lambda: run(sys.executable, "tests/fuzz_save.py", seed, seconds).strip()
 jobs[f"watch {seed}"] = lambda: run(sys.executable, "tests/fuzz_watch.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
     jobs[f"copies stay copies {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_copies.py", compiler, s, seconds).splitlines()[0]
+jobs[f"small lists off the heap {seed}"] = lambda: run(sys.executable, "tests/fuzz_tables.py", compiler, seed, seconds).strip()
 jobs["changing a game while it runs"] = lambda: play("examples/squeeze")
 for s in (seed, seed + 1):
     jobs[f"with and without the optimizer {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_opt.py", compiler, s, seconds).strip()
@@ -1183,6 +1186,17 @@ def page(path, script="page.cjs"):
         return run("node", f"tests/{script}", d + "/index.html", seconds).strip()
 
 
+def page_memo():
+    with tempfile.TemporaryDirectory() as d:
+        code = f"tests/page-memo.{name}"
+        run(compiler, "web", code, "-o", d)
+        run(compiler, "build", code, "-o", f"{d}/native")
+        got = {run(compiler, "run", code), run(f"{d}/native"), run("node", "tests/page-memo.mjs", f"{d}/index.html")}
+        assert got == {"0,Infinity\n0,-Infinity\nNaN,NaN\nInfinity,0\n-Infinity,0\n"}, got
+    return "component arguments survive between renders"
+
+
+jobs["lists kept by a page"] = needs_node(page_memo)
 jobs["tests in tests/page"] = lambda: tests("tests/page")
 jobs["a page that changes"] = lambda: page("tests/page")
 jobs["tests in tests/page-events"] = lambda: tests("tests/page-events")
@@ -1228,7 +1242,7 @@ jobs["borrowed rows"] = borrowed_rows
 built_check = "code that is built into a program"
 jobs[built_check] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "steps", "--test", "no_memory").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "steps", "--test", "small", "--test", "no_memory").strip().splitlines()[-1]
 
 
 def timed(name, job):
@@ -1241,6 +1255,8 @@ failed = skips = 0
 # Like each test, each program we start gets 1 GB. Four simultaneous programs can't each take half the
 # computer, and tests on small computers get the same allowance. memory() also checks the actual default.
 os.environ["MAX_MEMORY"] = "1"
+# Other loops over small lists each time. The test names its seed if it fails.
+os.environ.setdefault("LOOPS_SEED", str(seed))
 # The live build can replace an empty target while the other build creates target/plain.
 # Make the parent before any of the builds start.
 if word in built_check:

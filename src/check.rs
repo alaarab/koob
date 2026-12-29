@@ -266,7 +266,7 @@ const F: Ty = Ty::Float;
 /// Builtins whose result is a list of what the table says.
 pub const LISTS: [&str; 2] = ["args", "list_files"];
 /// (name, parameters, result, effects, the runtime function's name after `rt_`)
-pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 40] = [
+pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 43] = [
     ("Date.now", &[], I, 1, "now"),
     ("sleep", &[I], Ty::Unit, 1, "sleep"),
     ("randomInt", &[I], I, 2, "random"),
@@ -300,6 +300,9 @@ pub const BUILTINS: [(&str, &[Ty], Ty, Effects, &str); 40] = [
     ("Math.exp", &[F], F, 0, "exp"),
     ("Math.log", &[F], F, 0, "ln"),
     ("Math.pow", &[F, F], F, 0, "pow"),
+    ("Math.lowestBit", &[I], I, 0, "lowest_bit"),
+    ("Math.highestBit", &[I], I, 0, "highest_bit"),
+    ("Math.countBits", &[I], I, 0, "count_bits"),
     ("noise", &[I], F, 0, "noise"),
     ("String.fromCodePoint", &[I], T, 0, "char"),
     ("isInt", &[T], Ty::Bool, 0, "is_int"),
@@ -1556,6 +1559,10 @@ impl<'p, 'a> Checker<'p, 'a> {
                 if (want, t) == (Ty::Int, Ty::Float) && divides(e) {
                     return err(e.line, "a division gives a number, and this is an int. Round it, as in `Math.floor(a / b)`".into());
                 }
+                // These take only ints, so another type for the variable would not help.
+                if let Some(op) = op.filter(|op| t == Ty::Float && (op.bits() || op.wraps())) {
+                    self.arithmetic(op, t, e.line)?;
+                }
                 if let (Kind::Var(n), Ty::Int, Ty::Float) = (&place.kind, want, t) {
                     let n = self.p.names.get(*n);
                     return err(s.line, format!("`{n}` is an int, because it starts as one, and this is a number. Declare it with `let {n}: number`"));
@@ -2004,7 +2011,7 @@ impl<'p, 'a> Checker<'p, 'a> {
     fn arithmetic(&self, op: Op, t: Ty, line: u32) -> Res<Ty> {
         match (op, t) {
             (_, Ty::Int) | (Op::Add, Ty::Text) => Ok(t),
-            (_, Ty::Float) if !op.bits() => Ok(t),
+            (_, Ty::Float) if !op.bits() && !op.wraps() => Ok(t),
             (_, Ty::Float) => err(line, format!("{} doesn't work on number. Use `int(x)` to drop the fractional part first", symbol(op))),
             (_, Ty::Bool) if op.bits() => err(line, format!("{} works on ints. For booleans there are `&&`, `||` and `!=`", symbol(op))),
             _ => err(line, format!("{} doesn't work on {}{}", symbol(op), self.p.show(t), self.open(t))),
@@ -2915,7 +2922,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                             Ty::Empty => empty.push((x, l)),
                             Ty::List(l) if item == Ty::Unit => item = p.types.item(l),
                             Ty::List(l) if p.types.item(l) == item => {}
-                            t => return err(x.line, format!("`...` needs a list of the same type, not {}", p.show(t))),
+                            t => return err(x.line, format!("`...` needs {} here, not {}", p.show(p.types.list_of(item)), p.show(t))),
                         }
                         x.ty.set(l.ty.get());
                         continue;
@@ -3067,7 +3074,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 match op {
                     Op::Eq | Op::Ne if !matches!(ta, Ty::Unit | Ty::Never | Ty::Empty) => Ty::Bool,
                     Op::Lt | Op::Le | Op::Gt | Op::Ge if matches!(ta, Ty::Int | Ty::Float | Ty::Text) => Ty::Bool,
-                    Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::BitAnd | Op::BitOr | Op::BitXor | Op::Left | Op::Right => self.arithmetic(*op, ta, e.line)?,
+                    Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::BitAnd | Op::BitOr | Op::BitXor | Op::Left | Op::Right | Op::AddWrap | Op::SubWrap | Op::MulWrap => self.arithmetic(*op, ta, e.line)?,
                     _ => return err(e.line, format!("{} doesn't work on {}{}", symbol(*op), p.show(ta), self.open(ta))),
                 }
             }
@@ -3429,5 +3436,5 @@ fn values(n: usize) -> String {
 }
 
 fn symbol(op: Op) -> &'static str {
-    ["`+`", "`-`", "`*`", "`/`", "`%`", "`==`", "`!=`", "`<`", "`<=`", "`>`", "`>=`", "`&&`", "`||`", "`&`", "`|`", "`^`", "`<<`", "`>>`"][op as usize]
+    ["`+`", "`-`", "`*`", "`/`", "`%`", "`==`", "`!=`", "`<`", "`<=`", "`>`", "`>=`", "`&&`", "`||`", "`&`", "`|`", "`^`", "`<<`", "`>>`", "`+%`", "`-%`", "`*%`"][op as usize]
 }

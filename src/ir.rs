@@ -21,7 +21,9 @@ pub enum Bin {
     // These are for numbers that are known to be fine.
     AddFast, SubFast, MulFast, DivFast, RemFast,
     /// A loop's unsigned trip count (end minus start, or zero) and its wrapping index offsets.
-    Distance, AddWrap, SubWrap,
+    Distance,
+    /// The lowest 64 bits of the result.
+    AddWrap, SubWrap, MulWrap,
     /// On all 64 bits. A shift is by 0 to 63, and to the right it keeps the sign.
     And, Or, Xor, Left, Right,
     Eq, Ne, Lt, Le, Gt, Ge,
@@ -30,7 +32,15 @@ pub enum Bin {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Un { Not, FNeg, FAbs, Sqrt, Floor, Ceil, ToFloat, ToSingle, Round }
+pub enum Un {
+    Not, FNeg, FAbs, Sqrt, Floor, Ceil, ToFloat, ToSingle, Round,
+    /// The place of a bit from 0 to 63, or 64 and -1 if there is none, and how many are set.
+    LowestBit, HighestBit, CountBits,
+}
+impl Un {
+    /// Whether the result is an Int.
+    pub fn gives_int(self) -> bool { matches!(self, Un::Not | Un::LowestBit | Un::HighestBit | Un::CountBits) }
+}
 
 /// A slot of an item: the type of the list, how far into the item, and how it is stored.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -63,6 +73,10 @@ pub enum Inst {
     Table(R, usize, usize),
     /// The address of the description of a list type.
     Desc(R, u32),
+    /// A place in the stack frame for a list with up to `room` items of `size` bytes. It has a
+    /// header only if something reads that. One that `varies` can also move to the heap, and its
+    /// address tells the runtime which of the two it is.
+    Stack { r: R, list: u32, room: i64, size: i64, header: bool, varies: bool },
     Copy(R, R),
     Bin(Bin, R, R, R, u32),
     Un(Un, R, R),
@@ -92,6 +106,12 @@ pub enum Inst {
     /// Counts all rounds of the loop right after it at once, from the first number up to the
     /// second. Only code that counts its steps needs it.
     Rounds(R, R),
+    /// Up to where a loop from the second to the third number can count before the steps are used up, or the third.
+    /// `budget` adds these two for the loop right after it, only in code that counts its steps.
+    Until(R, R, R),
+    /// Takes the steps of a loop where it is left: from its first number to the one it is at. At its limit (`true`) that
+    /// can be one more than there are, which stops the program.
+    Spent(R, R, bool, Option<u32>),
     Loop(Vec<Inst>, Option<u32>),
     Break,
     Continue,
@@ -158,7 +178,7 @@ impl Locs {
 }
 
 /// Runtime functions that aren't builtins: parameters and result, `i` or `f`.
-const INTERNAL: [(&str, &str, &str); 49] = [
+const INTERNAL: [(&str, &str, &str); 50] = [
     ("slice", "iii", "i"),
     ("slice_eq", "iiii", "i"),
     ("slice_list", "iiii", "i"),
@@ -178,6 +198,10 @@ const INTERNAL: [(&str, &str, &str); 49] = [
     ("insert", "iii", "i"),
     ("retain", "i", ""),
     ("release", "i", ""),
+    // For lists in the stack frame, see `small`.
+    ("keep", "i", ""),
+    ("leave", "i", ""),
+    ("copy_words", "iii", ""),
     ("list", "ii", "i"),
     ("reuse", "ii", "i"),
     ("cut", "ii", "i"),
@@ -190,8 +214,6 @@ const INTERNAL: [(&str, &str, &str); 49] = [
     ("fail", "ii", ""),
     ("last", "i", "i"),
     ("concat", "ii", "i"),
-    ("concat_copy", "ii", "i"),
-    ("concat_item", "ii", "i"),
     ("text_eq", "ii", "i"),
     ("text_cmp", "ii", "i"),
     ("int_text", "i", "i"),
@@ -321,6 +343,9 @@ fn given_body(p: &Program, i: usize, at: i64) -> Body {
 fn inline(name: &str) -> Option<Un> {
     Some(match name {
         "sqrt" => Un::Sqrt,
+        "lowest_bit" => Un::LowestBit,
+        "highest_bit" => Un::HighestBit,
+        "count_bits" => Un::CountBits,
         _ => return None,
     })
 }
@@ -574,7 +599,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         if float { self.round(r) } else { r }
     }
     fn un(&mut self, op: Un, a: R) -> R {
-        let r = self.reg(!matches!(op, Un::Not));
+        let r = self.reg(!op.gives_int());
         let op = if op == Un::ToFloat && self.p.single { Un::ToSingle } else { op };
         self.emit(Inst::Un(op, r, a));
         if op == Un::Sqrt { self.round(r) } else { r }
@@ -1376,8 +1401,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             self.done_all(&indices);
             let old = self.read(&home, ty);
             let new = if ty == Ty::Text {
-                let name = if matches!(home, Home::Memory(..)) { "concat_item" } else { "concat_copy" };
-                self.runtime(name, vec![old.regs[0], v.regs[0]], false)
+                self.runtime("concat", vec![old.regs[0], v.regs[0]], false)
             } else {
                 self.arithmetic(op, &old, &v, line)
             };
@@ -1445,7 +1469,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             return;
         }
         let new = if ty == Ty::Text {
-            let new = self.runtime("concat_copy", vec![old.regs[0], v.regs[0]], false);
+            let new = self.runtime("concat", vec![old.regs[0], v.regs[0]], false);
             self.done(&v);
             new
         } else {
@@ -1734,7 +1758,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                     return self.owned(b, Ty::Text);
                 }
                 let v = self.all_with(&[a, b], &[Ty::Text, Ty::Text], |i| i == 0);
-                let r = self.runtime("concat_copy", vec![v[0].regs[0], v[1].regs[0]], false);
+                let r = self.runtime("concat", vec![v[0].regs[0], v[1].regs[0]], false);
                 self.done(&v[1]);
                 Val { ty: Ty::Text, regs: vec![r], owned: true }
             }
@@ -1762,7 +1786,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                         }
                     }
                 }
-                if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem) || op.bits() {
+                if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem) || op.bits() || op.wraps() {
                     let r = self.arithmetic(*op, &v[0], &v[1], e.line);
                     return self.val(v[0].ty, r);
                 }
@@ -1998,6 +2022,9 @@ impl<'p, 'a> Lower<'p, 'a> {
     }
     fn arithmetic(&mut self, op: Op, a: &Val, b: &Val, line: u32) -> R {
         let i = op as usize;
+        if op.wraps() {
+            return self.bin([Bin::AddWrap, Bin::SubWrap, Bin::MulWrap][i - Op::AddWrap as usize], a.regs[0], b.regs[0], 0);
+        }
         if op.bits() {
             let mut b = b.regs[0];
             if matches!(op, Op::Left | Op::Right) {
@@ -2443,7 +2470,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 let mut regs: Vec<R> = vals.iter().map(|v| v.regs[0]).collect();
                 if let Some(op) = inline(name) {
                     let r = self.un(op, regs[0]);
-                    return self.val(Ty::Float, r);
+                    return self.val(ret, r);
                 }
                 if CAN_FAIL.contains(&name) {
                     let loc = self.loc(line);

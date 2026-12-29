@@ -44,3 +44,39 @@ fn same_bits_as_rust() {
         }
     }
 }
+
+/// Live code has a shorter way for a limit that is a constant, and for a Float that becomes an Int.
+#[test]
+fn limits_by_a_constant_and_whole_numbers() {
+    let limits = ["0.0", "-0.0", "1.0", "-2.5", "0.0 / 0.0", "1.0 / 0.0", "-1.0 / 0.0"];
+    let known = [0.0, -0.0, 1.0, -2.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    for bits in [32, 64] {
+        let each = |f: &str| limits.map(|k| format!("Math.{f}(x, {k}), Math.{f}({k}, x)")).join(", ");
+        let code = format!("const FLOAT_BITS = {bits}
+            function limits(x: number): number[] {{ return [{}, {}] }}
+            function whole(x: number): int[] {{ return [int(x), Math.floor(x), Math.ceil(x), Math.trunc(x)] }}", each("min"), each("max"));
+        let file = std::env::temp_dir().join(format!("limits-{bits}-{}.{NAME}", std::process::id()));
+        std::fs::write(&file, code).unwrap();
+        let s = Script::load(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        for x in [0.0, -0.0, 1.0, 1.5, -1.5, -2.5, -3.0, 0.4999, 16777216.0, 1e10, 9.3e18, -9.3e18, 1e30, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let x = if bits == 32 { x as f32 as f64 } else { x };
+            let got = s.call("limits", [x.into()]).unwrap();
+            for (i, min) in [true, false].into_iter().enumerate() {
+                for (j, k) in known.into_iter().enumerate() {
+                    let want = if x.is_nan() || k.is_nan() { f64::NAN }
+                        else if x == k { if x.is_sign_negative() == min { x } else { k } }
+                        else if (x < k) == min { x } else { k };
+                    for side in 0..2 {
+                        let g = got.get(&(i * 14 + j * 2 + side).to_string()).unwrap().float();
+                        assert!(g.to_bits() == want.to_bits() || g.is_nan() && want.is_nan(), "{bits} bits, min {min}: {x:?} and {k:?} gave {g:?}");
+                    }
+                }
+            }
+            let got = s.call("whole", [x.into()]).unwrap();
+            for (k, want) in [x, x.floor(), x.ceil(), x.trunc()].into_iter().enumerate() {
+                assert_eq!(got.get(&k.to_string()).unwrap().int(), want as i64, "{bits} bits, {k}: {x:?}");
+            }
+        }
+    }
+}

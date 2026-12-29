@@ -280,3 +280,48 @@ function empty(): int[] { return [] }
     drop((w, old, empty, changed, alias, list));
     assert_eq!(Script::live(), before);
 }
+
+/// Live code reads a field where its value is first needed, but never after a write that could change it.
+/// Only `w` holds the list, so each write goes to the very place that was read before.
+#[test]
+fn a_field_read_before_a_write_keeps_its_old_value() {
+    let s = load("read-before-write", "type Spot = { a: int, b: int }
+        type Board = { us: Spot[], n: int }
+        function board(): Board { return { us: [{ a: 1, b: 7 }, { a: 2, b: 8 }], n: 5 } }
+        function store(ref w: Board, i: int, n: int): int {
+            const u = w.us[i]
+            w.us[n].b = 50
+            if (u.a == n) return -1
+            return u.b
+        }
+        function add(ref w: Board, n: int) { w.us[n].b += w.n }
+        function called(ref w: Board, i: int, n: int): int {
+            const u = w.us[i]
+            add(w, n)
+            if (u.a == n) return -1
+            return u.b
+        }
+        function looped(ref w: Board, stop: int): int {
+            let sum = 0
+            for (let i = 0; i < w.us.length; i++) {
+                const u = w.us[i]
+                w.us[i].b = 100
+                if (u.a == stop) break
+                sum += u.b
+            }
+            return sum
+        }
+        function test_store(i: int, n: int): int { let w = board(); const x = store(w, i, n); return x * 1000 + w.us[n].b }
+        function test_called(i: int, n: int): int { let w = board(); const x = called(w, i, n); return x * 1000 + w.us[n].b }
+        function test_looped(stop: int, n: int): int { let w = board(); const x = looped(w, stop); return x * 1000 + w.us[n].b }");
+    let wrong: Vec<_> = [
+        // The old value, and after it what the write left.
+        ("store", 0, 0, 7050), ("store", 1, 1, 8050), ("store", 0, 1, -1000 + 50),
+        ("called", 0, 0, 7012), ("called", 1, 1, 8013), ("called", 0, 1, -1000 + 13),
+        ("looped", 9, 1, 15100), ("looped", 2, 1, 7100),
+    ].into_iter().filter_map(|(f, a, b, want)| {
+        let got = s.call(&format!("test_{f}"), [a.into(), b.into()]).unwrap().int();
+        (got != want).then(|| format!("{f}({a}, {b}) gave {got}, not {want}"))
+    }).collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

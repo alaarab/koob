@@ -49,7 +49,9 @@ test("Space lifts once", () => {
 ## Programs
 
 `koob new` creates, tests and runs a game. `koob new app` starts a CLI project. `koob run .` calls `main()`. `koob build . -o app` builds it.
-Memory defaults to half of RAM. Set `MAX_MEMORY` in GB.
+Memory defaults to half of RAM. On Linux, Koob also accounts for detected cgroup limits.
+If your Rust host runs third-party scripts or row rules, set `MAX_MEMORY` in GB before starting the host
+to give them a smaller budget, for example `MAX_MEMORY=0.25` for 256 MiB.
 
 ```js
 type Item = { name: string, price: number, tags: string[] }
@@ -82,13 +84,42 @@ function main() uses Console {
   Guard invalid indexes and missing keys to avoid stopping, e.g. `m[k] ?? fallback`.
 - **Large objects use the same syntax as small ones.** Group fields by what belongs together, as in TypeScript.
   A value, a call's arguments and its results can each use up to 65,535 slots, including nested fields. A list takes one slot,
-  a map takes two, and a result includes the new values of `ref` parameters. Lists are useful for many items of the same type.
+  a map takes two, and a result includes the new values of `ref` parameters. Swapping two large objects in a loop can take
+  about four times as long to compile when you double their slot count. Use a list for many items of the same type.
 - A `const` outside a function can hold any value, including a table like `const COLORS = [1, 2]`.
   As in TypeScript, give the name a type when the value alone doesn't say enough, as in
   `const COST: Record<string, int> = { tea: 5 }`. The compiler computes it once. It can call functions
   without effects and use constants declared later. A cycle or a failed calculation stops the build.
   To change a copy, write `let colors = COLORS`. Saving an edit changes what the running game reads
   from `COLORS`. Copies already in the state keep their old values.
+## What a hot loop costs
+
+Reading an item copies nothing, whatever its size. Rough machine instructions per round, from a built program with 1,000 records:
+
+| In the loop | Cost |
+| --- | ---: |
+| `xs[i].a`, `const e = xs[i]`, `total(xs[i])`, `for (const e of xs)` | 7 to 34, by how many fields are used |
+| `xs[i].a++`, `hit(xs[i])` with `ref`, `xs[i] = { ...e, a: 1 }` | 9 to 27 |
+| `xs[i].path[0]++` | 17 |
+| `let e = xs[i]`, `e.path[0]++`, `xs[i] = e` | 150, copies `path` |
+| `out.push(x)`, `text += "x"` | 2 to 48 |
+| `let sums = [0, 0, 0, 0]`, then two changes and two reads | 24 |
+| `m[key]` in a map | 34 to 55 with int keys, 150 to 220 with text keys. An item of a list takes 7 |
+| `out.shift()`, `text = "x" + text` | grows with the length |
+| `const old = world`, then `world.xs[i].a++` | 31,000, copies all of `xs` |
+
+- A small list that stays in the function costs no memory from the heap: `let sums = [0, 0, 0, 0]` in a loop, a copy of it, or a list that grows
+  to a few items. Its items have to be numbers, booleans or records of those, up to 512 bytes in all. It may go to functions that only read it.
+  One that grows starts with room for 256 bytes, and all of them in one function together get 2 KB.
+  One that is returned, stored in a record or list, or used in a function that calls itself is an ordinary list.
+- Change the place itself, or pass it to a `ref` parameter. A list or text that something else still holds is copied at the first change.
+  Take an old state once before the loop. After that first copy, changes are cheap again.
+- `let e = xs[i]` is a copy of its own. `xs[i] = e` at the end also undoes what a function wrote to `xs[i]` in between.
+- For the least of a list, loop once or use `minIndexBy`. `sortBy(...)[0]` sorts everything.
+- For a queue, keep `let head = 0` and read `queue[head]`. `head++` is a statement of its own.
+- In pair loops, first test what is cheap and rules out most. Sort into cells or keep sets in an int when lists get long.
+- `koob test --profile` and `koob run --profile` show the time by function and line.
+
 ## Evaluation order
 
 A call to a function you define evaluates its arguments once each, from left to right. In `a.f(b)`, `a` comes first.
@@ -117,6 +148,9 @@ test("reading in order", () => {
 `/` returns number. `1 / 0` gives `Infinity`, `-1 / 0` gives `-Infinity`, `0 / 0` gives `NaN`.
 `Math.trunc(a / b)` and `Math.floor(a / b)` give exact integer quotients of ints. `%` follows the dividend's sign.
 Integer overflow and integer division by zero stop execution. `& | ^ ~ << >>` operate on 64 bits. Mask for 32.
+`+% -% *%` keep the lowest 64 bits instead of stopping, for hashes and random numbers: `h = (h ^ byte) *% 0x100000001b3`. Also `+%= -%= *%=`.
+`Math.lowestBit(x)` and `Math.highestBit(x)` give the place of a bit from 0 to 63, or 64 and -1 for `x == 0`. `Math.countBits(x)` counts those that are set.
+An int can hold a set of 64 members: `while (set != 0) { visit(Math.lowestBit(set)); set &= set -% 1 }`.
 
 ```js
 const FLOAT_BITS = 32
@@ -200,6 +234,7 @@ Keep entry points in one file that nobody imports.
 - Lists have `length`, `push(x)`, `pop()`, `shift()`, `splice(i,count,...items)` (statement), `slice(from,to)`, `at(-1)`.
   Negative positions in splice, slice and at count from the end. `indexOf(x)` and `findIndex(x => ...)` return -1 on miss.
   `minIndexBy(x => x.steps)` gives the first least numeric key’s index or -1 for an empty list.
+  For n equal values, `push` in a loop: `let seen: boolean[] = []`, `for (let i = 0; i < n; i++) seen.push(false)`.
   `includes` finds NaN. `map filter some every sum forEach` take one item per call, no index. `reduce((a,x) => ...,start)`, `join(",")`.
 - `sort()`, `sortBy(x => -x.score)` and `reverse()` change the list as statements, give copies as expressions.
   Stable sorts accept numeric or string keys, or `sort((a,b) => b.score - a.score || a.name.localeCompare(b.name))`.
@@ -253,7 +288,8 @@ world = candidate;
   To accept losses after reviewing the error, retry with `{ allowLoss: true }`. The call returns the loss messages.
 - Saves start with `state` and format byte 2. Earlier development saves are rejected.
   The bytes use UTF-8, variable-length signed integers and little-endian floating-point bits at the program's precision.
-  Changing to 32-bit numbers rounds saved numbers to that precision.
+  Restoring a save with `FLOAT_BITS = 32` rounds saved numbers to that precision.
+  A value such as `1e300` becomes infinity without a warning.
   A checksum catches accidents. Check the values yourself before trusting another player's save.
   The file and the allocation budget are each limited to 64 MiB, with a smaller budget for small inputs and a depth limit of 500. Shared lists are written once per occurrence.
 

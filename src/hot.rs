@@ -64,6 +64,7 @@ impl Unit {
         let bytes = 8 * (args.len() + results.len()).max(1) as u32;
         let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
         for (i, &arg) in args.iter().enumerate() {
+            let arg = resize(b, arg, F64);
             b.ins().stack_store(I64, arg, slot, i as i32 * 8);
         }
         let from = b.ins().stack_addr(I64, slot, 0);
@@ -75,7 +76,9 @@ impl Unit {
         let sig = b.import_signature(signature);
         b.ins().call_indirect(sig, entry, &[from, to, heap, location]);
         let values: Vec<_> = results.iter().enumerate().map(|(i, r)| {
-            b.ins().stack_load(I64, r.value_type, slot, (args.len() + i) as i32 * 8)
+            let kind = if r.value_type == F32 { F64 } else { r.value_type };
+            let v = b.ins().stack_load(I64, kind, slot, (args.len() + i) as i32 * 8);
+            resize(b, v, r.value_type)
         }).collect();
         b.ins().return_(&values);
 
@@ -274,7 +277,13 @@ impl Library {
         let fd = unsafe { memfd_create(c"live".as_ptr(), MFD_CLOEXEC) };
         if fd < 0 { return None; }
         let file = unsafe { File::from_raw_fd(fd) };
+        // This code only ever runs on this computer. The same instructions as in an executable, if it has them.
+        #[cfg(target_arch = "x86_64")]
+        let newer = is_x86_feature_detected!("sse4.2") && is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("popcnt") && is_x86_feature_detected!("cmpxchg16b");
+        #[cfg(not(target_arch = "x86_64"))]
+        let newer = false;
         let mut child = Command::new(std::env::var_os("CLANG").unwrap_or_else(|| "clang".into()))
+            .args(newer.then_some("-march=x86-64-v2"))
             .args(["-O3", "-std=gnu11", "-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing",
                    "-fno-omit-frame-pointer", "-fPIC", "-shared", "-nostdlib", "-x", "c", "-", "-o", "/proc/self/fd/1"])
             .stdin(Stdio::piped()).stdout(file.try_clone().ok()?).stderr(if cfg!(test) { Stdio::inherit() } else { Stdio::null() }).spawn().ok()?;

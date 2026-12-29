@@ -75,10 +75,10 @@ class Gen:
         k = rnd.randrange(13)
         a = lambda: self.expr("int", d - 1)
         if k == 11:
-            return f"({a()} {rnd.choice('&|^')} {a()})"
+            return f"({a()} {rnd.choice(['&', '|', '^', '+%', '-%', '*%'])} {a()})"
         if k == 12:
             by = rnd.choice(["1", "4", "16", "63", a()])
-            return rnd.choice([f"({a()} << {by})", f"({a()} >> {by})", f"~{a()}", f"({a()} & {rnd.choice(['1', '255', '0xffffffff', '-1'])})", f"({a()} | 0)"])
+            return rnd.choice([f"({a()} << {by})", f"({a()} >> {by})", f"~{a()}", f"({a()} & {rnd.choice(['1', '255', '0xffffffff', '-1'])})", f"({a()} | 0)", f"Math.{rnd.choice(['lowestBit', 'highestBit', 'countBits'])}({a()})"])
         if k < 4:
             return f"({a()} {rnd.choice('+-*')} {a()})"
         if k == 4:

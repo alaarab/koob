@@ -56,6 +56,9 @@ target/release/koob build examples/count -o count
 cargo run --release --example engine
 ```
 
+On x86-64, an executable from `koob build` needs a processor with x86-64-v2, which Intel has had since about 2009 and AMD since 2011.
+An older one stops it with "illegal instruction".
+
 - `examples/squeeze` is a game for touch and mouse. Its tests include a player that plays it.
 - `examples/rocks` is a game for two thumbs, or a keyboard and a mouse, with pictures.
 - `examples/swarm` has 20,000 bugs on screen that push each other away.
@@ -350,7 +353,9 @@ replays/tap.play: first difference at tick 26, different final state
 The line points to an edited definition. The comparison can't tell which edit caused the
 difference or what would happen after a move that no replay tried.
 Tick 0 is the result of `start()`. Impact compares the actual values there, after each step
-(60 per second) and after each `set`. It matches fields and enum cases by name. It also
+(60 per second) and after each `set`. It matches fields and enum cases by name.
+It compares map keys in the order returned by `Object.keys`. Reordering enum cases
+can change that order even when each key still has the same value. Impact also
 compares a pure `result(world)` function when present, the canvas size and commands from
 `draw(world)`, and console output such as `show`. Automatic draws leave the clock and random
 sequence alone. The report gives the first differing path and values for each recording.
@@ -443,7 +448,9 @@ its subfolders. Koob checks your changes while you type, using unsaved edits in 
   across files. Renaming an import alias keeps the exported name. Renaming an export keeps
   existing aliases. Open a folder that includes all callers. For a shared name, the editor
   checks each program that reads a changed file before and after the proposed edits. For a local
-  variable, it checks just that program. A local can have the same name as an unrelated field.
+  variable, it checks just that program. The same goes for a parameter, unless its function is
+  exported and a tag such as `<Card title="Koob" />` in some file could name it. Then it checks each program too.
+  A local can have the same name as an unrelated field.
   If a name would refer to a different definition, a caller would break or a link or unreadable
   file prevents a safe check, the editor stops and tells you where. Review callers outside the
   workspace separately.
@@ -485,9 +492,11 @@ same after a save and restore. Parsing an integer, moving map entries and copyin
 a write can still take time without using steps. A call that runs out of steps reports `took too long`.
 The next call starts with the full budget.
 
-Passing, returning or storing a text costs no extra steps. When the compiler can reuse a text,
-appending to it costs one step for every 256 bytes added. Otherwise it counts both parts and
-rounds down to whole blocks of 256 bytes. Putting a piece in front, returning `s + x`
+Passing, returning or storing a text costs no extra steps. An append makes a text. Appending to that one again
+in the same call, while nothing else holds it, costs one step for every 256 bytes added, also deep in a state, as in
+`s.docs[0].sections[0].body += line`. Every other append counts both parts and rounds down to whole blocks of 256 bytes.
+So the first append in each call pays for the whole text once. That includes a text that `slice`, `join` or
+another function just made, and one that another variable, list or older state holds too. Putting a piece in front, returning `s + x`
 from a function, writing `xs[0] = xs[0] + x` and returning `{ ...b, out: b.out + x }` from a
 function all copy the growing text. In a long loop, use `s += x` or gather the pieces and join once.
 

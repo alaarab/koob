@@ -12,10 +12,13 @@ enough = Enough(seconds, rounds=30)
 rounds = edits = 0
 with tempfile.TemporaryDirectory() as d:
     values = [1] * FILES
+    # The last save before each look has a test of its own, which fails. Without it the result from before all these saves
+    # can be the right one again, and what comes out in between looks like a save that was missed.
+    marks = [None] * FILES
 
     def save(i):
         path = pathlib.Path(d, f"m{i}.{pathlib.Path(compiler).name}")
-        code = f"function f{i}(): int {{ return {values[i]} }}\ntest(\"t{i}\", () => {{ expect(f{i}() + f{(i + 1) % FILES}() * 0 == 1) }})\n" + "// more\n" * 500
+        code = f"function f{i}(): int {{ return {values[i]} }}\ntest(\"t{i}\", () => {{ expect(f{i}() + f{(i + 1) % FILES}() * 0 == 1) }})\n" + (f"test(\"{marks[i]}\", () => {{ expect(1 == 2) }})\n" if marks[i] else "") + "// more\n" * 500
         how = rng.randrange(3)
         if how == 0:
             path.write_text(code)
@@ -42,12 +45,11 @@ with tempfile.TemporaryDirectory() as d:
     for i in range(FILES):
         save(i)
     w = subprocess.Popen([compiler, "watch", d], stdout=subprocess.PIPE, text=True)
-    results, heard = [], [time.time()]
+    results = []
 
     def listen():
         failed = set()
         for line in w.stdout:
-            heard[0] = time.time()
             if m := re.match(r"FAIL (\S+)", line):
                 failed.add(m[1])
             elif " cached. " in line:
@@ -57,13 +59,15 @@ with tempfile.TemporaryDirectory() as d:
     threading.Thread(target=listen, daemon=True).start()
     try:
         while enough.more(rounds=rounds):
-            for _ in range(rng.randrange(1, 6)):
+            count = rng.randrange(1, 6)
+            for k in range(count):
                 i = rng.randrange(FILES)
                 values[i] = rng.randrange(1, 4)
+                marks[i] = f"mark{edits}" if k == count - 1 else None
                 save(i)
                 edits += 1
                 time.sleep(rng.random() * 0.012)
-            want = {f"t{i}" for i in range(FILES) if values[i] != 1}
+            want = {f"t{i}" for i in range(FILES) if values[i] != 1} | {m for m in marks if m}
             stop = time.time() + 3
             while time.time() < stop and not (results and results[-1] == want):
                 time.sleep(0.001)

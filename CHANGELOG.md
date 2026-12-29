@@ -1,5 +1,30 @@
 # Changes
 
+## 0.1.7
+
+- **Rules that do a lot of small work are faster**, most of all in live code. There is nothing to write for it:
+  - Small lists of numbers, booleans or records of those that stay in one function no longer need the heap, such as `let sums = [0, 0, 0, 0]` in a loop,
+    a copy of it, or a short list that grows. Rules that fill such tables take about half the instructions.
+  - In live code, 32-bit floats stay 32 bits between functions, limits by a constant and turning a number into an int need no call,
+    a field is read where it is first needed, and `&&`, `||` and `!` jump straight to their branch.
+  - Small choices in a loop, such as those in Collatz, run without a branch in live code too, about 40 percent faster there.
+  - Rules called from Rust count the steps of most innermost `for` loops once, where the loop ends, also if it ends early. The counts are the same as before.
+  - Rules built into a Rust program add to lists and take off their last item without a call into the library.
+    If that program is built for x86-64-v2 or newer, its rules are too.
+  - Comparing two lists of numbers with `==` is faster.
+- **New: arithmetic that wraps around.** `a +% b`, `a -% b` and `a *% b` keep the lowest 64 bits of an int instead of stopping on overflow,
+  for hashes, checksums and random numbers. `+%=`, `-%=` and `*%=` change a place.
+- **New: the bits of an int.** `Math.lowestBit`, `Math.highestBit` and `Math.countBits`, for sets of units or cells.
+- The guide says [what a hot loop costs](GUIDE.md#what-a-hot-loop-costs): which ways to read and change an item are cheap, and which copy a list each round.
+- **Changed for a host with a fixed step limit:** an append takes steps for the added bytes only if an earlier append in the same call made the text and
+  nothing else holds it, also deep in a state, as in `s.docs[0].sections[0].body += line`. Every other append counts the whole text, including the
+  first one to a text from `slice`. A call that really copies large texts many times can now run out where 0.1.6 finished.
+  With the default limit that takes about 25 GB of copies, such as 25,600 appends to separate copies of a million bytes.
+- **Changed: some functions that call themselves can go less deep** before the error about the stack, because each call keeps more there.
+  In rules built into Rust, a function with a counted loop fits up to a third fewer calls inside of each other. In live code, one with a small list fits about a quarter fewer.
+- The editor renames a parameter of an exported function without checking other programs, unless a tag in some file could name it.
+- `xs[at++]` says that `++` is a statement, and `[...ints, 1].join()` names the list of strings that it needs.
+
 ## 0.1.6
 
 - Renaming a shared name checks every affected program in the workspace before offering edits.

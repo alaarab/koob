@@ -26,6 +26,11 @@ path = "src/threads.rs"
 name = "copies"
 path = "src/copies.rs"
 
+[[bin]]
+name = "save"
+path = "src/save.rs"
+required-features = ["live"]
+
 [dependencies]
 koob = { path = "../..", default-features = false }
 

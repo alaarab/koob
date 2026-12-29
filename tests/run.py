@@ -590,7 +590,7 @@ def imports():
         write("app/main", 'import { answer } from "../lib"\ntest("x", () => { expect(answer).toBe(1) })\n')
         results = queue.Queue()
         with subprocess.Popen([compiler, "watch", "."], cwd=d / "app", stdout=subprocess.PIPE, text=True) as watcher:
-            threading.Thread(target=lambda: [results.put(line) for line in watcher.stdout if " cached. " in line], daemon=True).start()
+            threading.Thread(target=lambda: [results.put(line) for line in watcher.stdout if " cached. " in line or "UTF-8" in line or "already" in line], daemon=True).start()
             try:
                 assert "0 failed" in results.get(timeout=15)
                 # Saved again until it is seen, because the first can come before the folder is watched.
@@ -605,13 +605,11 @@ def imports():
                     raise AssertionError("didn't see a change outside of the folder")
                 # After a file that can't be read, what it imported is still no file of this program.
                 (d / f"app/main.{name}").write_bytes(b"\xff\xfe")
-                time.sleep(0.5)
+                while "UTF-8" not in results.get(timeout=15):
+                    pass
                 write("app/main", 'const answer = 1\ntest("y", () => { expect(answer).toBe(1) })\ntest("z", () => { expect(true) })\n')
-                for _ in range(5):
-                    if "0 failed, 2 passed" in results.get(timeout=5):
-                        break
-                else:
-                    raise AssertionError("an imported file became one of the program")
+                while "0 failed, 2 passed" not in (line := results.get(timeout=15)):
+                    assert "already" not in line, "an imported file became one of the program: " + line
             finally:
                 watcher.kill()
                 watcher.wait(timeout=5)

@@ -124,7 +124,7 @@ Reading an item copies nothing, whatever its size. Rough machine instructions pe
 
 A call to a function you define evaluates its arguments once each, from left to right. In `a.f(b)`, `a` comes first.
 
-Reading `a[i]` takes `a` first, so if working out `i` changes `a`, the read still sees the old list. `a[i] = b` and `a[i] += b` work out `i` first and change the list as it is then.
+Reading `a[i]` takes `a` first, so if working out `i` changes `a`, the read still sees the old list. A store works out `i` first and then changes the current list. `a[i] += b` reads the item after `i` and before `b`.
 In `rows[f()] = g()`, and with `+=`, `push` and `splice`, the place comes first and then the value. The place is checked when the value is stored in it.
 `&&` and `||` skip the right side when the left side decides the result. A conditional `c ? a : b` evaluates only the chosen branch.
 

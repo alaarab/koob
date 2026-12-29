@@ -6,7 +6,7 @@
 
 - **Fixed.** Empty lists and maps or code after a `return` could cause a wrong result or a crash, and a page could skip a call inside an empty spread.
   A choice between empty maps can now go on either side of `==` when the other side gives the map its type.
-- Koob now rejects lists used as maps and choices that mix `[]` and `{}` where a list or map is required.
+- Koob now rejects an empty list made with `...` where a map is required, and choices mixing `[]` and `{}` whose type comes only from a later branch or the other side of `==`.
 - A host that reads the step count after an error can see fewer steps than a call took if it failed inside a short `while` loop, as it already could in a `for` loop.
   Calls that finish count the same as before, and the limit stops them at the same place.
 - With `CLANG` set, Koob no longer keeps compiled pieces between builds. A script in place of the compiler can change its flags, so Koob compiles the pieces again and repeated builds take longer.

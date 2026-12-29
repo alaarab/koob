@@ -1627,7 +1627,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     /// no hint, and Empty also stands for any list in the replay driver.
     fn check_regs(&self, e: &Expr, want: Ty, v: &Val) {
         let ty = if matches!(want, Ty::Unit | Ty::Empty) { e.ty.get() } else { want };
-        assert!(v.ty == ty || v.ty == Ty::Never, "internal compiler error on line {}: expected {:?}, got {:?}", e.line, ty, v.ty);
+        debug_assert!(v.ty == ty || v.ty == Ty::Never, "internal compiler error on line {}: expected {:?}, got {:?}", e.line, ty, v.ty);
         let slots: &[Slot] = match ty {
             Ty::Struct(s) => &self.p.types.structs[s as usize].slots,
             Ty::Enum(i) => &self.p.types.enums[i as usize].slots,

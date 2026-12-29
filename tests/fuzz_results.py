@@ -120,7 +120,8 @@ function emptyLists(): string {{
   const same = [...[...match (count(n)) {{ _ => [] }}]] == empty
   const m: Record<int, int> = {{}}
   const maps = (n == 1 ? {{}} : {{}}) == m
-  return [xs.length, ys.length, same ? n : -1, afterReturn(!maps, {{ 0: 3 }}), afterReturn(maps, m)].map(x => String(x)).join()
+  const rows: int[][] = match (n) {{ 1 => [[3]], _ => {{ return "unexpected"; [1].map(x => []) }} }}
+  return [xs.length, ys.length, same ? n : -1, afterReturn(!maps, {{ 0: rows[0][0] }}), afterReturn(maps, m)].map(x => String(x)).join()
 }}
 """
     return code, "emptyLists()", "0,0,1,3,7"

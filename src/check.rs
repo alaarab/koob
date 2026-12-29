@@ -1302,6 +1302,7 @@ struct Checker<'p, 'a> {
     generic: Option<usize>,
     /// Whether this is inside `x => value`.
     each: bool,
+    dead_tail: bool,
     /// Whether the next expression will be rounded, so a division of two ints can stay exact.
     whole: bool,
     /// What the next call says its type parameters are.
@@ -1402,7 +1403,7 @@ impl<'a> Program<'a> {
 
 impl<'p, 'a> Checker<'p, 'a> {
     fn new(p: &'p Program<'a>, file: usize, ret: Ty, allowed: Effects, owner: String) -> Self {
-        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, constant: 0, loops: 0, of: None, generic: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
+        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, constant: 0, loops: 0, of: None, generic: None, each: false, dead_tail: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
     }
     fn reference(&self, line: u32, target: Global) {
         let Some(uses) = &self.p.references else { return };
@@ -1511,7 +1512,15 @@ impl<'p, 'a> Checker<'p, 'a> {
         }
         let ends = b.first_exit().is_some();
         let t = match &b.tail {
-            Some(e) => self.expr(e, if ends { Ty::Never } else { want })?,
+            Some(e) if ends => {
+                // Keep the type hint, but never generate code for an arrow in a dead tail.
+                let old = (self.dead_tail, self.of.take());
+                self.dead_tail = true;
+                let result = self.expr(e, want);
+                (self.dead_tail, self.of) = old;
+                result?
+            }
+            Some(e) => self.expr(e, want)?,
             None => Ty::Unit,
         };
         self.vars.truncate(depth);
@@ -2926,12 +2935,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                         x.ty.set(l.ty.get());
                         continue;
                     }
-                    // A dead tail like `return 9; [[]]` needs no item layout.
-                    let dead = want == Ty::Never && item == Ty::Unit;
-                    let t = self.expr(x, if dead { Ty::Never } else { item })?;
-                    if dead && t == Ty::Empty {
-                        continue;
-                    }
+                    let t = self.expr(x, item)?;
                     if item == Ty::Unit {
                         if matches!(t, Ty::Unit | Ty::Never | Ty::Empty) {
                             return err(x.line, "this list's type isn't clear. Give it a name and a type".into());
@@ -2948,7 +2952,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                     }
                 }
                 if item == Ty::Unit {
-                    if matches!(want, Ty::Map(_)) {
+                    if matches!(want, Ty::Map(_)) && (items.is_empty() || !self.dead_tail) {
                         return err(e.line, "an empty map is `{}`".into());
                     }
                     return Ok(Ty::Empty);

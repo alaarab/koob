@@ -938,3 +938,17 @@ test("a", () => { const xs: Record<string, int>[] = [1].map(x => [...[]])
 const M: Record<string, int> = [...[]]
 test("a", () => { expect(M.length == 0) })
 => 1: an empty map is `{}`
+---
+function f(): int { return 1; nope }
+=> 1: there is no variable `nope`
+---
+function f(): Record<int, int> { return {}; [] }
+=> 1: an empty map is `{}`
+---
+function f(k: int): Record<int, int> {
+  return match (k) {
+    0 => { return {}; [...[]] }
+    _ => [...[]]
+  }
+}
+=> 4: an empty map is `{}`

@@ -189,7 +189,7 @@ const next = async (query, end = Date.now() + 20000) => {
   assert.equal(status, 403);
   // An HTML page keeps its DOM on a test-only save, including when a
   // failure clears. A style edit still has to replace the page.
-  const beforeApp = await page.evaluate(() => version);
+  const [beforeApp, gameShown] = await page.evaluate(() => [version, shown]);
   await page.close();
   unlinkSync(replay);
   const app = `type App = { n: int }
@@ -200,7 +200,8 @@ test("extra", () => { expect(true) })`;
   let after = beforeApp;
   for (const end = Date.now() + 20000;;) {
     assert(Date.now() < end, "no update for the new page");
-    const update = await next(after, end);
+    // The save can be read while the file is still empty. Who shows nothing then gets the last good game, which is the old one.
+    const update = await next(`${after}&game=${gameShown}`, end);
     if (!update) continue;
     if (update.game) break;
     after = update.version;

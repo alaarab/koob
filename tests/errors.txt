@@ -989,3 +989,8 @@ function view(app: ): Html { return <main/> }
 ---
 test("a", () => { return; console.log("x") })
 => 1: `console.log` uses Console, but this test doesn't say so. Fake it with
+---
+test("a", () => {
+  const x = match (1) { 0 => { return; console.log("x") }, _ => 1 }
+})
+=> 2: `console.log` uses Console, but this test doesn't say so. Fake it with

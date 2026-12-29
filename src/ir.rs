@@ -58,7 +58,7 @@ const TEXT: u32 = u32::MAX;
 
 /// One packed operation. Load and Store use the current index in a list.
 /// Arithmetic operands are positions in this sequence, in evaluation order.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Packed {
     Load(R),
     Splat(R),
@@ -67,7 +67,7 @@ pub enum Packed {
     Store(R, usize),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Inst {
     Int(R, i64),
     Float(R, f64),
@@ -126,6 +126,7 @@ pub enum Inst {
     Return(Vec<R>),
 }
 
+#[derive(Clone, PartialEq)]
 pub struct Body {
     /// Whether each register holds a Float. The first ones are the parameters.
     pub regs: Vec<bool>,
@@ -138,6 +139,11 @@ pub struct Body {
     pub code: Vec<Inst>,
 }
 impl Body {
+    /// Live games can replace integer rules independently of their callers.
+    pub fn rule(&self) -> bool {
+        (1..=998).contains(&self.params) && self.returns == [false] && !self.regs[..self.params].contains(&true)
+    }
+
     /// Registers that were added after lowering have no origin. Whoever adds some calls this before the next one does.
     pub fn new_origins(&mut self) {
         if !self.origins.is_empty() {

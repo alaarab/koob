@@ -128,7 +128,7 @@ fn one_check_per_play_save() {
     "#);
     CHECKS.set(0);
     HASHES.set(0);
-    let (ok, summary, page) = crate::live::prepare(&mut project, std::time::Instant::now());
+    let (ok, summary, page) = crate::live::prepare(&mut project, std::time::Instant::now(), &Default::default());
     assert!(!ok && summary.contains("FAIL turn") && matches!(page, Some(Ok(_))), "{summary}");
     assert_eq!((CHECKS.get(), HASHES.get()), (1, 1));
 }

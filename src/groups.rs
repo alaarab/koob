@@ -31,7 +31,9 @@ impl Piece {
         let mut cmd = Command::new("clang");
         cmd.args(SHARED).args(["--target=wasm32", "-mbulk-memory", "-nostdlib", "-c", "-", "-o", "-"]);
         // Spend time optimizing only while idle.
-        if background.is_some() && !self.runtime { cmd.arg("-O1"); }
+        // A caller must not learn anything about a replaceable function
+        // from its current definition, even when clang could fold the call.
+        if background.is_some() && !self.runtime && !self.code.contains("noinline, export_name") { cmd.arg("-O1"); }
         if background.is_some() {
             #[cfg(unix)]
             {

@@ -377,9 +377,14 @@ fn build(p: &mut Project, out: &str) -> bool {
 
 #[path = "groups.rs"]
 mod groups;
+#[path = "direct.rs"]
+mod direct;
+use direct::Edit;
 
 pub(crate) struct Page {
     groups: cgen::Groups,
+    game: Option<direct::GameCode>,
+    edit: Edit,
     code: String,
     numbers: Vec<u64>,
     app: bool,
@@ -391,6 +396,7 @@ pub(crate) struct Page {
 #[derive(Default)]
 pub(crate) struct Wasm {
     pub(crate) groups: groups::Groups,
+    base: Option<(blake3::Hash, direct::Symbols, direct::GameCode)>,
     key: Option<blake3::Hash>,
     bytes: Vec<u8>,
     /// Where the page keeps the numbers, including their fingerprint.
@@ -458,7 +464,7 @@ impl Page {
         array
     }
 
-    pub(crate) fn new(prog: &check::Program, h: &hash::Hashes, names: &[String], inside: &[String], live: bool) -> Result<Self, String> {
+    pub(crate) fn new(prog: &check::Program, h: &hash::Hashes, names: &[String], inside: &[String], live: bool, cache: &Wasm) -> Result<Self, String> {
         let html = page::functions(prog);
         let app = html.is_some();
         let (roots, target) = match html {
@@ -471,21 +477,56 @@ impl Page {
         let funcs = reachable(&h.func_calls, roots.iter());
         let mut numbers = vec![];
         let mut groups = cgen::Groups::default();
-        let (code, locs) = if live {
-            cgen::live(prog, &funcs, target, inside, &mut numbers, &mut groups)
+        let separate = live && !app && std::env::var_os("CLANG").is_none() && std::env::var_os("KEEP_NAMES").is_none();
+        let kernel = cgen::lower(prog, &funcs, &target, live.then_some(&mut numbers), separate);
+        let mut game = None;
+        let mut edit = Edit::Clang(if app { "html" } else if !separate { "compiler options" } else { "no integer rules" });
+        if let cgen::Target::Web(g) = &target {
+            if separate && kernel.bodies.iter().any(|b| b.rule()) {
+                groups.direct = true;
+                groups.settings = !numbers.is_empty();
+                let next = direct::GameCode::new(prog, inside, g, &kernel, numbers.len());
+                let result = cache.base.as_ref().ok_or("no base").and_then(|(tool, symbols, old)| {
+                    if wasm_key("", 0, &[]).map(|t| t.2) != Some(*tool) { return Err("tools"); }
+                    symbols.patch(old, &next, &cache.bytes)
+                });
+                edit = result.unwrap_or_else(Edit::Clang);
+                game = Some(next);
+            }
+        }
+        let (code, locs) = if !matches!(edit, Edit::Clang(_)) {
+            (String::new(), kernel.locs)
         } else {
-            cgen::generate(prog, &funcs, target, inside)
+            cgen::pieces(prog, target, kernel, inside, live.then_some(&mut groups))
         };
-        Ok(Self { groups, code, numbers, app, parts: web::parts(prog, &locs, names, app) })
+        Ok(Self { groups, game, edit, code, numbers, app, parts: web::parts(prog, &locs, names, app) })
     }
 
     pub(crate) fn build(mut self, dir: &Path, level: &str, live: bool, cache: &mut Wasm) -> Result<(String, web::Parts), String> {
         let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib"];
         let link = ["-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
-        let tools = if live { wasm_key(&self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
+        let tools = if live && matches!(self.edit, Edit::Clang(_)) { wasm_key(&self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
         let mut key = tools.as_ref().map(|t| t.0);
         let array = self.settings();
-        if key.is_none() || key != cache.key {
+        let compile = matches!(self.edit, Edit::Clang(_)) && (key.is_none() || key != cache.key);
+        if live && std::env::var_os("KOOB_LIVE_ROUTE").is_some() {
+            match self.edit {
+                Edit::Direct(_) => eprintln!("route: direct"),
+                Edit::Clang(reason) if compile => eprintln!("route: clang {reason}"),
+                _ if cache.bytes[cache.offset..cache.offset + array.len()] != array => eprintln!("route: numbers"),
+                _ => eprintln!("route: same"),
+            }
+        }
+        if let Edit::Direct(mut bytes) = self.edit {
+            // Settings are in the data section, after the changing code.
+            if !array.is_empty() {
+                cache.offset = bytes.len() - (cache.bytes.len() - cache.offset);
+                bytes[cache.offset..cache.offset + array.len()].copy_from_slice(&array);
+            }
+            cache.bytes = bytes;
+            cache.key = None;
+            cache.base.as_mut().unwrap().2 = self.game.unwrap();
+        } else if compile {
             let end = self.code.len();
             if !array.is_empty() {
                 let init = array.chunks_exact(8).map(|b| format!("{{.i={}ULL}},", u64::from_le_bytes(b.try_into().unwrap()))).collect::<String>();
@@ -512,14 +553,19 @@ impl Page {
                 if ok { std::fs::read(wasm).ok() } else { None }
             }).map_err(|e| e.to_string())?;
             match bytes {
-                Some(bytes) => {
+                Some(mut bytes) => {
+                    let mut base = self.game.and_then(|game| {
+                        let symbols = direct::Symbols::read(&mut bytes)?;
+                        Some((wasm_key("", 0, &[])?.2, symbols, game))
+                    });
                     let offset = settings_offset(&bytes, &array).unwrap_or_else(|| {
                         // The linked program already has the right numbers. If the
                         // linker laid them out differently, build again next time.
+                        base = None;
                         key = None;
                         0
                     });
-                    *cache = Wasm { key, bytes, offset, groups: std::mem::take(&mut cache.groups) };
+                    *cache = Wasm { base, key, bytes, offset, groups: std::mem::take(&mut cache.groups) };
                 }
                 _ => return Err(format!("clang could not build the page{}", if cfg!(target_os = "macos") { ". Apple's can't, so install llvm and lld with Homebrew, and put them first in PATH or their clang in CLANG" } else { "" })),
             }
@@ -535,7 +581,7 @@ impl Page {
 
 pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, web::Parts), String> {
     let mut made = Err(String::new());
-    p.checked(|prog| made = Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside(), live))?;
+    p.checked(|prog| made = Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside(), live, &Wasm::default()))?;
     made?.build(&p.dir, level, live, &mut Wasm::default())
 }
 

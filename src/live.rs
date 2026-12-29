@@ -39,11 +39,11 @@ static CHANGED: Condvar = Condvar::new();
 
 const WAITING: &str = "<!DOCTYPE html><meta charset=utf-8><title>Game</title><body style='background:#0b0d12;color:#fff;font:16px/1.5 ui-monospace,monospace;padding:24px;white-space:pre-wrap'>";
 
-pub(crate) fn prepare(p: &mut Project, start: std::time::Instant) -> (bool, String, Option<Result<Page, String>>) {
+pub(crate) fn prepare(p: &mut Project, start: std::time::Instant, cache: &Wasm) -> (bool, String, Option<Result<Page, String>>) {
     let mut page = None;
     let (names, inside) = (p.file_names(), p.inside());
     let (ok, text) = p.results_with(start, true, false, bots::WORK / 10, |prog, h| {
-        page = Some(Page::new(prog, h, &names, &inside, true));
+        page = Some(Page::new(prog, h, &names, &inside, true, cache));
     });
     (ok, text, page)
 }
@@ -60,7 +60,7 @@ pub fn play(p: &mut Project) -> Result<(), String> {
     });
     let mut cache = Wasm::default();
     on_save(p, |d| (picture_files(d), style_files(d)), |p, start| {
-        let (ok, text, page) = prepare(p, start);
+        let (ok, text, page) = prepare(p, start, &cache);
         println!("{text}");
         // The game comes first when only a test fails, since playing may show why.
         let made = page.unwrap_or_else(|| Err(text.clone())).and_then(|page| page.build(&p.dir, "-O0", true, &mut cache));

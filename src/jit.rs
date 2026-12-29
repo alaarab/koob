@@ -369,6 +369,7 @@ pub struct Embed {
 
 #[cfg(test)]
 thread_local! {
+    static EXPANDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SAVED_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -734,7 +735,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
             let guards = optimize && profile.is_none();
-            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, uses: None, frames: HashMap::new(), guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, until: false, run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, uses: None, extra: 384, frames: HashMap::new(), guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, until: false, run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -839,6 +840,8 @@ struct Gen<'x, 'p, 'a> {
     body: &'x Body,
     literals: Option<Vec<Option<i64>>>,
     uses: Option<Rc<conditions::Uses>>,
+    /// How much more code short loops may add to this function.
+    extra: usize,
     /// Whether small choices may run without a branch, and what that needs to know, once there is one.
     guards: bool,
     choices: Option<Facts>,
@@ -1063,6 +1066,8 @@ impl Gen<'_, '_, '_> {
             } else if let Some((_, end, test)) = tests.pop_if(|t| t.0 == at) {
                 self.inst(&code[end], Some(&test));
                 at = end + 1;
+            } else if at > 0 && matches!(code[at], Inst::Loop(..)) && self.expand(&code[at - 1], &code[at]) {
+                at += 1;
             } else if let Inst::Runtime(Some(out), "push", args, site) = &code[at] {
                 // Extra blocks for individual pushes cost too much outside loops.
                 if self.quick_push && !self.loops.is_empty() {
@@ -1088,6 +1093,69 @@ impl Gen<'_, '_, '_> {
                 at += 1;
             }
         }
+    }
+    // Leave the shared IR intact. The native compiler chooses its own unrolling,
+    // and profiling and pre-counted loops need their original control flow.
+    fn expand(&mut self, init: &Inst, inst: &Inst) -> bool {
+        let Inst::Loop(code, at) = inst else { return false };
+        if !self.guards || self.counted || self.until || self.extra == 0 || code.len() > 32 {
+            return false;
+        }
+        let head = usize::from(matches!(code.first(), Some(Inst::Int(..))));
+        let [Inst::Bin(ir::Bin::Lt, c, i, end, _), Inst::If(test, yes, no), work @ .., Inst::Copy(dst, next)]
+            = &code[head..] else { return false };
+        if c != test || !yes.is_empty() || !matches!(no[..], [Inst::Break]) || i != dst {
+            return false;
+        }
+        let Some(by) = work.iter().find_map(|x| match x {
+            Inst::Bin(ir::Bin::AddFast | ir::Bin::Add, r, a, b, _) if r == next && a == i => Some(*b),
+            _ => None,
+        }) else { return false };
+        // The initializer and final copy must be the only writes to i.
+        // No path through the round can change its step or limit.
+        let uses = self.uses();
+        if uses.writes[*next as usize] != 1 || uses.writes[*i as usize] != 2 {
+            return false;
+        }
+        let body = self.body;
+        let numbers = self.literals.get_or_insert_with(|| {
+            let mut values = vec![None; body.regs.len()];
+            opt::each(&body.code, &mut |x| if let Inst::Int(r, n) = *x {
+                if uses.writes[r as usize] == 1 { values[r as usize] = Some(n); }
+            });
+            values
+        });
+        let start = match *init {
+            Inst::Int(r, n) if r == *i => Some(n),
+            Inst::Copy(r, a) if r == *i => numbers[a as usize],
+            _ => None,
+        };
+        let (Some(mut n), Some(end), Some(by)) = (start, numbers[*end as usize], numbers[by as usize]) else { return false };
+        if by <= 0 { return false }
+        let mut turns = 0;
+        while n < end {
+            if turns == 8 { return false }
+            let Some(next) = n.checked_add(by) else { return false };
+            n = next;
+            turns += 1;
+        }
+        if turns < 2 { return false }
+        // Reads stay in order, even those in short-circuited conditions. No
+        // speculative loads, stores, calls or jumps out of an expanded round.
+        let mut plain = true;
+        opt::each(work, &mut |x| plain &= matches!(x, Inst::Bin(..) | Inst::Un(..) | Inst::Copy(..)
+            | Inst::Int(..) | Inst::Float(..) | Inst::If(..) | Inst::KnownItem(..) | Inst::Item(..) | Inst::Load(..)));
+        let cost = opt::size(code) * (turns - 1);
+        if !plain || cost > 128 || cost > self.extra { return false }
+        self.extra -= cost;
+        #[cfg(test)]
+        EXPANDED.set(EXPANDED.get() + turns);
+        for turn in 0..=turns {
+            self.step(*at);
+            self.code(&code[..head + 1]);
+            if turn != turns { self.part(&code[head + 2..]); }
+        }
+        true
     }
     /// Run complete groups of vectors. A worker can start at an odd index,
     /// so even an aligned list needs unaligned vector loads and stores.
@@ -1733,4 +1801,65 @@ fn pushed_index_survives_growth_and_detachment() {
         assert!(matches!(code.run(code.func(main), &[], 0, 0), Outcome::Done(8255, 0)));
         code.free();
     }).unwrap();
+}
+
+#[cfg(live)]
+#[test]
+fn expand_only_small_fixed_loops() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("loops", "
+        function shifts(x: int): int {
+            let h = 0
+            for (let i = 0; i < 64; i += 8) h = (h ^ (x >> i & 255)) *% 31
+            return h
+        }
+        function offsets(x: int): int {
+            let h = 0
+            const ds = [3, -2, 8, -7]
+            for (const d of ds) if (d < x) h = h * 10 + d
+            return h
+        }
+        function early(x: int): int {
+            let h = 0
+            for (let i = 0; i < 4; i++) { if (i == x) break; h += i }
+            return h
+        }
+        function changing(x: int): int {
+            let h = 0
+            for (let i = 0; i < 4; i++) { if (i == x) i++; h += i }
+            return h
+        }
+        function long(x: int): int {
+            let h = x
+            for (let i = 0; i < 9; i++) h ^= i
+            return h
+        }
+        function varying(x: int): int {
+            let h = 0
+            for (let i = 0; i < x; i++) h += i
+            return h
+        }
+        function overflow(x: int): int {
+            let h = x
+            for (let i = 9223372036854775802; i < 9223372036854775807; i += 2) h ^= i
+            return h
+        }");
+    project.checked(|p| {
+        for (name, turns) in [("shifts", 8), ("offsets", 4), ("early", 0), ("changing", 0), ("long", 0), ("varying", 0), ("overflow", 0)] {
+            let i = crate::project::entry(p, name).unwrap();
+            EXPANDED.set(0);
+            compile(p, &[i], &[], false, None).free();
+            assert_eq!(EXPANDED.get(), 0);
+            compile(p, &[i], &[], true, None).free();
+            assert_eq!(EXPANDED.get(), turns, "{name}");
+        }
+    }).unwrap();
+    let mut s = crate::Script::part(&project, "shifts").unwrap();
+    s.limit = 9;
+    assert!(s.call("shifts", [(-1).into()]).err().unwrap().contains("too long"));
+    s.limit = 10;
+    let expected = (0..8).fold(0_i64, |h, _| (h ^ 255).wrapping_mul(31));
+    assert_eq!(s.call("shifts", [(-1).into()]).unwrap().int(), expected);
+    let s = crate::Script::part(&project, "offsets").unwrap();
+    assert_eq!(s.call("offsets", [4.into()]).unwrap().int(), 273);
 }

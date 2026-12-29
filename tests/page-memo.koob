@@ -1,0 +1,13 @@
+type App = { i: int }
+function start(): App { return { i: 0 } }
+function Value(xs: number[]): Html {
+  for (const x of xs) return <span>{`${x},${1 / x}`}</span>
+  return <span>empty</span>
+}
+function view(app: App): Html {
+  const values = [0.0, -0.0, 0 / 0, 1 / 0, -1 / 0]
+  return <button onClick={() => app.i += 1}><Value xs={[values[app.i]]} /></button>
+}
+function main() uses Console {
+  for (let i = 0; i < 5; i++) console.log(Page.text(view({ i: i })))
+}

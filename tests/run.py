@@ -1186,6 +1186,17 @@ def page(path, script="page.cjs"):
         return run("node", f"tests/{script}", d + "/index.html", seconds).strip()
 
 
+def page_memo():
+    with tempfile.TemporaryDirectory() as d:
+        code = f"tests/page-memo.{name}"
+        run(compiler, "web", code, "-o", d)
+        run(compiler, "build", code, "-o", f"{d}/native")
+        got = {run(compiler, "run", code), run(f"{d}/native"), run("node", "tests/page-memo.mjs", f"{d}/index.html")}
+        assert got == {"0,Infinity\n0,-Infinity\nNaN,NaN\nInfinity,0\n-Infinity,0\n"}, got
+    return "component arguments survive between renders"
+
+
+jobs["lists kept by a page"] = needs_node(page_memo)
 jobs["tests in tests/page"] = lambda: tests("tests/page")
 jobs["a page that changes"] = lambda: page("tests/page")
 jobs["tests in tests/page-events"] = lambda: tests("tests/page-events")

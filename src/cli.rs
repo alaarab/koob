@@ -4,7 +4,7 @@ use crate::project::{entry, reachable, Problem, Project};
 use crate::syntax::Test;
 use crate::{bots, cgen, check, drive, editor, hash, live, objects, page, web, NAME};
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = concat!(
@@ -368,13 +368,20 @@ fn build(p: &mut Project, out: &str) -> bool {
         }
         let program = clang_name();
         let flags = [&SHARED[..], &flags, &["-c"]].concat();
-        ok = objects::build(&program, &flags, &pieces, |files| start_clang(std::process::Command::new(&program).args(files).args(&link)));
+        ok = objects::temporary(|own| {
+            objects::build(own, &program, &flags, &pieces, |files| start_clang(std::process::Command::new(&program).args(files).args(&link)))
+        }).unwrap_or_else(|e| { println!("{e}"); false });
     });
     ok
 }
 
+#[path = "groups.rs"]
+mod groups;
+
 pub(crate) struct Page {
+    groups: cgen::Groups,
     code: String,
+    numbers: Vec<u64>,
     app: bool,
     parts: web::Parts,
 }
@@ -383,36 +390,94 @@ pub(crate) struct Page {
 /// and environment are fixed for the session. Check for replaced tools too.
 #[derive(Default)]
 pub(crate) struct Wasm {
+    pub(crate) groups: groups::Groups,
+    linker: Option<(blake3::Hash, Option<PathBuf>)>,
     key: Option<blake3::Hash>,
-    bytes: String,
+    bytes: Vec<u8>,
+    /// Where the page keeps the numbers, including their fingerprint.
+    offset: usize,
 }
 
-fn wasm_key(code: &str, flags: &[&str]) -> Option<blake3::Hash> {
+fn wasm_linker(linker: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(linker);
+    cmd.args(["--threads=1", "--no-entry", "-z", "stack-size=1048576"]);
+    if std::env::var_os("KEEP_NAMES").is_none() { cmd.arg("--strip-all"); }
+    cmd
+}
+
+fn tool_id(hash: &mut blake3::Hasher, tool: &Path) -> Option<PathBuf> {
+    let file = tool.canonicalize().ok()?;
+    let m = file.metadata().ok()?;
+    let id = (&file, m.len(), m.modified().ok()?, crate::project::moved(&m));
+    hash.update(format!("{id:?}").as_bytes());
+    Some(file)
+}
+
+fn wasm_key(cache: &mut Wasm, code: &str, count: usize, flags: &[&str]) -> Option<(blake3::Hash, PathBuf, blake3::Hash)> {
     let mut hash = blake3::Hasher::new();
     let path = std::env::var_os("PATH")?;
     let find = |name: &str| {
         let file = Path::new(name);
-        if file.components().count() > 1 {
-            return Some(file.to_owned());
-        }
         let name = if cfg!(windows) && file.extension().is_none() { file.with_extension("exe") } else { file.to_owned() };
+        if name.components().count() > 1 {
+            return name.is_file().then_some(name);
+        }
         std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|f| f.is_file())
     };
     let driver = find(&clang_name())?;
-    let linker = driver.with_file_name(if cfg!(windows) { "wasm-ld.exe" } else { "wasm-ld" });
-    let linker = if linker.is_file() { linker } else { find("wasm-ld")? };
-    for tool in [driver, linker] {
-        let file = tool.canonicalize().ok()?;
-        let m = file.metadata().ok()?;
-        let id = (file, m.len(), m.modified().ok()?, crate::project::moved(&m));
-        hash.update(format!("{id:?}").as_bytes());
+    let real = tool_id(&mut hash, &driver)?;
+    hash.update(format!("{driver:?}{path:?}").as_bytes());
+    // A wrapper or clang's own search paths can override a nearby linker.
+    // Ask once per driver, but fingerprint the linker itself on every save.
+    let id = hash.finalize();
+    if cache.linker.as_ref().map(|p| p.0) != Some(id) {
+        let answer = std::process::Command::new(&driver).args(["--target=wasm32", "-print-prog-name=wasm-ld"])
+            .output().ok().filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| find(s.trim()));
+        cache.linker = Some((id, answer));
     }
+    let name = if cfg!(windows) { "wasm-ld.exe" } else { "wasm-ld" };
+    let linker = cache.linker.as_ref()?.1.clone().filter(|p| p.is_file())
+        .or_else(|| [driver, real].into_iter().map(|p| p.with_file_name(name)).find(|p| p.is_file()))
+        .or_else(|| find(name))?;
+    // Invoke wasm-ld by this name even when it points to the multi-tool lld.
+    tool_id(&mut hash, &linker)?;
     hash.update(format!("{SHARED:?}{flags:?}").as_bytes());
-    Some(hash.update(code.as_bytes()).finalize())
+    let tool = hash.finalize();
+    hash.update(code.as_bytes());
+    hash.update(&(count as u64).to_le_bytes());
+    Some((hash.finalize(), linker, tool))
+}
+
+// Accept only the complete initializer, and only if it occurs exactly once.
+fn settings_offset(bytes: &[u8], array: &[u8]) -> Option<usize> {
+    if array.is_empty() { return Some(0); }
+    let mut matches = bytes.windows(array.len()).enumerate().filter(|(_, b)| *b == array);
+    let (at, _) = matches.next()?;
+    matches.next().is_none().then_some(at)
+}
+
+#[test]
+fn ambiguous_settings_are_never_replaced() {
+    assert_eq!(settings_offset(b"xyz", b"yz"), Some(1));
+    assert_eq!(settings_offset(b"xyz", b"xyzz"), None);
+    assert_eq!(settings_offset(b"xxx", b"xx"), None);
 }
 
 impl Page {
-    pub(crate) fn new(prog: &check::Program, h: &hash::Hashes, names: &[String], inside: &[String]) -> Result<Self, String> {
+    // A fingerprint in the first four slots distinguishes these numbers
+    // from any other data. WebAssembly stores each slot little endian.
+    fn settings(&self) -> Vec<u8> {
+        if self.numbers.is_empty() { return vec![]; }
+        let mut array = vec![0; blake3::OUT_LEN];
+        array.extend(self.numbers.iter().flat_map(|n| n.to_le_bytes()));
+        let tag = blake3::hash(&array[blake3::OUT_LEN..]);
+        array[..blake3::OUT_LEN].copy_from_slice(tag.as_bytes());
+        array
+    }
+
+    pub(crate) fn new(prog: &check::Program, h: &hash::Hashes, names: &[String], inside: &[String], live: bool) -> Result<Self, String> {
         let html = page::functions(prog);
         let app = html.is_some();
         let (roots, target) = match html {
@@ -423,33 +488,66 @@ impl Page {
             }
         };
         let funcs = reachable(&h.func_calls, roots.iter());
-        let (code, locs) = cgen::generate(prog, &funcs, target, inside);
-        Ok(Self { code, app, parts: web::parts(prog, &locs, names, app) })
+        let mut numbers = vec![];
+        let mut groups = cgen::Groups::default();
+        let (code, locs) = if live {
+            cgen::live(prog, &funcs, target, inside, &mut numbers, &mut groups)
+        } else {
+            cgen::generate(prog, &funcs, target, inside)
+        };
+        Ok(Self { groups, code, numbers, app, parts: web::parts(prog, &locs, names, app) })
     }
 
     pub(crate) fn build(mut self, dir: &Path, level: &str, live: bool, cache: &mut Wasm) -> Result<(String, web::Parts), String> {
         let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib"];
         let link = ["-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
-        let key = if live { wasm_key(&self.code, &[&flags[..], &link].concat()) } else { None };
+        let tools = if live { wasm_key(cache, &self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
+        let mut key = tools.as_ref().map(|t| t.0);
+        let array = self.settings();
         if key.is_none() || key != cache.key {
-            let wasm = std::env::temp_dir().join(format!("{NAME}-{}.wasm", std::process::id()));
-            let ok = if level == "-O3" && !live && !self.app {
-                let program = clang_name();
-                let compile = [&SHARED[..], &flags, &["-c"]].concat();
-                objects::build(&program, &compile, &[std::mem::take(&mut self.code)], |files| {
-                    start_clang(std::process::Command::new(&program).args(files).args(flags).args(link).arg(&wasm))
-                })
-            } else {
-                with_source(&self.code, |c| clang(&[&flags[..], &link, &[wasm.to_str().unwrap()]].concat(), c))
-            };
-            let bytes = std::fs::read(&wasm);
-            let _ = std::fs::remove_file(&wasm);
+            let end = self.code.len();
+            if !array.is_empty() {
+                let init = array.chunks_exact(8).map(|b| format!("{{.i={}ULL}},", u64::from_le_bytes(b.try_into().unwrap()))).collect::<String>();
+                // Even in the piece that defines the array, clang must load the values.
+                self.code.push_str(&format!("__attribute__((used)) const volatile Slot settings[] = {{{init}}};\n"));
+            }
+            let bytes = objects::temporary(|own| {
+                let wasm = own.join("game.wasm");
+                let ok = if !live && level == "-O3" && !self.app {
+                    let program = clang_name();
+                    let compile = [&SHARED[..], &flags, &["-c"]].concat();
+                    objects::build(own, &program, &compile, std::slice::from_ref(&self.code), |files| {
+                        start_clang(std::process::Command::new(&program).args(files).args(flags).args(link).arg(&wasm))
+                    })
+                } else {
+                    let linked = tools.as_ref().is_some_and(|(_, linker, tool)| {
+                        if std::env::var_os("CLANG").is_some() { return false; }
+                        let (code, settings) = self.code.split_at(end);
+                        cache.groups.build(*tool, self.groups.sources(code, settings), linker, &wasm)
+                    });
+                    let c = own.join("game.c");
+                    linked || std::fs::write(&c, &self.code).is_ok() && clang(&[&flags[..], &link, &[wasm.to_str().unwrap()]].concat(), &c)
+                };
+                if ok { std::fs::read(wasm).ok() } else { None }
+            }).map_err(|e| e.to_string())?;
             match bytes {
-                Ok(b) if ok => *cache = Wasm { key, bytes: web::base64(&b) },
+                Some(bytes) => {
+                    let offset = settings_offset(&bytes, &array).unwrap_or_else(|| {
+                        // The linked program already has the right numbers. If the
+                        // linker laid them out differently, build again next time.
+                        key = None;
+                        0
+                    });
+                    cache.key = key;
+                    cache.bytes = bytes;
+                    cache.offset = offset;
+                }
                 _ => return Err(format!("clang could not build the page{}", if cfg!(target_os = "macos") { ". Apple's can't, so install llvm and lld with Homebrew, and put them first in PATH or their clang in CLANG" } else { "" })),
             }
+        } else if !array.is_empty() {
+            cache.bytes[cache.offset..cache.offset + array.len()].copy_from_slice(&array);
         }
-        self.parts.wasm = cache.bytes.clone();
+        self.parts.wasm = web::base64(&cache.bytes);
         self.parts.pictures = web::pictures(dir);
         let page = if self.app { web::app(&self.parts, dir, live) } else { web::page(&self.parts, live) };
         Ok((page, self.parts))
@@ -458,7 +556,7 @@ impl Page {
 
 pub fn make_page(p: &mut Project, level: &str, live: bool) -> Result<(String, web::Parts), String> {
     let mut made = Err(String::new());
-    p.checked(|prog| made = Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside()))?;
+    p.checked(|prog| made = Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside(), live))?;
     made?.build(&p.dir, level, live, &mut Wasm::default())
 }
 
@@ -476,36 +574,55 @@ fn build_web(p: &mut Project, out: &str) -> bool {
 
 /// Calls `then` at the start, and after each save of the code or of what `also` looks at.
 pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut then: impl FnMut(&mut Project, Instant)) -> std::io::Result<()> {
-    use notify::Watcher;
+    use notify::{Config, EventKindMask, RecommendedWatcher, Watcher};
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut w = notify::recommended_watcher(tx).map_err(std::io::Error::other)?;
+    // A refresh opens the files itself. Only a close after a write can mean another save.
+    let config = Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
+    let mut w = RecommendedWatcher::new(tx, config).map_err(std::io::Error::other)?;
     // A single source file has a replays folder next to it.
     let dir = if p.dir.is_file() { p.dir.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")) } else { &p.dir };
-    w.watch(dir, notify::RecursiveMode::Recursive).map_err(std::io::Error::other)?;
+    // Events make saves fast. A periodic look also catches missing watches and moved links.
+    let _ = w.watch(dir, notify::RecursiveMode::Recursive);
     let mut seen = None;
+    let mut error = None;
     let mut outside = std::collections::HashSet::new();
+    let mut replays = Default::default();
     loop {
         let start = Instant::now();
-        let now = Some((p.replay_hashes(), also(&p.dir)));
-        let changed = std::mem::replace(&mut seen, now) != seen;
-        // An editor can replace a file by deleting it first, so a failed read isn't fatal.
+        let now = (p.replay_stamps(&mut replays), also(&p.dir));
         let read = p.refresh();
         for f in p.outside() {
             let dir = f.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
             if outside.insert(dir.clone()) {
-                w.watch(&dir, notify::RecursiveMode::NonRecursive).map_err(std::io::Error::other)?;
+                let _ = w.watch(&dir, notify::RecursiveMode::NonRecursive);
             }
         }
+        let pause = start.elapsed().saturating_mul(100).clamp(Duration::from_millis(500), Duration::from_secs(2));
         match read {
-            Ok(code) if code || changed => then(p, start),
-            Ok(_) => {}
-            Err(e) => println!("{e}"),
+            Ok(code) => {
+                if error.take().is_some() || code || seen.as_ref() != Some(&now) {
+                    seen = Some(now);
+                    then(p, start);
+                }
+            }
+            Err(e) => {
+                let file = p.missed.as_ref().map(|path| (path.clone(), path.metadata().and_then(|m| crate::project::stamp(&m)).ok()));
+                let key = (file, e.to_string());
+                if error.as_ref() != Some(&key) {
+                    println!("{e}");
+                    error = Some(key);
+                }
+            }
         }
-        if rx.recv().is_err() {
-            return Ok(());
+        match rx.recv_timeout(pause) {
+            Ok(_) => {
+                // Wait for the parts of one save, but not forever on a busy folder.
+                let first = Instant::now();
+                while first.elapsed() < Duration::from_millis(20) && rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
-        // Saving a file is often two steps, so wait until nothing has happened for 1 ms.
-        while rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
     }
 }
 

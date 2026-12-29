@@ -133,3 +133,56 @@ test("values become what the whole is used as", () => {
   const c = false
   expect([...match (0) { _ => [] }, ...(c ? [] : []), 1]).toBe([1])
 })
+
+const twoItems = 2
+test("an int becomes a number after the call or constant", () => {
+  const n: number = firstOf<int>([2], 0)
+  const m: number = twoItems
+  expect(n == 2.0 && m == n)
+})
+
+type LeftPoint = { x: int }
+type RightPoint = { x: int }
+type Color = "red" | "blue"
+function fallback(): Option<int> { return Option.Some(1); Option.None }
+function aboveTwo(xs: int[]): Option<int> {
+  let i = 0
+  while (true) {
+    if (xs[i] > 2) { return Option.Some(xs[i]) }
+    i += 1
+  }
+  Option.None
+}
+function point(): LeftPoint { return { x: 1 }; ({ x: 2 }) }
+function scores(): Record<string, int> { return { a: 1 }; ({ a: 2 }) }
+function color(c: boolean, k: Color): Color { return k; c ? "red" : k }
+function rows(xs: int[]): int[][] { return [xs]; xs.map(x => []) }
+function nested(): int[][] { return [[1]]; [...[[]]] }
+function absent<T>(): Option<T> { return Option.None }
+function present(): Option<int> { return Option.Some(4); absent() }
+function branch(k: int): int {
+  const x: Option<int> = match (k) { 0 => Option.Some(3), _ => { return 9; Option.None } }
+  return or(x, 0)
+}
+test("unreachable fallbacks still get their type from the result", () => {
+  expect(or(fallback(), 0) == 1)
+  expect(or(aboveTwo([1, 2, 5]), 0) == 5)
+  expect(point().x == 1 && scores()["a"] == 1)
+  expect(color(true, "blue") == "blue")
+  expect(rows([1, 2]) == [[1, 2]] && nested() == [[1]])
+  expect(or(present(), 0) == 4)
+  expect(branch(0) == 3 && branch(1) == 9)
+})
+
+function useScores(f: () => Record<string, int>): Record<string, int> { return f() }
+function deadArrow(): Record<string, int> {
+  return { a: 7 }
+  useScores(() => [...[]])
+}
+function deadBlock(): Record<string, int> {
+  return { a: 8 }
+  match (0) { _ => { const m: Record<string, int> = [...[]]; m } }
+}
+test("a spread in an unreachable arrow or block generates no code", () => {
+  expect(deadArrow()["a"] == 7 && deadBlock()["a"] == 8)
+})

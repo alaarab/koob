@@ -965,6 +965,15 @@ enum Ends {
     Function,
 }
 impl Block {
+    /// The first statement that makes the tail unreachable, after checking the statements.
+    pub fn first_exit(&self) -> Option<usize> {
+        self.stmts.iter().position(|s| match &s.kind {
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => true,
+            StmtKind::Expr(e) => e.ty.get() == Ty::Never,
+            StmtKind::While(..) => s.forever(),
+            _ => false,
+        })
+    }
     fn ends(&self, what: Ends) -> bool {
         self.stmts.iter().any(|s| s.ends(what)) || self.tail.as_ref().is_some_and(|e| e.ends(what))
     }

@@ -153,3 +153,14 @@ test("queue growth and removal keep old items in snapshots", () => {
   expect(q.length == 102 && q[1][0] == 302 && q[101] == [294])
   expect(full.length == 103 && full[0] == [1] && saved == [[1], [2], [3]])
 })
+
+const noItems: int[] = []
+const sameItems = [...match (0) { _ => [] }] == noItems
+
+test("an empty spread gets its type from either side", () => {
+  expect(sameItems)
+  expect([...match (0) { _ => [] }]).toBe(noItems)
+  expect(noItems).toBe([...match (0) { _ => [] }])
+  expect([...[], ...match (0) { _ => [] }] == noItems)
+  expect(noItems == [...(true ? [] : [])])
+})

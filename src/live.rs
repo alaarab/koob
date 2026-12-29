@@ -43,7 +43,7 @@ pub(crate) fn prepare(p: &mut Project, start: std::time::Instant) -> (bool, Stri
     let mut page = None;
     let (names, inside) = (p.file_names(), p.inside());
     let (ok, text) = p.results_with(start, true, false, bots::WORK / 10, |prog, h| {
-        page = Some(Page::new(prog, h, &names, &inside));
+        page = Some(Page::new(prog, h, &names, &inside, true));
     });
     (ok, text, page)
 }
@@ -97,6 +97,9 @@ pub fn play(p: &mut Project) -> Result<(), String> {
             s.page = format!("{WAITING}{text}<script>const look = () => fetch('/next?after={}').then(r => r.json()).then(x => x ? location.reload() : look()).catch(() => setTimeout(look, 500)); look()</script>", s.version);
         }
         CHANGED.notify_all();
+        let built = s.built;
+        drop(s);
+        if built { cache.groups.start(); }
     })
     .map_err(|e| e.to_string())
 }

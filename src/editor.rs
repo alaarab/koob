@@ -94,7 +94,7 @@ fn send(mut m: Value) {
     m["jsonrpc"] = json!("2.0");
     let m = m.to_string();
     let mut out = std::io::stdout().lock();
-    let _ = write!(out, "Content-Length: {}\r\n\r\n{m}", m.len()).and_then(|_| out.flush());
+    crate::output(write!(out, "Content-Length: {}\r\n\r\n{m}", m.len()).and_then(|_| out.flush()));
 }
 
 fn path_of(uri: &Value) -> Option<PathBuf> {

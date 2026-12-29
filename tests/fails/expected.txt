@@ -36,7 +36,17 @@ FAIL r
   tests/fails/fails.koob:37: this string isn't a number
 FAIL s
   tests/fails/fails.koob:38: this string isn't a number
+FAIL empty spread
+  tests/fails/fails.koob:40: this expectation is false: the left side is [], and the right is [1]
 FAIL a loop around it is on the next line
   tests/fails/grow.koob:3: integer overflow, or division by zero
   in grow, called from tests/fails/grow.koob:7
-20 failed, 0 passed, 0 cached
+FAIL an empty spread still runs its calls
+  tests/fails/page.koob:3: integer overflow, or division by zero
+  in boom, called from tests/fails/page.koob:4
+  in view, called from tests/fails/page.koob:5
+FAIL empty spreads run left to right
+  tests/fails/page.koob:3: integer overflow, or division by zero
+  in boom, called from tests/fails/page.koob:7
+  in twoSpreads, called from tests/fails/page.koob:10
+23 failed, 0 passed, 0 cached

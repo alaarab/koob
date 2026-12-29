@@ -32,6 +32,7 @@ typedef unsigned long uintptr_t;
 #if defined(_MSC_VER) && !defined(JIT) && !defined(HOSTED)
 #pragma comment(lib, "shell32")
 #endif
+#include <errno.h>
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>
@@ -67,7 +68,7 @@ typedef unsigned long uintptr_t;
 #include <unistd.h>
 #endif
 
-#ifdef HOSTED
+#if defined(HOSTED) || defined(LIVE)
 #define RT
 #else
 #define RT static inline __attribute__((unused))
@@ -201,7 +202,7 @@ STATE LOCAL int64_t fail_a, fail_b;
 
 #if defined(__wasm__) && !defined(HOSTED)
 __attribute__((import_module("env"), import_name("fail"))) _Noreturn void host_fail(int code, int loc, double a, double b);
-static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) { host_fail(code, loc, fail_a, fail_b); }
+RT COLD _Noreturn void rt_fail(int64_t code, int64_t loc) { host_fail(code, loc, fail_a, fail_b); }
 #else
 static char *put_text(char *to, const char *s) {
     while (*s) *to++ = *s++;
@@ -394,8 +395,8 @@ static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 
 #ifndef HOSTED
 // `expect` outside of tests stops the program.
-static COLD void rt_expect(int64_t loc) { rt_fail(EXPECT, loc); }
-static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b);
+RT COLD void rt_expect(int64_t loc) { rt_fail(EXPECT, loc); }
+RT COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b);
 #endif
 
 #if defined(JIT) && !defined(_WIN32)
@@ -607,36 +608,19 @@ static COLD _Noreturn void too_much(void) {
     over_limit = 1;
     rt_fail(MEMORY, -1);
 }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 STATE char *region_ready;
+#endif
 static COLD void region_grow(size_t need) {
 #ifdef JIT
     if (HEAP != &first) return add_region(HEAP, need);
 #endif
     if (!region_limit) region_limit = most_memory();
     if (!first.region) {
+#ifdef _WIN32
         first.region = VirtualAlloc(NULL, MOST_MEMORY, MEM_RESERVE, PAGE_READWRITE);
         if (!first.region) rt_fail(MEMORY, -1);
-        first.region_next = first.region_end = region_ready = first.region;
-    }
-    if (need > (size_t)(first.region + region_limit - first.region_next)) too_much();
-    size_t have = region_ready - first.region, want = first.region_next - first.region + need;
-    if (want > have) {
-        // At least half as much again, so that this doesn't happen often.
-        want += want / 2 + (1 << 20);
-        want = want < region_limit ? want : region_limit;
-        if (!VirtualAlloc(region_ready, want - have, MEM_COMMIT, PAGE_READWRITE)) rt_fail(MEMORY, -1);
-        region_ready = first.region + ((want + 0xfff) & ~(size_t)0xfff);
-    }
-    first.region_end = region_ready < first.region + region_limit ? region_ready : first.region + region_limit;
-}
 #else
-static COLD void region_grow(size_t need) {
-#ifdef JIT
-    if (HEAP != &first) return add_region(HEAP, need);
-#endif
-    if (!region_limit) region_limit = most_memory();
-    if (!first.region) {
         // Only the live runner reuses this region for programs with different limits.
 #ifdef JIT
         size_t reserve = MOST_MEMORY;
@@ -645,12 +629,37 @@ static COLD void region_grow(size_t need) {
 #endif
         first.region = mmap(NULL, reserve, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (first.region == MAP_FAILED) { first.region = NULL; rt_fail(MEMORY, -1); }
-        first.region_next = first.region;
-    }
-    first.region_end = first.region + region_limit;
-    if (need > (size_t)(first.region_end - first.region_next)) too_much();
-}
+#ifdef __linux__
+        // Leave unused addresses out of a crash dump. Include each piece as the heap grows.
+        madvise(first.region, reserve, MADV_DONTDUMP);
 #endif
+#endif
+        first.region_next = first.region_end = first.region;
+#if defined(_WIN32) || defined(__linux__)
+        region_ready = first.region;
+#endif
+    }
+    if (need > (size_t)(first.region + region_limit - first.region_next)) too_much();
+#if defined(_WIN32) || defined(__linux__)
+    size_t have = region_ready - first.region, want = first.region_next - first.region + need;
+    if (want > have) {
+        // At least half as much again, so that this doesn't happen often.
+        want += want / 2 + (1 << 20);
+        want = want < region_limit ? want : region_limit;
+#ifdef _WIN32
+        if (!VirtualAlloc(region_ready, want - have, MEM_COMMIT, PAGE_READWRITE)) rt_fail(MEMORY, -1);
+        region_ready = first.region + ((want + 0xfff) & ~(size_t)0xfff);
+#else
+        want = (want + 0xffff) & ~(size_t)0xffff;
+        madvise(region_ready, want - have, MADV_DODUMP);
+        region_ready = first.region + want;
+#endif
+    }
+    first.region_end = region_ready < first.region + region_limit ? region_ready : first.region + region_limit;
+#else
+    first.region_end = first.region + region_limit;
+#endif
+}
 #endif
 
 // Which power of two has room for so many bytes.
@@ -909,7 +918,12 @@ RT int64_t rt_fits_extend(int64_t x, int64_t d, int64_t n) {
     if ((uint64_t)(o->len + n) > (limit - sizeof(Obj)) / desc->size) return 0;
     int k = block_size(sizeof(Obj) + (uint64_t)(o->len + n) * desc->size);
     Heap *h = HEAP;
-    return h->free_lists[k] || (h->region_next && ((size_t)1 << k) <= (size_t)(h->region_end - h->region_next));
+    char *end = h->region_end;
+#if defined(__linux__) && (!defined(HOSTED) || defined(JIT))
+    // Changing what goes in a dump cannot run out of heap. The entire mapping is available.
+    if (h == &first && h->region) end = h->region + region_limit;
+#endif
+    return h->free_lists[k] || (h->region_next && ((size_t)1 << k) <= (size_t)(end - h->region_next));
 }
 // Makes room for n more items.
 RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
@@ -1103,6 +1117,7 @@ static inline int64_t place(int64_t i, int64_t len) {
     if (i < 0) i = i + len < 0 ? 0 : i + len;
     return i < len ? i : len;
 }
+#ifndef NO_TEXT_SEARCH
 // As with s[i], a slice takes the characters that start in its byte range.
 static int64_t text_place(int64_t i, const Obj *o) {
     i = place(i, o->len);
@@ -1180,6 +1195,7 @@ RT int64_t rt_find(int64_t x, int64_t y, int64_t from) {
     }
     return -1;
 }
+#endif
 static struct { Obj o; char c[8]; } chars[128];
 static inline void make_char(int c) {
     if (!chars[c].o.count) chars[c].c[0] = c, chars[c].o.len = chars[c].o.cap = 1, chars[c].o.count = FOREVER;
@@ -1453,6 +1469,7 @@ static void show_made(Show *s, int64_t text) {
     show_bytes(s, BYTES(OBJ(text)), OBJ(text)->len);
     rt_release(text);
 }
+#ifndef NO_SHOW
 static void show_quoted(Show *s, const char *b, int64_t n) {
     show_bytes(s, "\"", 1);
     for (int64_t i = 0; i < n; i++) {
@@ -1570,12 +1587,13 @@ RT int64_t rt_show(int64_t list, int64_t shape) {
     rt_put(o);
     return s.out;
 }
+#endif
 
-#ifdef __wasm__
-static void rt_print(int64_t s);
+#if defined(__wasm__) && !defined(HOSTED)
+RT void rt_print(int64_t s);
 #endif
 #ifndef HOSTED
-static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
+RT COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
     Show s = {VAL(&rt_empty), NULL};
     show_bytes(&s, "the left side is ", 17);
     show_made(&s, a);
@@ -1828,6 +1846,7 @@ int64_t jit_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || 
 int64_t jit_hash_list(int64_t h, int64_t x, int64_t *left) { return walk_lists(OBJ(x), NULL, h, 1, left); }
 #endif
 
+#ifndef NO_SORT
 // Sorting works on pairs: a number that comes earlier for an item that comes earlier, and
 // where the item was. Texts with the same first 8 bytes are compared in full.
 typedef struct { uint64_t key; int64_t at; } Pair;
@@ -1948,6 +1967,7 @@ RT int64_t rt_sort(int64_t x) {
     rt_put(spare);
     return x;
 }
+#endif
 
 // ---- Numbers ----
 //
@@ -1976,6 +1996,7 @@ RT double rt_fmod(double x, double y) {
     return fmod(x, y);
 #endif
 }
+#ifndef NO_TRIG
 static double kernel_sin(double x) {
     double z = x * x;
     return x + x * z * (-1.66666666666666324348e-01 + z * (8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04
@@ -2061,6 +2082,7 @@ RT double rt_cos(double x) {
     double v = n & 1 ? kernel_sin(r) : kernel_cos(r);
     return (n + 1) & 2 ? -v : v;
 }
+#endif
 static double rt_atan(double x) {
     static const double hi[] = {4.63647609000806093515e-01, 7.85398163397448278999e-01, 9.82793723247329054082e-01, 1.57079632679489655800e+00};
     static const double lo[] = {2.26987774529616870924e-17, 3.06161699786838301793e-17, 1.39033110312309984516e-17, 6.12323399573676603587e-17};
@@ -2094,6 +2116,7 @@ RT double rt_atan2(double y, double x) {
     if (back) r = pi - (r - tail);
     return down ? -r : r;
 }
+#ifndef NO_POWERS
 static double scale(double x, int k) {
     // 2^k in two steps, since one could leave the range of a Float.
     int a = k / 2, b = k - a;
@@ -2142,9 +2165,11 @@ RT double rt_pow(double x, double y) {
     // From 2^53 on, every number is even.
     return __builtin_signbit(x) && __builtin_fabs(y) < 0x1p53 && y == __builtin_floor(y) && ((int64_t)y & 1) ? -r : r;
 }
+#endif
 // A number from 0 up to 1 that looks random, and is always the same for the same n.
 RT double rt_noise(int64_t n) { return ((uint64_t)rt_hash_int(0, n) >> 11) * 0x1p-53; }
 
+#ifndef NO_MAPS
 // ---- Maps ----
 //
 // A map is a list of keys in order and a list of their values. Equal maps look the same in
@@ -2248,6 +2273,7 @@ RT int64_t rt_insert(int64_t x, int64_t d, int64_t i) {
     memmove(at + size, at, (OBJ(x)->len - 1 - i) * size);
     return x;
 }
+#endif
 
 // ---- Several cores ----
 //
@@ -3070,6 +3096,24 @@ static int exists(const char *path) { return access(path, F_OK) == 0; }
 #endif
 RT int64_t rt_now(void) { return FAKED(0) ? fake_state[0] : real_now(); }
 // On a fake clock this moves time forward and returns at once.
+// Every place that writes the buffer out goes through here, so that no failure is lost and errno is still the one of the write.
+#if !defined(HOSTED) || defined(JIT)
+static COLD _Noreturn void unwritten(void) {
+    int error = errno;
+    int closed = error == EPIPE;
+#ifdef _WIN32
+    // The CRT maps ERROR_BROKEN_PIPE to EPIPE, but ERROR_NO_DATA to EINVAL.
+    if (error == EINVAL && _doserrno == ERROR_NO_DATA) closed = 1;
+#endif
+    if (!closed) fprintf(stderr, "could not write the output: %s\n", strerror(error));
+    _Exit(1);
+}
+static void write_out(void) {
+    if ((fflush(stdout) || ferror(stdout)) && HEAP == &first) unwritten();
+}
+#else
+static void write_out(void) { fflush(stdout); }
+#endif
 RT void rt_sleep(int64_t ms) {
     if (ms < 0) ms = 0;
     if (FAKED(0)) {
@@ -3077,7 +3121,7 @@ RT void rt_sleep(int64_t ms) {
         return;
     }
     go_away();
-    fflush(stdout);
+    write_out();
     come_back();
     wait_ms(ms);
 }
@@ -3113,8 +3157,16 @@ RT void rt_print(int64_t s) {
     go_away();
     PRINTING(1);
     as_it_is(stdout);
-    fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
-    putchar('\n');
+    int failed = fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout) != (size_t)OBJ(s)->len;
+    // A second write could replace the error from the first.
+    if (!failed) failed = putchar('\n') == EOF;
+    // A closed pipe ends the command once the buffer is full, even if the program goes on forever.
+    // Writing out every line would take several times as long. A Rust host owns its streams and decides when to stop.
+#if !defined(HOSTED) || defined(JIT)
+    if (failed && HEAP == &first) unwritten();
+#else
+    (void)failed;
+#endif
     PRINTING(0);
     come_back();
 }
@@ -3122,10 +3174,13 @@ RT void rt_print_error(int64_t s) {
     if (FAKED(3)) return;
     go_away();
     PRINTING(1);
-    fflush(stdout);
+    write_out();
     as_it_is(stderr);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stderr);
     fputc('\n', stderr);
+#if !defined(HOSTED) || defined(JIT)
+    if (HEAP == &first && ferror(stderr)) _Exit(1);
+#endif
     PRINTING(0);
     come_back();
 }
@@ -3190,7 +3245,7 @@ static int64_t read_input(int64_t loc, int one_line) {
     // A client connected by a pipe may be waiting for our reply.
     if (one_line) {
         PRINTING(1);
-        fflush(stdout);
+        write_out();
         PRINTING(0);
     }
     int64_t s = read_stream(stdin, one_line);
@@ -3546,7 +3601,7 @@ RT void rt_play_picture(int64_t path) {
         return;
     }
     recording = 0;
-    fflush(stdout);
+    write_out();
     jit_picture(BYTES(OBJ(path)), OBJ(path)->len, draws, draw_count);
     for (int64_t i = 0; i < draw_count; i++) free((void *)draws[i].text);
     step_start = nanoseconds();
@@ -3960,7 +4015,7 @@ int64_t jit_live(void) { return HEAP->live; }
 static void empty_heap(void) {
     memset(first.free_lists, 0, sizeof first.free_lists);
     if (first.region) first.region_next = first.region, first.region_end = first.region + region_limit;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     first.region_end = first.region_next;
 #endif
     first.live = 0;
@@ -4009,7 +4064,9 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
     // What is left refers to code that is about to go. The texts in the report stay as they are
     // until the next call.
     empty_heap();
-    fflush(stdout);
+    // A program that prints little finds out only here that nobody could read it.
+    if (!code) write_out();
+    else fflush(stdout);
     return code;
 }
 

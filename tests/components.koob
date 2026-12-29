@@ -18,3 +18,9 @@ test("a list that gets a function", () => {
   app = Page.click(app, "b0")
   expect(Page.text(view(app))).toBe("nothing")
 })
+
+function paragraph(c: boolean): Html { return <p>{c ? {} : "x"}</p> }
+test("an empty object leaves out a page child", () => {
+  expect(Page.text(paragraph(true))).toBe("")
+  expect(Page.text(paragraph(false))).toBe("x")
+})

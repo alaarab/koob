@@ -1302,6 +1302,7 @@ struct Checker<'p, 'a> {
     generic: Option<usize>,
     /// Whether this is inside `x => value`.
     each: bool,
+    dead_tail: bool,
     /// Whether the next expression will be rounded, so a division of two ints can stay exact.
     whole: bool,
     /// What the next call says its type parameters are.
@@ -1402,7 +1403,7 @@ impl<'a> Program<'a> {
 
 impl<'p, 'a> Checker<'p, 'a> {
     fn new(p: &'p Program<'a>, file: usize, ret: Ty, allowed: Effects, owner: String) -> Self {
-        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, constant: 0, loops: 0, of: None, generic: None, each: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
+        Checker { p, file, vars: vec![], items: vec![], ret, allowed, owner, constant: 0, loops: 0, of: None, generic: None, each: false, dead_tail: false, whole: false, types: None, inside: vec![], found: None, copies: vec![], passing: false }
     }
     fn reference(&self, line: u32, target: Global) {
         let Some(uses) = &self.p.references else { return };
@@ -1451,7 +1452,8 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             return err(e.line, format!("{what} should be int, but it is number. Round it, as in `Math.floor(x)`"));
         }
-        self.fits(t, want, e.line, what)
+        self.fits(t, want, e.line, what)?;
+        empty_as(e, want)
     }
     /// What `a.n(...)` calls, and with which arguments.
     fn spaced<'e>(&self, n: Sym, args: &'e [Expr]) -> (Sym, &'e [Expr]) {
@@ -1505,13 +1507,20 @@ impl<'p, 'a> Checker<'p, 'a> {
     /// `want` says what the block's value is for, or is `Unit`. It only guides `[]`.
     fn block(&mut self, b: &Block, want: Ty) -> Res<Ty> {
         let depth = self.vars.len();
-        let mut ends = false;
         for s in &b.stmts {
-            self.stmt(s, &mut ends)?;
+            self.stmt(s)?;
         }
+        let ends = b.first_exit().is_some();
         let t = match &b.tail {
+            Some(e) if ends => {
+                // Keep the type hint, but never generate code for an arrow in a dead tail.
+                let old = (self.dead_tail, self.of.take());
+                self.dead_tail = true;
+                let result = self.expr(e, want);
+                (self.dead_tail, self.of) = old;
+                result?
+            }
             Some(e) => self.expr(e, want)?,
-            None if ends => Ty::Never,
             None => Ty::Unit,
         };
         self.vars.truncate(depth);
@@ -1522,7 +1531,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             locals.borrow_mut().push((self.file, local, ty));
         }
     }
-    fn stmt(&mut self, s: &Stmt, ends: &mut bool) -> Res<()> {
+    fn stmt(&mut self, s: &Stmt) -> Res<()> {
         match &s.kind {
             StmtKind::Let { binding, name, mutable, ty, value } => {
                 let t = match ty {
@@ -1596,9 +1605,8 @@ impl<'p, 'a> Checker<'p, 'a> {
                 self.value(c, Ty::Bool, "the condition")?;
                 self.body(body)?;
                 if let Some(step) = step {
-                    self.stmt(step, &mut false)?;
+                    self.stmt(step)?;
                 }
-                *ends |= s.forever();
             }
             StmtKind::For(name, from, body) => {
                 let t = match self.expr(from, Ty::Unit)? {
@@ -1625,7 +1633,6 @@ impl<'p, 'a> Checker<'p, 'a> {
                     let t = e.as_ref().map_or(Ok(Ty::Unit), |e| self.expr(e, found.unwrap_or(Ty::Unit)))?;
                     let t = self.one_of(found, t, s.line)?;
                     self.found = Some(Some(t));
-                    *ends = true;
                     return Ok(());
                 }
                 let want = self.ret;
@@ -1640,14 +1647,12 @@ impl<'p, 'a> Checker<'p, 'a> {
                     Some(e) => self.value(e, want, "the returned value")?,
                     None => self.fits(Ty::Unit, want, s.line, "the returned value")?,
                 }
-                *ends = true;
             }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loops == 0 {
                     let action = if matches!(s.kind, StmtKind::Break) { "break" } else { "continue" };
                     return err(s.line, format!("`{action}` only works inside a loop. To leave a function, use `return`"));
                 }
-                *ends = true;
             }
             StmtKind::Expect(e) => {
                 self.value(e, Ty::Bool, "the expectation")?;
@@ -1655,7 +1660,6 @@ impl<'p, 'a> Checker<'p, 'a> {
             StmtKind::Expr(e) => {
                 let t = self.expr(e, Ty::Unit)?;
                 self.used(e, t)?;
-                *ends |= t == Ty::Never;
             }
         }
         Ok(())
@@ -1859,7 +1863,7 @@ impl<'p, 'a> Checker<'p, 'a> {
         };
         let mut seen: Vec<&Pattern> = vec![];
         let mut out = None;
-        for arm in arms {
+        for (i, arm) in arms.iter().enumerate() {
             let depth = self.vars.len();
             for q in &arm.patterns {
                 self.pattern(q, t, arm)?;
@@ -1879,6 +1883,11 @@ impl<'p, 'a> Checker<'p, 'a> {
                 Some(Ty::Never) => b,
                 Some(Ty::Empty) if b != Ty::Never => {
                     self.fits(Ty::Empty, b, arm.line, "an earlier arm")?;
+                    if b != Ty::Empty {
+                        for earlier in &arms[..i] {
+                            empty_block(&earlier.body, b)?;
+                        }
+                    }
                     b
                 }
                 Some(Ty::Int) if b == Ty::Float => {
@@ -2908,7 +2917,6 @@ impl<'p, 'a> Checker<'p, 'a> {
                     t => return err(e.line, format!("{} has no items", p.show(t))),
                 }
             }
-            Kind::List(items) if items.is_empty() && matches!(want, Ty::Map(_)) => return err(e.line, "an empty map is `{}`".into()),
             Kind::List(items) => {
                 let mut item = match want {
                     Ty::List(l) => p.types.item(l),
@@ -2944,12 +2952,15 @@ impl<'p, 'a> Checker<'p, 'a> {
                     }
                 }
                 if item == Ty::Unit {
+                    if matches!(want, Ty::Map(_)) && (items.is_empty() || !self.dead_tail) {
+                        return err(e.line, "an empty map is `{}`".into());
+                    }
                     return Ok(Ty::Empty);
                 }
                 let list = p.types.list_of(item);
                 // What was empty before the first item is of the same type.
                 for (x, l) in empty {
-                    self.expr(l, list)?;
+                    empty_as(l, list)?;
                     x.ty.set(l.ty.get());
                 }
                 list
@@ -3033,9 +3044,9 @@ impl<'p, 'a> Checker<'p, 'a> {
                 if let (Kind::Text(_), Ty::Enum(_), true) = (&a.kind, tb, *op != Op::Add) {
                     ta = self.expr(a, tb)?;
                 }
-                if ta == Ty::Empty && (matches!(tb, Ty::List(_)) || matches!((&a.kind, tb), (Kind::Object(..), Ty::Map(_)))) {
+                if ta == Ty::Empty && matches!(tb, Ty::List(_) | Ty::Map(_)) {
                     ta = tb;
-                    a.ty.set(tb);
+                    empty_as(a, tb)?;
                 }
                 match (ta, tb) {
                     (Ty::Int, Ty::Int) if *op == Op::Div && !whole => {
@@ -3096,7 +3107,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                     self.fits(ta, tb, e.line, "the first branch")?;
                     if ta == Ty::Empty && matches!(tb, Ty::List(_) | Ty::Map(_)) {
                         // Now we know whether this needs [] or {}.
-                        self.block(a, tb)?;
+                        empty_block(a, tb)?;
                     }
                     return Ok(tb);
                 }
@@ -3385,6 +3396,43 @@ fn apart(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// A later value can tell us what an empty collection holds. Every choice
+/// and spread that produces it needs that type to get its own registers.
+fn empty_as(e: &Expr, ty: Ty) -> Res<()> {
+    if e.ty.get() != Ty::Empty || !matches!(ty, Ty::List(_) | Ty::Map(_)) {
+        return Ok(());
+    }
+    match &e.kind {
+        Kind::List(_) if matches!(ty, Ty::Map(_)) => return err(e.line, "an empty map is `{}`".into()),
+        Kind::Object(..) if matches!(ty, Ty::List(_)) => return err(e.line, "an empty list is `[]`".into()),
+        Kind::List(items) => {
+            for x in items {
+                empty_as(x, ty)?;
+            }
+        }
+        Kind::Spread(x) => empty_as(x, ty)?,
+        Kind::If(_, a, Some(b)) => {
+            empty_block(a, ty)?;
+            empty_block(b, ty)?;
+        }
+        Kind::Block(b) => empty_block(b, ty)?,
+        Kind::Match(_, arms) => {
+            for arm in arms {
+                empty_block(&arm.body, ty)?;
+            }
+        }
+        _ => {}
+    }
+    e.ty.set(ty);
+    Ok(())
+}
+fn empty_block(b: &Block, ty: Ty) -> Res<()> {
+    if let Some(e) = b.tail.as_ref().filter(|_| b.first_exit().is_none()) {
+        empty_as(e, ty)?;
+    }
+    Ok(())
 }
 
 /// Turns an int into a number where it is used.

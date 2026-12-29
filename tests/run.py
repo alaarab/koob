@@ -542,22 +542,23 @@ def watch_replays(link=False):
                         results.put(line)
 
             threading.Thread(target=listen, daemon=True).start()
+            # Koob may show a result between the two steps of a save, emptying the file and writing it.
             try:
-                assert "0 failed, 2 passed" in results.get(timeout=15)
+                wait_for(results, "0 failed, 2 passed")
                 saved = replay.stat()
                 replacement = replay.with_suffix(".new")
                 replacement.write_text("expect 1 == 2\n")
                 os.utime(replacement, ns=(saved.st_atime_ns, saved.st_mtime_ns))
                 replacement.replace(replay)
-                assert "1 failed" in results.get(timeout=15)
+                wait_for(results, "1 failed")
                 replay.write_text("expect 1 == 1\n")
                 os.utime(replay, ns=(saved.st_atime_ns, saved.st_mtime_ns))
-                assert "0 failed" in results.get(timeout=15)
+                wait_for(results, "0 failed")
                 replay.write_text("expect 1 == 2\n")
                 os.utime(replay, ns=(saved.st_atime_ns, saved.st_mtime_ns))
-                assert "1 failed" in results.get(timeout=15)
+                wait_for(results, "1 failed")
                 replay.unlink()
-                assert "0 failed" in results.get(timeout=15)
+                wait_for(results, "0 failed")
             finally:
                 watcher.kill()
                 watcher.wait(timeout=5)

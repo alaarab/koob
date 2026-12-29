@@ -34,6 +34,10 @@ pub(super) struct GameCode {
 }
 
 impl GameCode {
+    pub fn same_entries(&self, roots: &[usize], single: bool) -> bool {
+        self.layout.single == single && self.layout.roots.iter().map(|r| r.0).eq(roots.iter().copied())
+    }
+
     pub fn new(p: &Program, inside: &[String], g: &Game, k: &Kernel, settings: usize) -> Self {
         let ty = p.signatures[g.start].ret;
         let roots = [g.start, g.update, g.draw].into_iter().chain(g.sound)
@@ -178,6 +182,10 @@ fn sections(bytes: &[u8], mut change: impl FnMut(u8, &[u8]) -> Option<Option<Vec
 }
 
 impl Symbols {
+    pub fn has_rule(&self, i: usize) -> bool {
+        self.names.contains_key(&format!("rule{i}"))
+    }
+
     pub fn read(bytes: &mut Vec<u8>) -> Option<Self> {
         let mut symbols = Self::default();
         *bytes = sections(bytes, |id, mut input| {

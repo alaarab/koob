@@ -311,6 +311,16 @@ exec "$REAL_LINKER" "$@"
     await waveGame(2);
     await waitFor(() => waveEvents.includes("base: optimized") && waveEvents.includes("route: direct"), "cosine");
     assert.equal(readFileSync(waveLog, "utf8"), sine);
+    // A new small rule has no slot. Change it with two callers, then
+    // remove it. Both callers must be updated on each save.
+    for (const [n, expected] of [[1, 12], [2, 14], [0, 2]]) {
+      const next = n ? small("+").replace("x + 2", "extra(x) + extra(0)") +
+        `function extra(n: int): int { return n + ${n} }\n` : wave("cos");
+      writeFileSync(waveFile + ".tmp", next);
+      renameSync(waveFile + ".tmp", waveFile);
+      await waveGame(expected);
+      assert.equal(readFileSync(waveLog, "utf8"), sine);
+    }
     const adaptive = await play("adaptive", { ...options, KOOB_LIVE_ROUTE: "1" });
     let events = "";
     servers.at(-1).stderr.on("data", chunk => events += chunk);

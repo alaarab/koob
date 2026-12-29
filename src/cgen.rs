@@ -199,11 +199,11 @@ pub(crate) fn hot_header(bindings: &str) -> String {
 
 /// Returns the C code, and the table that turns a location's number into a file and line.
 pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String]) -> (String, Locs) {
-    let kernel = lower(p, funcs, &target, None, false);
+    let kernel = lower(p, funcs, &target, None, |_| false);
     emit(p, target, kernel, inside)
 }
 
-pub(crate) fn lower(p: &Program, funcs: &[usize], target: &Target, numbers: Option<&mut Vec<u64>>, separate: bool) -> crate::kernel::Kernel {
+pub(crate) fn lower(p: &Program, funcs: &[usize], target: &Target, numbers: Option<&mut Vec<u64>>, separate: impl Fn(usize) -> bool) -> crate::kernel::Kernel {
     let mut locs = Locs::default();
     let host = match target {
         Target::Part(given) => Some(given.iter().enumerate().map(|(k, &i)| (i, k as i64)).collect()),

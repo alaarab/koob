@@ -568,7 +568,12 @@ impl Page {
         let tool = if separate { wasm_key(cache, "", 0, &[]).map(|t| t.identity) } else { None };
         // Without a linker there is no base to patch. Keep ordinary inlining.
         let separate = tool.is_some() && cache.rejected != tool;
-        let kernel = cgen::lower(prog, &funcs, &target, live.then_some(&mut numbers), separate);
+        // A new small rule has no slot in this game. Let the normal
+        // optimizer put it into its callers, which we compare on every save.
+        let previous = cache.base.as_ref().filter(|(id, _, game)| Some(*id) == tool && game.same_entries(&roots, prog.single));
+        let kernel = cgen::lower(prog, &funcs, &target, live.then_some(&mut numbers), |i| {
+            separate && previous.is_none_or(|(_, symbols, _)| symbols.has_rule(i))
+        });
         let mut game = None;
         let mut edit = Edit::Clang(if app { "html" } else if !separate { "compiler options" } else { "no integer rules" });
         if let cgen::Target::Web(g) = &target {

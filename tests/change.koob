@@ -748,3 +748,38 @@ test("only a branch that reaches its end gives a map", () => {
   expect(m == (false ? {} : {}))
   expect(readAfterChoice(false, { a: 3 }) == 3 && readAfterChoice(true, { a: 3 }) == 0)
 })
+
+function mapSize(k: int, m: Record<string, int>): int {
+  const x = match (k) { 0 => ({}), 1 => { return 9; [] }, _ => m }
+  return x.length
+}
+function listSize(k: int): int {
+  const x = match (k) { 0 => [], 1 => { return 9; ({}) }, _ => [1, 2] }
+  return x.length
+}
+function knownSize(k: int, m: Record<string, int>): int {
+  const x: Record<string, int> = match (k) { 0 => m, _ => { return 9; [...[]] } }
+  return x.length
+}
+function afterTwoReturns(k: int, c: boolean, m: Record<string, int>): int {
+  const x = match (k) {
+    0 => { if (c) { return 1 } else { return 2 }; 5.5 }
+    _ => m
+  }
+  return x["a"]
+}
+test("a value after return takes no type from another arm", () => {
+  const m: Record<string, int> = { a: 3 }
+  expect(mapSize(0, m) == 0 && mapSize(1, m) == 9 && mapSize(2, m) == 1)
+  expect(listSize(0) == 0 && listSize(1) == 9 && listSize(2) == 2)
+  expect(knownSize(0, m) == 1 && knownSize(1, m) == 9)
+  expect(afterTwoReturns(0, true, m) == 1 && afterTwoReturns(0, false, m) == 2 && afterTwoReturns(1, true, m) == 3)
+})
+
+function afterNested(k: int): int {
+  const xs: int[][] = match (k) { 0 => [[1]], _ => { return 9; [[]] } }
+  return xs.length
+}
+test("an unreachable list needs no item type", () => {
+  expect(afterNested(0) == 1 && afterNested(1) == 9)
+})

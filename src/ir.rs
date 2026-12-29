@@ -725,16 +725,12 @@ impl<'p, 'a> Lower<'p, 'a> {
 
     /// Only a reachable tail can supply the value of a block.
     fn statements(&mut self, b: &'p Block) -> bool {
-        for s in &b.stmts {
+        let exit = b.first_exit();
+        let reachable = exit.map_or(&b.stmts[..], |i| &b.stmts[..=i]);
+        for s in reachable {
             self.stmt(s);
-            match &s.kind {
-                StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
-                StmtKind::Expr(e) if e.ty.get() == Ty::Never => return true,
-                StmtKind::While(..) if s.forever() => return true,
-                _ => {}
-            }
         }
-        false
+        exit.is_some()
     }
     /// The body of a function, whose value is returned.
     fn tail(&mut self, b: &'p Block) {
@@ -1611,7 +1607,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.own(v)
     }
     fn can_move(&self, e: &Expr) -> Option<(usize, usize, usize)> {
-        let (_, range) = self.fixed_place(e).filter(|_| e.cast.get() == Cast::None)?;
+        let (_, range) = self.fixed_place(e).filter(|_| e.cast.get() == Cast::None && self.p.written(e).is_none())?;
         self.movable.iter().any(|m| m.0 == range.0 && m.1 <= range.1 && range.2 <= m.2).then_some(range)
     }
     /// A list that a loop goes through. The loop has to hold on to it, unless it is part of a
@@ -1631,6 +1627,7 @@ impl<'p, 'a> Lower<'p, 'a> {
     /// no hint, and Empty also stands for any list in the replay driver.
     fn check_regs(&self, e: &Expr, want: Ty, v: &Val) {
         let ty = if matches!(want, Ty::Unit | Ty::Empty) { e.ty.get() } else { want };
+        assert!(v.ty == ty || v.ty == Ty::Never, "internal compiler error on line {}: expected {:?}, got {:?}", e.line, ty, v.ty);
         let slots: &[Slot] = match ty {
             Ty::Struct(s) => &self.p.types.structs[s as usize].slots,
             Ty::Enum(i) => &self.p.types.enums[i as usize].slots,
@@ -1726,6 +1723,8 @@ impl<'p, 'a> Lower<'p, 'a> {
                 self.val(Ty::Text, r)
             }
             Kind::Var(n) => match self.find(*n) {
+                // A forwarded function may need a wrapper that turns its ints into numbers.
+                Some(_) if self.p.written(e).is_some() => self.expr(self.p.written(e).unwrap(), want),
                 Some(i) => Val { ty: self.live[i].ty, regs: self.live[i].regs.clone(), owned: false },
                 None if self.p.written(e).is_some() => self.named_argument(e, want),
                 None => {

@@ -115,7 +115,7 @@ function afterReturn(c: boolean, m: Record<int, int>): int {{
 function emptyLists(): string {{
   let n = 0
   const empty: int[] = []
-  const xs = match (0) {{ 0 => [...{choice}], _ => [1] }}
+  const xs = match (0) {{ 0 => [...{choice}], 1 => {{ return "unexpected"; ({{}}) }}, _ => [1] }}
   const ys = firstOf(match (0) {{ _ => [] }}, [1])
   const same = [...[...match (count(n)) {{ _ => [] }}]] == empty
   const m: Record<int, int> = {{}}

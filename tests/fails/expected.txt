@@ -45,4 +45,8 @@ FAIL an empty spread still runs its calls
   tests/fails/page.koob:3: there is no item 5 in a list or string of 1
   in boom, called from tests/fails/page.koob:4
   in view, called from tests/fails/page.koob:5
-22 failed, 0 passed, 0 cached
+FAIL empty spreads run left to right
+  tests/fails/page.koob:3: there is no item 5 in a list or string of 1
+  in boom, called from tests/fails/page.koob:7
+  in twoSpreads, called from tests/fails/page.koob:9
+23 failed, 0 passed, 0 cached

@@ -1506,13 +1506,12 @@ impl<'p, 'a> Checker<'p, 'a> {
     /// `want` says what the block's value is for, or is `Unit`. It only guides `[]`.
     fn block(&mut self, b: &Block, want: Ty) -> Res<Ty> {
         let depth = self.vars.len();
-        let mut ends = false;
         for s in &b.stmts {
-            self.stmt(s, &mut ends)?;
+            self.stmt(s)?;
         }
+        let ends = b.first_exit().is_some();
         let t = match &b.tail {
-            Some(e) => self.expr(e, want)?,
-            None if ends => Ty::Never,
+            Some(e) => self.expr(e, if ends { Ty::Never } else { want })?,
             None => Ty::Unit,
         };
         self.vars.truncate(depth);
@@ -1523,7 +1522,7 @@ impl<'p, 'a> Checker<'p, 'a> {
             locals.borrow_mut().push((self.file, local, ty));
         }
     }
-    fn stmt(&mut self, s: &Stmt, ends: &mut bool) -> Res<()> {
+    fn stmt(&mut self, s: &Stmt) -> Res<()> {
         match &s.kind {
             StmtKind::Let { binding, name, mutable, ty, value } => {
                 let t = match ty {
@@ -1597,9 +1596,8 @@ impl<'p, 'a> Checker<'p, 'a> {
                 self.value(c, Ty::Bool, "the condition")?;
                 self.body(body)?;
                 if let Some(step) = step {
-                    self.stmt(step, &mut false)?;
+                    self.stmt(step)?;
                 }
-                *ends |= s.forever();
             }
             StmtKind::For(name, from, body) => {
                 let t = match self.expr(from, Ty::Unit)? {
@@ -1626,7 +1624,6 @@ impl<'p, 'a> Checker<'p, 'a> {
                     let t = e.as_ref().map_or(Ok(Ty::Unit), |e| self.expr(e, found.unwrap_or(Ty::Unit)))?;
                     let t = self.one_of(found, t, s.line)?;
                     self.found = Some(Some(t));
-                    *ends = true;
                     return Ok(());
                 }
                 let want = self.ret;
@@ -1641,14 +1638,12 @@ impl<'p, 'a> Checker<'p, 'a> {
                     Some(e) => self.value(e, want, "the returned value")?,
                     None => self.fits(Ty::Unit, want, s.line, "the returned value")?,
                 }
-                *ends = true;
             }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loops == 0 {
                     let action = if matches!(s.kind, StmtKind::Break) { "break" } else { "continue" };
                     return err(s.line, format!("`{action}` only works inside a loop. To leave a function, use `return`"));
                 }
-                *ends = true;
             }
             StmtKind::Expect(e) => {
                 self.value(e, Ty::Bool, "the expectation")?;
@@ -1656,7 +1651,6 @@ impl<'p, 'a> Checker<'p, 'a> {
             StmtKind::Expr(e) => {
                 let t = self.expr(e, Ty::Unit)?;
                 self.used(e, t)?;
-                *ends |= t == Ty::Never;
             }
         }
         Ok(())
@@ -2932,7 +2926,12 @@ impl<'p, 'a> Checker<'p, 'a> {
                         x.ty.set(l.ty.get());
                         continue;
                     }
-                    let t = self.expr(x, item)?;
+                    // A dead tail like `return 9; [[]]` needs no item layout.
+                    let dead = want == Ty::Never && item == Ty::Unit;
+                    let t = self.expr(x, if dead { Ty::Never } else { item })?;
+                    if dead && t == Ty::Empty {
+                        continue;
+                    }
                     if item == Ty::Unit {
                         if matches!(t, Ty::Unit | Ty::Never | Ty::Empty) {
                             return err(x.line, "this list's type isn't clear. Give it a name and a type".into());
@@ -3426,7 +3425,7 @@ fn empty_as(e: &Expr, ty: Ty) -> Res<()> {
     Ok(())
 }
 fn empty_block(b: &Block, ty: Ty) -> Res<()> {
-    if let Some(e) = &b.tail {
+    if let Some(e) = b.tail.as_ref().filter(|_| b.first_exit().is_none()) {
         empty_as(e, ty)?;
     }
     Ok(())

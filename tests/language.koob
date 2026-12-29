@@ -788,3 +788,25 @@ test("a miss keeps effects and the first strict minimum", () => {
   expect(firstBelow([0.0, -3.0, 2.0], 0 / 0) == 299)
   expect(firstBelow([0 / 0, -1.0, -0.0, 0.0], 1 / 0) == 402)
 })
+
+type Rows = { xs: int[] }
+function grown(ref p: Rows[], ref calls: int): int {
+  calls++
+  if (p[0].xs.length < 7) { p[0].xs.push(3) }
+  return 0
+}
+test("a list is read before its index changes it, and written after", () => {
+  let p: Rows[] = [{ xs: [1, 5, 5] }]
+  let calls = 0
+  for (let j = 0; j < 2; j++) {
+    if (p[grown(p, calls)].xs.length < 7) { p[grown(p, calls)].xs.push(3) }
+  }
+  // The second condition still sees six items, although its index adds the seventh.
+  expect(calls == 4)
+  expect(p[0].xs.length == 8)
+  let xs = [1, 2]
+  expect(xs[match (xs.length) { 2 => { xs[0] = 7; 0 }, _ => 1 }] == 1)
+  xs = [1, 2]
+  xs[match (xs.length) { 2 => { xs[0] = 7; 0 }, _ => 1 }] += 10
+  expect(xs[0] == 17)
+})

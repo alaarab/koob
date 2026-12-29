@@ -513,14 +513,26 @@ def copy_coverage():
     return "require memory checks where supported"
 
 
-def watch_replays():
+def watch_replays(link=False):
     """Changing only a replay must update the test result."""
     import queue, threading
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
+        if link:
+            shared = d / "shared"
+            shared.mkdir()
+            d = d / "app"
+            d.mkdir()
+            try:
+                (d / "replays").symlink_to(shared, target_is_directory=True)
+            except OSError as e:
+                if sys.platform == "win32":
+                    return f"skipped. Cannot make a link: {e}"
+                raise
         (d / f"main.{name}").write_text(COUNTER.replace("LINE", "").replace("RULE", 'never("nothing", (s: State) => false)'))
         replay = d / "replays/check.play"
-        replay.parent.mkdir()
+        if not link:
+            replay.parent.mkdir()
         replay.write_text("expect 1 == 1\n")
         results = queue.Queue()
         with subprocess.Popen([compiler, "watch", d], stdout=subprocess.PIPE, text=True) as watcher:
@@ -538,12 +550,211 @@ def watch_replays():
                 os.utime(replacement, ns=(saved.st_atime_ns, saved.st_mtime_ns))
                 replacement.replace(replay)
                 assert "1 failed" in results.get(timeout=15)
+                replay.write_text("expect 1 == 1\n")
+                os.utime(replay, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+                assert "0 failed" in results.get(timeout=15)
+                replay.write_text("expect 1 == 2\n")
+                os.utime(replay, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+                assert "1 failed" in results.get(timeout=15)
                 replay.unlink()
                 assert "0 failed" in results.get(timeout=15)
             finally:
                 watcher.kill()
                 watcher.wait(timeout=5)
     return "noticed an edited and a deleted replay"
+
+
+def wait_for(results, want):
+    import queue
+    end = time.monotonic() + 15
+    while (left := end - time.monotonic()) > 0:
+        try:
+            line = results.get(timeout=left)
+        except queue.Empty:
+            break
+        assert "already" not in line, "an imported file became one of the program: " + line
+        if want in line:
+            return
+    raise AssertionError("timed out waiting for " + want)
+
+
+def watch_rest(bad):
+    """A refresh should never wake its own watcher."""
+    import queue
+    with tempfile.TemporaryDirectory() as d:
+        source = pathlib.Path(d) / f"main.{name}"
+        source.write_text('test("first", () => { expect(true) })')
+        results = queue.Queue()
+        with subprocess.Popen([compiler, "watch", d], stdout=subprocess.PIPE, text=True) as watcher:
+            def listen():
+                for line in watcher.stdout:
+                    results.put(line)
+
+            threading.Thread(target=listen, daemon=True).start()
+            try:
+                wait_for(results, "1 passed")
+                if bad:
+                    source.write_bytes(b"\xff")
+                    wait_for(results, "UTF-8")
+                    time.sleep(2)
+                    extra = results.qsize()
+                    assert extra <= 3, f"{extra} more lines after one bad save"
+                elif sys.platform == "linux":
+                    def ticks():
+                        fields = pathlib.Path(f"/proc/{watcher.pid}/stat").read_text().split()
+                        return int(fields[13]) + int(fields[14])
+
+                    time.sleep(0.2)
+                    before = ticks()
+                    time.sleep(2)
+                    used = ticks() - before
+                    assert used <= max(1, os.sysconf("SC_CLK_TCK") // 50), f"{used} CPU ticks while idle"
+                source.write_text('test("next", () => { expect(true) })')
+                wait_for(results, "0 failed, 1 passed")
+            finally:
+                watcher.kill()
+                watcher.wait(timeout=5)
+    if bad:
+        return f"{extra} more lines after the error, saw the next save"
+    if sys.platform == "linux":
+        return f"{used} CPU ticks in 2 s, saw the next save"
+    return "saw the next save"
+
+
+def watch_sources(case):
+    """A save outside the project must be enough on its own."""
+    import queue
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        app, lib = root / "app", root / "lib"
+        app.mkdir()
+        if case == "parent":
+            lib = root / "shared/lib"
+            lib.parent.mkdir()
+        elif case == "folder link":
+            (root / "first").mkdir()
+            try:
+                lib.symlink_to(root / "first", target_is_directory=True)
+            except OSError as e:
+                if sys.platform == "win32":
+                    return f"skipped. Cannot make a link: {e}"
+                raise
+        if case not in ("missing folder", "folder link"):
+            lib.mkdir()
+        source = lib / f"x.{name}"
+        main = app / f"main.{name}"
+        code = 'test("x", () => { expect(x % 2 == 1) })\n'
+
+        def save(n):
+            source.write_text(f"export const x = {n}\n")
+
+        folder = lib.relative_to(root).as_posix()
+        main.write_text(f'import {{ x }} from "../{folder}/x"\n' + code)
+        if case == "link":
+            save(1)
+            main.write_text(code)
+            try:
+                (app / source.name).symlink_to(source)
+            except OSError as e:
+                if sys.platform == "win32":
+                    return f"skipped. Cannot make a link: {e}"
+                raise
+        elif case == "bad import":
+            source.write_bytes(b"\xff")
+        elif case in ("replacement", "parent", "folder link", "bad saves", "returning folder"):
+            save(1)
+        elif case == "during refresh":
+            # Reading the last source blocks after the missing import was looked up.
+            # The pipe and the save are both outside the folder being watched.
+            pipe = lib / "pipe"
+            os.mkfifo(pipe)
+            (app / f"z.{name}").symlink_to(pipe)
+
+        results = queue.Queue()
+        with subprocess.Popen([compiler, "watch", app], stdout=subprocess.PIPE, text=True) as watcher:
+            def listen():
+                for line in watcher.stdout:
+                    results.put(line)
+
+            threading.Thread(target=listen, daemon=True).start()
+            try:
+                if case == "during refresh":
+                    import errno
+                    end = time.monotonic() + 15
+                    while time.monotonic() < end:
+                        try:
+                            writer = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+                            break
+                        except OSError as e:
+                            if e.errno != errno.ENXIO:
+                                raise
+                            time.sleep(0.01)
+                    else:
+                        raise AssertionError("timed out waiting for the last source")
+                    with os.fdopen(writer, "w"):
+                        save(1)
+                        pipe.unlink()
+                        pipe.write_text("")
+                    wait_for(results, "1 passed")
+                elif case == "returning folder":
+                    wait_for(results, "1 passed")
+                    away = root / "away"
+                    app.rename(away)
+                    wait_for(results, "os error")
+                    away.rename(app)
+                    wait_for(results, "0 failed")
+                elif case == "bad saves":
+                    wait_for(results, "1 passed")
+                    source.write_bytes(b"\xff")
+                    wait_for(results, "UTF-8")
+                    time.sleep(2)
+                    assert results.empty(), "one save printed more than one error"
+                    source.write_bytes(b"\xff")
+                    wait_for(results, "UTF-8")
+                    save(2)
+                    wait_for(results, "1 failed")
+                    source.write_bytes(b"\xff")
+                    wait_for(results, "UTF-8")
+                elif case in ("parent", "folder link"):
+                    wait_for(results, "1 passed")
+                    if case == "parent":
+                        try:
+                            lib.parent.rename(root / "old")
+                        except PermissionError:
+                            if sys.platform != "win32":
+                                raise
+                        else:
+                            lib.mkdir(parents=True)
+                    else:
+                        (root / "second").mkdir()
+                        lib.unlink()
+                        lib.symlink_to(root / "second", target_is_directory=True)
+                    save(2)
+                    wait_for(results, "1 failed")
+                    save(3)
+                    wait_for(results, "1 passed")
+                elif case == "replacement":
+                    wait_for(results, "1 passed")
+                    for n in (2, 4):
+                        if n == 2:
+                            shutil.rmtree(lib)
+                        else:
+                            lib.rename(root / "old")
+                        wait_for(results, "there is no file")
+                        lib.mkdir()
+                        save(n)
+                        wait_for(results, "1 failed")
+                        save(n + 1)
+                        wait_for(results, "1 passed")
+                else:
+                    wait_for(results, {"link": "1 passed", "bad import": "UTF-8"}.get(case, "there is no file"))
+                    lib.mkdir(exist_ok=True)
+                    save(2)
+                    wait_for(results, "1 failed")
+            finally:
+                watcher.kill()
+                watcher.wait(timeout=5)
+    return "saw the outside save"
 
 
 def imports():
@@ -605,11 +816,9 @@ def imports():
                     raise AssertionError("didn't see a change outside of the folder")
                 # After a file that can't be read, what it imported is still no file of this program.
                 (d / f"app/main.{name}").write_bytes(b"\xff\xfe")
-                while "UTF-8" not in results.get(timeout=15):
-                    pass
+                wait_for(results, "UTF-8")
                 write("app/main", 'const answer = 1\ntest("y", () => { expect(answer).toBe(1) })\ntest("z", () => { expect(true) })\n')
-                while "0 failed, 2 passed" not in (line := results.get(timeout=15)):
-                    assert "already" not in line, "an imported file became one of the program: " + line
+                wait_for(results, "0 failed, 2 passed")
             finally:
                 watcher.kill()
                 watcher.wait(timeout=5)
@@ -1186,6 +1395,18 @@ def guide():
     return f"{len(blocks)} guide programs and {len(programs)} README examples"
 
 
+def mingw_runtime():
+    if not shutil.which("clang"):
+        return "skipped, because it needs clang"
+    check = ["clang", "--target=x86_64-w64-mingw32", "-fsyntax-only"]
+    probe = subprocess.run([*check, "-x", "c", "-"], input=b"#include <_mingw.h>\n#include <windows.h>\n", capture_output=True, timeout=15)
+    if probe.returncode:
+        return "skipped, because clang needs the MinGW headers"
+    for flags in ([], ["-DHOSTED"], ["-DJIT"]):
+        run(*check, *flags, "src/runtime.c", timeout=15)
+    return "clang accepts the Windows runtime for built programs, hosts and the JIT"
+
+
 def runtime_work(test="runtime"):
     with tempfile.TemporaryDirectory() as d:
         program = pathlib.Path(d) / f"{test}.exe"
@@ -1356,8 +1577,15 @@ for case in sorted((root / "tests").glob("map*.py")):
     jobs[case.stem] = lambda case=case: run(sys.executable, case, compiler).strip()
 jobs["invalid replay recordings"] = lambda: run(sys.executable, "tests/replay_files.py", compiler).strip()
 jobs["replay impact"] = lambda: run(sys.executable, "tests/impact.py", compiler).strip()
+jobs["watch rests after a bad save"] = lambda: watch_rest(True)
+jobs["watch rests between saves"] = lambda: watch_rest(False)
 jobs["watching replays"] = watch_replays
+jobs["watching replays through a link"] = lambda: watch_replays(True)
 jobs["imports that change"] = imports
+for case in ("missing file", "missing folder", "bad import", "replacement", "link", "parent", "folder link", "bad saves", "returning folder"):
+    jobs["watch sources " + case] = lambda case=case: watch_sources(case)
+if sys.platform == "linux":
+    jobs["watch sources during refresh"] = lambda: watch_sources("during refresh")
 
 
 def page(path, script="page.cjs"):
@@ -1397,6 +1625,8 @@ jobs["a match with many arms"] = many_arms
 jobs["cached runtime"] = cached_runtime
 jobs["cached live game"] = needs_node(lambda: run("node", "tests/live_cache.mjs", compiler).strip())
 jobs[f"live replacements {seed}"] = needs_node(lambda: run("node", "tests/fuzz_live.mjs", compiler, seed).strip())
+if sys.platform == "linux":
+    jobs["cached live game without wasm-ld in PATH"] = needs_node(lambda: run("env", "-u", "CLANG", "node", "tests/live_cache.mjs", compiler, "--without-linker").strip())
 jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
 jobs["a program that runs out of memory"] = memory
@@ -1419,6 +1649,7 @@ def windows_lines():
 jobs["line breaks of Windows"] = windows_lines
 jobs["speed of an executable"] = speed
 jobs["runtime work"] = runtime_work
+jobs["MinGW runtime"] = mingw_runtime
 jobs["saving in a web page"] = needs_node(save_web)
 jobs["numbers as text"] = needs_node(lambda: run("node", "tests/numbers.mjs", compiler, name).strip())
 jobs["Rust documentation examples"] = lambda: run("cargo", "test", "-q", "--release", "--doc").strip().splitlines()[-1]

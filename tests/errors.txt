@@ -899,3 +899,56 @@ function f(): string[][] { return [["z"], ["a"]].sort((a, b) =>
 function f(): int[][] { return [[2], [1]].sort((a, b) =>
   a[0].localeCompare(b[0])) }
 => 2: `localeCompare` needs a string, got int
+---
+test("a", () => { const m: Record<string, int> = [...[]]
+  expect(m.length == 0) })
+=> 1: an empty map is `{}`
+---
+function f(): Record<string, int> { return [...[]] }
+test("a", () => { expect(f().length == 0) })
+=> 1: an empty map is `{}`
+---
+test("a", () => { const m: Record<string, int> = {}
+  expect(m == [...[]]) })
+=> 2: an empty map is `{}`
+---
+test("a", () => { let m: Record<string, int> = {}
+  m = [...match (0) { _ => [] }]
+  expect(m.length == 0) })
+=> 2: an empty map is `{}`
+---
+type P = { m: Record<string, int> }
+test("a", () => { const p: P = { m: [...[]] }
+  expect(p.m.length == 0) })
+=> 2: an empty map is `{}`
+---
+function size(m: Record<string, int>): int { return m.length }
+test("a", () => { expect(size([...{}]) == 0) })
+=> 2: an empty map is `{}`
+---
+test("a", () => { const m: Record<string, int> = { a: 1 }
+  const x = false ? m : [...[]]
+  expect(x.length == 0) })
+=> 2: an empty map is `{}`
+---
+test("a", () => { const xs: Record<string, int>[] = [1].map(x => [...[]])
+  expect(xs.length == 1) })
+=> 1: an empty map is `{}`
+---
+const M: Record<string, int> = [...[]]
+test("a", () => { expect(M.length == 0) })
+=> 1: an empty map is `{}`
+---
+function f(): int { return 1; nope }
+=> 1: there is no variable `nope`
+---
+function f(): Record<int, int> { return {}; [] }
+=> 1: an empty map is `{}`
+---
+function f(k: int): Record<int, int> {
+  return match (k) {
+    0 => { return {}; [...[]] }
+    _ => [...[]]
+  }
+}
+=> 4: an empty map is `{}`

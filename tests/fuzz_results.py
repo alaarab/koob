@@ -102,8 +102,33 @@ function wrapping(): string {{
     return code, "wrapping()", ",".join(map(str, want + [h]))
 
 
+def empty_lists(rng):
+    # The type comes from a later arm, argument or comparison. Even an empty spread runs its calls.
+    choice = rng.choice(["[]", "(true ? [] : [])", "match (0) { _ => [] }"])
+    code = f"""
+function firstOf<T>(a: T, b: T): T {{ return a }}
+function count(ref n: int): int {{ n += 1; return 0 }}
+function afterReturn(c: boolean, m: Record<int, int>): int {{
+  const x = match (0) {{ _ => {{ if (c) {{ return 7; {rng.choice(["5", "1.5", choice])} }} else {{ m }} }} }}
+  return x[0]
+}}
+function emptyLists(): string {{
+  let n = 0
+  const empty: int[] = []
+  const xs = match (0) {{ 0 => [...{choice}], 1 => {{ return "unexpected"; ({{}}) }}, _ => [1] }}
+  const ys = firstOf(match (0) {{ _ => [] }}, [1])
+  const same = [...[...match (count(n)) {{ _ => [] }}]] == empty
+  const m: Record<int, int> = {{}}
+  const maps = (n == 1 ? {{}} : {{}}) == m
+  const rows: int[][] = match (n) {{ 1 => [[3]], _ => {{ return "unexpected"; [1].map(x => []) }} }}
+  return [xs.length, ys.length, same ? n : -1, afterReturn(!maps, {{ 0: rows[0][0] }}), afterReturn(maps, m)].map(x => String(x)).join()
+}}
+"""
+    return code, "emptyLists()", "0,0,1,3,7"
+
+
 def program(rng, bits):
-    parts = [changes(rng, k) for k in range(5)] + [rounds(rng), numbers(rng, bits), wrapping(rng)]
+    parts = [changes(rng, k) for k in range(5)] + [rounds(rng), numbers(rng, bits), wrapping(rng), empty_lists(rng)]
     bodies, calls, want = zip(*parts)
     source = f"""const FLOAT_BITS = {bits}
 function visit(ref x: int, n: int, f: (ref v: int, i: int) => int): int {{
@@ -151,6 +176,10 @@ if __name__ == "__main__":
         path = pathlib.Path(folder) / ("state." + compiler.stem)
         for k in range(count):
             source, want = program(rng, 32 if k % 2 == 0 else 64)
+            empty = rng.choice(["[]", "{}", "match (0) { _ => [] }", "(true ? [] : [])"])
+            path.write_text(f"const bad: Record<int, int> = [...{empty}]")
+            bad = subprocess.run([compiler, "check", path], capture_output=True, text=True, timeout=25)
+            assert bad.returncode == 1 and ":1: an empty map is `{}`" in bad.stdout + bad.stderr, (empty, bad)
             path.write_text(source)
             try:
                 check(compiler, path, want)

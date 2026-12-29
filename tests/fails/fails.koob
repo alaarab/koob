@@ -36,3 +36,6 @@ test("q", () => { const m: Record<string, int> = {}
   expect(m["x"] == 0) })
 test("r", () => { expect(Number.isNaN(parseFloat("oops"))) })
 test("s", () => { expect(Number.isNaN(Number.parseFloat("1e+"))) })
+test("empty spread", () => {
+  expect([...match (0) { _ => [] }]).toBe([1])
+})

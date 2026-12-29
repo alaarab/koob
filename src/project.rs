@@ -9,9 +9,27 @@ use std::time::{Duration, SystemTime};
 /// The part of the library that is written in the language itself.
 const PRELUDE: &str = include_str!("prelude.txt");
 
+#[cfg(unix)]
+type Identity = (u64, u64);
+#[cfg(not(unix))]
+type Identity = Option<SystemTime>;
+
+pub(crate) type Stamp = (SystemTime, u64, Moved, Identity);
+
+pub(crate) fn stamp(m: &std::fs::Metadata) -> std::io::Result<Stamp> {
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino())
+    };
+    #[cfg(not(unix))]
+    let id = m.created().ok();
+    Ok((m.modified()?, m.len(), moved(m), id))
+}
+
 pub struct Source {
     /// `None` if the file was saved so recently that a second save could have the same time.
-    stamp: Option<(SystemTime, u64, Moved)>,
+    stamp: Option<Stamp>,
     content: blake3::Hash,
     parsed: Result<File, syntax::Error>,
     text: String,
@@ -23,7 +41,7 @@ pub struct Source {
 }
 
 impl Source {
-    fn new(stamp: Option<(SystemTime, u64, Moved)>, text: String, others: Operations, names: &mut Names) -> Source {
+    fn new(stamp: Option<Stamp>, text: String, others: Operations, names: &mut Names) -> Source {
         let (shared, parsed) = syntax::parse(&text, names, &others);
         Source { stamp, content: blake3::hash(text.as_bytes()), parsed, text, shared, others, added: false }
     }
@@ -42,8 +60,8 @@ pub struct Project {
     pub names: Names,
     prelude: File,
     files: Vec<(PathBuf, Source)>,
-    /// Whether the last `refresh` failed, so that nobody knows what it saw.
-    missed: bool,
+    /// The file that stopped a refresh. Report changes again after the next good read.
+    pub(crate) missed: Option<PathBuf>,
     /// Those that only an import led to, and not the folder.
     imported: HashSet<PathBuf>,
     /// What an editor holds and may not have saved, which goes before the files on disk.
@@ -198,7 +216,7 @@ impl Project {
             let bytes = std::fs::read(cache_file(&dir)).unwrap_or_default();
             passed.extend(bytes.chunks_exact(32).map(|c| Hash::try_from(c).unwrap()));
         }
-        Project { dir, names, prelude, files: vec![], missed: false, imported: HashSet::new(), open: HashMap::new(), passed, references: false }
+        Project { dir, names, prelude, files: vec![], missed: None, imported: HashSet::new(), open: HashMap::new(), passed, references: false }
     }
 
     #[cfg(live)]
@@ -242,7 +260,7 @@ impl Project {
                     self.files.extend(old);
                     // And what came in by an import is still no file of the project itself.
                     self.imported.extend(imported);
-                    self.missed = true;
+                    self.missed = Some(p);
                     return Err(e);
                 }
             };
@@ -258,7 +276,7 @@ impl Project {
             self.files.push((p, s));
         }
         self.share();
-        Ok(std::mem::take(&mut self.missed) || changed || !old.is_empty())
+        Ok(self.missed.take().is_some() || changed || !old.is_empty())
     }
     /// The functions of lists that the program has its own of, and whether it has imports.
     pub(crate) fn operations(&self) -> (Operations, bool) {
@@ -290,8 +308,7 @@ impl Project {
                 _ => (Source::new(None, text.clone(), Operations::new(), &mut self.names), true),
             });
         }
-        let m = std::fs::metadata(p)?;
-        let stamp = (m.modified()?, m.len(), moved(&m));
+        let stamp = stamp(&p.metadata()?)?;
         if let Some(s) = old.as_ref().filter(|s| s.stamp == Some(stamp)) {
             debug_assert!(!s.added);
             return Ok((old.unwrap(), false));

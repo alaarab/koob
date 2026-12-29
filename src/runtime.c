@@ -32,6 +32,7 @@ typedef unsigned long uintptr_t;
 #if defined(_MSC_VER) && !defined(JIT) && !defined(HOSTED)
 #pragma comment(lib, "shell32")
 #endif
+#include <errno.h>
 #include <fcntl.h>
 #include <io.h>
 #include <malloc.h>
@@ -3098,7 +3099,13 @@ RT int64_t rt_now(void) { return FAKED(0) ? fake_state[0] : real_now(); }
 // Every place that writes the buffer out goes through here, so that no failure is lost and errno is still the one of the write.
 #if !defined(HOSTED) || defined(JIT)
 static COLD _Noreturn void unwritten(void) {
-    if (errno != EPIPE) fprintf(stderr, "could not write the output: %s\n", strerror(errno));
+    int error = errno;
+    int closed = error == EPIPE;
+#ifdef _WIN32
+    // The CRT maps ERROR_BROKEN_PIPE to EPIPE, but ERROR_NO_DATA to EINVAL.
+    if (error == EINVAL && _doserrno == ERROR_NO_DATA) closed = 1;
+#endif
+    if (!closed) fprintf(stderr, "could not write the output: %s\n", strerror(error));
     _Exit(1);
 }
 static void write_out(void) {
@@ -3151,7 +3158,8 @@ RT void rt_print(int64_t s) {
     PRINTING(1);
     as_it_is(stdout);
     int failed = fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout) != (size_t)OBJ(s)->len;
-    failed |= putchar('\n') == EOF;
+    // A second write could replace the error from the first.
+    if (!failed) failed = putchar('\n') == EOF;
     // A closed pipe ends the command once the buffer is full, even if the program goes on forever.
     // Writing out every line would take several times as long. A Rust host owns its streams and decides when to stop.
 #if !defined(HOSTED) || defined(JIT)
@@ -3593,7 +3601,7 @@ RT void rt_play_picture(int64_t path) {
         return;
     }
     recording = 0;
-    fflush(stdout);
+    write_out();
     jit_picture(BYTES(OBJ(path)), OBJ(path)->len, draws, draw_count);
     for (int64_t i = 0; i < draw_count; i++) free((void *)draws[i].text);
     step_start = nanoseconds();

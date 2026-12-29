@@ -12,11 +12,10 @@
 //! function sound(world: World) uses Sound
 //! ```
 use crate::check::{Program, Ty};
-use crate::project::entry;
+use crate::project::{entry, stamp, Stamp};
 use crate::ir::Locs;
 use crate::syntax::Kind;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 pub struct Game {
     pub start: usize,
@@ -82,7 +81,7 @@ pub fn picture_kind(path: &Path) -> Option<&'static str> {
 }
 
 /// The picture files in a program's folder: path, kind, and when each last changed.
-pub fn picture_files(dir: &Path) -> Vec<(PathBuf, &'static str, Option<SystemTime>, u64)> {
+pub fn picture_files(dir: &Path) -> Vec<(PathBuf, &'static str, Option<Stamp>)> {
     let mut out = vec![];
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let (path, Ok(m)) = (e.path(), e.metadata()) else { continue };
@@ -92,7 +91,7 @@ pub fn picture_files(dir: &Path) -> Vec<(PathBuf, &'static str, Option<SystemTim
         if m.is_dir() {
             out.extend(picture_files(&path));
         } else if let Some(k) = picture_kind(&path) {
-            out.push((path, k, m.modified().ok(), m.len()));
+            out.push((path, k, stamp(&m).ok()));
         }
     }
     out.sort();
@@ -107,7 +106,7 @@ pub(crate) fn pictures(dir: &Path) -> String {
 }
 
 /// The style files in a program's folder.
-pub fn style_files(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
+pub fn style_files(dir: &Path) -> Vec<(PathBuf, Option<Stamp>)> {
     let mut out = vec![];
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let (path, Ok(m)) = (e.path(), e.metadata()) else { continue };
@@ -117,7 +116,7 @@ pub fn style_files(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
         if m.is_dir() {
             out.extend(style_files(&path));
         } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("css")) {
-            out.push((path, m.modified().ok(), m.len()));
+            out.push((path, stamp(&m).ok()));
         }
     }
     out.sort();

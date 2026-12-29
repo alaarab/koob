@@ -4,7 +4,7 @@ use crate::project::{entry, reachable, Problem, Project};
 use crate::syntax::Test;
 use crate::{bots, cgen, check, drive, editor, hash, live, objects, page, web, NAME};
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = concat!(
@@ -402,6 +402,7 @@ pub(crate) struct Wasm {
     optimized: bool,
     // A linker that refused a direct game may be replaced during play.
     rejected: Option<Option<blake3::Hash>>,
+    linker: Option<(blake3::Hash, Option<PathBuf>)>,
     key: Option<blake3::Hash>,
     bytes: Vec<u8>,
     /// Where the page keeps the numbers, including their fingerprint.
@@ -422,8 +423,10 @@ impl Wasm {
         let (tool, game) = (*tool, game.clone());
         let (send, receive) = std::sync::mpsc::channel();
         self.pending = Some((game, receive));
+        let linker = self.linker.clone();
         self.groups.on_link(move |mut bytes| {
-            if wasm_key("", 0, &[]).map(|t| t.2) != Some(tool) { return groups::trace("tools changed"); }
+            let mut cache = Wasm { linker, ..Wasm::default() };
+            if wasm_key(&mut cache, "", 0, &[]).map(|t| t.2) != Some(tool) { return groups::trace("tools changed"); }
             let Some(symbols) = direct::Symbols::read(&mut bytes) else { return groups::trace("invalid symbols") };
             let Some(offset) = settings_offset(&bytes, &settings) else { return groups::trace("missing settings") };
             if wasmparser::validate(&bytes).is_err() { return groups::trace("invalid optimized game"); }
@@ -464,26 +467,44 @@ fn wasm_linker(linker: &Path) -> std::process::Command {
     cmd
 }
 
-fn wasm_key(code: &str, count: usize, flags: &[&str]) -> Option<(blake3::Hash, std::path::PathBuf, blake3::Hash)> {
+fn tool_id(hash: &mut blake3::Hasher, tool: &Path) -> Option<PathBuf> {
+    let file = tool.canonicalize().ok()?;
+    let m = file.metadata().ok()?;
+    let id = (&file, m.len(), m.modified().ok()?, crate::project::moved(&m));
+    hash.update(format!("{id:?}").as_bytes());
+    Some(file)
+}
+
+fn wasm_key(cache: &mut Wasm, code: &str, count: usize, flags: &[&str]) -> Option<(blake3::Hash, PathBuf, blake3::Hash)> {
     let mut hash = blake3::Hasher::new();
     let path = std::env::var_os("PATH")?;
     let find = |name: &str| {
         let file = Path::new(name);
-        if file.components().count() > 1 {
-            return Some(file.to_owned());
-        }
         let name = if cfg!(windows) && file.extension().is_none() { file.with_extension("exe") } else { file.to_owned() };
+        if name.components().count() > 1 {
+            return name.is_file().then_some(name);
+        }
         std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|f| f.is_file())
     };
     let driver = find(&clang_name())?;
-    let linker = driver.with_file_name(if cfg!(windows) { "wasm-ld.exe" } else { "wasm-ld" });
-    let linker = if linker.is_file() { linker } else { find("wasm-ld")? };
-    for tool in [&driver, &linker] {
-        let file = tool.canonicalize().ok()?;
-        let m = file.metadata().ok()?;
-        let id = (file, m.len(), m.modified().ok()?, crate::project::moved(&m));
-        hash.update(format!("{id:?}").as_bytes());
+    let real = tool_id(&mut hash, &driver)?;
+    hash.update(format!("{driver:?}{path:?}").as_bytes());
+    // A wrapper or clang's own search paths can override a nearby linker.
+    // Ask once per driver, but fingerprint the linker itself on every save.
+    let id = hash.finalize();
+    if cache.linker.as_ref().map(|p| p.0) != Some(id) {
+        let answer = std::process::Command::new(&driver).args(["--target=wasm32", "-print-prog-name=wasm-ld"])
+            .output().ok().filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| find(s.trim()));
+        cache.linker = Some((id, answer));
     }
+    let name = if cfg!(windows) { "wasm-ld.exe" } else { "wasm-ld" };
+    let linker = cache.linker.as_ref()?.1.clone().filter(|p| p.is_file())
+        .or_else(|| [driver, real].into_iter().map(|p| p.with_file_name(name)).find(|p| p.is_file()))
+        .or_else(|| find(name))?;
+    // Invoke wasm-ld by this name even when it points to the multi-tool lld.
+    tool_id(&mut hash, &linker)?;
     hash.update(format!("{SHARED:?}{flags:?}").as_bytes());
     let tool = hash.finalize();
     hash.update(code.as_bytes());
@@ -532,7 +553,8 @@ impl Page {
         let mut numbers = vec![];
         let mut groups = cgen::Groups::default();
         let separate = live && !app && std::env::var_os("CLANG").is_none() && std::env::var_os("KEEP_NAMES").is_none();
-        let separate = separate && !cache.rejected.is_some_and(|tool| wasm_key("", 0, &[]).map(|t| t.2) == tool);
+        let tool = if separate { wasm_key(cache, "", 0, &[]).map(|t| t.2) } else { None };
+        let separate = separate && cache.rejected != Some(tool);
         let kernel = cgen::lower(prog, &funcs, &target, live.then_some(&mut numbers), separate);
         let mut game = None;
         let mut edit = Edit::Clang(if app { "html" } else if !separate { "compiler options" } else { "no integer rules" });
@@ -542,8 +564,9 @@ impl Page {
                 groups.settings = !numbers.is_empty();
                 let next = direct::GameCode::new(prog, inside, g, &kernel, numbers.len());
                 cache.take_optimized(&next, &numbers);
+                let identity = tool;
                 let result = cache.base.as_ref().ok_or("no base").and_then(|(tool, symbols, old)| {
-                    if wasm_key("", 0, &[]).map(|t| t.2) != Some(*tool) { return Err("tools"); }
+                    if Some(*tool) != identity { return Err("tools"); }
                     symbols.patch(old, &next, &kernel, &cache.bytes)
                 });
                 edit = result.unwrap_or_else(Edit::Clang);
@@ -566,7 +589,7 @@ impl Page {
         // Retry from the program so even the attributes and extra exports
         // are gone. Only the ordinary build should report compiler errors.
         groups::trace("direct link failed, retrying ordinary page");
-        cache.rejected = Some(wasm_key("", 0, &[]).map(|t| t.2));
+        cache.rejected = Some(wasm_key(cache, "", 0, &[]).map(|t| t.2));
         let mut plain = None;
         p.checked(|prog| {
             plain = Some(Page::new(prog, &hash::hash(prog), &p.file_names(), &p.inside(), live, cache));
@@ -579,8 +602,8 @@ impl Page {
         let mut link = vec!["-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }];
         if self.groups.direct { link.extend(["-mmutable-globals", "-Wl,--export=__stack_pointer"]); }
         link.push("-o");
-        let identity = if self.game.is_some() && matches!(self.edit, Edit::Clang(_)) { wasm_key("", 0, &[]).map(|t| t.2) } else { None };
-        let tools = if live && matches!(self.edit, Edit::Clang(_)) { wasm_key(&self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
+        let identity = if self.game.is_some() && matches!(self.edit, Edit::Clang(_)) { wasm_key(cache, "", 0, &[]).map(|t| t.2) } else { None };
+        let tools = if live && matches!(self.edit, Edit::Clang(_)) { wasm_key(cache, &self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
         let mut key = tools.as_ref().map(|t| t.0);
         let array = Self::settings(&self.numbers);
         let compile = matches!(self.edit, Edit::Clang(_)) && (key.is_none() || key != cache.key);
@@ -647,7 +670,7 @@ impl Page {
                         key = None;
                         0
                     });
-                    *cache = Wasm { base, key, bytes, offset, rejected: cache.rejected, groups: std::mem::take(&mut cache.groups), ..Wasm::default() };
+                    *cache = Wasm { base, key, bytes, offset, linker: cache.linker.take(), rejected: cache.rejected, groups: std::mem::take(&mut cache.groups), ..Wasm::default() };
                     cache.prepare_link(array);
                 }
                 _ => return Err(format!("clang could not build the page{}", if cfg!(target_os = "macos") { ". Apple's can't, so install llvm and lld with Homebrew, and put them first in PATH or their clang in CLANG" } else { "" })),
@@ -682,36 +705,55 @@ fn build_web(p: &mut Project, out: &str) -> bool {
 
 /// Calls `then` at the start, and after each save of the code or of what `also` looks at.
 pub fn on_save<T: PartialEq>(p: &mut Project, also: impl Fn(&Path) -> T, mut then: impl FnMut(&mut Project, Instant)) -> std::io::Result<()> {
-    use notify::Watcher;
+    use notify::{Config, EventKindMask, RecommendedWatcher, Watcher};
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut w = notify::recommended_watcher(tx).map_err(std::io::Error::other)?;
+    // A refresh opens the files itself. Only a close after a write can mean another save.
+    let config = Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE);
+    let mut w = RecommendedWatcher::new(tx, config).map_err(std::io::Error::other)?;
     // A single source file has a replays folder next to it.
     let dir = if p.dir.is_file() { p.dir.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")) } else { &p.dir };
-    w.watch(dir, notify::RecursiveMode::Recursive).map_err(std::io::Error::other)?;
+    // Events make saves fast. A periodic look also catches missing watches and moved links.
+    let _ = w.watch(dir, notify::RecursiveMode::Recursive);
     let mut seen = None;
+    let mut error = None;
     let mut outside = std::collections::HashSet::new();
+    let mut replays = Default::default();
     loop {
         let start = Instant::now();
-        let now = Some((p.replay_hashes(), also(&p.dir)));
-        let changed = std::mem::replace(&mut seen, now) != seen;
-        // An editor can replace a file by deleting it first, so a failed read isn't fatal.
+        let now = (p.replay_stamps(&mut replays), also(&p.dir));
         let read = p.refresh();
         for f in p.outside() {
             let dir = f.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
             if outside.insert(dir.clone()) {
-                w.watch(&dir, notify::RecursiveMode::NonRecursive).map_err(std::io::Error::other)?;
+                let _ = w.watch(&dir, notify::RecursiveMode::NonRecursive);
             }
         }
+        let pause = start.elapsed().saturating_mul(100).clamp(Duration::from_millis(500), Duration::from_secs(2));
         match read {
-            Ok(code) if code || changed => then(p, start),
-            Ok(_) => {}
-            Err(e) => println!("{e}"),
+            Ok(code) => {
+                if error.take().is_some() || code || seen.as_ref() != Some(&now) {
+                    seen = Some(now);
+                    then(p, start);
+                }
+            }
+            Err(e) => {
+                let file = p.missed.as_ref().map(|path| (path.clone(), path.metadata().and_then(|m| crate::project::stamp(&m)).ok()));
+                let key = (file, e.to_string());
+                if error.as_ref() != Some(&key) {
+                    println!("{e}");
+                    error = Some(key);
+                }
+            }
         }
-        if rx.recv().is_err() {
-            return Ok(());
+        match rx.recv_timeout(pause) {
+            Ok(_) => {
+                // Wait for the parts of one save, but not forever on a busy folder.
+                let first = Instant::now();
+                while first.elapsed() < Duration::from_millis(20) && rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
-        // Saving a file is often two steps, so wait until nothing has happened for 1 ms.
-        while rx.recv_timeout(Duration::from_millis(1)).is_ok() {}
     }
 }
 

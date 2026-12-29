@@ -295,6 +295,22 @@ exec "$REAL_LINKER" "$@"
       await game(8);
       await waitFor(() => events.includes("base: optimized") && events.includes("route: direct"), id + " edit");
     }
+    // A switch between sine and cosine needs neither a new runtime
+    // nor a new object, even after the optimized link has finished.
+    const wave = fn => small("+").replace("x + 2", `10 + int(Math.${fn}(x) * 10)`);
+    const waveLog = join(root, "wave-log");
+    const waveGame = await play("wave", { ...options, LOG: waveLog, KOOB_LIVE_ROUTE: "1" }, wave("sin"));
+    let waveEvents = "";
+    servers.at(-1).stderr.on("data", chunk => waveEvents += chunk);
+    await waveGame(5);
+    await waitFor(() => waveEvents.includes("base: ready"), "sine");
+    const sine = readFileSync(waveLog, "utf8");
+    const waveFile = join(root, "wave", "main." + name);
+    writeFileSync(waveFile + ".tmp", wave("cos"));
+    renameSync(waveFile + ".tmp", waveFile);
+    await waveGame(2);
+    await waitFor(() => waveEvents.includes("base: optimized") && waveEvents.includes("route: direct"), "cosine");
+    assert.equal(readFileSync(waveLog, "utf8"), sine);
     const adaptive = await play("adaptive", { ...options, KOOB_LIVE_ROUTE: "1" });
     let events = "";
     servers.at(-1).stderr.on("data", chunk => events += chunk);

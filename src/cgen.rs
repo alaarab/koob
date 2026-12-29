@@ -282,19 +282,48 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
     o.live = live;
     // Stable boundaries when the size of a body changes.
     // A direct base needs all its objects. Leave one of eight slots for the runtime.
-    let parts = if groups.as_ref().is_some_and(|g| g.direct) { 7 } else { 12 };
+    let direct = groups.as_ref().is_some_and(|g| g.direct);
+    let parts = if direct { 7 } else { 12 };
     let width = funcs.len().div_ceil(parts).max(1);
     if o.part {
         o.lists = (0..p.types.list_count()).collect();
     }
+    let mut used = HashSet::new();
+    let mut helpers = HashMap::new();
+    if direct {
+        for (name, params, ret) in runtime_functions() {
+            helpers.insert(name, (params, ret));
+        }
+    }
+    // Export each helper with its first caller. Changing the call then
+    // changes that group without rebuilding the runtime.
+    let mut export = |code: &mut String, name: &'static str| {
+        if !used.insert(name) || !direct { return; }
+        let Some((params, ret)) = helpers.remove(name) else { return };
+        let params = params.iter().enumerate().map(|(k, &f)| format!("{} a{k}", c_type(f))).collect::<Vec<_>>();
+        let args = (0..params.len()).map(|k| format!("a{k}")).collect::<Vec<_>>().join(", ");
+        let result = ret.map_or("void", c_type);
+        let params = if params.is_empty() { "void".into() } else { params.join(", ") };
+        writeln!(code, r#"__attribute__((export_name("rule_rt_{name}"))) {result} rule_rt_{name}({params}) {{ return rt_{name}({args}); }}"#).unwrap();
+    };
     for (k, (&i, b)) in funcs.iter().zip(&bodies).enumerate() {
+        if live {
+            opt::each(&b.code, &mut |i| if let Inst::Runtime(_, name, ..) = i {
+                if matches!(*name, "sin" | "cos") {
+                    export(&mut o.code, "sin");
+                    export(&mut o.code, "cos");
+                } else {
+                    export(&mut o.code, name);
+                }
+            });
+        }
         if o.part {
             o.line = locs.0.len().to_string();
             locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
         }
         // A caller must keep the call even if the current body returns
         // a constant, ignores arguments or never returns.
-        if groups.as_ref().is_some_and(|g| g.direct) && b.params <= 998 {
+        if direct && b.params <= 998 {
             writeln!(o.code, "__attribute__((weak, noinline, export_name(\"rule{i}\")))").unwrap();
         }
         o.func(i, b);
@@ -313,10 +342,6 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
     } else {
         if live {
             // Skip parsing whole families of helpers when no one calls them.
-            let mut used = HashSet::new();
-            for b in &bodies {
-                opt::each(&b.code, &mut |i| if let Inst::Runtime(_, name, ..) = i { used.insert(*name); });
-            }
             let calls = |names: &[&str]| names.iter().any(|n| used.contains(n));
             if !calls(&["slice", "slice_eq", "find"]) { s.push_str("#define NO_TEXT_SEARCH\n"); }
             if !calls(&["show"]) { s.push_str("#define NO_SHOW\n"); }
@@ -351,18 +376,6 @@ __attribute__((export_name("rule_index"))) void rule_index(int64_t i, int64_t n,
     if ((uint64_t)i >= (uint64_t)n) rt_fail_index(i, n, loc);
 }
 "#);
-        let mut used = HashSet::new();
-        for b in &bodies {
-            opt::each(&b.code, &mut |i| if let Inst::Runtime(_, name, ..) = i { used.insert(*name); });
-        }
-        for (name, params, ret) in runtime_functions() {
-            if !used.contains(name) { continue; }
-            let params = params.iter().enumerate().map(|(k, &f)| format!("{} a{k}", c_type(f))).collect::<Vec<_>>();
-            let args = (0..params.len()).map(|k| format!("a{k}")).collect::<Vec<_>>().join(", ");
-            let result = ret.map_or("void", c_type);
-            let params = if params.is_empty() { "void".into() } else { params.join(", ") };
-            writeln!(s, r#"__attribute__((export_name("rule_rt_{name}"))) {result} rule_rt_{name}({params}) {{ return rt_{name}({args}); }}"#).unwrap();
-        }
         if g.settings {
             s.push_str(r#"__attribute__((export_name("rule_setting"))) int64_t rule_setting(int i) { return settings[i + 4].i; }
 "#);

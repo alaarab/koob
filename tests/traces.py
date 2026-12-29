@@ -169,6 +169,30 @@ function update(): int {
     for mode, env in [("optimized", {}), ("unoptimized", {"SKIP_OPTIMIZER": "1"})]:
         check("run " + mode, body + 'function main() uses Console { console.log("once"); const result = update() }', want, **env)
         check("test " + mode, body + 'test("calls", () => { const result = update() })', want, "test", **env)
+        grow = """function grow(): int {
+  let s = "x"
+  while (s != "") s = s + s
+  return s.length
+}
+"""
+        memory = "ran out of memory. A program may use 0.125 GB here. MAX_MEMORY=0.25 allows 0.25 GB"
+        check("memory run " + mode, grow + 'function main() { const n = grow() }',
+              [memory, "  in grow, called from FILE:6"], MAX_MEMORY="0.125", **env)
+        check("memory test " + mode, grow + 'test("calls", () => {\n  const n = grow()\n})',
+              ["FILE:6: ran out of memory. A test may use 1 GB", "  in grow, called from FILE:7"], "test", **env)
+        page = """function start(): int { return 0 }
+function view(app: int): Html { return <button onClick={() => app++}>Add</button> }
+function press(n: int): int {
+  if (n == 0) return Page.click(start(), "Nope")
+  return press(n - 1)
+}
+"""
+        failure = "FILE:4: this expectation is false: the left side is Nope, and the right is Add"
+        call = "  in press, called from FILE:5"
+        last = "  in press, called from FILE:7"
+        check("page run " + mode, page + 'function main() { const n = press(0) }', [failure, last], **env)
+        check("page test " + mode, page + 'test("calls", () => { const n = press(20) })',
+              [failure, *([call] * 6), "  ... 9 calls omitted ...", *([call] * 5), last], "test", **env)
     check("callback", """function apply(f: (x: int) => int): int { return f(0) }
 function main() {
   const result = apply(x => parseInt("bad"))

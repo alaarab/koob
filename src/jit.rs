@@ -93,29 +93,30 @@ struct DescData {
 /// The runtime's `SlotKind`: what it is, how far into the item, and a list's description.
 type Kind = [i64; 3];
 
-/// Keep the first and last six calls, including the ones copied into a caller.
+/// Show the first and last six calls. Keep six extra at the start so a page
+/// operation can give its place to its caller before we shorten the trace.
 /// A trace on a worker may have more calls added on the main thread.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Trace {
     count: u32,
-    sites: [u32; 12],
+    sites: [u32; 18],
 }
 
 impl Trace {
     fn push(&mut self, site: u32) {
         let i = self.count as usize;
-        if i >= 12 {
-            self.sites.copy_within(7..12, 6);
+        if i >= 18 {
+            self.sites.copy_within(13..18, 12);
         }
-        self.sites[i.min(11)] = site;
+        self.sites[i.min(17)] = site;
         self.count = self.count.saturating_add(1);
     }
 
     fn append(&mut self, other: &Trace) {
         for (i, &site) in other.sites.iter().take(other.count as usize).enumerate() {
-            if i == 6 {
-                self.count = self.count.saturating_add(other.count.saturating_sub(12));
+            if i == 12 {
+                self.count = self.count.saturating_add(other.count.saturating_sub(18));
             }
             self.push(site);
         }
@@ -145,8 +146,8 @@ impl Calls {
         let mut t = Trace { count: count as u32, ..Trace::default() };
         for (k, at) in self.around(id).enumerate() {
             let k = count - 1 - k;
-            if k < 6 || k + 6 >= count {
-                t.sites[if k < 6 { k } else { k + 12 - count.max(12) }] = at;
+            if k < 12 || k + 6 >= count {
+                t.sites[if k < 12 { k } else { k + 18 - count.max(18) }] = at;
             }
         }
         t
@@ -180,11 +181,11 @@ fn any_numbers_give_a_trace() {
         all.append(&all.clone());
         assert_eq!(all.count, u32::MAX);
     }
-    // The first six and the last six of a long way.
+    // Keep twelve at the start and six at the end of a long way.
     let sites = (0..40).map(|k| if k < 20 { Site::Call(0) } else { Site::Inside(k - 1, k - 20) }).collect();
     let calls = Calls { sites, ..Calls::default() };
     let t = calls.trace(39);
-    assert_eq!((t.count, t.sites), (21, [19, 0, 1, 2, 3, 4, 14, 15, 16, 17, 18, 19]));
+    assert_eq!((t.count, t.sites), (21, [19, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 19]));
 }
 
 // Called before the runtime jumps out of generated code. No allocation, locks
@@ -314,21 +315,33 @@ impl Code {
         }
         let mut why = r.why();
         // For a failed page operation, show the first call in the user's code.
-        let mut at = self.place(&r).filter(|&(file, _)| file < self.page_start);
+        let found = self.place(&r);
+        let mut at = found.filter(|&(file, _)| file < self.page_start);
         if let Some(calls) = &self.locs.1 {
-            for (k, &site) in trace.sites.iter().take(trace.count as usize).enumerate() {
-                let (file, line) = self.locs.0[site as usize];
-                let Some(path) = files.get(file) else { continue };
-                if at.is_none() {
-                    if file < self.page_start {
-                        at = Some((file, line));
+            let mut sites = &trace.sites[..(trace.count as usize).min(trace.sites.len())];
+            let mut count = trace.count as usize;
+            if found.is_some() && at.is_none() {
+                for &site in sites.iter().take(12) {
+                    let place = self.locs.0[site as usize];
+                    sites = &sites[1..];
+                    count -= 1;
+                    if place.0 < self.page_start {
+                        at = Some(place);
+                        break;
                     }
-                    continue;
                 }
-                if k == 6 && trace.count > 12 {
-                    let more = trace.count - 12;
+            }
+            // A long chain inside the library may already have used up
+            // more than six slots. Still mark any gap before the last six.
+            let more = count - sites.len().min(12);
+            let last = if more > 0 { sites.len() - 6 } else { sites.len() };
+            for (k, &site) in sites.iter().enumerate() {
+                if (6..last).contains(&k) { continue }
+                if k == last {
                     why += &format!("\n  ... {more} call{} omitted ...", if more == 1 { "" } else { "s" });
                 }
+                let (file, line) = self.locs.0[site as usize];
+                let Some(path) = files.get(file) else { continue };
                 let Site::Call(f) = calls.sites[site as usize] else { unreachable!() };
                 let name = &self.names[&(f as usize)];
                 why += &format!("\n  in {name}, called from {path}");

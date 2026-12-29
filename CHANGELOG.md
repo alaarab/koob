@@ -2,6 +2,7 @@
 
 ## 0.1.10
 
+- `koob play` can show changes to game rules sooner by rebuilding only the functions that changed.
 - **Fixed.** Koob lets constants call `view`, reports invalid page state types and misplaced handlers without crashing, restores test advice and `koob map` references after `return`, and, when checking unreachable empty collections, accepts them again where only a later value says what they hold.
 
 ## 0.1.9

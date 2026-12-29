@@ -217,10 +217,11 @@ impl Groups {
             }
             Arc::new(Piece { code, direct, optimize: !runtime, quick: OnceLock::new(), object: OnceLock::new() })
         }).collect();
-        // On the tower game six groups still cost fewer instructions than
-        // a whole compile. Seven cost more. Rebuild a changed runtime with
-        // the game, since a change of state usually affects both.
-        if whole || changed > 6 || count == 0 { return false; }
+        // On one core the tower game breaks even at four of seven groups
+        // for a direct build, six of twelve otherwise. A changed runtime
+        // usually means the state changed too, so rebuild the whole game.
+        let limit = if direct { 4 } else { 6 };
+        if whole || changed > limit || count == 0 { return false; }
         let missing: Vec<_> = self.pieces.iter().rev().filter(|p| p.available().is_none()).collect();
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(missing.len());
         let queue = Mutex::new(missing.into_iter());

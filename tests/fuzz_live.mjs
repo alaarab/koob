@@ -104,7 +104,10 @@ async function server(direct, initial) {
   const child = spawn(resolve(compiler), ["play", "."], { cwd: folder, env });
   servers.push(child);
   const routes = [];
+  let ready = false, optimized = false;
   createInterface({ input: child.stderr }).on("line", line => {
+    if (line === "base: ready") ready = true;
+    if (line === "base: optimized") optimized = true;
     if (line.startsWith("route: ")) routes.push(line.slice(7));
   });
   const [line] = await once(child.stdout, "data", { signal: AbortSignal.timeout(30000) });
@@ -112,6 +115,8 @@ async function server(direct, initial) {
   child.stdout.resume();
   let after = 0;
   return async (code, first, fault) => {
+    if (after && first) ready = false;
+    optimized = false;
     if (after) {
       writeFileSync(file + ".tmp", code);
       renameSync(file + ".tmp", file);
@@ -124,8 +129,16 @@ async function server(direct, initial) {
     for (let i = 0; !routes.length && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 10));
     const route = routes.shift();
     assert(route, "timed out waiting for compiler route");
-    if (direct && !first) assert.equal(route, "direct");
-    else assert.match(route, /^clang /);
+    if (direct && !first) {
+      assert.equal(route, "direct");
+      assert(optimized, "the replacement missed the optimized base");
+    } else {
+      assert.match(route, /^clang /);
+      if (direct) {
+        for (let i = 0; !ready && i < 1800; i++) await new Promise(resolve => setTimeout(resolve, 50));
+        assert(ready, "timed out waiting for the optimized base");
+      }
+    }
     return trace(news.game, fault);
   };
 }
@@ -154,7 +167,7 @@ try {
       assert.deepEqual(direct, ordinary);
     }
   }
-  console.log(`seed ${seed}, 32 direct replacements agree with clang`);
+  console.log(`seed ${seed}, 32 direct replacements agree with clang, base: optimized`);
 } catch (e) {
   console.error(`seed ${seed}, save ${round}`);
   throw e;

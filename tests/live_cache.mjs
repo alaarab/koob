@@ -35,8 +35,8 @@ async function play(id, env = {}, initial) {
   let after = 0;
   return async (color, n, scale, extra) => {
     if (n) write(folder, n, scale, extra);
-    const res = await fetch(url + "/next?after=" + after, { signal: AbortSignal.timeout(30000) });
-    const news = await res.json();
+    const next = async () => (await fetch(url + "/next?after=" + after, { signal: AbortSignal.timeout(30000) })).json();
+    const news = await next() ?? await next();
     if (color === null) {
       assert(!news.ok && news.text.includes("there are no ." + name + " files"), news.text);
       return;
@@ -168,6 +168,12 @@ case "${tool} $*" in
     fi
     exec "$REAL_LINKER" "$@" ;;
   "wasm-ld "*) echo link >> "$LOG"; exec "$REAL_LINKER" "$@" ;;
+  "clang "*--export=__stack_pointer*)
+    if test -n "$INTERRUPT" && ! test -e "$INTERRUPT"; then
+      touch "$INTERRUPT"
+      kill -TERM $$
+    fi
+    echo whole >> "$LOG" ;;
   *" -c - "*)
     if test -n "$SLOW"; then
       echo $$ >> "$SLOW"
@@ -185,7 +191,7 @@ exec clang "$@"
       chmodSync(path, 0o755);
     }
     const waitFor = async (condition, message) => {
-      for (let i = 0; i < 600; i++) {
+      for (let i = 0; i < 1800; i++) {
         if (condition()) return;
         await delay(50);
       }
@@ -226,6 +232,21 @@ exec "$REAL" "$@"
     saveSmall("plain-rule", "-");
     assert.equal(await unknown(8), await plain(8));
     assert.equal(log(), "");
+    // A compiler interrupted on the first build can try again on the next save.
+    const interrupted = join(root, "interrupted");
+    const retry = await play("interrupted-game", {
+      ...options, LOG: join(root, "interrupted-log"), INTERRUPT: interrupted, KOOB_LIVE_ROUTE: "1",
+    }, small("+"));
+    let retries = "";
+    servers.at(-1).stderr.on("data", chunk => retries += chunk);
+    await retry(12);
+    assert(existsSync(interrupted));
+    saveSmall("interrupted-game", "-");
+    await retry(8);
+    await waitFor(() => retries.includes("base: ready"), "new build after interruption");
+    saveSmall("interrupted-game", "+");
+    await retry(12);
+    await waitFor(() => retries.includes("route: direct"), "direct after interruption");
     const refused = join(root, "refused");
     const tools = join(root, "rejecting"), replacement = join(tools, "wasm-ld");
     mkdirSync(tools);

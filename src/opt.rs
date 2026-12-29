@@ -50,6 +50,13 @@ const NO_EFFECT: [&str; 3] = ["list_eq", "hash_list", "last"];
 /// Optimizes all of a program's functions, and leaves out the ones that no code calls any
 /// more. `needed` says which have to stay.
 pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body], needed: impl Fn(usize) -> bool, share: bool) -> (Vec<Body>, Vec<usize>) {
+    with_memo(p, locs, funcs, bodies, tests, needed, share, None)
+}
+
+pub fn with_memo(
+    p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body],
+    needed: impl Fn(usize) -> bool, share: bool, memo: Option<&HashSet<usize>>,
+) -> (Vec<Body>, Vec<usize>) {
     // The tests compare each random program with what it does without this.
     if std::env::var_os("SKIP_OPTIMIZER").is_some() {
         return (bodies, funcs.to_vec());
@@ -131,7 +138,10 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
         if !again.contains(&funcs[k]) {
             small::body(p, b, &reads);
         }
-        reads.insert(funcs[k], own);
+        // The page keeps these arguments until the next render, even if the component only reads them.
+        if !memo.is_some_and(|m| m.contains(&funcs[k])) {
+            reads.insert(funcs[k], own);
+        }
     }
     tests.iter_mut().for_each(|t| small::body(p, t, &reads));
     if p.single {

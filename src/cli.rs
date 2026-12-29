@@ -4,7 +4,7 @@ use crate::project::{entry, reachable, Problem, Project};
 use crate::syntax::Test;
 use crate::{bots, cgen, check, drive, editor, hash, live, objects, page, web, NAME};
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = concat!(
@@ -391,6 +391,7 @@ pub(crate) struct Page {
 #[derive(Default)]
 pub(crate) struct Wasm {
     pub(crate) groups: groups::Groups,
+    linker: Option<(blake3::Hash, Option<PathBuf>)>,
     key: Option<blake3::Hash>,
     bytes: Vec<u8>,
     /// Where the page keeps the numbers, including their fingerprint.
@@ -404,26 +405,44 @@ fn wasm_linker(linker: &Path) -> std::process::Command {
     cmd
 }
 
-fn wasm_key(code: &str, count: usize, flags: &[&str]) -> Option<(blake3::Hash, std::path::PathBuf, blake3::Hash)> {
+fn tool_id(hash: &mut blake3::Hasher, tool: &Path) -> Option<PathBuf> {
+    let file = tool.canonicalize().ok()?;
+    let m = file.metadata().ok()?;
+    let id = (&file, m.len(), m.modified().ok()?, crate::project::moved(&m));
+    hash.update(format!("{id:?}").as_bytes());
+    Some(file)
+}
+
+fn wasm_key(cache: &mut Wasm, code: &str, count: usize, flags: &[&str]) -> Option<(blake3::Hash, PathBuf, blake3::Hash)> {
     let mut hash = blake3::Hasher::new();
     let path = std::env::var_os("PATH")?;
     let find = |name: &str| {
         let file = Path::new(name);
-        if file.components().count() > 1 {
-            return Some(file.to_owned());
-        }
         let name = if cfg!(windows) && file.extension().is_none() { file.with_extension("exe") } else { file.to_owned() };
+        if name.components().count() > 1 {
+            return name.is_file().then_some(name);
+        }
         std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|f| f.is_file())
     };
     let driver = find(&clang_name())?;
-    let linker = driver.with_file_name(if cfg!(windows) { "wasm-ld.exe" } else { "wasm-ld" });
-    let linker = if linker.is_file() { linker } else { find("wasm-ld")? };
-    for tool in [&driver, &linker] {
-        let file = tool.canonicalize().ok()?;
-        let m = file.metadata().ok()?;
-        let id = (file, m.len(), m.modified().ok()?, crate::project::moved(&m));
-        hash.update(format!("{id:?}").as_bytes());
+    let real = tool_id(&mut hash, &driver)?;
+    hash.update(format!("{driver:?}{path:?}").as_bytes());
+    // A wrapper or clang's own search paths can override a nearby linker.
+    // Ask once per driver, but fingerprint the linker itself on every save.
+    let id = hash.finalize();
+    if cache.linker.as_ref().map(|p| p.0) != Some(id) {
+        let answer = std::process::Command::new(&driver).args(["--target=wasm32", "-print-prog-name=wasm-ld"])
+            .output().ok().filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| find(s.trim()));
+        cache.linker = Some((id, answer));
     }
+    let name = if cfg!(windows) { "wasm-ld.exe" } else { "wasm-ld" };
+    let linker = cache.linker.as_ref()?.1.clone().filter(|p| p.is_file())
+        .or_else(|| [driver, real].into_iter().map(|p| p.with_file_name(name)).find(|p| p.is_file()))
+        .or_else(|| find(name))?;
+    // Invoke wasm-ld by this name even when it points to the multi-tool lld.
+    tool_id(&mut hash, &linker)?;
     hash.update(format!("{SHARED:?}{flags:?}").as_bytes());
     let tool = hash.finalize();
     hash.update(code.as_bytes());
@@ -482,7 +501,7 @@ impl Page {
     pub(crate) fn build(mut self, dir: &Path, level: &str, live: bool, cache: &mut Wasm) -> Result<(String, web::Parts), String> {
         let flags = [level, "--target=wasm32", "-mbulk-memory", "-nostdlib"];
         let link = ["-Wl,--no-entry", "-Wl,-z,stack-size=1048576", if std::env::var_os("KEEP_NAMES").is_some() { "-g0" } else { "-Wl,--strip-all" }, "-o"];
-        let tools = if live { wasm_key(&self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
+        let tools = if live { wasm_key(cache, &self.code, self.numbers.len(), &[&flags[..], &link].concat()) } else { None };
         let mut key = tools.as_ref().map(|t| t.0);
         let array = self.settings();
         if key.is_none() || key != cache.key {
@@ -519,7 +538,9 @@ impl Page {
                         key = None;
                         0
                     });
-                    *cache = Wasm { key, bytes, offset, groups: std::mem::take(&mut cache.groups) };
+                    cache.key = key;
+                    cache.bytes = bytes;
+                    cache.offset = offset;
                 }
                 _ => return Err(format!("clang could not build the page{}", if cfg!(target_os = "macos") { ". Apple's can't, so install llvm and lld with Homebrew, and put them first in PATH or their clang in CLANG" } else { "" })),
             }

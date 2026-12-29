@@ -1612,6 +1612,8 @@ jobs["shared conditions"] = conditions
 jobs["a match with many arms"] = many_arms
 jobs["cached runtime"] = cached_runtime
 jobs["cached live game"] = needs_node(lambda: run("node", "tests/live_cache.mjs", compiler).strip())
+if sys.platform == "linux":
+    jobs["cached live game without wasm-ld in PATH"] = needs_node(lambda: run("env", "-u", "CLANG", "node", "tests/live_cache.mjs", compiler, "--without-linker").strip())
 jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
 jobs["a program that runs out of memory"] = memory

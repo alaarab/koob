@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, parse } from "node:path";
+import { dirname, join, parse } from "node:path";
 
 const compiler = process.argv[2], name = parse(compiler).name;
 const root = mkdtempSync(join(tmpdir(), "live-")), cache = join(root, "cache");
@@ -53,6 +53,27 @@ async function play(id, env = {}) {
 }
 
 try {
+  const which = tool => process.env.PATH.split(":").map(dir => join(dir, tool)).find(existsSync);
+  let driver, linker;
+  if (process.platform !== "win32" && !process.env.CLANG) {
+    driver = which("clang");
+    const real = realpathSync(driver);
+    const answer = execFileSync(driver, ["--target=wasm32", "-print-prog-name=wasm-ld"], { encoding: "utf8", timeout: 10000 }).trim();
+    linker = [answer, join(dirname(driver), "wasm-ld"), join(dirname(real), "wasm-ld"), which("wasm-ld")].find(p => p && existsSync(p));
+    assert(linker, "cannot find clang's wasm-ld");
+    driver = real;
+  }
+  if (process.argv.includes("--without-linker")) {
+    // Only clang knows where the linker is. Keep native builds working too.
+    const tools = join(root, "tools");
+    mkdirSync(tools);
+    for (const tool of ["as", "ld", "sleep"]) symlinkSync(which(tool), join(tools, tool));
+    process.env.DRIVER = driver;
+    process.env.LINKERS = dirname(linker);
+    driver = join(tools, "clang");
+    writeFileSync(driver, '#!/bin/sh\nexec "$DRIVER" -B"$LINKERS/" "$@"\n', { mode: 0o755 });
+    process.env.PATH = tools;
+  }
   const [a, b] = await Promise.all([play("a", { PIECE: "1" }), play("b")]);
   const first = await a(16);
   assert.equal(await b(16), first);
@@ -92,7 +113,7 @@ case "$*" in
 esac
 `);
     chmodSync(wrapper, 0o755);
-    const env = { ORIGINAL: process.env.PATH, CLANG: wrapper, CALLS: join(root, "calls"), REAL: process.env.CLANG || "clang", KEEP_NAMES: "1", OBJFLAGS: "" };
+    const env = { ORIGINAL: process.env.PATH, CLANG: wrapper, CALLS: join(root, "calls"), REAL: process.env.CLANG || driver, KEEP_NAMES: "1", OBJFLAGS: "" };
     const debug = wasm => Buffer.from(wasm, "base64").includes(".debug_info");
     const plain = await play("plain", env);
     assert(!debug(await plain(16)));
@@ -124,7 +145,8 @@ esac
       writeFileSync(path, `#!/bin/sh
 export PATH="$ORIGINAL"
 case "${tool} $*" in
-  "wasm-ld "*) echo link >> "$LOG" ;;
+  "clang --target=wasm32 -print-prog-name=wasm-ld") echo "$TEST_LINKER"; exit 0 ;;
+  "wasm-ld "*) echo link >> "$LOG"; exec "$REAL_LINKER" "$@" ;;
   *" -c - "*)
     if test -n "$SLOW"; then
       echo $$ >> "$SLOW"
@@ -136,7 +158,7 @@ case "${tool} $*" in
     exit 0 ;;
   *) echo whole >> "$LOG" ;;
 esac
-exec ${tool} "$@"
+exec clang "$@"
 `);
       chmodSync(path, 0o755);
     }
@@ -151,6 +173,7 @@ exec ${tool} "$@"
     const options = {
       XDG_CACHE_HOME: calls, ORIGINAL: process.env.PATH,
       PATH: bin + ":" + process.env.PATH, LOG: calls,
+      TEST_LINKER: join(bin, "wasm-ld"), REAL_LINKER: linker,
     };
     const adaptive = await play("adaptive", options);
     await adaptive(16);

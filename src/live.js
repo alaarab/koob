@@ -1,7 +1,7 @@
 // Only in the page of `play`. It keeps everything that the player did. The same code with the
 // same input always makes the same game, so new code can play all of it again and get to the
 // same moment, and so can a player who goes back in time.
-let version = 0, log = [], now = 0, playing = true, seed = Date.now() >>> 0, broken = false, busy = false;
+let version = 0, shown = "", log = [], now = 0, playing = true, seed = Date.now() >>> 0, broken = false, busy = false;
 // Copies of the game's memory at some steps, for this version of the code only.
 let saved = [], every = 600;
 const KEEP = 60;
@@ -196,7 +196,7 @@ begin = async () => {
   requestAnimationFrame(t => { last = t; frame(t); });
   for (;;) {
     let news;
-    try { news = await (await fetch("/next?after=" + version)).json(); } catch {
+    try { news = await (await fetch("/next?after=" + version + "&game=" + shown)).json(); } catch {
       $("tests").textContent = "not connected";
       $("tests").className = "bad";
       await new Promise(r => setTimeout(r, 1000));
@@ -204,7 +204,7 @@ begin = async () => {
       continue;
     }
     if (!news) continue;
-    if (news.game) await change(news.game);
+    if (news.game) await change(news.game), shown = news.id;
     const n = news.text.match(/(\d+) failed, (\d+) passed, (\d+) cached/);
     problem = news.ok ? "" : news.text;
     $("tests").textContent = n ? (+n[1] ? `${n[1]} failed` : `${+n[2] + +n[3]} tests pass`) : "error";

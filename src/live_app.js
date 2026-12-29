@@ -24,10 +24,11 @@ function check(path) {
   if (!piece.t.parts[path[path.length - 1]].event) throw 0;
 }
 let version = {{VERSION}};
+const shown = "{{GAME}}";
 (async () => {
   for (;;) {
     try {
-      const next = await (await fetch("/next?after=" + version)).json();
+      const next = await (await fetch("/next?after=" + version + "&game=" + shown)).json();
       if (!next) continue;
       version = next.version;
       // A page that stopped comes again with the next code that compiles, also if only a test changed.

@@ -181,32 +181,6 @@ function draw(w: State) uses Canvas { clear(w.x + w.y) }
 `);
     await adaptive(11);
     assert(log().slice(linked.length).includes("whole"));
-    // Two callers of a small rule must both see its replacement. Even
-    // after changing the code's size, settings still have their own slot.
-    const rule = async (op, n, expected) => {
-      const source = join(root, "adaptive", "main." + name);
-      writeFileSync(source + ".tmp", `function amount(): int { return ${n} }
-function score(x: int): int { return x ${op} amount() }
-function start(): int { return score(10) }
-function update(w: int, input: Input, dt: number): int { return w }
-function draw(w: int) uses Canvas { clear(score(w)) }
-`);
-      renameSync(source + ".tmp", source);
-      const bytes = await adaptive(expected);
-      const mod = new WebAssembly.Module(Buffer.from(bytes, "base64"));
-      assert(!WebAssembly.Module.exports(mod).some(e => e.name.startsWith("rule")));
-    };
-    const beforeRule = log().length;
-    await rule("+", 2, 14);
-    await waitFor(() => {
-      const work = log().slice(beforeRule);
-      return work.includes("ready") && work.match(/piece/g).length === work.match(/ready/g).length;
-    }, "rule objects");
-    const builtRule = log();
-    await rule("-", 2, 6);
-    await rule("-", 3, 4);
-    await rule("+", 3, 16);
-    assert.equal(log(), builtRule);
     if (process.platform === "linux") {
       const tmp = join(root, "temps"), slow = join(root, "slow");
       mkdirSync(tmp);
@@ -235,6 +209,35 @@ function draw(w: int) uses Canvas { clear(score(w)) }
         /State:\s+Z/.test(readFileSync("/proc/" + pid + "/status", "utf8"))), "compilers to stop");
       assert.deepEqual(readdirSync(tmp), []);
     }
+    // Two callers of a small rule must both see its replacement. Even
+    // after changing the code's size, settings still have their own slot.
+    const rule = async (op, n, expected) => {
+      const source = join(root, "adaptive", "main." + name);
+      writeFileSync(source + ".tmp", `function amount(): int { return ${n} }
+function score(x: int): int { return x ${op} amount() }
+function start(): int { return score(10) }
+function update(w: int, input: Input, dt: number): int { return w }
+function draw(w: int) uses Canvas { clear(score(w)) }
+`);
+      renameSync(source + ".tmp", source);
+      const bytes = await adaptive(expected);
+      const mod = new WebAssembly.Module(Buffer.from(bytes, "base64"));
+      assert(!WebAssembly.Module.exports(mod).some(e => e.name.startsWith("rule")));
+    };
+    const beforeRule = log().length;
+    await rule("+", 2, 14);
+    let previous = "";
+    await waitFor(() => {
+      const work = log().slice(beforeRule);
+      const stable = previous === work;
+      previous = work;
+      return stable && work.includes("ready") && work.match(/piece/g).length === work.match(/ready/g).length;
+    }, "rule objects");
+    const builtRule = log();
+    await rule("-", 2, 6);
+    await rule("-", 3, 4);
+    await rule("+", 3, 16);
+    assert.equal(log(), builtRule);
   }
   const whole = await play("whole", { PIECE: "16000" });
   const original = await whole(16);

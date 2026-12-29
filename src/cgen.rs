@@ -290,8 +290,10 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
             o.line = locs.0.len().to_string();
             locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
         }
+        // A caller must keep the call even if the current body returns
+        // a constant, ignores arguments or never returns.
         if groups.as_ref().is_some_and(|g| g.direct) && b.params <= 998 {
-            writeln!(o.code, "__attribute__((noinline, export_name(\"rule{i}\")))").unwrap();
+            writeln!(o.code, "__attribute__((weak, noinline, export_name(\"rule{i}\")))").unwrap();
         }
         o.func(i, b);
         if let Some(g) = &mut groups {

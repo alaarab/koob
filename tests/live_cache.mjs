@@ -125,6 +125,15 @@ esac
       writeFileSync(path, `#!/bin/sh
 export PATH="$ORIGINAL"
 case "${tool} $*" in
+  "wasm-ld "*--whole-archive*)
+    echo linking >> "$LOG"
+    if test -n "$HOLD"; then
+      for i in $(seq 1 300); do
+        test -f "$HOLD" && break
+        sleep 0.05
+      done
+      test -f "$HOLD" || { echo timeout >> "$LOG"; exit 1; }
+    fi ;;
   "wasm-ld "*) echo link >> "$LOG" ;;
   *" -c - "*)
     if test -n "$SLOW"; then
@@ -209,6 +218,44 @@ function draw(w: State) uses Canvas { clear(w.x + w.y) }
       await waitFor(() => pids().every(pid => gone(pid) ||
         /State:\s+Z/.test(readFileSync("/proc/" + pid + "/status", "utf8"))), "compilers to stop");
       assert.deepEqual(readdirSync(tmp), []);
+    }
+    // Make a constant and its caller share an optimized object. Hold
+    // the first link across edits to two bodies and a setting.
+    if (process.platform === "linux") {
+      const hold = join(root, "finish"), file = join(root, "held", "main." + name);
+      const held = await play("held", { ...options, HOLD: hold, KOOB_LIVE_ROUTE: "1" });
+      let routes = "";
+      servers.at(-1).stderr.on("data", chunk => routes += chunk);
+      await held(16);
+      const edit = async (value, extra, amount, expected) => {
+        const steps = Array.from({length:24}, (_, i) =>
+          `function step${i}(x: int): int { return ${i ? "step" + (i - 1) : "caller"}(x) }`).join("\n");
+        writeFileSync(file + ".tmp", `function fixed(x: int): int { return ${value} }
+function caller(x: int): int { return fixed(x) + 1 }
+${steps}
+function bonus(): int { return ${amount} }
+function other(x: int): int { return x + ${extra} }
+function start(): int { return other(step23(10)) + bonus() }
+function update(w: int, input: Input, dt: number): int { return w }
+function draw(w: int) uses Canvas { clear(w) }
+`);
+        renameSync(file + ".tmp", file);
+        await held(expected);
+      };
+      const before = log().length;
+      await edit(4, 2, 1, 8);
+      await waitFor(() => log().slice(before).includes("linking"), "background link");
+      const started = log();
+      await edit(5, 2, 1, 9);
+      await edit(5, 3, 1, 10);
+      await edit(5, 3, 2, 11);
+      assert(!routes.includes("base: optimized"));
+      writeFileSync(hold, "");
+      await waitFor(() => routes.includes("base: ready"), "optimized game");
+      await edit(5, 3, 3, 12);
+      await edit("x", 3, 3, 17);
+      await waitFor(() => routes.split("base: optimized").length === 3, "both optimized saves");
+      assert.equal(log(), started);
     }
     // Two callers of a small rule must both see its replacement. Even
     // after changing the code's size, settings still have their own slot.

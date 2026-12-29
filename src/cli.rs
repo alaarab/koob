@@ -30,7 +30,7 @@ const USAGE: &str = concat!(
     "  impact PATH                       compare saved replays to the first run on every save\n",
     "  impact PATH --against BASE        compare two versions once\n",
     "  web PATH -o DIR                   make a page that plays the game (needs clang and lld)\n",
-    "  guide                             the language and its library\n",
+    "  guide [WORD]                      the full guide or sections with WORD in the heading\n",
     "  guide --short                     examples and common mistakes from the project notes\n",
     "  editor                            show mistakes and failed tests while you type (a language server)\n",
     "PATH is a source file, or a folder of them. A program that greets each line of its input:\n\n",
@@ -472,11 +472,25 @@ pub fn main() {
     if args == ["editor"] {
         return editor::serve();
     }
-    if args == ["guide", "--short"] {
-        return print!("{AGENTS}");
-    }
-    if args == ["guide"] {
-        return print!("{}", include_str!("../GUIDE.md"));
+    const GUIDE: &str = include_str!("../GUIDE.md");
+    if args.first().is_some_and(|cmd| cmd == "guide") {
+        let word = match &args[1..] {
+            [] => return print!("{GUIDE}"),
+            [flag] if flag == "--short" => return print!("{AGENTS}"),
+            [word] => word.to_ascii_lowercase(),
+            _ => fail(USAGE),
+        };
+        let mut show = false;
+        let mut found = false;
+        for line in GUIDE.split_inclusive('\n') {
+            if let Some(heading) = line.strip_prefix("## ") {
+                show = heading.to_ascii_lowercase().contains(&word);
+                found |= show;
+            }
+            if show { print!("{line}"); }
+        }
+        if !found { fail(&format!("no heading contains '{word}'. Try `{NAME} guide`")); }
+        return;
     }
     if args.first().is_some_and(|cmd| cmd == "new") {
         return create(&args[1..]).unwrap_or_else(|e| fail(&e));

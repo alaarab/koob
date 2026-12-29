@@ -236,12 +236,19 @@ pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel, i
     pieces(p, target, kernel, inside, None)
 }
 
+// Either NaN wins. For equal zeros, the sign decides.
+fn extreme(op: Bin, x: &str, y: &str) -> String {
+    let (compare, invert) = if op == Bin::FMin { ("<", "") } else { (">", "!") };
+    format!("{x} != {x} || {x} {compare} {y} || ({x} == {y} && {invert}__builtin_signbit({x})) ? {x} : {y}")
+}
+
 /// Offsets in the single C file. Keep the declarations and literals identical
 /// in every group, so a change to their layout invalidates every user.
 #[derive(Default)]
 pub(crate) struct Groups {
     pub(crate) direct: bool,
     pub(crate) settings: bool,
+    pub(crate) texts: HashMap<String, usize>,
     declarations: usize,
     functions: usize,
     memo: usize,
@@ -290,6 +297,7 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
     }
     let mut used = HashSet::new();
     let mut helpers = HashMap::new();
+    let mut extremes = HashSet::new();
     if direct {
         for (name, params, ret) in runtime_functions() {
             helpers.insert(name, (params, ret));
@@ -308,13 +316,22 @@ pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel,
     };
     for (k, (&i, b)) in funcs.iter().zip(&bodies).enumerate() {
         if live {
-            opt::each(&b.code, &mut |i| if let Inst::Runtime(_, name, ..) = i {
-                if matches!(*name, "sin" | "cos") {
+            opt::each(&b.code, &mut |i| match *i {
+                Inst::Runtime(_, "sin" | "cos", ..) => {
                     export(&mut o.code, "sin");
                     export(&mut o.code, "cos");
-                } else {
-                    export(&mut o.code, name);
                 }
+                Inst::Runtime(_, "circle", ..) => {
+                    export(&mut o.code, "circle");
+                    export(&mut o.code, "rect");
+                }
+                Inst::Runtime(_, name, ..) => export(&mut o.code, name),
+                Inst::Bin(op @ (Bin::FMin | Bin::FMax), ..) if direct && extremes.insert(op) => {
+                    let name = if op == Bin::FMin { "rule_min" } else { "rule_max" };
+                    let value = extreme(op, "x", "y");
+                    writeln!(o.code, r#"__attribute__((export_name("{name}"))) double {name}(double x, double y) {{ return {value}; }}"#).unwrap();
+                }
+                _ => {}
             });
         }
         if o.part {
@@ -418,7 +435,15 @@ __attribute__((export_name("rule_index"))) void rule_index(int64_t i, int64_t n,
     s.push_str(&o.code);
     // Only the runtime piece defines these accessors. Each points at
     // permanent data already present in this build.
-    if groups.as_ref().is_some_and(|g| g.direct) {
+    if let Some(g) = groups.as_mut().filter(|g| g.direct) {
+        if !o.texts.is_empty() {
+            s.push_str("__attribute__((export_name(\"rule_text\"))) int64_t rule_text(int i) {\n    static const Obj *const texts[] = {");
+            for (i, text) in o.texts.iter().enumerate() {
+                g.texts.insert(text.to_string(), i);
+                write!(s, "&t{i}.o,").unwrap();
+            }
+            s.push_str("};\n    return VAL(texts[i]);\n}\n");
+        }
         for (i, l) in o.lists.iter().enumerate() {
             writeln!(s, r#"__attribute__((export_name("rule_list{l}"))) int64_t rule_list{l}(void) {{ return VAL(&d{i}); }}"#).unwrap();
         }
@@ -1022,9 +1047,7 @@ impl<'a> Out<'a> {
                     Bin::FSub => float("-"),
                     Bin::FMul => float("*"),
                     Bin::FDiv => float("/"),
-                    // Either NaN wins. For equal zeros, the sign decides.
-                    Bin::FMin => format!("r{r} = r{x} != r{x} || r{x} < r{y} || (r{x} == r{y} && __builtin_signbit(r{x})) ? r{x} : r{y};"),
-                    Bin::FMax => format!("r{r} = r{x} != r{x} || r{x} > r{y} || (r{x} == r{y} && !__builtin_signbit(r{x})) ? r{x} : r{y};"),
+                    Bin::FMin | Bin::FMax => format!("r{r} = {};", extreme(*op, &format!("r{x}"), &format!("r{y}"))),
                 }
             }
             Inst::Un(op, r, a) => match op {

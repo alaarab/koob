@@ -419,7 +419,8 @@ struct Optimized {
 
 impl Wasm {
     fn prepare_link(&mut self, settings: Vec<u8>) {
-        let Some((tool, _, game)) = &self.base else { return };
+        let Some((tool, symbols, game)) = &self.base else { return };
+        let texts = symbols.texts.clone();
         let (tool, game) = (*tool, game.clone());
         let (send, receive) = std::sync::mpsc::channel();
         self.pending = Some((game, receive));
@@ -427,9 +428,10 @@ impl Wasm {
         self.groups.on_link(move |mut bytes| {
             let mut cache = Wasm { linker, ..Wasm::default() };
             if wasm_key(&mut cache, "", 0, &[]).map(|t| t.identity) != Some(tool) { return groups::trace("tools changed"); }
-            let Some(symbols) = direct::Symbols::read(&mut bytes) else { return groups::trace("invalid symbols") };
+            let Some(mut symbols) = direct::Symbols::read(&mut bytes) else { return groups::trace("invalid symbols") };
             let Some(offset) = settings_offset(&bytes, &settings) else { return groups::trace("missing settings") };
             if wasmparser::validate(&bytes).is_err() { return groups::trace("invalid optimized game"); }
+            symbols.texts = texts;
             let ready = Optimized { symbols, bytes, offset };
             if send.send(ready).is_ok() { groups::trace("ready"); }
         });
@@ -684,7 +686,8 @@ impl Page {
             match bytes {
                 Some(mut bytes) => {
                     let mut base = self.game.and_then(|game| {
-                        let symbols = direct::Symbols::read(&mut bytes)?;
+                        let mut symbols = direct::Symbols::read(&mut bytes)?;
+                        symbols.texts = self.groups.texts.into();
                         Some((tools.as_ref()?.identity, symbols, Rc::new(game)))
                     });
                     let offset = settings_offset(&bytes, &array).unwrap_or_else(|| {

@@ -115,6 +115,7 @@ impl Frame {
 
 #[derive(Default)]
 pub(super) struct Symbols {
+    pub texts: std::sync::Arc<HashMap<String, usize>>,
     imports: usize,
     stack: Option<usize>,
     names: HashMap<String, usize>,
@@ -304,6 +305,10 @@ impl Symbols {
                                 Bin::Div => "rule_div", _ => "rule_rem",
                             })?;
                         }
+                        Bin::FMin | Bin::FMax => {
+                            if body.is_single(a) || body.is_single(b) { return None; }
+                            call(out, if op == Bin::FMin { "rule_min" } else { "rule_max" })?;
+                        }
                         Bin::AddFast | Bin::AddWrap => out.push(0x7c),
                         Bin::SubFast | Bin::SubWrap => out.push(0x7d),
                         Bin::MulFast | Bin::MulWrap => out.push(0x7e),
@@ -326,7 +331,6 @@ impl Symbols {
                                 Bin::Gt => 0x55, Bin::Le => 0x57, Bin::Ge => 0x59,
                                 Bin::FEq => 0x61, Bin::FNe => 0x62, Bin::FLt => 0x63,
                                 Bin::FGt => 0x64, Bin::FLe => 0x65, Bin::FGe => 0x66,
-                                // Keep min/max with clang for NaN payloads.
                                 _ => return None,
                             });
                             out.push(0xad); // i64.extend_i32_u
@@ -426,6 +430,12 @@ impl Symbols {
                     self.emit(yes, out, body, frame, nested)?;
                     out.push(0x0b);
                     continue;
+                }
+                Inst::Text(r, ref text) => {
+                    out.push(0x41);
+                    signed(out, i32::try_from(*self.texts.get(text.as_ref())?).ok()? as i64);
+                    call(out, "rule_text")?;
+                    r
                 }
                 Inst::Desc(r, l) => {
                     call(out, &format!("rule_list{l}"))?;

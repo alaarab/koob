@@ -175,7 +175,18 @@ try {
       assert.deepEqual(direct, ordinary);
     }
   }
-  console.log(`seed ${seed}, 36 direct replacements agree with clang, base: optimized`);
+  // Reuse the original texts in a different order. Exercise both
+  // signs of zero and NaN in the same min and max calls as clang.
+  for (const [i, literal] of ["10", "20", "10"].entries()) {
+    const other = literal === "10" ? "20" : "10";
+    const test = `String(g.t) == "${literal}" ? 3 : String(g.t) == "${other}" ? 5 : 7`;
+    const value = i === 1 ? "0.0 / 0.0" : i === 2 ? "-0.0" : "0.0";
+    const term = `((${test}) ^ int(1.0 / Math.min(g.value, ${value})) ^ int(1.0 / Math.max(${value}, g.value)))`;
+    const code = program(64, round++, null, term);
+    const [direct, ordinary] = await Promise.all(both.map(save => save(code, !i, null)));
+    assert.deepEqual(direct, ordinary);
+  }
+  console.log(`seed ${seed}, 38 direct replacements agree with clang, base: optimized`);
 } catch (e) {
   console.error(`seed ${seed}, save ${round}`);
   throw e;

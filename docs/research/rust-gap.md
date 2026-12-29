@@ -10,8 +10,10 @@ Each [pair](../../bench/gap/) implements the same simulation and returns one
 integer summarizing the outcome. The runner builds the release compiler, calls
 `koob build` and `koob run`, and compiles the Rust side with `rustc -O` and
 panic abort. Both ahead-of-time builds target x86-64-v2 on x86-64. Live uses
-the normal native JIT. Rust uses ordinary release arithmetic. Koob must still
-report integer overflow. The inputs stay in range. For a separate control
+the native JIT. On Linux the background compiler can replace hot loops
+during a batch. Rust uses ordinary release arithmetic. Koob must still
+report integer overflow on ordinary operations. The checksum explicitly
+wraps multiplication in both languages. For a separate control
 run, `--checked-rust` enables Rust overflow checks as well, leaving both
 Koob programs unchanged.
 
@@ -19,16 +21,20 @@ Each fresh process warms up on seed 10000, then waits on a pipe. The parent
 attaches a pinned hardware instruction counter to the single benchmark thread,
 releases it and reads the counter when the program signals completion. This
 includes constructing the input, doing the work and retaining one answer per
-seed, plus one pair of pipe signals per batch. Compilation, warm-up, printing
+seed, plus one pair of pipe signals per batch. Initial compilation, warm-up, printing
 the answers and process teardown fall outside the interval. The runner checks
 every returned integer, including warm-up, against Rust before printing a row.
-It rotates the order of the three programs between trials.
+By default it rotates the order of the three programs between trials.
+With `--time` it runs Rust, built, Rust, live, then reverses that order
+on alternate trials. Each Koob run has its own adjacent Rust run.
 
 - **Rust MI** is millions of retired user instructions per seed, median of
-  three batches of 32 seeds. **B/R** and **L/R** divide built and live counts
-  by Rust's. Below one means fewer instructions. With `--time`, the last three
-  columns give process CPU microseconds and their own ratios. Time spent
-  waiting for another job to leave the CPU is excluded. Instruction counts
+  three batches of 32 seeds by default. **B/R** and **L/R** divide built and live counts
+  by Rust's. Below one means fewer instructions. With `--time`, the last four
+  columns give median Rust process CPU microseconds per seed, the median
+  of each set of paired time ratios and a noise estimate. Noise is the
+  median absolute percentage change between the two Rust runs in a trial.
+  The clock excludes time spent waiting for the CPU. Instruction counts
   alone cannot predict elapsed time.
 - **Peak KiB** is the maximum process high-water RSS through completion
   (`VmHWM`), including startup, runtime, allocator and the live compiler.
@@ -37,9 +43,93 @@ It rotates the order of the three programs between trials.
   live source including the driver. Live also requires the shared compiler
   executable whose on-disk size appears above the table.
 
+## Results at `05612d1`
+
+The five new workloads come first. For those five, the original Rust at
+`48c288b`, release Rust here and both Koob modes agreed on all 10,000
+answers per workload. That check used `009e01a` plus the original Rust
+sources. The only code change since then restores that original Rust
+disc scan. Comparing integer summaries can miss differences that cancel
+out. Packing also compares every decoded state with its input.
+
+We ran `python3 bench/gap.py --seeds 48 --trials 3` for instruction counts
+and `python3 bench/gap.py --seeds 48 --trials 12 --time` for paired times.
+Both runs used logical CPU 12 on a shared Ryzen 9 9950X under Linux with
+Rust 1.100.0, Clang 23.1.5 and GCC 16.2.1. Each row covers seeds 1 through
+48 after the warm-up. Treat gaps near the Rust noise estimate as ties.
+It measures typical variation. The instruction counter follows the
+benchmark thread. The CPU clock includes other threads in the same
+process. Longer runs can spend more of the batch in background-compiled
+code. For example, live checksum used 1.04 million instructions per seed
+here and 0.52 million in the separate 9,999-seed batch at `009e01a`.
+We did not track code switches or isolate their effect.
+
+| Workload | Rust MI | Built / Rust MI | Live / Rust MI | Rust µs | Built / Rust time | Live / Rust time | Rust noise |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| crowd | 2.83 | 1.16 | 2.25 | 487.77 | 1.07 | 1.43 | 3.5% |
+| discs | 20.21 | 1.18 | 1.38 | 2166.58 | 0.95 | 1.11 | 3.5% |
+| boosts | 2.06 | 2.27 | 3.27 | 313.02 | 1.53 | 2.09 | 6.8% |
+| checksum | 0.47 | 1.01 | 2.19 | 86.06 | 1.01 | 1.10 | 1.2% |
+| packing | 2.36 | 1.44 | 1.78 | 227.80 | 0.99 | 1.19 | 2.0% |
+| balls | 1.09 | 1.01 | 1.48 | 103.28 | 0.98 | 1.26 | 3.3% |
+| broadphase | 2.49 | 0.77 | 1.31 | 581.04 | 0.93 | 1.25 | 2.6% |
+| fight | 12.00 | 1.15 | 1.64 | 662.08 | 1.13 | 1.77 | 3.3% |
+| inventory | 1.18 | 1.21 | 1.74 | 154.38 | 1.05 | 1.22 | 1.8% |
+| maps | 1.24 | 0.94 | 1.06 | 206.42 | 0.65 | 0.75 | 1.2% |
+| motion | 3.16 | 1.01 | 0.93 | 174.64 | 1.00 | 0.93 | 1.2% |
+| particles | 1.68 | 1.19 | 1.95 | 111.74 | 1.13 | 1.81 | 4.3% |
+| path | 1.00 | 1.24 | 2.68 | 164.72 | 0.79 | 1.62 | 1.5% |
+| projectiles | 2.43 | 1.16 | 1.56 | 159.88 | 0.87 | 1.36 | 2.2% |
+| ranking | 1.04 | 0.73 | 0.98 | 93.49 | 0.59 | 0.76 | 2.7% |
+| scale | 2.26 | 0.90 | 0.82 | 130.64 | 0.77 | 0.80 | 9.4% |
+| search | 9.06 | 1.20 | 1.32 | 1004.70 | 1.12 | 1.27 | 2.8% |
+| server | 0.96 | 1.06 | 1.76 | 65.76 | 0.92 | 1.24 | 2.5% |
+| shop | 1.06 | 1.10 | 1.42 | 114.96 | 1.13 | 1.67 | 2.0% |
+| snapshots | 1.03 | 1.03 | 1.12 | 172.09 | 0.99 | 1.05 | 0.6% |
+| terrain | 2.06 | 0.99 | 1.52 | 150.07 | 0.83 | 1.30 | 2.1% |
+| text | 2.76 | 0.90 | 1.25 | 133.50 | 0.90 | 1.10 | 1.6% |
+
+All five new workloads retired more instructions than Rust in both modes.
+Built checksum and packing tied Rust on CPU time within the observed
+noise. Built discs took 5% less time with 3.5% noise, a narrow lead.
+Built crowd took 7% more time and boosts took 53% more. Live took longer
+on all five. Across all 22 pairs, ranking and scale used fewer instructions
+and less CPU time than Rust in both modes.
+
+### What the five pairs do
+
+- **Crowd** sends up to 300 walkers through a maze to one gate. Both
+  searches visit the four neighbors in the same order so ties break the
+  same way. Koob shares one table of offsets across both loops. Rust uses
+  fixed grids and reserves queue space for at most one entry per cell.
+- **Discs** checks up to eight steps per shot against 64 moving discs.
+  The first disc wins an exact tie. The original Rust iterator collects
+  into one vector of known length. A trial with a fixed array and
+  `is_none_or` raised Rust's count from 20.16 to 22.73 million per seed
+  across seeds 1 through 9999 at `009e01a`, so we kept the original.
+- **Boosts** recalculates eight traits when a boost starts or expires.
+  Each hero owns a base table. Both functions copy it, apply flat amounts
+  before percentages and return all eight values. Koob uses a local
+  percentage table and returns the adjusted copy. The copy leaves the
+  function, so it still needs heap storage. Rust uses arrays for the
+  heroes and their traits and a vector for each variable list of boosts.
+  In a separate experiment (`6e14b4f`), keeping just the base hit points
+  and folding the traits directly into the result lowered Koob's counts
+  from 4.67 to 3.83 million built and from 6.73 to 5.80 million live,
+  but dropped the per-hero table and the returned list.
+- **Checksum** hashes 400 pieces over eight ticks. Each of the 102,400
+  bytes feeds the next FNV-1a step, low byte first. Koob's `*%` and
+  Rust's `wrapping_mul` now do the same 64-bit multiply directly.
+  Rust keeps the fixed set of pieces in an array.
+- **Packing** writes 500 pieces and their tags six times. Both readers
+  consume seven bits per byte until the high bit clears. Koob reads each
+  byte once into a local. Rust clears and reuses a byte vector. Koob
+  builds a fresh list of integers for each pass. The timings include
+  decoding, equality checks and a sum over the bytes.
+
 ## Results at `cd12db2`
 
-The clearest win was ranking. Built Koob used 26% fewer instructions and
+In this earlier run the clearest win was ranking. Built Koob used 26% fewer instructions and
 45% less CPU time than release Rust. The clearest loss was terrain. It took
 3.61× as many instructions built and 5.15× live, and 2.02× and 2.74× the
 CPU time. Only ranking beat Rust on both measures in both modes in this run.
@@ -102,32 +192,6 @@ out differences that cancel before the result.
   ratios were 1.09 and 1.55. For projectiles the Rust count rose from 2.43 to
   3.03 million and for search from 9.06 to 10.88 million. This control includes
   changes to vectorization and other optimizations caused by the checks.
-
-## Five more pairs, on 0.1.6
-
-These cover work that the first pairs leave out. A crowd leaves a maze through
-one gate, one walker to a cell. Fast shots stop at the first moving disc on
-their way. Heroes gain and lose boosts, which recalculates a small table each
-time. A checksum goes over every byte of a state. A state is packed into bytes
-with variable-length numbers, read back and compared.
-
-`python3 bench/gap.py --time --seeds 48 --trials 6 crowd discs boosts checksum packing`,
-one core of a Ryzen 9 9950X with other work on the machine. Two runs agreed
-within 4%, except for the time of packing, given as a range.
-
-| Workload | Rust MI | Built / Rust MI | Live / Rust MI | Rust µs | Built / Rust time | Live / Rust time |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| crowd | 2.84 | 2.00 | 4.42 | 409 | 1.25 | 1.82 |
-| discs | 20.21 | 1.17 | 1.42 | 1711 | 0.92 | 0.98 |
-| boosts | 2.06 | 2.78 | 4.09 | 235 | 1.50 | 2.03 |
-| checksum | 0.53 | 2.67 | 5.48 | 78 | 1.98 | 2.78 |
-| packing | 2.39 | 1.43 | 1.79 | 160 to 240 | 0.82 to 0.93 | 1.09 to 1.24 |
-
-Koob loses `checksum` because a product past 64 bits stops the program, so the
-hash multiplies in parts. With a multiplication that wraps, built Koob takes as
-many cycles as Rust. It loses `boosts` because each small table is a list on the
-heap, where Rust keeps an array of eight on the stack. Rust with heap tables
-takes 14% more cycles than built Koob.
 
 ## Which work to tackle first
 

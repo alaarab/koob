@@ -31,10 +31,56 @@ pub(super) enum Tok<'a> {
 }
 
 // `>>` isn't here, because it can also end two types. The operator is two of `>`.
-const PUNCT: [&str; 54] = [
-    "===", "!==", "...", "+%=", "-%=", "*%=", "+%", "-%", "*%", "<<=", "<<", "&=", "|=", "^=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "**", "++", "--", "+=", "-=", "*=", "/=", "%=", "(", ")", "{", "}",
-    "[", "]", ",", ":", ";", "=", "<", ">", "+", "-", "*", "/", "%", "!", ".", "|", "?", "&", "^", "~",
-];
+// Try only spellings with the same first byte, longest first.
+fn punctuation(first: u8) -> &'static [&'static str] {
+    match first {
+        b'=' => &["===", "=>", "==", "="],
+        b'!' => &["!==", "!=", "!"],
+        b'.' => &["...", "."],
+        b'+' => &["+%=", "+%", "++", "+=", "+"],
+        b'-' => &["-%=", "-%", "--", "-=", "-"],
+        b'*' => &["*%=", "*%", "**", "*=", "*"],
+        b'<' => &["<<=", "<<", "<=", "<"],
+        b'>' => &[">=", ">"],
+        b'&' => &["&=", "&&", "&"],
+        b'|' => &["|=", "||", "|"],
+        b'^' => &["^=", "^"],
+        b'?' => &["??", "?"],
+        b'/' => &["/=", "/"],
+        b'%' => &["%=", "%"],
+        b'(' => &["("],
+        b')' => &[")"],
+        b'{' => &["{"],
+        b'}' => &["}"],
+        b'[' => &["["],
+        b']' => &["]"],
+        b',' => &[","],
+        b':' => &[":"],
+        b';' => &[";"],
+        b'~' => &["~"],
+        _ => &[],
+    }
+}
+
+#[test]
+fn punctuation_by_first_byte() {
+    let mut count = 0;
+    for byte in 0..=255 {
+        for &mark in punctuation(byte) {
+            count += 1;
+            assert_eq!(mark.as_bytes()[0], byte);
+            let source = format!("\n{mark}");
+            let tokens = lex(&source).unwrap();
+            assert_eq!(tokens, [(Tok::P(mark), 2), (Tok::End, 2)]);
+            let Tok::P(slice) = tokens[0].0 else { unreachable!() };
+            assert_eq!(slice.as_ptr(), source[1..].as_ptr());
+        }
+    }
+    assert_eq!(count, 54);
+    assert_eq!(lex(">>").unwrap(), [(Tok::P(">"), 1), (Tok::P(">"), 1), (Tok::End, 1)]);
+    assert!(punctuation(0xff).is_empty());
+}
+
 /// Which characters a name can have after its first.
 const IN_NAME: [bool; 256] = {
     let mut all = [false; 256];
@@ -153,7 +199,7 @@ impl<'a> Lexer<'a> {
                 }
                 _ if c.is_ascii_digit() => self.number()?,
                 _ => {
-                    let Some(p) = PUNCT.into_iter().find(|p| p.as_bytes()[0] == c && self.eat(p)) else {
+                    let Some(p) = punctuation(c).iter().find(|p| self.eat(p)) else {
                         let c = self.src[self.at..].chars().next().unwrap();
                         return self.fail(line, format!("unexpected character `{c}`"));
                     };

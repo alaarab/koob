@@ -148,12 +148,12 @@ fn one_check_per_test_run() {
         assert_eq!(ok, expected.starts_with("0 failed"));
         (CHECKS.get(), HASHES.get())
     };
-    test("0 failed, 2 passed, 0 cached");
+    assert_eq!(test("0 failed, 2 passed, 0 cached"), (2, 2));
     let cached = test("0 failed, 0 passed, 2 cached");
     std::fs::write(&a, "expect check() == 2\n").unwrap();
     test("1 failed, 0 passed, 1 cached");
     std::fs::write(source, code.replace("return 1", "return 2")).unwrap();
-    test("0 failed, 2 passed, 0 cached");
+    assert_eq!(test("0 failed, 2 passed, 0 cached"), (2, 2));
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(cached, (1, 1));
 }

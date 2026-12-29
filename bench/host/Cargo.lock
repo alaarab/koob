@@ -585,6 +585,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "js-sys",
+ "libc",
  "notify",
  "resvg",
  "serde_json",

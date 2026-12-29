@@ -233,16 +233,46 @@ fn lower(p: &Program, funcs: &[usize], target: &Target, numbers: Option<&mut Vec
 }
 
 pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String]) -> (String, Locs) {
-    let (mut pieces, locs) = pieces(p, target, kernel, inside, false);
+    let (mut pieces, locs) = pieces(p, target, kernel, inside, None);
     (pieces.pop().unwrap(), locs)
 }
 
-pub(crate) fn live(p: &Program, funcs: &[usize], target: Target, inside: &[String], numbers: &mut Vec<u64>) -> (Vec<String>, Locs) {
+pub(crate) fn live(p: &Program, funcs: &[usize], target: Target, inside: &[String], numbers: &mut Vec<u64>, groups: &mut Groups) -> (Vec<String>, Locs) {
     let kernel = lower(p, funcs, &target, Some(numbers));
-    pieces(p, target, kernel, inside, true)
+    pieces(p, target, kernel, inside, Some(groups))
 }
 
-fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String], live: bool) -> (Vec<String>, Locs) {
+/// Offsets in the single C file. Keep the declarations and literals identical
+/// in every group, so a change to their layout invalidates every user.
+#[derive(Default)]
+pub(crate) struct Groups {
+    declarations: usize,
+    functions: usize,
+    memo: usize,
+    ends: Vec<usize>,
+}
+
+impl Groups {
+    pub(crate) fn sources(&self, code: &str, settings: &str) -> Vec<String> {
+        if self.ends.is_empty() { return vec![]; }
+        let mut header = String::new();
+        part_header(&mut header);
+        header.push_str("extern const volatile Slot settings[];\n");
+        header.push_str(&code[self.declarations..self.memo]);
+        let mut from = self.functions;
+        let mut files = vec![];
+        for &end in &self.ends {
+            files.push(format!("{header}{}", &code[from..end]));
+            from = end;
+        }
+        files[0].push_str(settings);
+        files.push(format!("#define LIVE\n{}{}", &code[..self.functions], &code[from..]));
+        files
+    }
+}
+
+fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String], mut groups: Option<&mut Groups>) -> (Vec<String>, Locs) {
+    let live = groups.is_some();
     let crate::kernel::Kernel { bodies, funcs, mut locs } = kernel;
     let funcs = &funcs;
     let mut o = Out::new(p);
@@ -254,19 +284,23 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
     o.packed.extend(funcs.iter().zip(&bodies).filter_map(|(&i, b)| (b.params > 998).then_some(i)));
     o.part = matches!(target, Target::Part(_));
     o.live = live;
-    // For a single piece one invocation of clang covers the runtime, the
-    // game and the link. Only larger games pay for separate compilations.
-    let split = live && bodies.iter().map(|b| opt::size(&b.code)).sum::<usize>() > limits().1;
+    // PIECE also exercises the on-disk build in the cache tests.
+    let split = live && std::env::var_os("PIECE").is_some() && bodies.iter().map(|b| opt::size(&b.code)).sum::<usize>() > limits().1;
+    // Stable boundaries when the size of a body changes.
+    let width = funcs.len().div_ceil(12).max(1);
     if o.part {
         o.lists = (0..p.types.list_count()).collect();
     }
-    if !split {
-        for (&i, b) in funcs.iter().zip(&bodies) {
-            if o.part {
-                o.line = locs.0.len().to_string();
-                locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
+    for (k, (&i, b)) in funcs.iter().zip(&bodies).enumerate() {
+        if o.part {
+            o.line = locs.0.len().to_string();
+            locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
+        }
+        o.func(i, b);
+        if let Some(g) = &mut groups {
+            if (k + 1) % width == 0 || k + 1 == funcs.len() {
+                g.ends.push(o.code.len());
             }
-            o.func(i, b);
         }
     }
 
@@ -276,8 +310,7 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
         part_header(&mut s);
         s.push_str(QUICK);
     } else {
-        if split { s.push_str("#define LIVE\n"); }
-        if live && !split {
+        if live {
             // Skip parsing whole families of helpers when no one calls them.
             let mut used = HashSet::new();
             for b in &bodies {
@@ -292,13 +325,13 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
             if !calls(&["find_int", "find_text", "known", "insert"]) { s.push_str("#define NO_MAPS\n"); }
         }
         s.push_str(RUNTIME);
-        if live && !split {
+        if live {
             s.push_str("\ntypedef union { int64_t i; double f; } Slot;\nextern const volatile Slot settings[];\n");
         }
     }
     s.push_str("\n// ---- The program ----\n\n");
-    let entries = || funcs.iter().zip(&bodies).filter(|(i, _)| !split || target.needs(**i));
-    o.shapes(entries().map(|(_, b)| b), &mut s);
+    if let Some(g) = &mut groups { g.declarations = s.len(); }
+    o.shapes(bodies.iter(), &mut s);
     let root = match &target {
         Target::Page(app) => Some(app.start),
         Target::Web(game) => Some(game.start),
@@ -312,50 +345,23 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
         (ty, info, desc)
     });
     o.data(p, &mut s);
-    for (&i, b) in entries() {
+    for (&i, b) in funcs.iter().zip(&bodies) {
         o.declare(&mut s, i, b);
     }
-    let mut files = vec![];
-    if split {
-        // Only the entry points need the runtime itself. The other pieces only
-        // need declarations, and their own literals and list descriptions.
-        let mut header = String::new();
-        part_header(&mut header);
-        header.push_str("extern const volatile Slot settings[];\n");
-        let all: HashMap<_, _> = funcs.iter().copied().zip(&bodies).collect();
-        // Keep the boundaries independent of the size of a changed function.
-        // Limit the number of clang invocations on a first build too.
-        for group in funcs.chunks(funcs.len().div_ceil(12).max(3)) {
-            let mut piece = Out::new(p);
-            piece.live = true;
-            let mut needed = BTreeSet::new();
-            for &i in group {
-                needed.insert(i);
-                opt::each(&all[&i].code, &mut |inst| if let Inst::Call(_, f, ..) = inst { needed.insert(*f); });
-            }
-            let mut code = header.clone();
-            piece.shapes(needed.iter().map(|i| all[i]), &mut code);
-            for i in needed {
-                let b = all[&i];
-                if o.packed.contains(&i) { piece.packed.insert(i); }
-                if o.memo.contains(&i) {
-                    piece.memo.insert(i);
-                    let params = b.regs[..b.params].iter().map(|&f| c_type(f)).collect::<Vec<_>>().join(", ");
-                    writeln!(code, "{} m{i}({params});", ret_type(&b.returns)).unwrap();
-                }
-                piece.declare(&mut code, i, b);
-            }
-            for &i in group {
-                piece.func(i, all[&i]);
-            }
-            piece.data(p, &mut code);
-            code.push_str(&piece.code);
-            files.push(code);
-        }
-    }
     if let Target::Page(page) = &target {
-        let memo = funcs.iter().zip(&bodies).filter(|(i, _)| page.memo.contains(i));
-        memo.for_each(|(&i, b)| s += &remember(p, i, b, live));
+        let memo = || funcs.iter().zip(&bodies).filter(|(i, _)| page.memo.contains(i));
+        if live {
+            for (&i, b) in memo() {
+                let params = b.regs[..b.params].iter().map(|&f| c_type(f)).collect::<Vec<_>>().join(", ");
+                writeln!(s, "{} m{i}({params});", ret_type(&b.returns)).unwrap();
+            }
+        }
+        if let Some(g) = &mut groups { g.memo = s.len(); }
+        memo().for_each(|(&i, b)| s += &remember(p, i, b, live));
+    } else if let Some(g) = &mut groups { g.memo = s.len(); }
+    if let Some(g) = &mut groups {
+        g.functions = s.len();
+        for end in &mut g.ends { *end += s.len(); }
     }
     s.push_str(&o.code);
     if let Target::Page(_) = target {
@@ -451,7 +457,7 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
     if let Some((ty, info, desc)) = save {
         web_state(&mut s, &p.types.slots(ty), &info, &desc, page);
     }
-    files.push(s);
+    let files = if split { groups.unwrap().sources(&s, "") } else { vec![s] };
     (files, locs)
 }
 

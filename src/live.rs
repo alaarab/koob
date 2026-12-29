@@ -60,6 +60,7 @@ pub fn play(p: &mut Project) -> Result<(), String> {
     });
     let mut cache = Wasm::default();
     on_save(p, |d| (picture_files(d), style_files(d)), |p, start| {
+        cache.groups.stop();
         let (ok, text, page) = prepare(p, start);
         println!("{text}");
         // The game comes first when only a test fails, since playing may show why.
@@ -97,6 +98,9 @@ pub fn play(p: &mut Project) -> Result<(), String> {
             s.page = format!("{WAITING}{text}<script>const look = () => fetch('/next?after={}').then(r => r.json()).then(x => x ? location.reload() : look()).catch(() => setTimeout(look, 500)); look()</script>", s.version);
         }
         CHANGED.notify_all();
+        let built = s.built;
+        drop(s);
+        if built { cache.groups.start(); }
     })
     .map_err(|e| e.to_string())
 }

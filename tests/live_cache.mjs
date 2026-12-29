@@ -1,8 +1,9 @@
 // Two servers share objects, but each gets its own numbers and game.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 
@@ -10,12 +11,12 @@ const compiler = process.argv[2], name = parse(compiler).name;
 const root = mkdtempSync(join(tmpdir(), "live-")), cache = join(root, "cache");
 const servers = [];
 
-function write(folder, n, scale) {
+function write(folder, n, scale, extra = "") {
   writeFileSync(join(folder, "main." + name), `function amount(): int { return ${n} }
 function scale(): number { return ${scale} }
 function start(): int { return amount() - 9007199254740992 }
 function update(w: int, input: Input, dt: number): int { return w }
-function draw(w: int) uses Canvas { clear(w + Math.trunc(scale() * 10.0)) }
+function draw(w: int) uses Canvas { clear(w + Math.trunc(scale() * 10.0)${extra}) }
 `);
 }
 
@@ -28,8 +29,8 @@ async function play(id, env = {}) {
   const [line] = await once(server.stdout, "data", { signal: AbortSignal.timeout(30000) });
   const url = /http:\S+/.exec(line)[0];
   let after = 0;
-  return async (color, n, scale) => {
-    if (n) write(folder, n, scale);
+  return async (color, n, scale, extra) => {
+    if (n) write(folder, n, scale, extra);
     const res = await fetch(url + "/next?after=" + after, { signal: AbortSignal.timeout(30000) });
     const news = await res.json();
     assert(news.ok, news.text);
@@ -85,6 +86,97 @@ esac
     const fresh = await play("fresh", { ...env, XDG_CACHE_HOME: join(root, "fresh-cache") });
     assert(debug(await fresh(16)));
     assert.deepEqual(files(), kept);
+  }
+  if (process.platform !== "win32" && !process.env.CLANG) {
+    // Observe actual compilations, including ones that run after publication.
+    // A file in place of the cache directory prevents disk hits even as root.
+    const calls = join(root, "commands");
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    writeFileSync(calls, "");
+    for (const tool of ["clang", "wasm-ld"]) {
+      const path = join(bin, tool);
+      writeFileSync(path, `#!/bin/sh
+export PATH="$ORIGINAL"
+case "${tool} $*" in
+  "wasm-ld "*) echo link >> "$LOG" ;;
+  *" -c - "*)
+    if test -n "$SLOW"; then
+      echo $$ >> "$SLOW"
+      exec sleep 30
+    fi
+    echo piece >> "$LOG"
+    clang "$@" || exit 1
+    echo ready >> "$LOG"
+    exit 0 ;;
+  *) echo whole >> "$LOG" ;;
+esac
+exec ${tool} "$@"
+`);
+      chmodSync(path, 0o755);
+    }
+    const waitFor = async (condition, message) => {
+      for (let i = 0; i < 300; i++) {
+        if (condition()) return;
+        await delay(50);
+      }
+      assert.fail("timed out waiting for " + message);
+    };
+    const log = () => readFileSync(calls, "utf8");
+    const options = {
+      PIECE: "16000", XDG_CACHE_HOME: calls, ORIGINAL: process.env.PATH,
+      PATH: bin + ":" + process.env.PATH, LOG: calls,
+    };
+    const adaptive = await play("adaptive", options);
+    await adaptive(16);
+    assert(log().startsWith("whole\n"));
+    for (let i = 0; i < 300; i++) {
+      const before = log();
+      await delay(50);
+      if (before === log() && before.includes("ready") &&
+          before.match(/piece/g).length === before.match(/ready/g).length) break;
+      assert(i < 299, "timed out waiting for live objects");
+    }
+    const ready = log();
+    await adaptive(27, "9007199254740994", "2.5");
+    assert.equal(log(), ready);
+    await adaptive(30, "9007199254740994", "2.5", " + 3");
+    const linked = log();
+    assert(linked.slice(ready.length).includes("piece"));
+    assert(linked.endsWith("link\n"));
+    assert(!linked.slice(ready.length).includes("whole"));
+    await adaptive(19, "9007199254740993", "1.5", " + 3");
+    assert.equal(log(), linked);
+    await adaptive(21, "9007199254740993", "1.5", " + 5");
+    assert(log().slice(linked.length).endsWith("link\n"));
+    writeFileSync(join(root, "adaptive", "main." + name), `type State = { x: int, y: int }
+function start(): State { return { x: 7, y: 4 } }
+function update(w: State, input: Input, dt: number): State { return w }
+function draw(w: State) uses Canvas { clear(w.x + w.y) }
+`);
+    await adaptive(11);
+    assert(log().slice(linked.length).includes("whole"));
+    if (process.platform === "linux") {
+      const tmp = join(root, "temps"), slow = join(root, "slow");
+      mkdirSync(tmp);
+      writeFileSync(slow, "");
+      const pids = () => readFileSync(slow, "utf8").trim().split(/\s+/).filter(Boolean);
+      const gone = pid => !existsSync("/proc/" + pid);
+      const waiting = await play("waiting", { ...options, TMPDIR: tmp, SLOW: slow });
+      await waiting(16);
+      await waitFor(() => pids().length >= 2, "both background compilers");
+      const first = pids();
+      assert.equal(first.length, 2);
+      await waiting(27, "9007199254740994", "2.5");
+      await waitFor(() => first.every(gone) && pids().length >= 4, "save to cancel the first pair");
+      const server = servers.pop();
+      const done = once(server, "close", { signal: AbortSignal.timeout(5000) });
+      server.kill();
+      await done;
+      await waitFor(() => pids().every(pid => gone(pid) ||
+        /State:\s+Z/.test(readFileSync("/proc/" + pid + "/status", "utf8"))), "compilers to stop");
+      assert.deepEqual(readdirSync(tmp), []);
+    }
   }
   const whole = await play("whole", { PIECE: "16000" });
   const original = await whole(16);

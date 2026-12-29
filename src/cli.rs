@@ -373,7 +373,11 @@ fn build(p: &mut Project, out: &str) -> bool {
     ok
 }
 
+#[path = "groups.rs"]
+mod groups;
+
 pub(crate) struct Page {
+    groups: cgen::Groups,
     code: Vec<String>,
     numbers: Vec<u64>,
     app: bool,
@@ -384,6 +388,7 @@ pub(crate) struct Page {
 /// and environment are fixed for the session. Check for replaced tools too.
 #[derive(Default)]
 pub(crate) struct Wasm {
+    pub(crate) groups: groups::Groups,
     key: Option<blake3::Hash>,
     bytes: Vec<u8>,
     /// Where the page keeps the numbers, including their fingerprint.
@@ -391,7 +396,14 @@ pub(crate) struct Wasm {
     pieces: Vec<blake3::Hash>,
 }
 
-fn wasm_key(code: &[String], count: usize, flags: &[&str]) -> Option<(blake3::Hash, std::path::PathBuf)> {
+fn wasm_linker(linker: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(linker);
+    cmd.args(["--threads=1", "--no-entry", "-z", "stack-size=1048576"]);
+    if std::env::var_os("KEEP_NAMES").is_none() { cmd.arg("--strip-all"); }
+    cmd
+}
+
+fn wasm_key(code: &[String], count: usize, flags: &[&str]) -> Option<(blake3::Hash, std::path::PathBuf, blake3::Hash)> {
     let mut hash = blake3::Hasher::new();
     let path = std::env::var_os("PATH")?;
     let find = |name: &str| {
@@ -412,11 +424,12 @@ fn wasm_key(code: &[String], count: usize, flags: &[&str]) -> Option<(blake3::Ha
         hash.update(format!("{id:?}").as_bytes());
     }
     hash.update(format!("{SHARED:?}{flags:?}").as_bytes());
+    let tool = hash.finalize();
     for piece in code {
         hash.update(&(piece.len() as u64).to_le_bytes()).update(piece.as_bytes());
     }
     hash.update(&(count as u64).to_le_bytes());
-    Some((hash.finalize(), linker))
+    Some((hash.finalize(), linker, tool))
 }
 
 // Accept only the complete initializer, and only if it occurs exactly once.
@@ -458,13 +471,14 @@ impl Page {
         };
         let funcs = reachable(&h.func_calls, roots.iter());
         let mut numbers = vec![];
+        let mut groups = cgen::Groups::default();
         let (code, locs) = if live {
-            cgen::live(prog, &funcs, target, inside, &mut numbers)
+            cgen::live(prog, &funcs, target, inside, &mut numbers, &mut groups)
         } else {
             let (code, locs) = cgen::generate(prog, &funcs, target, inside);
             (vec![code], locs)
         };
-        Ok(Self { code, numbers, app, parts: web::parts(prog, &locs, names, app) })
+        Ok(Self { groups, code, numbers, app, parts: web::parts(prog, &locs, names, app) })
     }
 
     pub(crate) fn build(mut self, dir: &Path, level: &str, live: bool, cache: &mut Wasm) -> Result<(String, web::Parts), String> {
@@ -474,6 +488,7 @@ impl Page {
         let mut key = tools.as_ref().map(|t| t.0);
         let array = self.settings();
         if key.is_none() || key != cache.key {
+            let end = self.code[0].len();
             if !array.is_empty() {
                 let init = array.chunks_exact(8).map(|b| format!("{{.i={}ULL}},", u64::from_le_bytes(b.try_into().unwrap()))).collect::<String>();
                 // Even in the piece that defines the array, clang must load the values.
@@ -487,16 +502,19 @@ impl Page {
                 objects::build(&program, &compile, &self.code, previous, |files| {
                     // No libraries or startup files. With the system tools we
                     // can give the objects straight to the WebAssembly linker.
-                    if let Some((_, linker)) = tools.as_ref().filter(|_| std::env::var_os("CLANG").is_none()) {
-                        let mut cmd = std::process::Command::new(linker);
-                        cmd.args(["--threads=1", "--no-entry", "-z", "stack-size=1048576"]);
-                        if std::env::var_os("KEEP_NAMES").is_none() { cmd.arg("--strip-all"); }
+                    if let Some((_, linker, _)) = tools.as_ref().filter(|_| std::env::var_os("CLANG").is_none()) {
+                        let mut cmd = wasm_linker(linker);
                         if cmd.args(files).arg("-o").arg(&wasm).status().is_ok_and(|s| s.success()) { return true; }
                     }
                     start_clang(std::process::Command::new(&program).args(files).args(flags).args(link).arg(&wasm))
                 })
             } else {
-                with_source(&self.code[0], |c| clang(&[&flags[..], &link, &[wasm.to_str().unwrap()]].concat(), c))
+                let linked = tools.as_ref().is_some_and(|(_, linker, tool)| {
+                    if std::env::var_os("CLANG").is_some() { return false; }
+                    let (code, settings) = self.code[0].split_at(end);
+                    cache.groups.build(*tool, self.groups.sources(code, settings), linker, &wasm)
+                });
+                linked || with_source(&self.code[0], |c| clang(&[&flags[..], &link, &[wasm.to_str().unwrap()]].concat(), c))
             };
             let bytes = std::fs::read(&wasm);
             let _ = std::fs::remove_file(&wasm);
@@ -509,7 +527,7 @@ impl Page {
                         0
                     });
                     let pieces = self.code.iter().map(|c| blake3::hash(c.as_bytes())).collect();
-                    *cache = Wasm { key, bytes, offset, pieces };
+                    *cache = Wasm { key, bytes, offset, pieces, groups: std::mem::take(&mut cache.groups) };
                 }
                 _ => return Err(format!("clang could not build the page{}", if cfg!(target_os = "macos") { ". Apple's can't, so install llvm and lld with Homebrew, and put them first in PATH or their clang in CLANG" } else { "" })),
             }

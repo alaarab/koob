@@ -3150,12 +3150,12 @@ RT void rt_print(int64_t s) {
     go_away();
     PRINTING(1);
     as_it_is(stdout);
-    fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
-    putchar('\n');
+    size_t wrote = fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
+    int end = putchar('\n');
     // A closed pipe ends the command once the buffer is full, even if the program goes on forever.
     // Writing out every line would take several times as long. A Rust host owns its streams and decides when to stop.
 #if !defined(HOSTED) || defined(JIT)
-    if (HEAP == &first && ferror(stdout)) unwritten();
+    if ((end == EOF || wrote != (size_t)OBJ(s)->len) && HEAP == &first) unwritten();
 #endif
     PRINTING(0);
     come_back();

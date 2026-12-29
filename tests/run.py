@@ -603,6 +603,15 @@ def imports():
                         pass
                 else:
                     raise AssertionError("didn't see a change outside of the folder")
+                # After a file that can't be read, what it imported is still no file of this program.
+                (d / f"app/main.{name}").write_bytes(b"\xff\xfe")
+                time.sleep(0.5)
+                write("app/main", 'const answer = 1\ntest("y", () => { expect(answer).toBe(1) })\ntest("z", () => { expect(true) })\n')
+                for _ in range(5):
+                    if "0 failed, 2 passed" in results.get(timeout=5):
+                        break
+                else:
+                    raise AssertionError("an imported file became one of the program")
             finally:
                 watcher.kill()
                 watcher.wait(timeout=5)

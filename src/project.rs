@@ -231,7 +231,7 @@ impl Project {
         let mut seen: HashSet<PathBuf> = paths.iter().map(|p| modules::normal(p)).collect();
         let mut old: HashMap<_, _> = self.files.drain(..).collect();
         let mut changed = false;
-        self.imported.clear();
+        let imported = std::mem::take(&mut self.imported);
         let mut paths = VecDeque::from(paths);
         while let Some(p) = paths.pop_front() {
             let before = old.remove(&p);
@@ -240,6 +240,8 @@ impl Project {
                 Err(e) => {
                     // What changed until here still has to be seen next time.
                     self.files.extend(old);
+                    // And what came in by an import is still no file of the project itself.
+                    self.imported.extend(imported);
                     self.missed = true;
                     return Err(e);
                 }

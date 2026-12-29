@@ -723,13 +723,24 @@ impl<'p, 'a> Lower<'p, 'a> {
 
     // ---- Blocks ----
 
+    /// Only a reachable tail can supply the value of a block.
+    fn statements(&mut self, b: &'p Block) -> bool {
+        for s in &b.stmts {
+            self.stmt(s);
+            match &s.kind {
+                StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
+                StmtKind::Expr(e) if e.ty.get() == Ty::Never => return true,
+                StmtKind::While(..) if s.forever() => return true,
+                _ => {}
+            }
+        }
+        false
+    }
     /// The body of a function, whose value is returned.
     fn tail(&mut self, b: &'p Block) {
         let depth = self.live.len();
-        for s in &b.stmts {
-            self.stmt(s);
-        }
-        match &b.tail {
+        let ends = self.statements(b);
+        match b.tail.as_ref().filter(|_| !ends) {
             Some(e) => self.tail_expr(e),
             None => {
                 self.release_from(0);
@@ -781,11 +792,8 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn block(&mut self, b: &'p Block, want: Ty) -> Val {
         let depth = self.live.len();
         let old = std::mem::take(&mut self.movable);
-        for s in &b.stmts {
-            self.stmt(s);
-        }
-        let ends = ends(b);
-        let v = match &b.tail {
+        let ends = self.statements(b);
+        let v = match b.tail.as_ref().filter(|_| !ends) {
             Some(e) => {
                 let v = self.expr(e, want);
                 let v = self.own(v);
@@ -1595,7 +1603,9 @@ impl<'p, 'a> Lower<'p, 'a> {
         if let Some(range) = self.can_move(e) {
             self.moved.push(range);
             let regs = self.live[range.0].regs[range.1..range.2].to_vec();
-            return Val { ty: self.place_type(e), regs, owned: true };
+            let v = Val { ty: self.place_type(e), regs, owned: true };
+            self.check_regs(e, want, &v);
+            return v;
         }
         let v = self.expr(e, want);
         self.own(v)
@@ -1616,6 +1626,21 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             _ => self.owned(list, Ty::Unit),
         }
+    }
+    /// Check each result before it can be copied, joined or stored. Unit means
+    /// no hint, and Empty also stands for any list in the replay driver.
+    fn check_regs(&self, e: &Expr, want: Ty, v: &Val) {
+        let ty = if matches!(want, Ty::Unit | Ty::Empty) { e.ty.get() } else { want };
+        let slots: &[Slot] = match ty {
+            Ty::Struct(s) => &self.p.types.structs[s as usize].slots,
+            Ty::Enum(i) => &self.p.types.enums[i as usize].slots,
+            Ty::Unit | Ty::Never | Ty::Empty => &[],
+            Ty::Map(_) => &[Slot::Int, Slot::Int],
+            Ty::Float => &[Slot::Float],
+            _ => &[Slot::Int],
+        };
+        let fits = v.regs.len() == slots.len() && v.regs.iter().zip(slots).all(|(&r, &s)| self.regs[r as usize] == (s == Slot::Float));
+        assert!(fits || v.ty == Ty::Never, "internal compiler error on line {}: expected registers for {:?}, got {:?} for {:?}", e.line, ty, v.regs, v.ty);
     }
     fn expr(&mut self, e: &'p Expr, want: Ty) -> Val {
         let old = self.here;
@@ -1638,6 +1663,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
         }
         self.here = old;
+        self.check_regs(e, want, &v);
         if v.ty == Ty::Never && want != Ty::Unit {
             // Code after this never runs, but it still needs registers to name.
             return Val { ty: want, regs: self.fresh(want), owned: true };
@@ -1705,10 +1731,10 @@ impl<'p, 'a> Lower<'p, 'a> {
                 None => {
                     let Global::Const(i) = self.p.by_name[n] else { unreachable!() };
                     let tables = &self.p.tables;
-                    if tables.init[i].is_none() {
-                        return self.expr(&self.p.consts[i].1.value, want);
-                    }
                     let ty = tables.types[i].get().unwrap();
+                    if tables.init[i].is_none() {
+                        return self.expr(&self.p.consts[i].1.value, ty);
+                    }
                     let regs = self.fresh(ty);
                     for (k, (&r, slot)) in regs.iter().zip(self.p.types.slots(ty)).enumerate() {
                         self.emit(if !tables.ready || slot.is_ref() {
@@ -1731,8 +1757,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             Kind::List(items) => {
                 let ty = if matches!(source, Ty::List(_)) { source } else { want };
                 let Ty::List(l) = ty else {
-                    let r = self.runtime("empty_list", vec![], false);
-                    return self.val(Ty::Empty, r);
+                    return Val { ty: Ty::Empty, regs: vec![], owned: true };
                 };
                 let item = self.p.types.item(l);
                 let es: Vec<&'p Expr> = items.iter().collect();
@@ -1750,11 +1775,8 @@ impl<'p, 'a> Lower<'p, 'a> {
             Kind::Object(_, entries) => match (source, want) {
                 (Ty::Struct(s), _) => self.object(s, e),
                 (Ty::Map(m), _) | (_, Ty::Map(m)) => self.map(m, entries),
-                // An empty map that nothing gave a type.
-                _ => {
-                    let regs = (0..2).map(|_| self.runtime("empty_list", vec![], false)).collect();
-                    Val { ty: want, regs, owned: false }
-                }
+                // An empty page part has no storage.
+                _ => Val { ty: Ty::Empty, regs: vec![], owned: true },
             },
             Kind::SortKey(SortKey::Text | SortKey::Number, x) => self.expr(x, Ty::Unit),
             Kind::Neg(x) | Kind::SortKey(SortKey::Descending, x) => {
@@ -1835,12 +1857,12 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
             Kind::If(c, a, b) => {
                 let c = self.expr(c, Ty::Bool).regs[0];
-                let (mut x, va) = self.inside(|l| l.block(a, want));
+                let ty = source;
+                let (mut x, va) = self.inside(|l| l.block(a, ty));
                 let (mut y, vb) = self.inside(|l| match b {
-                    Some(b) => l.block(b, if va.ty == Ty::Never { want } else { va.ty }),
+                    Some(b) => l.block(b, ty),
                     None => Val { ty: Ty::Unit, regs: vec![], owned: true },
                 });
-                let ty = if matches!(va.ty, Ty::Never | Ty::Empty) { vb.ty } else { va.ty };
                 let out = self.fresh(ty);
                 for (code, v) in [(&mut x, &va), (&mut y, &vb)] {
                     code.extend(out.iter().zip(&v.regs).map(|(&a, &b)| Inst::Copy(a, b)));
@@ -1864,7 +1886,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 self.live.truncate(depth);
                 Val { ty, regs: out, owned: true }
             }
-            Kind::With(x, _) => self.expr(x, want),
+            Kind::With(x, _) => self.expr(x, source),
             Kind::Call(n, args) => self.call(*n, args, e),
             Kind::Method(n, args) => {
                 if let Kind::Var(v) = &args[0].kind {
@@ -1883,8 +1905,13 @@ impl<'p, 'a> Lower<'p, 'a> {
     /// `[...a, b]`.
     fn spread(&mut self, items: &'p [Expr], ty: Ty) -> Val {
         let Ty::List(l) = ty else {
-            let r = self.runtime("empty_list", vec![], false);
-            return self.val(Ty::Empty, r);
+            // Even an empty page part evaluates its spreads, in order.
+            for item in items {
+                let Kind::Spread(x) = &item.kind else { unreachable!() };
+                let v = self.expr(x, Ty::Empty);
+                self.done(&v);
+            }
+            return Val { ty: Ty::Empty, regs: vec![], owned: true };
         };
         let list = self.reg(false);
         let mut rest = items;

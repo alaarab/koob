@@ -1,0 +1,5 @@
+type App = { n: int }
+function start(): App { return { n: 5 } }
+function boom(i: int): int { return [1][i] }
+function view(app: App): Html { return <p>{[...match (boom(app.n)) { _ => [] }]}</p> }
+test("an empty spread still runs its calls", () => { expect(Page.text(view(start()))).toBe("") })

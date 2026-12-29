@@ -717,3 +717,34 @@ test("a spread grows the loop bound until the list reaches its limit", () => {
   expect(visits == 40)
   expect(xs.length == 40)
 })
+
+function chooseItems<T>(k: int, x: T): T[] {
+  const xs = match (k) { 0 => match (k) { _ => [...(k == 0 ? [] : [])] }, _ => [x] }
+  return xs
+}
+function itemCount(k: int): int {
+  const xs = match (k) { 0 => { return 9 }, 1 => match (k) { _ => [] }, _ => [1, 2] }
+  return xs.length
+}
+test("earlier empty arms take their type from later ones", () => {
+  const xs = match (0) { 0 => match (1) { _ => [] }, _ => [1] }
+  const ys = match (1) { 0 => [], 1 => (true ? [] : []), _ => ["a"] }
+  expect(xs.length == 0 && ys.length == 0)
+  const rows = [1, 2].map(x => match (x) { 1 => match (x) { _ => [] }, _ => [x] })
+  expect(rows[0].length == 0 && rows[1] == [2])
+  expect(chooseItems(0, 1).length == 0 && chooseItems(1, 2) == [2])
+  expect(chooseItems(0, "a").length == 0 && chooseItems(1, "b") == ["b"])
+  expect(chooseItems(0, 1.5).length == 0 && chooseItems(1, 2.5) == [2.5])
+  expect(itemCount(0) == 9 && itemCount(1) == 0 && itemCount(2) == 2)
+})
+
+function readAfterChoice(c: boolean, m: Record<string, int>): int {
+  const x = match (0) { _ => { if (c) { return 0; 5 } else { m } } }
+  return x["a"]
+}
+test("only a branch that reaches its end gives a map", () => {
+  const m: Record<string, int> = {}
+  expect((true ? {} : {}) == m)
+  expect(m == (false ? {} : {}))
+  expect(readAfterChoice(false, { a: 3 }) == 3 && readAfterChoice(true, { a: 3 }) == 0)
+})

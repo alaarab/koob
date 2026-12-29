@@ -2914,7 +2914,6 @@ impl<'p, 'a> Checker<'p, 'a> {
                     t => return err(e.line, format!("{} has no items", p.show(t))),
                 }
             }
-            Kind::List(items) if items.is_empty() && matches!(want, Ty::Map(_)) => return err(e.line, "an empty map is `{}`".into()),
             Kind::List(items) => {
                 let mut item = match want {
                     Ty::List(l) => p.types.item(l),
@@ -2950,6 +2949,9 @@ impl<'p, 'a> Checker<'p, 'a> {
                     }
                 }
                 if item == Ty::Unit {
+                    if matches!(want, Ty::Map(_)) {
+                        return err(e.line, "an empty map is `{}`".into());
+                    }
                     return Ok(Ty::Empty);
                 }
                 let list = p.types.list_of(item);
@@ -3039,7 +3041,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 if let (Kind::Text(_), Ty::Enum(_), true) = (&a.kind, tb, *op != Op::Add) {
                     ta = self.expr(a, tb)?;
                 }
-                if ta == Ty::Empty && (matches!(tb, Ty::List(_)) || matches!((&a.kind, tb), (Kind::Object(..), Ty::Map(_)))) {
+                if ta == Ty::Empty && matches!(tb, Ty::List(_) | Ty::Map(_)) {
                     ta = tb;
                     empty_as(a, tb)?;
                 }

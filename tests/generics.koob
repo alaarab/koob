@@ -133,3 +133,10 @@ test("values become what the whole is used as", () => {
   const c = false
   expect([...match (0) { _ => [] }, ...(c ? [] : []), 1]).toBe([1])
 })
+
+const twoItems = 2
+test("an int becomes a number after the call or constant", () => {
+  const n: number = firstOf<int>([2], 0)
+  const m: number = twoItems
+  expect(n == 2.0 && m == n)
+})

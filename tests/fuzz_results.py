@@ -108,16 +108,22 @@ def empty_lists(rng):
     code = f"""
 function firstOf<T>(a: T, b: T): T {{ return a }}
 function count(ref n: int): int {{ n += 1; return 0 }}
+function afterReturn(c: boolean, m: Record<int, int>): int {{
+  const x = match (0) {{ _ => {{ if (c) {{ return 7; {rng.choice(["5", "1.5", choice])} }} else {{ m }} }} }}
+  return x[0]
+}}
 function emptyLists(): string {{
   let n = 0
   const empty: int[] = []
   const xs = match (0) {{ 0 => [...{choice}], _ => [1] }}
   const ys = firstOf(match (0) {{ _ => [] }}, [1])
   const same = [...[...match (count(n)) {{ _ => [] }}]] == empty
-  return [xs.length, ys.length, same ? n : -1].map(x => String(x)).join()
+  const m: Record<int, int> = {{}}
+  const maps = (n == 1 ? {{}} : {{}}) == m
+  return [xs.length, ys.length, same ? n : -1, afterReturn(!maps, {{ 0: 3 }}), afterReturn(maps, m)].map(x => String(x)).join()
 }}
 """
-    return code, "emptyLists()", "0,0,1"
+    return code, "emptyLists()", "0,0,1,3,7"
 
 
 def program(rng, bits):
@@ -169,6 +175,10 @@ if __name__ == "__main__":
         path = pathlib.Path(folder) / ("state." + compiler.stem)
         for k in range(count):
             source, want = program(rng, 32 if k % 2 == 0 else 64)
+            empty = rng.choice(["[]", "{}", "match (0) { _ => [] }", "(true ? [] : [])"])
+            path.write_text(f"const bad: Record<int, int> = [...{empty}]")
+            bad = subprocess.run([compiler, "check", path], capture_output=True, text=True, timeout=25)
+            assert bad.returncode == 1 and ":1: an empty map is `{}`" in bad.stdout + bad.stderr, (empty, bad)
             path.write_text(source)
             try:
                 check(compiler, path, want)

@@ -1,4 +1,4 @@
-//! Replace integer functions in the last game. Only the linker makes
+//! Replace functions in the last game. Only the linker makes
 //! addresses. Temporary exports tell us which code entries to replace.
 use crate::check::{Cell, Program, Slot};
 use crate::ir::{Bin, Body, Inst, Un};
@@ -29,7 +29,7 @@ pub(super) struct GameCode {
     layout: Layout,
     bodies: Vec<Body>,
     // PartialEq on f64 treats the two zeros as equal.
-    floats: Vec<u64>,
+    floats: Vec<Vec<u64>>,
 }
 
 impl GameCode {
@@ -43,8 +43,8 @@ impl GameCode {
             single: p.single, tables: p.tables.values.clone(), objects: p.tables.objects.clone(),
             settings, funcs: k.funcs.clone(),
         };
-        let mut floats = vec![];
-        for b in &k.bodies {
+        let floats = k.bodies.iter().map(|b| {
+            let mut floats = vec![];
             crate::opt::each(&b.code, &mut |i| match i {
                 Inst::Float(_, n) => floats.push(n.to_bits()),
                 Inst::Wide { ops, .. } => for op in ops {
@@ -52,8 +52,48 @@ impl GameCode {
                 },
                 _ => {}
             });
-        }
+            floats
+        }).collect();
         Self { layout, bodies: k.bodies.clone(), floats }
+    }
+}
+
+// Each call borrows the start of this function's frame for its
+// result. Lists live above that area until the function returns.
+#[derive(Default)]
+struct Frame {
+    size: usize,
+    lists: HashMap<u32, usize>,
+}
+
+impl Frame {
+    fn new(b: &Body) -> Self {
+        let mut result = 0;
+        let mut frame = Self::default();
+        crate::opt::each(&b.code, &mut |inst| match *inst {
+            Inst::Call(ref v, ..) if v.len() > 1 => result = result.max(v.len() * 8),
+            Inst::Stack { r, room, size, varies, .. } => {
+                frame.lists.insert(r, frame.size);
+                frame.size += (32 + (room * size) as usize + 16 * varies as usize).next_multiple_of(16);
+            }
+            _ => {}
+        });
+        let result = result.next_multiple_of(16);
+        for at in frame.lists.values_mut() { *at += result; }
+        frame.size += result;
+        frame
+    }
+
+    fn adjust(&self, out: &mut Vec<u8>, stack: Option<usize>, enter: bool) -> Option<()> {
+        if self.size != 0 {
+            out.push(0x23);
+            uint(out, stack?);
+            out.push(0x41);
+            signed(out, self.size as i64);
+            out.extend([if enter { 0x6b } else { 0x6a }, 0x24]);
+            uint(out, stack?);
+        }
+        Some(())
     }
 }
 
@@ -161,8 +201,18 @@ impl Symbols {
         Some(symbols)
     }
 
-    fn emit(&self, code: &[Inst], out: &mut Vec<u8>, first: usize, depth: Option<usize>) -> Option<()> {
-        let local = |out: &mut Vec<u8>, r| { out.push(0x20); uint(out, first + r as usize); };
+    fn emit(&self, code: &[Inst], out: &mut Vec<u8>, body: &Body, frame: &Frame, depth: Option<usize>) -> Option<()> {
+        let first = usize::from(body.returns.len() > 1);
+        let raw = |out: &mut Vec<u8>, r| { out.push(0x20); uint(out, first + r as usize); };
+        let local = |out: &mut Vec<u8>, r| {
+            raw(out, r);
+            if body.is_single(r) { out.push(0xbb); }
+        };
+        let set = |out: &mut Vec<u8>, r| {
+            if body.is_single(r) { out.push(0xb6); }
+            out.push(0x21);
+            uint(out, first + r as usize);
+        };
         let call = |out: &mut Vec<u8>, name: &str| {
             out.push(0x10);
             uint(out, *self.names.get(name)?);
@@ -170,12 +220,14 @@ impl Symbols {
         };
         for inst in code {
             let dest = match *inst {
+                Inst::Float(r, n) => { out.push(0x44); out.extend(n.to_le_bytes()); r }
                 Inst::Int(r, n) => { out.push(0x42); signed(out, n); r }
                 Inst::Copy(r, a) => { local(out, a); r }
                 Inst::Given(ref results, n, ref args, _) if args.is_empty() && results.len() == 1 => {
                     out.push(0x41);
                     signed(out, i32::try_from(n).ok()? as i64);
                     call(out, "rule_setting")?;
+                    if body.regs[results[0] as usize] { out.push(0xbf); }
                     results[0]
                 }
                 Inst::Un(op, r, a) if op.gives_int() => {
@@ -187,6 +239,35 @@ impl Symbols {
                         Un::HighestBit => out.extend([0x79, 0x7d]),
                         Un::CountBits => out.push(0x7b),
                         _ => return None,
+                    }
+                    r
+                }
+                Inst::Un(op, r, a) => {
+                    if op == Un::Sqrt && body.is_single(r) && body.is_single(a) {
+                        raw(out, a);
+                        out.extend([0x91, 0xbb]);
+                    } else {
+                        local(out, a);
+                        match op {
+                            Un::FNeg => out.push(0x9a), Un::FAbs => out.push(0x99),
+                            Un::Sqrt => out.push(0x9f), Un::Floor => out.push(0x9c),
+                            Un::Ceil => out.push(0x9b), Un::ToFloat => out.push(0xb9),
+                            Un::ToSingle | Un::Round => out.extend([0xb6, 0xbb]),
+                            _ => return None,
+                        }
+                    }
+                    r
+                }
+                Inst::Bin(op @ (Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv), r, a, b, _) => {
+                    let opcode = match op { Bin::FAdd => 0xa0, Bin::FSub => 0xa1, Bin::FMul => 0xa2, _ => 0xa3 };
+                    if body.is_single(r) && body.is_single(a) && body.is_single(b) {
+                        raw(out, a);
+                        raw(out, b);
+                        out.extend([opcode - 14, 0xbb]);
+                    } else {
+                        local(out, a);
+                        local(out, b);
+                        out.push(opcode);
                     }
                     r
                 }
@@ -222,12 +303,38 @@ impl Symbols {
                             out.push(match op {
                                 Bin::Eq => 0x51, Bin::Ne => 0x52, Bin::Lt => 0x53,
                                 Bin::Gt => 0x55, Bin::Le => 0x57, Bin::Ge => 0x59,
+                                Bin::FEq => 0x61, Bin::FNe => 0x62, Bin::FLt => 0x63,
+                                Bin::FGt => 0x64, Bin::FLe => 0x65, Bin::FGe => 0x66,
+                                // Keep min/max with clang for NaN payloads.
                                 _ => return None,
                             });
                             out.push(0xad); // i64.extend_i32_u
                         }
                     }
                     r
+                }
+                Inst::Stack { r, list, room, varies, .. } => {
+                    out.push(0x23);
+                    uint(out, self.stack?);
+                    out.push(0x41);
+                    signed(out, *frame.lists.get(&r)? as i64);
+                    out.push(0x6a);
+                    if varies { out.extend([0x41, 16, 0x72]); }
+                    out.push(0xad);
+                    set(out, r);
+                    // Even a fixed-size list can use the ordinary checked
+                    // item instruction if its header is filled in here.
+                    for (at, value) in [(0, 1), (8, room), (16, room)] {
+                        local(out, r);
+                        out.extend([0xa7, 0x42]);
+                        signed(out, value);
+                        out.extend([0x37, 3, at]);
+                    }
+                    local(out, r);
+                    out.push(0xa7);
+                    call(out, &format!("rule_list{list}"))?;
+                    out.extend([0x37, 3, 24]);
+                    continue;
                 }
                 Inst::Len(r, a) => {
                     local(out, a);
@@ -267,16 +374,20 @@ impl Symbols {
                         (false, Cell::Byte) => out.extend([0x31, 0]),
                         (true, Cell::Int) => out.extend([0x37, 3]),
                         (true, Cell::Byte) => out.extend([0x3c, 0]),
-                        _ => return None,
+                        (false, Cell::Float) => out.extend([0x2b, 3]),
+                        (true, Cell::Float) => out.extend([0x39, 3]),
+                        (false, Cell::Single) => out.extend([0x2a, 2]),
+                        (true, Cell::Single) => out.extend([0xb6, 0x38, 2]),
                     }
                     uint(out, spot.from as usize);
                     if store { continue; }
+                    if spot.cell == Cell::Single { out.push(0xbb); }
                     r
                 }
                 Inst::Rounds(..) => continue,
-                Inst::Loop(ref body, _) => {
+                Inst::Loop(ref loop_body, _) => {
                     out.extend([0x02, 0x40, 0x03, 0x40]);
-                    self.emit(body, out, first, Some(0))?;
+                    self.emit(loop_body, out, body, frame, Some(0))?;
                     out.extend([0x0c, 0, 0x0b, 0x0b]);
                     continue;
                 }
@@ -289,9 +400,9 @@ impl Symbols {
                     local(out, r);
                     out.extend([0x50, 0x04, 0x40]); // i64.eqz, if
                     let nested = depth.map(|d| d + 1);
-                    self.emit(no, out, first, nested)?;
+                    self.emit(no, out, body, frame, nested)?;
                     out.push(0x05);
-                    self.emit(yes, out, first, nested)?;
+                    self.emit(yes, out, body, frame, nested)?;
                     out.push(0x0b);
                     continue;
                 }
@@ -308,37 +419,24 @@ impl Symbols {
                 Inst::Call(ref results, f, ref args, _) => {
                     // A struct result is an extra first argument. Give the
                     // callee a fresh aligned area even on a recursive call.
-                    let frame = results.len() > 1;
-                    let size = (results.len() * 8).next_multiple_of(16) as i64;
-                    if frame {
-                        out.push(0x23);
-                        uint(out, self.stack?);
-                        out.push(0x41);
-                        signed(out, size);
-                        out.extend([0x6b, 0x24]);
-                        uint(out, self.stack?);
+                    let multiple = results.len() > 1;
+                    if multiple {
                         out.push(0x23);
                         uint(out, self.stack?);
                     }
+                    // A 32-bit program may have f32 parameters at this
+                    // boundary. Leave these calls to clang.
+                    if !body.single.is_empty() && args.iter().any(|&r| body.regs[r as usize]) { return None; }
                     for &r in args { local(out, r); }
                     call(out, &format!("rule{f}"))?;
                     for (k, &r) in results.iter().enumerate() {
-                        if frame {
+                        if multiple {
                             out.push(0x23);
                             uint(out, self.stack?);
-                            out.extend([0x29, 3]);
+                            out.extend([if body.regs[r as usize] { 0x2b } else { 0x29 }, 3]);
                             uint(out, k * 8);
                         }
-                        out.push(0x21);
-                        uint(out, first + r as usize);
-                    }
-                    if frame {
-                        out.push(0x23);
-                        uint(out, self.stack?);
-                        out.push(0x41);
-                        signed(out, size);
-                        out.extend([0x6a, 0x24]);
-                        uint(out, self.stack?);
+                        set(out, r);
                     }
                     continue;
                 }
@@ -347,40 +445,47 @@ impl Symbols {
                         if first != 0 { out.extend([0x20, 0]); }
                         local(out, r);
                         if first != 0 {
-                            out.extend([0x37, 3]);
+                            out.extend([if body.regs[r as usize] { 0x39 } else { 0x37 }, 3]);
                             uint(out, k * 8);
                         }
                     }
+                    frame.adjust(out, self.stack, false)?;
                     out.push(0x0f);
                     continue;
                 }
                 _ => return None,
             };
-            out.push(0x21);
-            uint(out, first + dest as usize);
+            set(out, dest);
         }
         Some(())
     }
 
     pub fn patch(&self, old: &GameCode, new: &GameCode, bytes: &[u8]) -> Result<Edit, &'static str> {
-        if old.layout != new.layout || old.floats != new.floats { return Err("layout or constants"); }
+        if old.layout != new.layout { return Err("layout or constants"); }
         let mut changes = HashMap::new();
-        for ((i, a), b) in old.layout.funcs.iter().zip(&old.bodies).zip(&new.bodies) {
+        for (k, ((i, a), b)) in old.layout.funcs.iter().zip(&old.bodies).zip(&new.bodies).enumerate() {
             // Includes every location operand. If one shifts in a function
             // we can't encode, rebuild instead of keeping a stale failure.
-            if a == b { continue; }
+            if a == b && old.floats[k] == new.floats[k] { continue; }
             if a.params != b.params || a.returns != b.returns || a.regs[..a.params] != b.regs[..b.params]
                 || (0..a.params as u32).any(|r| a.is_single(r) != b.is_single(r)) {
                 return Err("signature");
             }
-            if b.params > 998 || b.regs.contains(&true) || b.returns.contains(&true) {
-                return Err("packed or float");
-            }
+            if b.params > 998 { return Err("packed"); }
             let index = self.names.get(&format!("rule{i}")).and_then(|n| n.checked_sub(self.imports)).ok_or("symbol")?;
-            let mut code = vec![1];
-            uint(&mut code, b.regs.len() - b.params);
-            code.push(0x7e);
-            self.emit(&b.code, &mut code, usize::from(b.returns.len() > 1), None).ok_or("instruction")?;
+            let mut code = vec![];
+            let locals = &b.regs[b.params..];
+            let types = locals.iter().enumerate().map(|(i, &float)| {
+                if !float { 0x7e } else if b.is_single((i + b.params) as u32) { 0x7d } else { 0x7c }
+            }).collect::<Vec<_>>();
+            uint(&mut code, types.chunk_by(|a, b| a == b).count());
+            for run in types.chunk_by(|a, b| a == b) {
+                uint(&mut code, run.len());
+                code.push(run[0]);
+            }
+            let frame = Frame::new(b);
+            frame.adjust(&mut code, self.stack, true).ok_or("stack pointer")?;
+            self.emit(&b.code, &mut code, b, &frame, None).ok_or("instruction")?;
             code.extend([0, 0x0b]); // unreachable after a return, end
             changes.insert(index, code);
         }
@@ -440,12 +545,13 @@ mod tests {
     #[test]
     fn checked_arithmetic_needs_its_helper() {
         let mut symbols = Symbols::default();
+        let body = Body { params: 2, regs: vec![false; 3], returns: vec![false], code: vec![], single: vec![], origins: vec![] };
         let code = [Inst::Bin(Bin::Sub, 2, 0, 1, 64)];
-        assert!(symbols.emit(&code, &mut vec![], 0, None).is_none());
+        assert!(symbols.emit(&code, &mut vec![], &body, &Frame::default(), None).is_none());
         symbols.names.insert("rule_sub".into(), 129);
         let mut bytes = vec![];
-        symbols.emit(&code, &mut bytes, 0, None).unwrap();
+        symbols.emit(&code, &mut bytes, &body, &Frame::default(), None).unwrap();
         assert_eq!(bytes, [0x20, 0, 0x20, 1, 0x41, 0xc0, 0, 0x10, 0x81, 1, 0x21, 2]);
-        assert!(symbols.emit(&[Inst::Bin(Bin::Div, 2, 0, 1, 0)], &mut vec![], 0, None).is_none());
+        assert!(symbols.emit(&[Inst::Bin(Bin::Div, 2, 0, 1, 0)], &mut vec![], &body, &Frame::default(), None).is_none());
     }
 }

@@ -994,3 +994,22 @@ test("a", () => {
   const x = match (1) { 0 => { return; console.log("x") }, _ => 1 }
 })
 => 2: `console.log` uses Console, but this test doesn't say so. Fake it with
+---
+type App = { n: int }
+function start(): App { return { n: 0 } }
+function view(app: App): Html { return <main/> }
+const ADD: Html = <b onClick={() => app.n++}>x</b>
+=> 4: a handler in a constant needs a function of its own
+---
+function start(): int { return 0 }
+function view(app: int): Html {
+  return <button onClick={() => {
+    const s = Page.text(<b onClick={() => app++}>x</b>)
+  }}>Add</button>
+}
+test("click", () => { expect(Page.click(start(), "Add") == 1) })
+=> 4: a handler can't contain another handler
+---
+function start(): int { return 0 }
+function view<T>(app: T): Html { return <main/> }
+=> 2: `view` needs a concrete state type

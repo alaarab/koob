@@ -111,6 +111,9 @@ pub fn check(files: &[&File], names: &Names, references: bool, then: impl FnOnce
             return Err(vec![(file, e)]);
         }
     }
+    if !f.types.is_empty() {
+        return Err(wrong("`view` needs a concrete state type. Leave out the type parameters, as in `function view(app: App): Html`".into()));
+    }
     let ty = type_text(&f.params[0].ty, &names).ok_or_else(|| wrong("the page's state can't contain a function. Give `view` data, as in `function view(app: App): Html`".into()))?;
     let state = State { name: f.params[0].name, ty };
     if has(start).is_none() {
@@ -157,7 +160,7 @@ pub fn check(files: &[&File], names: &Names, references: bool, then: impl FnOnce
     let mut captures: HashMap<Sym, Vec<(Sym, String)>> = HashMap::new();
     {
         let all: Vec<&File> = files.iter().copied().chain([&prelude, &first]).collect();
-        let p = check::check(&all, &names, Some(state.name), false)?;
+        let p = check::check_types(&all, &names, Some(state.name), false)?;
         for (n, v) in p.captures.borrow().iter() {
             captures.insert(*n, v.iter().map(|c| (c.0, p.show(c.1))).collect());
         }

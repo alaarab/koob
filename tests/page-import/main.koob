@@ -1,0 +1,9 @@
+import { App as State } from "./types"
+
+type App = { s: string }
+function start(): State { return { n: 0 } }
+function view(app: State): Html { return <button onClick={() => app.n++}>Add</button> }
+
+const TITLE = Page.text(view(start()))
+test("a constant reads a page with a handler", () => { expect(TITLE == "Add") })
+test("the handler uses the imported state", () => { expect(Page.click(start(), "Add").n == 1) })

@@ -1049,6 +1049,16 @@ pub fn handler_error(f: &Func, names: &Names) -> Option<Error> {
 
 /// Each error comes with the index of its file.
 pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, references: bool) -> Result<Program<'a>, Vec<(usize, Error)>> {
+    let mut p = check_types(files, names, state, references)?;
+    if p.tables.init.iter().any(Option::is_some) {
+        crate::tables::evaluate(&mut p).map_err(|e| vec![e])?;
+    }
+    Ok(p)
+}
+
+/// The first pass over a page needs the types of constants, but cannot run
+/// them yet. Even a constant of type string can call view and make a handler.
+pub fn check_types<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, references: bool) -> Result<Program<'a>, Vec<(usize, Error)>> {
     let mut errors = vec![];
     let mut p = Program {
         funcs: Grow::default(),
@@ -1282,9 +1292,6 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
     }
     if !errors.is_empty() {
         return Err(errors);
-    }
-    if p.tables.init.iter().any(Option::is_some) {
-        crate::tables::evaluate(&mut p).map_err(|e| vec![e])?;
     }
     Ok(p)
 }
@@ -3215,6 +3222,12 @@ impl<'p, 'a> Checker<'p, 'a> {
             Kind::Handler(h) => {
                 if p.page_type("Handler") == Ty::Unit {
                     return err(e.line, "`() => ...` only works in HTML, as in `<button onClick={() => app.count++}>`".into());
+                }
+                if self.constant > 0 {
+                    return err(e.line, "a handler in a constant needs a function of its own. Put the HTML in a function and call it here".into());
+                }
+                if self.owner == "this handler" {
+                    return err(e.line, "a handler can't contain another handler. Put the HTML in a separate function".into());
                 }
                 let mut used = vec![];
                 for (n, x) in &h.captures {

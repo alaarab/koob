@@ -800,3 +800,16 @@ test("a later value gives no type to an empty list after return", () => {
   expect(afterMatch(0, m) == 9 && afterMatch(1, m) == 1)
   expect(beforeCall(m)["a"] == 3)
 })
+
+function twiceAfter(x: int): int { return x * 2 }
+function applyAfter<T>(x: T, f: (x: T) => T): T { return f(x) }
+function afterArrow(k: int): int {
+  const a = match (k) {
+    0 => { return applyAfter(3, twiceAfter); applyAfter(4, x => x + k) }
+    _ => applyAfter(5, x => x + k)
+  }
+  return applyAfter(a, x => x * 10)
+}
+test("an arrow after an unreachable arrow still runs", () => {
+  expect(afterArrow(0) == 6 && afterArrow(1) == 60)
+})

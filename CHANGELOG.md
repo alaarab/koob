@@ -2,7 +2,7 @@
 
 ## 0.1.10
 
-- **Fixed.** Koob reports invalid page state types without crashing and once again accepts empty collections in unreachable expressions after `return`, gives tests the right advice and shows calls there in `koob map`.
+- **Fixed.** Koob lets constants call `view`, reports invalid page state types and misplaced handlers without crashing, restores test advice and `koob map` references after `return`, and, when checking unreachable empty collections, accepts them again where only a later value says what they hold.
 
 ## 0.1.9
 

@@ -1600,6 +1600,7 @@ def page_memo():
 
 jobs["lists kept by a page"] = needs_node(page_memo)
 jobs["tests in tests/page"] = lambda: tests("tests/page")
+jobs["tests in tests/page-import"] = lambda: tests("tests/page-import")
 jobs["a page that changes"] = lambda: page("tests/page")
 jobs["tests in tests/page-events"] = lambda: tests("tests/page-events")
 jobs["events of a page"] = lambda: page("tests/page-events", "page-events.cjs")

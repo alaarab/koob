@@ -67,7 +67,7 @@ typedef unsigned long uintptr_t;
 #include <unistd.h>
 #endif
 
-#ifdef HOSTED
+#if defined(HOSTED) || defined(LIVE)
 #define RT
 #else
 #define RT static inline __attribute__((unused))
@@ -201,7 +201,7 @@ STATE LOCAL int64_t fail_a, fail_b;
 
 #if defined(__wasm__) && !defined(HOSTED)
 __attribute__((import_module("env"), import_name("fail"))) _Noreturn void host_fail(int code, int loc, double a, double b);
-static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) { host_fail(code, loc, fail_a, fail_b); }
+RT COLD _Noreturn void rt_fail(int64_t code, int64_t loc) { host_fail(code, loc, fail_a, fail_b); }
 #else
 static char *put_text(char *to, const char *s) {
     while (*s) *to++ = *s++;
@@ -394,8 +394,8 @@ static COLD _Noreturn void rt_fail(int64_t code, int64_t loc) {
 
 #ifndef HOSTED
 // `expect` outside of tests stops the program.
-static COLD void rt_expect(int64_t loc) { rt_fail(EXPECT, loc); }
-static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b);
+RT COLD void rt_expect(int64_t loc) { rt_fail(EXPECT, loc); }
+RT COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b);
 #endif
 
 #if defined(JIT) && !defined(_WIN32)
@@ -1116,6 +1116,7 @@ static inline int64_t place(int64_t i, int64_t len) {
     if (i < 0) i = i + len < 0 ? 0 : i + len;
     return i < len ? i : len;
 }
+#ifndef NO_TEXT_SEARCH
 // As with s[i], a slice takes the characters that start in its byte range.
 static int64_t text_place(int64_t i, const Obj *o) {
     i = place(i, o->len);
@@ -1193,6 +1194,7 @@ RT int64_t rt_find(int64_t x, int64_t y, int64_t from) {
     }
     return -1;
 }
+#endif
 static struct { Obj o; char c[8]; } chars[128];
 static inline void make_char(int c) {
     if (!chars[c].o.count) chars[c].c[0] = c, chars[c].o.len = chars[c].o.cap = 1, chars[c].o.count = FOREVER;
@@ -1466,6 +1468,7 @@ static void show_made(Show *s, int64_t text) {
     show_bytes(s, BYTES(OBJ(text)), OBJ(text)->len);
     rt_release(text);
 }
+#ifndef NO_SHOW
 static void show_quoted(Show *s, const char *b, int64_t n) {
     show_bytes(s, "\"", 1);
     for (int64_t i = 0; i < n; i++) {
@@ -1583,12 +1586,13 @@ RT int64_t rt_show(int64_t list, int64_t shape) {
     rt_put(o);
     return s.out;
 }
+#endif
 
-#ifdef __wasm__
-static void rt_print(int64_t s);
+#if defined(__wasm__) && !defined(HOSTED)
+RT void rt_print(int64_t s);
 #endif
 #ifndef HOSTED
-static COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
+RT COLD void rt_expect_values(int64_t loc, int64_t a, int64_t b) {
     Show s = {VAL(&rt_empty), NULL};
     show_bytes(&s, "the left side is ", 17);
     show_made(&s, a);
@@ -1841,6 +1845,7 @@ int64_t jit_list_eq(int64_t x, int64_t y) { return same_list(OBJ(x), OBJ(y)) || 
 int64_t jit_hash_list(int64_t h, int64_t x, int64_t *left) { return walk_lists(OBJ(x), NULL, h, 1, left); }
 #endif
 
+#ifndef NO_SORT
 // Sorting works on pairs: a number that comes earlier for an item that comes earlier, and
 // where the item was. Texts with the same first 8 bytes are compared in full.
 typedef struct { uint64_t key; int64_t at; } Pair;
@@ -1961,6 +1966,7 @@ RT int64_t rt_sort(int64_t x) {
     rt_put(spare);
     return x;
 }
+#endif
 
 // ---- Numbers ----
 //
@@ -1989,6 +1995,7 @@ RT double rt_fmod(double x, double y) {
     return fmod(x, y);
 #endif
 }
+#ifndef NO_TRIG
 static double kernel_sin(double x) {
     double z = x * x;
     return x + x * z * (-1.66666666666666324348e-01 + z * (8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04
@@ -2074,6 +2081,7 @@ RT double rt_cos(double x) {
     double v = n & 1 ? kernel_sin(r) : kernel_cos(r);
     return (n + 1) & 2 ? -v : v;
 }
+#endif
 static double rt_atan(double x) {
     static const double hi[] = {4.63647609000806093515e-01, 7.85398163397448278999e-01, 9.82793723247329054082e-01, 1.57079632679489655800e+00};
     static const double lo[] = {2.26987774529616870924e-17, 3.06161699786838301793e-17, 1.39033110312309984516e-17, 6.12323399573676603587e-17};
@@ -2107,6 +2115,7 @@ RT double rt_atan2(double y, double x) {
     if (back) r = pi - (r - tail);
     return down ? -r : r;
 }
+#ifndef NO_POWERS
 static double scale(double x, int k) {
     // 2^k in two steps, since one could leave the range of a Float.
     int a = k / 2, b = k - a;
@@ -2155,9 +2164,11 @@ RT double rt_pow(double x, double y) {
     // From 2^53 on, every number is even.
     return __builtin_signbit(x) && __builtin_fabs(y) < 0x1p53 && y == __builtin_floor(y) && ((int64_t)y & 1) ? -r : r;
 }
+#endif
 // A number from 0 up to 1 that looks random, and is always the same for the same n.
 RT double rt_noise(int64_t n) { return ((uint64_t)rt_hash_int(0, n) >> 11) * 0x1p-53; }
 
+#ifndef NO_MAPS
 // ---- Maps ----
 //
 // A map is a list of keys in order and a list of their values. Equal maps look the same in
@@ -2261,6 +2272,7 @@ RT int64_t rt_insert(int64_t x, int64_t d, int64_t i) {
     memmove(at + size, at, (OBJ(x)->len - 1 - i) * size);
     return x;
 }
+#endif
 
 // ---- Several cores ----
 //

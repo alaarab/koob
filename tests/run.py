@@ -722,6 +722,28 @@ def optimized(file):
     return f"{count} tests"
 
 
+def wrapped_builds(d, env, build, count):
+    """Flags visible only when compiling must reach every object on each build."""
+    clang = d / "clang"
+    real = shutil.which(os.environ.get("CLANG", "clang"))
+    log = d / "compiled"
+    clang.write_text(f"""#!/bin/sh
+case "$*" in
+    *.o) echo "$OBJFLAGS" >> "{log}"; exec "{real}" "$@" $OBJFLAGS ;;
+    *) exec "{real}" "$@" ;;
+esac
+""")
+    clang.chmod(0o755)
+    env["CLANG"] = str(clang)
+    for flags in ("-DONE", "-DTWO"):
+        env["OBJFLAGS"] = flags
+        log.write_text("")
+        assert build()
+        compiled = log.read_text().splitlines()
+        assert len(compiled) >= count and set(compiled) == {flags}, compiled
+    del env["CLANG"], env["OBJFLAGS"]
+
+
 def cached_runtime():
     """Two simultaneous builds, an edit and damage to the saved WebAssembly runtime."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -762,6 +784,7 @@ function draw(g: Game) uses Canvas {{ clear(g.xs[0]) }}
             piece.write_bytes(bad)
             assert build() == second and piece.read_bytes() == data
         if os.name == "posix":
+            wrapped_builds(d, env, lambda: build() == second, 2)
             piece.unlink()
             piece.parent.chmod(0o555)
             try:
@@ -841,16 +864,14 @@ def in_pieces():
             env["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
             assert build() >= first
             clang = d / "clang"
+            wrapped_builds(d, env, lambda: build() == 0, first)
+            real = shutil.which(os.environ.get("CLANG", "clang"))
+            env["PATH"] = f"{d}{os.pathsep}{os.environ['PATH']}"
             for says, more in (("exec", ""), ("echo other; exec", ""), ("exec", "-DOTHER")):
-                clang.write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ {says} {os.environ.get("CLANG", "clang")} --version; exit; }}\nexec {os.environ.get("CLANG", "clang")} {more} "$@"\n')
+                clang.write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ {says} "{real}" --version; exit; }}\nexec "{real}" {more} "$@"\n')
                 clang.chmod(0o755)
-                env["CLANG"] = str(clang)
                 assert (changed := build()) >= first, (says, more, changed)
                 assert build() == 0
-            # The same script, found by its name.
-            del env["CLANG"]
-            env["PATH"] = f"{d}{os.pathsep}{os.environ['PATH']}"
-            real = shutil.which(os.environ.get("CLANG", "clang"))
             for more in ("-DONE", "-DTWO"):
                 clang.write_text(f'#!/bin/sh\nexec {real} {more} "$@"\n')
                 assert (changed := build()) >= first, (more, changed)
@@ -1367,6 +1388,7 @@ jobs["long sum"] = long_sum
 jobs["shared conditions"] = conditions
 jobs["a match with many arms"] = many_arms
 jobs["cached runtime"] = cached_runtime
+jobs["cached live game"] = needs_node(lambda: run("node", "tests/live_cache.mjs", compiler).strip())
 jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
 jobs["a program that runs out of memory"] = memory

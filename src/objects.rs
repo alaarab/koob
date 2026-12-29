@@ -11,6 +11,9 @@ const KEEP: (Duration, u64) = (Duration::from_secs(14 * 24 * 60 * 60), 500 << 20
 
 /// The folder for this in the user's own cache. Without one, nothing is kept.
 fn folder() -> Option<PathBuf> {
+    // A wrapper can change flags only when producing an object. Neither
+    // preprocessing nor asking for the command line sees those changes.
+    if std::env::var_os("CLANG").is_some() { return None; }
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
     let system = || match std::env::consts::OS {
         "windows" => var("LOCALAPPDATA"),
@@ -35,8 +38,7 @@ fn start<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> blake3::Hasher {
 }
 /// Asks clang itself what it would do, as settings in the environment, files of its own and a script in its place can all change that. The first
 /// answer has its version and all arguments in the end, the second one everything that the system's headers say.
-fn tool(program: &str, flags: &[&str], own: &Path, code: &str) -> Option<blake3::Hasher> {
-    let source = own.join("runtime.c");
+fn tool(program: &str, flags: &[&str], source: PathBuf, code: &str) -> Option<blake3::Hasher> {
     std::fs::write(&source, code).ok()?;
     let ask = |more: &[&str]| {
         let out = Command::new(program).args(flags).args(more).arg(&source).args(["-o", "-"]).stdin(Stdio::null()).output().ok()?;
@@ -105,7 +107,7 @@ fn interrupted(temp: &Path) {
                 .and_then(|n| n.split_once('-')).is_some_and(|(index, suffix)| {
                     index.parse::<usize>().is_ok() && !suffix.is_empty() && suffix.bytes().all(|x| x.is_ascii_hexdigit())
                 });
-            if part.file_name() == "runtime.c" || partial || numbered && matches!(path.extension().and_then(|e| e.to_str()), Some("c" | "o")) {
+            if part.file_name() == "runtime.c" || part.file_name() == "game.c" || part.file_name() == "game.wasm" || partial || numbered && matches!(path.extension().and_then(|e| e.to_str()), Some("c" | "o")) {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -125,6 +127,8 @@ fn only_interrupted_builds_are_removed() {
     std::fs::create_dir(&other).unwrap();
     std::fs::write(build.join("0.o"), b"piece").unwrap();
     std::fs::write(build.join("0-39f7a5d6.o.tmp"), b"unfinished").unwrap();
+    std::fs::write(build.join("game.c"), b"source").unwrap();
+    std::fs::write(build.join("game.wasm"), b"page").unwrap();
     let owner = mark(&build).unwrap();
     interrupted(&temp);
     assert!(build.join("0.o").exists());
@@ -135,22 +139,25 @@ fn only_interrupted_builds_are_removed() {
     std::fs::remove_dir_all(temp).unwrap();
 }
 
-/// Compiles each piece with `clang FLAGS FILE.c -o FILE.o`, and calls `link` with the results.
-pub fn build(program: &str, flags: &[&str], pieces: &[String], link: impl Fn(&[PathBuf]) -> bool) -> bool {
+pub fn temporary<T>(run: impl FnOnce(&Path) -> T) -> std::io::Result<T> {
     // A folder that nobody else has, also if a temporary folder is shared by systems that count their processes on their own.
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
     let temp = std::env::temp_dir();
-    interrupted(&temp);
+    static CLEAN: std::sync::Once = std::sync::Once::new();
+    CLEAN.call_once(|| interrupted(&temp));
     let own = temp.join(format!("{NAME}-{}-{now}", std::process::id()));
-    if let Err(e) = std::fs::create_dir(&own) {
-        println!("{}: {e}", own.display());
-        return false;
-    }
+    std::fs::create_dir(&own)?;
     let owner = mark(&own).ok();
-    let dir = folder();
-    let ok = objects(program, flags, pieces, &own, dir.as_deref()).is_some_and(|files| link(&files));
+    let result = run(&own);
     let _ = std::fs::remove_dir_all(&own);
     drop(owner);
+    Ok(result)
+}
+
+/// Compiles each piece with `clang FLAGS FILE.c -o FILE.o`, and calls `link` with the results.
+pub fn build(own: &Path, program: &str, flags: &[&str], pieces: &[String], link: impl Fn(&[PathBuf]) -> bool) -> bool {
+    let dir = folder();
+    let ok = objects(program, flags, pieces, own, dir.as_deref()).is_some_and(|files| link(&files));
     if let Some(dir) = dir {
         clean(&dir);
     }
@@ -197,20 +204,20 @@ fn objects(program: &str, flags: &[&str], pieces: &[String], own: &Path, dir: Op
     let next = AtomicUsize::new(0);
     let one = |i: usize| -> Option<PathBuf> {
         let code = &pieces[i];
-        let place = dir.filter(|_| !web || i != 0).and_then(|dir| {
+        let place = || dir.filter(|_| !web || i != 0).and_then(|dir| {
             let start = key.get_or_init(|| {
-                let runtime;
-                let source = if web { code } else {
-                    runtime = format!("#define PIECE\n{}", crate::cgen::RUNTIME);
-                    &runtime
+                let source;
+                let text = if web { code } else {
+                    source = format!("#define PIECE\n{}", crate::cgen::RUNTIME);
+                    &source
                 };
-                tool(program, flags, own, source)
+                tool(program, flags, own.join("runtime.c"), text)
             }).as_ref()?;
             Some(dir.join(format!("{}.o", start.clone().update(code.as_bytes()).finalize().to_hex())))
         });
         let (source, object) = (own.join(format!("{i}.c")), own.join(format!("{i}.o")));
         let write = |path: &Path, what: &[u8]| std::fs::write(path, what).map_err(|e| println!("{}: {e}", path.display())).ok();
-        if let Some(old) = place.as_deref().and_then(take) {
+        if let Some(old) = place().as_deref().and_then(take) {
             write(&object, &old)?;
             return Some(object);
         }
@@ -223,7 +230,7 @@ fn objects(program: &str, flags: &[&str], pieces: &[String], own: &Path, dir: Op
                 return None;
             }
         }
-        if let (Some(p), Ok(new)) = (place, std::fs::read(&object)) {
+        if let (Some(p), Ok(new)) = (place(), std::fs::read(&object)) {
             keep(&p, new, i);
         }
         Some(object)

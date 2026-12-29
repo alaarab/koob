@@ -2,35 +2,39 @@
 
 ## 0.1.9
 
-- **`koob play` shows an edit sooner.** The page keeps its compiled functions in groups, and a small edit compiles only the groups that it changes. A large change still compiles everything.
-  A new number in a function without parameters that returns just that number goes into the finished page without the C compiler.
-  In a tower defence game of 783 lines, on a busy computer with 32 threads, the median time from a save until the change could be seen went from 133 to 35 ms for a number
-  and from 108 to 74 ms for a rule. A new field in the state takes as long as before. After the start and after such an edit, play prepares the groups in the background with low priority.
-- **`koob watch`, `koob play` and `koob impact` rest between saves on Linux.** Reading the files no longer wakes them, and a file that isn't UTF-8 gives one error instead of hundreds a second.
-  They also look for changes the system didn't report, such as in a linked folder, up to twice a second and at least every few seconds if looking takes long.
-  A folder that can't be watched no longer ends `koob watch`.
+**Before you update from 0.1.7**
+
+- **Fixed.** When a later value gave an empty list its type, a spread, a `match` or a generic call could skip a call, give a wrong result or crash.
+- A host that reads the step count after an error can see fewer steps than a call took if it failed inside a short `while` loop, as it already could in a `for` loop.
+  Calls that finish count the same as before, and the limit stops them at the same place.
 - With `CLANG` set, Koob no longer keeps compiled pieces between builds. A script in place of the compiler can change its flags, so Koob compiles the pieces again and repeated builds take longer.
-- Saving a file by putting a new one in its place no longer says for a moment that there are no `.koob` files.
-- If a file can't be read, a file that it had imported no longer stays part of the program as if it were in the folder.
 - A command whose output nobody reads any more, as in `koob run . | head`, ends quietly. If output can't be written for another reason, such as a full disk, it says why and fails.
-- On Linux, a crash file no longer holds the address range that live code reserves and doesn't use. Under Windows' Linux it could take 69 GB, and one of `koob play` now took 9 MB.
-- The guide says in which order `a[i]` and `a[i] += b` read and check the list.
 
-## 0.1.8
+**Other changes**
 
-- **Rules are faster again**, and there is nothing to write for it. Counted in instructions over 22 pairs of the same program in Koob and Rust, and always against 0.1.7:
+- **Rules are faster again** without changes to your code. We counted instructions for 22 pairs of the same program in Koob and Rust and compared the Koob counts with 0.1.7.
   - A large loop is compiled together with the only function that calls it. `xs = xs.filter(...)` keeps the list's place in memory, also in a field of the state,
     and gives memory back if little of a long list is left. In executables, four of the pairs take 19 to 34 percent less.
   - In live code, short loops count their steps in a register, small fixed loops are written out, and shifts, comparisons and constant tables take less work.
     Five of the pairs take 17 to 46 percent less.
-- **`koob play` does less after a save.** A page gets a new game only if the game changed, so a save that changes only a test leaves the page as it is.
+- **`koob play` shows an edit sooner.** A page gets a new game only if the game changed, so a save that changes only a test leaves the page as it is.
+  The page keeps its compiled functions in groups, and a small edit compiles only the groups that it changes. A large change still compiles everything.
+  A new number in a function without parameters that returns just that number goes into the finished page without the C compiler.
+  We compared the unpublished 0.1.8 with 0.1.9 in a tower defence game of 783 lines on a busy computer with 32 threads.
+  The median time from a save until the change could be seen went from 133 to 35 ms for a number and from 108 to 74 ms for a rule.
+  A new field in the state takes as long as before. After the start and after such an edit, play prepares the groups in the background with low priority.
 - **HTML pages in `koob play` keep more.** Typed text and clicks survive a lost connection, a restart with the same code and a save that doesn't compile.
   A page that stopped works again after the next save that compiles, and one that waits for its first good code no longer loads itself every 25 seconds.
 - Building a web game again is faster, because its runtime is compiled once and kept.
+- **`koob watch`, `koob play` and `koob impact` rest between saves on Linux.** Reading the files no longer wakes them, and a file that isn't UTF-8 gives one error instead of hundreds a second.
+  They also look for changes the system didn't report, such as in a linked folder, up to twice a second and at least every few seconds if looking takes long.
+  A folder that can't be watched no longer ends `koob watch`.
+- Saving a file by putting a new one in its place no longer says for a moment that there are no `.koob` files.
+- If a file can't be read, a file that it had imported no longer stays part of the program as if it were in the folder.
+- On Linux, a crash file no longer holds the address range that live code reserves and doesn't use. Under Windows' Linux it could take 69 GB, and one of `koob play` now took 9 MB.
 - The [short guide](docs/cheatsheet.md) shows copies, loops and text input, and its sections are found by heading.
-- **Changed for a host that reads the step count after an error:** a call that fails inside a short `while` loop can report fewer steps than it took, as one in a `for` loop already could.
-  Calls that finish count the same as before, and the limit stops them at the same place.
-- Known limits of `koob play`, both only while you develop: if a tab is frozen while the server starts again and the next save doesn't compile, a click that stopped the page can be lost.
+  The [full guide](GUIDE.md) says in which order `a[i]` and `a[i] += b` read and check the list.
+- Known limits of `koob play` apply only while you develop. If a tab is frozen while the server starts again and the next save doesn't compile, a click that stopped the page can be lost.
   A tab that shows a canvas game has to be loaded again if the program becomes an HTML page.
 
 ## 0.1.7

@@ -502,13 +502,32 @@ impl Symbols {
             }
             input.is_empty().then_some(Some(out))
         });
-        result.filter(|_| changes.is_empty()).map(Edit::Direct).ok_or("code section")
+        let bytes = result.filter(|_| changes.is_empty()).ok_or("code section")?;
+        checked(bytes)
     }
+}
+
+// Validate the bytes we will send, including the types of calls into
+// the linked code. On a mismatch the caller still has the full program.
+fn checked(bytes: Vec<u8>) -> Result<Edit, &'static str> {
+    wasmparser::validate(&bytes).map_err(|_| "invalid module")?;
+    Ok(Edit::Direct(bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrong_conversion_falls_back() {
+        // (i64) -> f32. Both opcodes return f32, but only the first
+        // accepts the argument on the stack.
+        let mut bytes = b"\0asm\x01\0\0\0\x01\x06\x01\x60\x01\x7e\x01\x7d\x03\x02\x01\0\x0a\x07\x01\x05\0\x20\0\xb4\x0b".to_vec();
+        assert!(checked(bytes.clone()).is_ok());
+        let op = bytes.len() - 2;
+        bytes[op] = 0xb6;
+        assert!(matches!(checked(bytes), Err("invalid module")));
+    }
 
     #[test]
     fn lengths_and_constants() {

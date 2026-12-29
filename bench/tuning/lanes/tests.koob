@@ -1,0 +1,205 @@
+test("a site cannot be sold twice", () => {
+  let g = start()
+  expect(build(g, 0, DART))
+  expect(sell(g, 0))
+  expect(!sell(g, 0))
+})
+
+test("occupied sites cost nothing", () => {
+  let g = start()
+  expect(build(g, 1, RAIL))
+  const left = g.gold
+  expect(!build(g, 1, DART))
+  expect(g.gold == left)
+})
+
+test("outside the board", () => {
+  let g = start()
+  expect(!build(g, SITES, FROST))
+})
+
+test("upgrade accounts for gold", () => {
+  let g = start()
+  expect(build(g, 2, BOMB))
+  const balance = g.gold
+  const amount = price(g.towers[0])
+  expect(upgrade(g, 0))
+  expect(g.gold == balance - amount && g.towers[0].level == 2)
+})
+
+test("upgrade limit", () => {
+  let g = start()
+  g.gold = 100
+  expect(build(g, 3, TORCH))
+  for (let i = 1; i < MAX_LEVEL; i++) expect(upgrade(g, 0))
+  expect(!upgrade(g, 0))
+})
+
+test("wall absorbs a hit", () => {
+  let a = gate()
+  expect(breach(a, 4) == 0)
+  expect(a.wall == 6)
+})
+
+test("wall overflow", () => {
+  let a = gate()
+  expect(breach(a, 12) == 2)
+  expect(a.wall == 0)
+})
+
+test("trap fires once", () => {
+  let a = gate()
+  let e = enemy(RAM, 1, 1)
+  springTrap(a, e)
+  springTrap(a, e)
+  expect(e.hp == e.full - 4 && e.stun == 3)
+})
+
+test("repairs are capped", () => {
+  let a = gate()
+  a.wall = 9
+  let gold = 4
+  fortify(a, gold)
+  expect(a.wall == 10 && gold == 1)
+})
+
+test("bot defends a threatened road", () => {
+  let g = start()
+  g.foes.push(enemy(CHIEF, 2, 1))
+  shop(g)
+  expect(g.towers[0].slot == 2)
+})
+
+test("emergency needs gold", () => {
+  let g = start()
+  g.gold = 7
+  g.gates[2].wall = 0
+  g.foes.push(enemy(RAM, 2, 1))
+  g.foes[0].x = 90
+  expect(!emergency(g))
+})
+
+test("shield takes the first hit", () => {
+  let e = enemy(GUARD, 0, 1)
+  absorb(e, 5)
+  expect(e.hp == e.full && e.shield == 1)
+})
+
+test("runner is faster", () => {
+  expect(stride(enemy(RUNNER, 0, 1)) > stride(enemy(SCOUT, 0, 1)))
+})
+
+test("slow skips an even step", () => {
+  let e = enemy(RUNNER, 0, 1)
+  e.slow = 2
+  expect(stride(e) == 0)
+})
+
+test("wisp ignores slow", () => {
+  let e = enemy(WISP, 1, 1)
+  e.slow = 3
+  expect(stride(e) > 0)
+})
+
+test("poison blocks healing", () => {
+  let foes = [enemy(MENDER, 0, 1), enemy(SCOUT, 0, 1)]
+  foes[1].hp = 2
+  foes[1].poison = 1
+  rally(foes, 0)
+  expect(foes[1].hp == 2)
+})
+
+test("captain protects its lane", () => {
+  let foes = [enemy(CAPTAIN, 0, 1), enemy(SCOUT, 1, 1)]
+  rally(foes, 0)
+  expect(foes[0].shield == 1 && foes[1].shield == 0)
+})
+
+test("chief closes every third wave", () => {
+  expect(formation(3, 5, true) == CHIEF)
+})
+
+test("first wave starts immediately", () => {
+  let g = start()
+  schedule(g)
+  expect(g.round == 1 && g.left == waveSize(1) - 1)
+})
+
+test("blast reaches nearby enemies", () => {
+  let foes = [enemy(SCOUT, 0, 1), enemy(SCOUT, 0, 1), enemy(SCOUT, 0, 1)]
+  foes[2].x = 40
+  blast(foes, 0, tower(0, BOMB))
+  expect(foes[1].hp < foes[1].full && foes[2].hp == foes[2].full)
+})
+
+test("chain stops after two jumps", () => {
+  const e = enemy(SCOUT, 0, 1)
+  let foes = [e, e, e, e]
+  chain(foes, 0, tower(0, STORM))
+  expect(foes[2].hp < e.hp && foes[3].hp == e.hp)
+})
+
+test("frost extinguishes fire", () => {
+  let e = enemy(GIANT, 0, 1)
+  e.burn = 2
+  strike(e, tower(0, FROST), 0)
+  expect(e.burn == 0 && e.stun == 2 && e.slow > 0)
+})
+
+test("venom lasts", () => {
+  let e = enemy(GIANT, 0, 1)
+  strike(e, tower(0, VENOM), 0)
+  ailment(e)
+  expect(e.poison == 8)
+})
+
+test("giant resists knockback", () => {
+  let e = enemy(GIANT, 0, 1)
+  e.x = 20
+  strike(e, tower(0, HAMMER), 0)
+  expect(e.x == 20)
+})
+
+test("beacon marks without damage", () => {
+  let e = enemy(SCOUT, 0, 1)
+  strike(e, tower(0, BEACON), 0)
+  expect(e.mark > 0 && e.hp == e.full)
+})
+
+test("mint collects without a target", () => {
+  let g = start()
+  expect(build(g, 0, MINT))
+  const balance = g.gold
+  shoot(g)
+  expect(g.gold == balance + 1)
+})
+
+test("ordinary towers stay in their lane", () => {
+  expect(!within(tower(0, DART), enemy(SCOUT, 1, 1)))
+})
+
+test("dead enemies cannot escape", () => {
+  let g = start()
+  g.foes.push(enemy(RAM, 0, 1))
+  g.foes[0].hp = 0
+  g.foes[0].x = FINISH
+  settle(g)
+  expect(g.kills == 1 && g.lost == 0 && g.foes.length == 0)
+})
+
+test("a mission pays only once", () => {
+  let g = start()
+  g.round = 2
+  offer(g)
+  for (let i = 0; i < 40; i++) evaluate(g)
+  expect(g.task.wins == 1)
+})
+
+test("a leak loses the hold mission", () => {
+  let g = start()
+  g.round = 2
+  offer(g)
+  g.lost++
+  for (let i = 0; i < 20; i++) evaluate(g)
+  expect(g.task.wins == 0)
+})

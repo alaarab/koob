@@ -1,0 +1,190 @@
+type Gate = { wall: int, trap: int, wait: int, leaks: int, pressure: int }
+
+function gate(): Gate {
+  return { wall: 10, trap: 1, wait: 0, leaks: 0, pressure: 0 }
+}
+
+function springTrap(ref a: Gate, ref e: Enemy) {
+  if (a.trap == 0 || a.wait > 0) return
+  e.hp -= 4
+  e.stun = 3
+  a.trap--
+  a.wait = 5
+}
+
+function breach(ref a: Gate, hit: int): int {
+  const blocked = Math.min(a.wall, hit)
+  a.wall -= blocked
+  a.leaks++
+  return hit - blocked
+}
+
+function fortify(ref a: Gate, ref gold: int) {
+  if (a.wall >= 10 || gold < 3) return
+  gold -= 3
+  a.wall = Math.min(10, a.wall + 4)
+}
+
+function maintain(ref g: Game) {
+  for (const a of g.gates) {
+    if (a.wait > 0) a.wait--
+    if (a.wait == 0 && a.trap == 0 && g.gold >= 5) {
+      g.gold -= 2
+      a.trap++
+    }
+    if (a.wall <= 4) {
+      let gold = g.gold
+      fortify(a, gold)
+      g.gold = gold
+    }
+  }
+  if (g.lives < 50 && g.gold >= 20) {
+    g.gold -= 10
+    g.lives++
+  }
+}
+
+function occupied(towers: Tower[], slot: int): boolean {
+  for (const t of towers) {
+    if (t.slot == slot) return true
+  }
+  return false
+}
+
+function build(ref g: Game, slot: int, kind: int): boolean {
+  if (slot < 0 || slot >= SITES) return false
+  if (!ready(g.gold) || occupied(g.towers, slot)) return false
+  g.gold -= cost()
+  g.towers.push(tower(slot, kind))
+  return true
+}
+
+function price(t: Tower): int {
+  const premium = t.kind == RAIL || t.kind == MINT ? 2 : 0
+  return cost() + t.level * 2 + premium
+}
+
+function upgrade(ref g: Game, index: int): boolean {
+  if (index < 0 || index >= g.towers.length) return false
+  const amount = price(g.towers[index])
+  if (g.towers[index].level >= MAX_LEVEL || amount > g.gold) return false
+  g.gold -= amount
+  g.towers[index].spent += amount
+  g.towers[index].level++
+  g.towers[index].cool = 0
+  return true
+}
+
+function sell(ref g: Game, index: int): boolean {
+  if (index < 0 || index >= g.towers.length) return false
+  g.gold += Math.trunc(g.towers[index].spent / 2)
+  g.towers.splice(index, 1)
+  return true
+}
+
+function danger(e: Enemy): int {
+  let risk = 1 + Math.trunc(e.x / 10)
+  if (e.kind == CHIEF || e.kind == RAM) risk += 5
+  if (e.kind == RUNNER || e.kind == LANCER) risk += 2
+  if (e.stun > 0) risk = Math.trunc(risk / 2)
+  return risk
+}
+
+function survey(ref g: Game) {
+  for (const a of g.gates) {
+    a.pressure = 10 - a.wall
+  }
+  for (const e of g.foes) {
+    g.gates[e.lane].pressure += danger(e)
+  }
+  for (const t of g.towers) {
+    if (t.kind != MINT) g.gates[t.slot % LANES].pressure -= t.level * 2
+  }
+}
+
+// Protect each road once before adding a second row.
+function chooseSite(g: Game): int {
+  for (let row = 0; row < 4; row++) {
+    let best = -1
+    for (let lane = 0; lane < LANES; lane++) {
+      const slot = row * LANES + lane
+      if (occupied(g.towers, slot)) continue
+      if (best == -1 || g.gates[lane].pressure > g.gates[best].pressure) best = lane
+    }
+    if (best != -1) return row * LANES + best
+  }
+  return -1
+}
+
+function chooseWeapon(slot: int): int {
+  return match (slot) {
+    0 => DART,
+    1 => FROST,
+    2 => BOMB,
+    3 => TORCH,
+    4 => RAIL,
+    5 => STORM,
+    6 => VENOM,
+    7 => HAMMER,
+    8 => BEACON,
+    9 => MINT,
+    10 => BOMB,
+    11 => TORCH,
+    12 => FROST,
+    13 => DART,
+    14 => HAMMER,
+    15 => RAIL,
+    16 => STORM,
+    17 => VENOM,
+    18 => RAIL,
+    _ => BOMB
+  }
+}
+
+function priority(t: Tower, a: Gate): int {
+  let score = (MAX_LEVEL - t.level) * 5 + a.pressure
+  if (t.kind == MINT) score = 3
+  if (t.kind == BEACON) score -= 4
+  if (t.shots >= 10) score += 2
+  return score
+}
+
+function chooseUpgrade(g: Game): int {
+  let best = -1
+  let value = 0
+  for (let i = 0; i < g.towers.length; i++) {
+    const t = g.towers[i]
+    if (t.level >= MAX_LEVEL || price(t) > g.gold) continue
+    const score = priority(t, g.gates[t.slot % LANES])
+    if (best == -1 || score > value) {
+      best = i
+      value = score
+    }
+  }
+  return best
+}
+
+function emergency(ref g: Game): boolean {
+  if (g.gold < 8) return false
+  for (const e of g.foes) {
+    if (e.x < 85 || e.stun > 0) continue
+    if (g.gates[e.lane].wall > 2) continue
+    e.stun = 5
+    e.hp -= 6
+    g.gold -= 8
+    return true
+  }
+  return false
+}
+
+function shop(ref g: Game) {
+  survey(g)
+  if (emergency(g)) return
+  if (g.towers.length < SITES) {
+    const slot = chooseSite(g)
+    if (slot >= 0) build(g, slot, chooseWeapon(slot))
+    return
+  }
+  const next = chooseUpgrade(g)
+  if (next >= 0) upgrade(g, next)
+}

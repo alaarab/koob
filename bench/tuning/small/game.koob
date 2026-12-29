@@ -1,0 +1,74 @@
+type Target = { x: int, y: int, hp: int, slow: int }
+type Game = {
+  tick: int, score: int, energy: int, cooldown: int,
+  shotX: int, shotY: int, targets: Target[]
+}
+
+function start(): Game {
+  return { tick: 0, score: 0, energy: 8, cooldown: 0,
+    shotX: 0, shotY: 0, targets: [] }
+}
+
+function damage(): int { return 2 }
+function speed(): int { return 1 }
+function cost(): int { return 3 }
+function reach(): int { return 1 }
+function wave(): int { return 4 }
+function ready(gold: int): boolean { return gold >= cost() }
+function prefer(x: int, best: int): boolean { return x > best }
+function impact(hp: int): int { return Math.max(0, hp - damage()) + 1 }
+function bonus(g: Game): int { return 0 }
+
+function turn(ref g: Game) {
+  if (g.targets.length == 0) {
+    for (let i = 0; i < wave(); i++) {
+      g.targets.push({ x: [1, 2, 7, 9, 4][i], y: [1, 1, 5, 5, 4][i], hp: 2 + (i + 2) % 3, slow: 0 })
+    }
+  }
+  g.energy = Math.min(8, g.energy + 1)
+  if (g.cooldown == 0 && ready(g.energy)) {
+    let best = 0
+    for (let i = 1; i < g.targets.length; i++) {
+      if (prefer(g.targets[i].x, g.targets[best].x)) best = i
+    }
+    g.shotX = g.targets[best].x
+    g.shotY = g.targets[best].y
+    g.energy -= cost()
+    g.cooldown = 2
+  } else {
+    g.cooldown = Math.max(0, g.cooldown - 1)
+  }
+  const extra = bonus(g)
+  for (const t of g.targets) {
+    const d = Math.abs(t.x - g.shotX) + Math.abs(t.y - g.shotY)
+    if (g.cooldown == 2 && d == 0) t.hp -= damage() + extra
+    else if ((g.cooldown == 2 && d <= reach()) || (g.cooldown == 1 && d == reach() + 1)) {
+      t.hp = impact(t.hp) - extra
+      t.slow = 3
+    }
+    if (t.hp <= 0) g.score += 2
+    if (t.slow % 2 == 0) t.x = (t.x + speed()) % 10
+    if (t.slow > 0) t.slow--
+  }
+  g.targets = g.targets.filter(t => t.hp > 0)
+}
+
+function stepGame(ref g: Game) {
+  g.tick++
+  if (g.tick % 6 == 0) turn(g)
+}
+
+function digest(g: Game): int {
+  let h = mix(mix(mix(g.tick, g.score), g.energy), g.cooldown)
+  h = mix(mix(h, g.shotX), g.shotY)
+  for (const t of g.targets) h = mix(mix(mix(mix(h, t.x), t.y), t.hp), t.slow)
+  return h
+}
+
+function paint(g: Game) uses Canvas {
+  for (const t of g.targets) {
+    rect(t.x * 48 + 2, t.y * 48 + 2, 44, 44, t.slow > 0 ? 0x60dcff : 0xff785a)
+  }
+  if (g.cooldown > 0) rect(g.shotX * 48 + 16, g.shotY * 48 + 16, 16, 16, 0xffffff)
+  rect(0, 288, g.energy * 48, 8, 0xffd451)
+}

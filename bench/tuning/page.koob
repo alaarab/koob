@@ -1,0 +1,38 @@
+const WIDTH = 480
+const HEIGHT = 336
+
+function mix(h: int, n: int): int {
+  return (h * 65599 + n + 1000000) % 1000000007
+}
+
+function update(ref g: Game, input: Input, dt: number) {
+  stepGame(g)
+}
+
+function draw(g: Game) uses Canvas {
+  clear(0x101928)
+  paint(g)
+  const settings = damage() + 8 * speed() + 32 * cost() + 256 * reach() + 1024 * wave()
+  const rules = (ready(cost()) ? 1 : 0) + (prefer(1, 2) ? 2 : 0) + 4 * impact(0)
+  rect(432, 300, 48, 36, 0x200000 + settings + rules * 8192 + bonus(start()) * 524288)
+  rect(384, 300, 48, 36, g.tick)
+}
+
+function main() uses Console {
+  let g = start()
+  for (let i = 0; i < 1000; i++) {
+    stepGame(g)
+    console.log(digest(g))
+  }
+}
+
+test("shots do damage", () => { expect(damage() > 0) })
+test("a wave fits", () => { expect(wave() > 0 && wave() <= 10) })
+test("shots need energy", () => { expect(!ready(0)) })
+test("targets tie", () => { expect(!prefer(2, 2)) })
+test("a hit cannot heal a healthy enemy", () => { expect(impact(5) <= 6) })
+test("clock", () => {
+  let g = start()
+  for (let i = 0; i < 120; i++) stepGame(g)
+  expect(g.tick == 120)
+})

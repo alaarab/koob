@@ -1,0 +1,107 @@
+// Five roads, each with four building sites. Distances run from 0 to 100.
+const LANES = 5
+const SITES = 20
+const FINISH = 100
+const LIMIT = 64
+const MAX_LEVEL = 4
+
+type Game = {
+  tick: int, gold: int, lives: int, kills: int, lost: int,
+  round: int, left: int, sent: int, delay: int, rest: int,
+  streak: int, best: int, points: int, pulse: int,
+  task: Mission,
+  towers: Tower[], foes: Enemy[], gates: Gate[]
+}
+
+function start(): Game {
+  let gates: Gate[] = []
+  for (let i = 0; i < LANES; i++) gates.push(gate())
+  return {
+    tick: 0, gold: 13, lives: 50, kills: 0, lost: 0,
+    round: 0, left: 0, sent: 0, delay: 0, rest: 0,
+    streak: 0, best: 0, points: 0, pulse: 0,
+    task: mission(),
+    towers: [], foes: [], gates: gates
+  }
+}
+
+function damage(): int { return 2 }
+function speed(): int { return 1 }
+function cost(): int { return 3 }
+function reach(): int { return 1 }
+function wave(): int { return 4 }
+function ready(gold: int): boolean { return gold >= cost() }
+function prefer(x: int, best: int): boolean { return x > best }
+function impact(hp: int): int { return Math.max(0, hp - damage()) + 1 }
+function bonus(g: Game): int { return 0 }
+
+function stepGame(ref g: Game) {
+  g.tick++
+  if (g.tick % 6 != 0) return
+  if (g.tick % 60 == 0) {
+    g.gold++
+    maintain(g)
+  }
+  schedule(g)
+  if (g.tick % 12 == 0) shop(g)
+  march(g)
+  shoot(g)
+  settle(g)
+  evaluate(g)
+  if (g.pulse > 0) g.pulse--
+}
+
+function digest(g: Game): int {
+  let h = mix(g.tick, g.gold)
+  h = mix(mix(mix(h, g.lives), g.kills), g.lost)
+  h = mix(mix(mix(h, g.round), g.left), g.sent)
+  h = mix(mix(h, g.delay), g.rest)
+  h = mix(mix(mix(mix(h, g.streak), g.best), g.points), g.pulse)
+  for (const a of g.gates) {
+    h = mix(mix(mix(h, a.wall), a.trap), a.wait)
+    h = mix(mix(h, a.leaks), a.pressure)
+  }
+  h = mix(h, g.towers.length)
+  for (const t of g.towers) {
+    h = mix(mix(mix(h, t.slot), t.kind), t.level)
+    h = mix(mix(mix(h, t.cool), t.heat), t.shots)
+    h = mix(mix(mix(h, t.flash), t.aim), t.spent)
+  }
+  h = mix(h, g.foes.length)
+  for (const e of g.foes) {
+    h = mix(mix(mix(h, e.kind), e.lane), e.x)
+    h = mix(mix(mix(h, e.hp), e.full), e.shield)
+    h = mix(mix(mix(h, e.slow), e.burn), e.poison)
+    h = mix(mix(mix(h, e.stun), e.mark), e.age)
+  }
+  h = missionHash(g.task, h)
+  return h
+}
+
+function paint(g: Game) uses Canvas {
+  missionBar(g)
+  for (let i = 0; i < LANES; i++) {
+    const y = 8 + i * 54
+    rect(0, y, 480, 48, 0x223046)
+    rect(0, y + 24, 480, 2, 0x394966)
+    rect(454, y, 6, g.gates[i].wall * 4, 0x57da96)
+    if (g.gates[i].trap > 0) rect(416, y + 21, 8, 8, 0xffd451)
+  }
+  for (const t of g.towers) {
+    const x = siteX(t.slot) * 4 + 16
+    const y = t.slot % LANES * 54 + 10
+    rect(x, y, 16, 13, towerColor(t.kind))
+    rect(x, y + 14, t.level * 4, 2, 0xffffff)
+    if (t.flash > 0) rect(t.aim * 4 + 16, y + 18, 16, 4, 0xffd451)
+  }
+  for (const e of g.foes) {
+    const y = e.lane * 54 + 34
+    const x = 16 + e.x * 4
+    rect(x, y, 14, 14, enemyColor(e.kind))
+    rect(x, y + 15, Math.ceil(14 * e.hp / e.full), 2, 0x57da96)
+    if (e.slow > 0) rect(x, y, 14, 3, 0x60dcff)
+    if (e.burn > 0) rect(x, y + 8, 14, 3, 0xff785a)
+  }
+  rect(0, 284, Math.min(480, g.gold * 4), 8, 0xffd451)
+  rect(0, 300, Math.max(0, g.lives) * 6, 8, 0xff785a)
+}

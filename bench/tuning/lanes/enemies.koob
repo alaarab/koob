@@ -1,0 +1,172 @@
+const SCOUT = 0
+const RUNNER = 1
+const GUARD = 2
+const MENDER = 3
+const GIANT = 4
+const WISP = 5
+const LANCER = 6
+const CAPTAIN = 7
+const RAM = 8
+const CHIEF = 9
+
+type Enemy = {
+  kind: int, lane: int, x: int, hp: int, full: int, shield: int,
+  slow: int, burn: int, poison: int, stun: int, mark: int, age: int
+}
+
+function enemyColor(kind: int): int {
+  return match (kind) {
+    0 => 0xf5c89e,
+    1 => 0xeef79a,
+    2 => 0x99b6df,
+    3 => 0x4eec98,
+    4 => 0xfa9a5a,
+    5 => 0xc7a4ef,
+    6 => 0xffda46,
+    7 => 0xff8dba,
+    8 => 0x99989f,
+    _ => 0xff4747
+  }
+}
+
+function health(kind: int): int {
+  return match (kind) {
+    0 => 7,
+    1 => 5,
+    2 => 10,
+    3 => 9,
+    4 => 22,
+    5 => 6,
+    6 => 12,
+    7 => 15,
+    8 => 20,
+    _ => 36
+  }
+}
+
+function enemy(kind: int, lane: int, round: int): Enemy {
+  const hp = health(kind) + Math.min(40, round * 2)
+  const shield = kind == GUARD ? 6 : kind == CHIEF ? 10 : 0
+  return {
+    kind: kind, lane: lane, x: 0, hp: hp, full: hp, shield: shield,
+    slow: 0, burn: 0, poison: 0, stun: 0, mark: 0, age: 0
+  }
+}
+
+function formation(round: int, index: int, last: boolean): int {
+  if (round == 1 && index == 1) return SCOUT
+  if (last && round % 3 == 0) return CHIEF
+  if (index == 0 && round % 4 == 0) return CAPTAIN
+  return (index * 3 + round - 1) % 9
+}
+
+function waveSize(round: int): int {
+  const pairs = Math.min(8, Math.trunc(round / 3))
+  return 2 * (wave() + pairs)
+}
+
+function schedule(ref g: Game) {
+  if (g.rest > 0) {
+    g.rest--
+    return
+  }
+  if (g.left == 0) {
+    g.round++
+    offer(g)
+    g.left = waveSize(g.round)
+    g.delay = 0
+    g.sent = 0
+    g.gold += 2
+  }
+  if (g.delay > 0) {
+    g.delay--
+    return
+  }
+  if (g.foes.length >= LIMIT) return
+  const lane = (Math.trunc(g.sent / 2) + g.round - 1) % LANES
+  const kind = formation(g.round, g.sent, g.left == 1)
+  g.foes.push(enemy(kind, lane, g.round))
+  g.left--
+  g.sent++
+  g.delay = g.sent % 2 == 0 ? 2 : 0
+  if (g.left == 0) g.rest = 12
+}
+
+function stride(e: Enemy): int {
+  if (e.stun > 0) return 0
+  if (e.slow > 0 && e.age % 2 == 0 && e.kind != WISP) return 0
+  if (e.kind == RUNNER) return speed() + 2
+  if (e.kind == GIANT || e.kind == RAM) return 1
+  if (e.kind == LANCER && e.age % 6 == 0) return speed() + 4
+  if (e.kind == WISP && e.x < 40) return speed() + 1
+  return speed()
+}
+
+function ailment(ref e: Enemy) {
+  if (e.burn > 0) {
+    if (e.age % 2 == 0) e.hp--
+    e.burn--
+  }
+  if (e.poison > 0) {
+    if (e.age % 3 == 0) e.hp -= 2
+    e.poison--
+  }
+  if (e.slow > 0) e.slow--
+  if (e.stun > 0) e.stun--
+  if (e.mark > 0) e.mark--
+}
+
+function rally(ref foes: Enemy[], i: int) {
+  const leader = foes[i]
+  if (leader.hp <= 0 || leader.age % 6 != 0) return
+  if (leader.kind != MENDER && leader.kind != CAPTAIN) return
+  for (const e of foes) {
+    if (e.lane != leader.lane || Math.abs(e.x - leader.x) > 16 || e.hp <= 0) continue
+    if (leader.kind == MENDER && e.poison == 0) e.hp = Math.min(e.full, e.hp + 2)
+    if (leader.kind == CAPTAIN) e.shield = Math.min(8, e.shield + 1)
+  }
+}
+
+function march(ref g: Game) {
+  for (const e of g.foes) {
+    e.age++
+    e.x += stride(e)
+    ailment(e)
+    if (e.kind == CHIEF && e.age % 8 == 0) {
+      e.stun = 0
+      e.slow = 0
+    }
+    if (e.hp > 0 && e.x >= 90) {
+      let a = g.gates[e.lane]
+      springTrap(a, e)
+      g.gates[e.lane] = a
+    }
+  }
+  for (let i = 0; i < g.foes.length; i++) rally(g.foes, i)
+}
+
+function bounty(kind: int): int {
+  if (kind == CHIEF) return 8
+  if (kind == GIANT || kind == RAM) return 4
+  if (kind == SCOUT || kind == RUNNER) return 1
+  return 2
+}
+
+function settle(ref g: Game) {
+  for (const e of g.foes) {
+    if (e.hp <= 0) {
+      g.kills++
+      g.streak++
+      g.best = Math.max(g.best, g.streak)
+      g.gold += bounty(e.kind)
+      g.points += 10 + Math.min(20, g.streak)
+      if (g.streak % 8 == 0) g.pulse = 4
+    } else if (e.x >= FINISH) {
+      g.streak = 0
+      g.lost++
+      const hit = e.kind == CHIEF ? 6 : e.kind == RAM ? 4 : 1
+      g.lives = Math.max(0, g.lives - breach(g.gates[e.lane], hit))
+    }
+  }
+  g.foes = g.foes.filter(e => e.hp > 0 && e.x < FINISH)
+}

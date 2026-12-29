@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>body { margin:0; background:#101928 }</style>
+<canvas width="480" height="336"></canvas>
+<script>
+const ctx = document.querySelector("canvas").getContext("2d");
+function fill(x, y, w, h, color) {
+  ctx.fillStyle = "#" + color.toString(16).padStart(6, "0");
+  ctx.fillRect(x, y, w, h);
+}
+let game, tick = 0, last = 0, owed = 0;
+function advanceTo(to) {
+  game.advance(to - tick);
+  tick = to;
+  game.draw();
+}
+function frame(t) {
+  if (game) {
+    owed += Math.min((t - last) * .06, 6);
+    advanceTo(tick + Math.floor(owed));
+    owed %= 1;
+  }
+  last = t;
+  requestAnimationFrame(frame);
+}
+
+// Version one is a prefix of version two. Both layouts contain only
+// 32-bit words, no pointers, and the appended charge starts at zero.
+function state(w) {
+  const at = w.state();
+  return new Uint8Array(w.memory.buffer, at, w.size());
+}
+let originalSize;
+function schema(bytes) {
+  if (bytes.length === originalSize) return 1;
+  if (bytes.length === originalSize + 4) return 2;
+  throw Error("unknown save layout");
+}
+function restore(old, next) {
+  const saved = state(old), dest = state(next);
+  const version = schema(saved);
+  if (schema(dest) < version) throw Error("cannot downgrade a save");
+  dest.set(saved);
+  if (dest.some((byte, i) => byte !== (saved[i] ?? 0))) throw Error("bad restore");
+}
+async function listen() {
+  let version = 0;
+  for (let i = 0; i < 1000; i++) {
+    const reply = await fetch("/next/" + version, {signal: AbortSignal.timeout(20000)});
+    if (reply.status === 204) continue;
+    version = reply.headers.get("Version");
+    const data = reply.headers.get("Content-Type") === "text/plain";
+    const next = data ? game : (await WebAssembly.instantiateStreaming(reply, {env:{fill}})).instance.exports;
+    const values = data ? await reply.text() : "INITIAL";
+    const start = performance.now();
+    if (next.configure) next.configure(...values.split(" ").map(Number));
+    if (!game) originalSize = next.size();
+    else if (!data && "MODE" === "save") restore(game, next);
+    else if (!data) next.advance(tick);
+    game = next;
+    game.draw();
+    console.log("new code played " + tick + " steps again in " + (performance.now()-start) + " ms");
+  }
+  throw Error("reload limit");
+}
+requestAnimationFrame(frame);
+listen();
+</script>

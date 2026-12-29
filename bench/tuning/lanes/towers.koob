@@ -1,0 +1,197 @@
+const DART = 0
+const FROST = 1
+const BOMB = 2
+const TORCH = 3
+const RAIL = 4
+const MINT = 5
+const STORM = 6
+const VENOM = 7
+const HAMMER = 8
+const BEACON = 9
+
+type Tower = {
+  slot: int, kind: int, level: int,
+  cool: int, heat: int, shots: int,
+  flash: int, aim: int, spent: int
+}
+
+function tower(slot: int, kind: int): Tower {
+  return {
+    slot: slot, kind: kind, level: 1,
+    cool: 0, heat: 0, shots: 0,
+    flash: 0, aim: 0, spent: cost()
+  }
+}
+
+function siteX(slot: int): int {
+  return 15 + 23 * Math.trunc(slot / LANES)
+}
+
+function towerColor(kind: int): int {
+  return match (kind) {
+    0 => 0xffe2ab,
+    1 => 0x60dcff,
+    2 => 0xff8460,
+    3 => 0xffbe5c,
+    4 => 0xedf3f7,
+    5 => 0xffd451,
+    6 => 0xb4a7ff,
+    7 => 0x80ed92,
+    8 => 0xb59881,
+    _ => 0xff86c2
+  }
+}
+
+function reloadTime(t: Tower): int {
+  const base = match (t.kind) {
+    0 => 3,
+    1 => 5,
+    2 => 8,
+    3 => 4,
+    4 => 10,
+    5 => 20,
+    6 => 6,
+    7 => 5,
+    8 => 8,
+    _ => 4
+  }
+  const delay = t.heat >= 6 ? 2 : 0
+  return Math.max(2, base + delay - Math.trunc(t.level / 2))
+}
+
+function radius(t: Tower): int {
+  const base = match (t.kind) {
+    0 => 12,
+    1 => 10,
+    2 => 16,
+    3 => 8,
+    4 => 36,
+    5 => 0,
+    6 => 14,
+    7 => 18,
+    8 => 6,
+    _ => 20
+  }
+  return base + 4 * reach() + t.level
+}
+
+function within(t: Tower, e: Enemy): boolean {
+  if (e.hp <= 0 || t.kind == MINT) return false
+  const gap = Math.abs(t.slot % LANES - e.lane)
+  if (gap > 0 && t.kind != BEACON && t.kind != RAIL) return false
+  if (gap > 1) return false
+  return Math.abs(siteX(t.slot) - e.x) + 12 * gap <= radius(t)
+}
+
+function selectTarget(t: Tower, foes: Enemy[]): int {
+  let best = -1
+  for (let i = 0; i < foes.length; i++) {
+    const e = foes[i]
+    if (!within(t, e)) continue
+    if (best == -1 || prefer(e.x, foes[best].x)) best = i
+  }
+  return best
+}
+
+function absorb(ref e: Enemy, power: int) {
+  const blocked = Math.min(e.shield, power)
+  e.shield -= blocked
+  e.hp -= power - blocked
+}
+
+function strike(ref e: Enemy, t: Tower, extra: int) {
+  const marked = e.mark > 0 ? 2 : 0
+  const power = t.level + marked + extra
+  if (t.kind == RAIL) {
+    e.hp -= power * 2 + damage()
+    return
+  }
+  if (t.kind == BEACON) {
+    e.mark = 6 + t.level
+    return
+  }
+  if (t.kind == DART) {
+    e.hp = impact(e.hp)
+    if (t.level > 1 || extra > 0) absorb(e, power - 1)
+    return
+  }
+  absorb(e, damage() + power)
+  if (t.kind == FROST) {
+    if (e.burn > 0) {
+      e.burn = 0
+      e.stun = 2
+    }
+    e.slow = 4 + t.level
+  }
+  if (t.kind == TORCH) {
+    if (e.slow > 0) {
+      e.slow = 0
+      e.hp -= 2
+    }
+    e.burn = 5 + t.level
+  }
+  if (t.kind == VENOM) e.poison = 8 + t.level
+  if (t.kind == HAMMER) {
+    if (e.kind != GIANT && e.kind != CHIEF) e.x = Math.max(0, e.x - 3 * t.level)
+    e.stun = 1
+  }
+}
+
+function blast(ref foes: Enemy[], index: int, t: Tower) {
+  const center = foes[index]
+  for (let i = 0; i < foes.length; i++) {
+    if (i == index || foes[i].hp <= 0) continue
+    const gap = Math.abs(foes[i].lane - center.lane)
+    const distance = Math.abs(foes[i].x - center.x) + 12 * gap
+    if (distance > 10 + t.level) continue
+    const power = distance < 5 ? 2 * t.level : t.level
+    absorb(foes[i], power + damage())
+  }
+}
+
+function chain(ref foes: Enemy[], index: int, t: Tower) {
+  const center = foes[index]
+  let hits = 0
+  for (let i = 0; i < foes.length; i++) {
+    if (i == index || foes[i].hp <= 0) continue
+    if (Math.abs(foes[i].lane - center.lane) > 1) continue
+    if (Math.abs(foes[i].x - center.x) > 18) continue
+    absorb(foes[i], Math.max(1, damage() + t.level - hits))
+    hits++
+    if (hits >= t.level + 1) break
+  }
+}
+
+function cool(ref t: Tower) {
+  if (t.flash > 0) t.flash--
+  if (t.cool > 0) t.cool--
+  if (t.heat > 0) t.heat--
+}
+
+function discharge(ref t: Tower, aim: int) {
+  t.shots++
+  t.flash = 2
+  t.aim = aim
+  t.heat = Math.min(10, t.heat + 4)
+  t.cool = reloadTime(t)
+}
+
+function shoot(ref g: Game) {
+  const extra = bonus(g) + (g.pulse > 0 ? 1 : 0)
+  for (const t of g.towers) {
+    cool(t)
+    if (t.cool > 0) continue
+    if (t.kind == MINT) {
+      g.gold += t.level
+      discharge(t, siteX(t.slot))
+      continue
+    }
+    const index = selectTarget(t, g.foes)
+    if (index < 0) continue
+    const aim = g.foes[index].x
+    strike(g.foes[index], t, extra)
+    if (t.kind == BOMB) blast(g.foes, index, t)
+    if (t.kind == STORM) chain(g.foes, index, t)
+    discharge(t, aim)
+  }
+}

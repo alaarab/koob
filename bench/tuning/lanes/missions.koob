@@ -1,0 +1,117 @@
+// Each round after the first offers one short objective. Only events in
+// that round count, even if an enemy arrived in an earlier wave.
+const HOLD = 0
+const HUNT = 1
+const SAVE = 2
+const ENGINEER = 3
+const COMBO = 4
+
+type Mission = {
+  kind: int, goal: int, left: int, kills: int, lost: int,
+  levels: int, wins: int, chain: int, paid: int
+}
+
+function mission(): Mission {
+  return {
+    kind: HOLD, goal: 0, left: 0, kills: 0, lost: 0,
+    levels: 0, wins: 0, chain: 0, paid: 0
+  }
+}
+
+function investment(towers: Tower[]): int {
+  let levels = 0
+  for (const t of towers) levels += t.level
+  return levels
+}
+
+function contract(round: int, levels: int): int {
+  const kind = (round - 2) % 5
+  if (kind == ENGINEER && levels == SITES * MAX_LEVEL) return HUNT
+  return kind
+}
+
+function threshold(kind: int, round: int, levels: int): int {
+  if (kind == HOLD) return 0
+  if (kind == HUNT) return Math.min(8, 2 + Math.trunc(round / 3))
+  if (kind == SAVE) return Math.min(40, 6 + round)
+  if (kind == ENGINEER) return Math.min(2, SITES * MAX_LEVEL - levels)
+  return Math.min(12, round + 1)
+}
+
+function offer(ref g: Game) {
+  if (g.round < 2) return
+  const levels = investment(g.towers)
+  const kind = contract(g.round, levels)
+  g.task.kind = kind
+  g.task.goal = threshold(kind, g.round, levels)
+  g.task.left = 20
+  g.task.kills = g.kills
+  g.task.lost = g.lost
+  g.task.levels = levels
+}
+
+function progress(g: Game): int {
+  if (g.task.kind == HOLD) return g.task.lost - g.lost
+  if (g.task.kind == HUNT) return g.kills - g.task.kills
+  if (g.task.kind == SAVE) return g.gold
+  if (g.task.kind == ENGINEER) return investment(g.towers) - g.task.levels
+  return g.streak
+}
+
+function weakest(gates: Gate[]): int {
+  let index = 0
+  for (let i = 1; i < gates.length; i++) {
+    if (gates[i].wall < gates[index].wall) index = i
+  }
+  return index
+}
+
+function reinforce(ref gates: Gate[]) {
+  const index = weakest(gates)
+  gates[index].wall = Math.min(10, gates[index].wall + 2)
+  gates[index].trap = Math.min(2, gates[index].trap + 1)
+  gates[index].wait = 0
+}
+
+function rallyTowers(ref towers: Tower[]) {
+  for (const t of towers) {
+    if (t.kind != MINT) {
+      t.cool = Math.trunc(t.cool / 2)
+      t.heat = 0
+    }
+  }
+}
+
+function reward(ref g: Game) {
+  g.task.wins++
+  g.task.chain++
+  const amount = 2 + Math.min(5, g.task.chain)
+  g.gold += amount
+  g.task.paid += amount
+  g.points += 5 * amount
+  if (g.task.kind == HOLD) reinforce(g.gates)
+  if (g.task.kind == SAVE) g.lives = Math.min(50, g.lives + 1)
+  if (g.task.kind == HUNT) g.pulse = 6
+  if (g.task.kind == ENGINEER) rallyTowers(g.towers)
+  if (g.task.kind == COMBO) g.points += 2 * g.streak
+}
+
+function evaluate(ref g: Game) {
+  if (g.task.left == 0) return
+  g.task.left--
+  if (g.task.left > 0) return
+  if (progress(g) >= g.task.goal) reward(g)
+  else g.task.chain = 0
+}
+
+function missionHash(m: Mission, h: int): int {
+  let value = mix(mix(mix(h, m.kind), m.goal), m.left)
+  value = mix(mix(mix(value, m.kills), m.lost), m.levels)
+  return mix(mix(mix(value, m.wins), m.chain), m.paid)
+}
+
+function missionBar(g: Game) uses Canvas {
+  if (g.task.left == 0) return
+  const color = progress(g) >= g.task.goal ? 0x57da96 : 0xffbb79
+  rect(0, 320, g.task.left * 16, 4, color)
+}

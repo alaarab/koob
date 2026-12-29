@@ -1038,6 +1038,15 @@ impl<'a> Program<'a> {
     }
 }
 
+pub fn handler_error(f: &Func, names: &Names) -> Option<Error> {
+    let mut handler = false;
+    html::handlers(&f.body, &mut |_| handler = true);
+    handler.then(|| {
+        let n = names.get(f.name);
+        Error { line: f.line, msg: format!("`{n}` {}, so it can't have handlers. Put them in a function without", if f.types.is_empty() { "gets a function" } else { "has type parameters" }) }
+    })
+}
+
 /// Each error comes with the index of its file.
 pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, references: bool) -> Result<Program<'a>, Vec<(usize, Error)>> {
     let mut errors = vec![];
@@ -1210,11 +1219,8 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
     // With types that stand for all others first, which finds most mistakes where they are.
     for ((fi, g), all) in p.generics.iter().zip(&stand_ins) {
         let Generic::Func(f) = g else { continue };
-        let mut handler = false;
-        html::handlers(&f.body, &mut |_| handler = true);
-        if handler {
-            let n = names.get(f.name);
-            errors.push((*fi, Error { line: f.line, msg: format!("`{n}` {}, so it can't have handlers. Put them in a function without", if f.types.is_empty() { "gets a function" } else { "has type parameters" }) }));
+        if let Some(e) = handler_error(f, names) {
+            errors.push((*fi, e));
             continue;
         }
         for types in all {

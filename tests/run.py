@@ -1299,6 +1299,9 @@ def long_sum():
         tests(path)
         path.write_text("function f(): int { return " + "1+" * 1000 + "1 }")
         assert ":1: this expression is too long" in run(compiler, "test", path, "--no-cache", code=1)
+        # Writing Array<int> as int[] in the page puts it past the same limit.
+        path.write_text("function start(): int { return 0 }\nfunction view(app: Array<int>" + "[]" * 1000 + "): Html { return <main/> }")
+        assert ":2: this expression is too long" in run(compiler, "test", path, "--no-cache", code=1)
     return "the last accepted sum and the first rejected one"
 
 

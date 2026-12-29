@@ -952,3 +952,37 @@ function f(k: int): Record<int, int> {
   }
 }
 => 4: an empty map is `{}`
+---
+function view(app:()=>App):Html{<main>{button("",()=>app++)}</main>}
+=> 1: the page's state can't contain a function
+---
+type App = { n: int }
+function start(): App { return { n: 0 } }
+function view(app: () => App): Html { return <button onClick={() => app.n++}/> }
+=> 3: `view` gets a function, so it can't have handlers
+---
+function view(app: (() => int)[]): Html { return <main/> }
+=> 1: the page's state can't contain a function
+---
+function view(app: Record<() => int, int>): Html { return <main/> }
+=> 1: the page's state can't contain a function
+---
+type Box<T> = { item: T }
+function view(app: Box<Record<string, () => int>>): Html { return <main/> }
+=> 2: the page's state can't contain a function
+---
+type App = { f: () => int }
+function start(): int { return 0 }
+function view(app: App): Html { return <main/> }
+=> 1: only a parameter can be a function
+---
+function start(): int { return 0 }
+function view<T>(app: T): Html { return <button onClick={() => app++}/> }
+=> 2: `view` has type parameters, so it can't have handlers
+---
+function start(): int { return 0 }
+function view(app: Missing): Html { return <main/> }
+=> 2: there is no type `Missing`
+---
+function view(app: ): Html { return <main/> }
+=> 1: expected a name, found `)`

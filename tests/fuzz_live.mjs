@@ -4,9 +4,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, parse, resolve } from "node:path";
+import { replaceFile } from "./replace_file.mjs";
 import { createInterface } from "node:readline";
 
 const [compiler, seed] = process.argv.slice(2);
@@ -120,7 +121,7 @@ async function server(direct, initial) {
     optimized = false;
     if (after) {
       writeFileSync(file + ".tmp", code);
-      renameSync(file + ".tmp", file);
+      replaceFile(file + ".tmp", file);
     }
     const signal = AbortSignal.timeout(30000);
     const next = async () => (await fetch(url + "/next?after=" + after, { signal })).json();

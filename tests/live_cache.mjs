@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
+import { replaceFile } from "./replace_file.mjs";
 
 const compiler = process.argv[2], name = parse(compiler).name;
 const root = mkdtempSync(join(tmpdir(), "live-")), cache = join(root, "cache");
@@ -41,7 +42,7 @@ function start(): int { return amount() - 9007199254740992 }
 function update(w: int, input: Input, dt: number): int { return w }
 function draw(w: int) uses Canvas { clear(w + Math.trunc(scale() * 10.0)${extra}) }
 `);
-  renameSync(tmp, join(folder, "main." + name));
+  replaceFile(tmp, join(folder, "main." + name));
 }
 
 async function play(id, env = {}, initial) {
@@ -240,7 +241,7 @@ function draw(w: int) uses Canvas { clear(w) }
     const saveSmall = (id, op) => {
       const file = join(root, id, "main." + name);
       writeFileSync(file + ".tmp", small(op));
-      renameSync(file + ".tmp", file);
+      replaceFile(file + ".tmp", file);
     };
     // This driver can build a whole game but never tells us which
     // linker it uses. Keep ordinary inlining and omit the stack export.
@@ -306,7 +307,7 @@ exec "$REAL_LINKER" "$@"
     assert(!errors.includes("unsupported stack export"));
     // Replacing a tool invalidates the remembered failure.
     writeFileSync(replacement + ".new", '#!/bin/sh\nexec "$REAL_LINKER" "$@"\n', { mode: 0o755 });
-    renameSync(replacement + ".new", replacement);
+    replaceFile(replacement + ".new", replacement);
     saveSmall("ordinary", "+");
     await ordinary(12);
     await waitFor(() => errors.includes("base: ready"), "replacement linker");
@@ -341,7 +342,7 @@ exec "$REAL_LINKER" "$@"
     const sine = readFileSync(waveLog, "utf8");
     const waveFile = join(root, "wave", "main." + name);
     writeFileSync(waveFile + ".tmp", wave("cos"));
-    renameSync(waveFile + ".tmp", waveFile);
+    replaceFile(waveFile + ".tmp", waveFile);
     await waveGame(2);
     await waitFor(() => waveEvents.includes("base: optimized") && waveEvents.includes("route: direct"), "cosine");
     assert.equal(readFileSync(waveLog, "utf8"), sine);
@@ -351,7 +352,7 @@ exec "$REAL_LINKER" "$@"
       const next = n ? small("+").replace("x + 2", "extra(x) + extra(0)") +
         `function extra(n: int): int { return n + ${n} }\n` : wave("cos");
       writeFileSync(waveFile + ".tmp", next);
-      renameSync(waveFile + ".tmp", waveFile);
+      replaceFile(waveFile + ".tmp", waveFile);
       await waveGame(expected);
       assert.equal(readFileSync(waveLog, "utf8"), sine);
     }
@@ -379,7 +380,7 @@ function b(x: int): int { return x * 2 }
         await waitFor(() => events.includes("base: ready"), id);
         events = "";
         writeFileSync(file + ".tmp", source);
-        renameSync(file + ".tmp", file);
+        replaceFile(file + ".tmp", file);
         await game(color);
         await waitFor(() => events.includes("route: "), id);
         assert.match(events, route);
@@ -463,7 +464,7 @@ function start(): int { return other(step23(10)) + bonus() }
 function update(w: int, input: Input, dt: number): int { return w }
 function draw(w: int) uses Canvas { clear(w) }
 `);
-        renameSync(file + ".tmp", file);
+        replaceFile(file + ".tmp", file);
         await held(expected);
       };
       const before = log().length;
@@ -504,7 +505,7 @@ function start(): int { return score(10) }
 function update(w: int, input: Input, dt: number): int { return w }
 function draw(w: int) uses Canvas { clear(score(w)) }
 `);
-      renameSync(source + ".tmp", source);
+      replaceFile(source + ".tmp", source);
       const bytes = await adaptive(expected);
       if (typeof expected === "function") return;
       const mod = new WebAssembly.Module(Buffer.from(bytes, "base64"));
@@ -544,7 +545,7 @@ function start(): int { return score(10) }
 function update(w: int, input: Input, dt: number): int { return w }
 function draw(w: int) uses Canvas { clear(int(${expression})) }
 `);
-      renameSync(source + ".tmp", source);
+      replaceFile(source + ".tmp", source);
       await adaptive(expected);
     };
     const beforeDecimal = events.length;

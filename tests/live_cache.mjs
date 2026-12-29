@@ -54,14 +54,15 @@ async function play(id, env = {}) {
 
 try {
   const which = tool => process.env.PATH.split(":").map(dir => join(dir, tool)).find(existsSync);
-  let driver, linker;
+  let driver, linker, prefix;
   if (process.platform !== "win32" && !process.env.CLANG) {
     driver = which("clang");
     const real = realpathSync(driver);
     const answer = execFileSync(driver, ["--target=wasm32", "-print-prog-name=wasm-ld"], { encoding: "utf8", timeout: 10000 }).trim();
     linker = [answer, join(dirname(driver), "wasm-ld"), join(dirname(real), "wasm-ld"), which("wasm-ld")].find(p => p && existsSync(p));
     assert(linker, "cannot find clang's wasm-ld");
-    driver = real;
+    // A wrapper outside clang's directory loses the nearby linker when clang reports only its name.
+    if (answer === "wasm-ld") prefix = dirname(linker);
   }
   if (process.argv.includes("--without-linker")) {
     // Only clang knows where the linker is. Keep native builds working too.
@@ -107,13 +108,14 @@ try {
     writeFileSync(wrapper, `#!/bin/sh
 export PATH="$ORIGINAL"
 echo called >> "$CALLS"
+if test -n "$PREFIX_DIR"; then set -- -B"$PREFIX_DIR/" "$@"; fi
 case "$*" in
   *".o"|*".wasm") exec "$REAL" "$@" $OBJFLAGS ;;
   *) exec "$REAL" "$@" ;;
 esac
 `);
     chmodSync(wrapper, 0o755);
-    const env = { ORIGINAL: process.env.PATH, CLANG: wrapper, CALLS: join(root, "calls"), REAL: process.env.CLANG || driver, KEEP_NAMES: "1", OBJFLAGS: "" };
+    const env = { ORIGINAL: process.env.PATH, CLANG: wrapper, CALLS: join(root, "calls"), REAL: process.env.CLANG || driver, PREFIX_DIR: prefix, KEEP_NAMES: "1", OBJFLAGS: "" };
     const debug = wasm => Buffer.from(wasm, "base64").includes(".debug_info");
     const plain = await play("plain", env);
     assert(!debug(await plain(16)));
@@ -178,14 +180,11 @@ exec clang "$@"
     const adaptive = await play("adaptive", options);
     await adaptive(16);
     assert(log().startsWith("whole\n"));
-    for (let i = 0; i < 300; i++) {
-      const before = log();
-      await delay(50);
-      if (before === log() && before.includes("ready") &&
-          before.match(/piece/g).length === before.match(/ready/g).length) break;
-      assert(i < 299, "timed out waiting for live objects");
-    }
+    // The two number functions inline, leaving start, update, draw and the runtime.
+    const pieces = 4;
+    await waitFor(() => log().match(/ready\n/g)?.length === pieces, "all live objects");
     const ready = log();
+    assert.equal(ready.match(/piece\n/g).length, pieces);
     await adaptive(27, "9007199254740994", "2.5");
     assert.equal(log(), ready);
     await adaptive(30, "9007199254740994", "2.5", " + 3");

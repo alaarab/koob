@@ -7,7 +7,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Condition, Thread
+from threading import Condition, Thread, Timer
 
 template = Path("page.html").read_text()
 if len(sys.argv) > 1:
@@ -68,7 +68,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Request) as server:
         sources = {p: p.read_bytes() for p in Path("src").glob("*.rs")}
         if sources != previous:
             previous = sources
-            if subprocess.run(["cargo", "build", "--offline"], timeout=30).returncode == 0:
+            # With timeout= Python only looks every 50 ms whether the build has ended.
+            build = subprocess.Popen(["cargo", "build", "--offline", "--quiet"])
+            limit = Timer(30, build.kill)
+            limit.start()
+            built = build.wait() == 0
+            limit.cancel()
+            if built:
                 with changed:
                     code = wasm.read_bytes()
                     version += 1

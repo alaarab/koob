@@ -6,6 +6,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -49,6 +50,19 @@ def save(path, text):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(text)
     tmp.replace(path)
+
+
+def finish(cmd, options, seconds):
+    """Runs a command to its end. With timeout= Python only looks every 50 ms whether it has ended."""
+    process = subprocess.Popen(cmd, **options, stdout=subprocess.DEVNULL)
+    limit = threading.Timer(seconds, process.kill)
+    limit.start()
+    try:
+        code = process.wait()
+    finally:
+        limit.cancel()
+    if code:
+        raise subprocess.CalledProcessError(code, cmd)
 
 
 def ink(root):

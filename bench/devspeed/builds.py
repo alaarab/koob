@@ -3,12 +3,11 @@ import argparse
 import base64
 import json
 import platform
-import subprocess
 import time
 import urllib.request
 from pathlib import Path
 
-from common import ROOT, KOOB, counter, project, save
+from common import ROOT, KOOB, counter, finish, project, save
 from see import server
 
 
@@ -62,9 +61,11 @@ def run(language, profile, source, read):
     with project(language, source) as (root, options):
         game = root / ("game.koob" if koob else "src/game.rs")
         original = game.read_text()
-        old, new = ("x: 1, y: 1", "x: 2, y: 1") if koob else ("(1, 1)", "(2, 1)")
-        if old not in original:
-            raise RuntimeError(f"adapt initial target edit for {game}")
+        # The first target starts one cell further right, however the game writes it.
+        edits = [("x: 1, y: 1", "x: 2, y: 1"), ("(1, 1)", "(2, 1)")]
+        old, new = next((e for e in edits if e[0] in original), (None, None))
+        if old is None:
+            raise RuntimeError(f"no first target at (1, 1) in {game}")
         changed = original.replace(old, new, 1)
         target = root.parent / "target"
         cargo = ["cargo", "--offline", "--quiet"]
@@ -107,7 +108,7 @@ def run(language, profile, source, read):
             begin = start()
             if label == "edit":
                 save(game, changed)
-            subprocess.run(cmd, **options, stdout=subprocess.DEVNULL, check=True, timeout=90)
+            finish(cmd, options, 90)
             report(label, begin, output.stat().st_size if output else "-")
 
 

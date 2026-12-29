@@ -21,9 +21,8 @@ Use Linux x86-64 with clang, lld, stable Rust with wasm32-unknown-unknown,
 Python 3, Node, Playwright and Chromium. PLAYWRIGHT can point at the Node
 module and CHROMIUM at the executable. Both measurements use temporary
 copies. Set TMPDIR to choose their parent. For the final measurements
-pass `--source /path/to/finished` with both projects under it. If a writer
-rephrased the initial position, update the first-target edit in builds.py
-to move it one cell right. Leave ink on its original two lines so each
+pass `--source /path/to/finished` with both projects under it. The edit in builds.py finds
+the first target as `x: 1, y: 1` or `(1, 1)`. Leave ink on its original two lines so each
 edit changes a single line including the field, initializer and reader.
 
 ## What counts
@@ -58,7 +57,9 @@ edit changes a single line including the field, initializer and reader.
   module over loopback, including Koob JSON decoding. Web produces a
   standalone optimized HTML page with its runtime. Native produces an
   optimized terminal judge program without the browser. Bytes refer to
-  those three different artifacts. Each build is one observation.
+  those three different artifacts. Each build is one observation, so
+  run builds.py several times. Commands are waited for without a timeout
+  argument, because Python then only looks every 50 ms.
 - Game lines count the writer's file. Language lines include the host
   written in that language. Both omit blank and comment lines. Report
   the supplied Rust Python and HTML support separately from writer effort.

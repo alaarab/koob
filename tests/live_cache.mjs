@@ -100,7 +100,12 @@ try {
   assert.equal(await c(16), first);
   for (const f of kept) assert.equal(readFileSync(join(dir, f), "utf8"), "broken");
   build();
-  assert.deepEqual(kept.map(f => readFileSync(join(dir, f))), objects);
+  const rebuilt = kept.map(f => readFileSync(join(dir, f)));
+  if (process.platform === "win32") {
+    // The COFF header records the time of compilation in bytes 4 through 7.
+    for (const object of [...objects, ...rebuilt]) object.fill(0, 4, 8);
+  }
+  assert.deepEqual(rebuilt, objects);
   // This wrapper changes flags only for actual compilations. Both the
   // driver command and the preprocessed source look exactly the same.
   if (process.platform !== "win32") {

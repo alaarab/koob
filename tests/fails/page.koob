@@ -1,9 +1,10 @@
 type App = { n: int }
 function start(): App { return { n: 5 } }
-function boom(i: int): int { return [1][i] }
+function boom(i: int): int { return i * 9223372036854775807 }
 function view(app: App): Html { return <p>{[...match (boom(app.n)) { _ => [] }]}</p> }
 test("an empty spread still runs its calls", () => { expect(Page.text(view(start()))).toBe("") })
 function twoSpreads(app: App): Html {
-  return <p>{[...match (boom(app.n)) { _ => [] }, ...match (boom(app.n + 1)) { _ => [] }]}</p>
+  return <p>{[...match (boom(app.n)) { _ => [] },
+              ...match (boom(app.n + 1)) { _ => [] }]}</p>
 }
 test("empty spreads run left to right", () => { expect(Page.text(twoSpreads(start()))).toBe("") })

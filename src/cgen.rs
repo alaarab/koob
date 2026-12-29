@@ -199,7 +199,8 @@ pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String])
         _ => None,
     };
     let bodies: Vec<Body> = funcs.iter().map(|&i| Lower::with_host(p, &mut locs, i, host.as_ref())).collect();
-    let (bodies, funcs) = opt::program(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false);
+    let memo = if let Target::Page(page) = &target { Some(&page.memo) } else { None };
+    let (bodies, funcs) = opt::with_memo(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false, memo);
     emit(p, target, crate::kernel::Kernel { bodies, funcs, locs }, inside)
 }
 

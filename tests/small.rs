@@ -377,3 +377,29 @@ function fail(n: int): int {
     }
     std::fs::remove_file(&file).unwrap();
 }
+
+#[test]
+fn filtering_records_charges_each_item_once_including_the_first_miss() {
+    let file = std::env::temp_dir().join(format!("{NAME}-prefix-{}.{NAME}", std::process::id()));
+    std::fs::write(&file, "
+        type Point = { key: int, on: boolean }
+        type Row = { ps: Point[] }
+        function run(n: int): int {
+            let rows: Row[] = []
+            for (let i = 0; i < 1; i++) rows.push({ ps: [{ key: 3, on: true }, { key: 1, on: false }, { key: 4, on: true }] })
+            for (const r of rows) r.ps = r.ps.filter(p => p.key > n)
+            return rows[0].ps.length
+        }
+    ").unwrap();
+    let mut s = Script::load(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    for _ in 0..24 {
+        for (n, kept) in [(0, 3), (1, 2), (3, 1), (4, 0)] {
+            // The call, two one-item loops and a three-item filter.
+            s.limit = 8;
+            assert!(s.call("run", [n.into()]).unwrap_err().contains("too long"));
+            s.limit = 9;
+            assert_eq!(s.call("run", [n.into()]).unwrap().int(), kept);
+        }
+    }
+}

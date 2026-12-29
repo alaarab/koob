@@ -1255,6 +1255,7 @@ impl Script {
         Ok(Script { stamps, version: Arc::new(version.unwrap()?), limit: LIMIT, path: None, engine, restricted: false, more: vec![] })
     }
     /// How much of `limit` the last call took.
+    /// After a failed check it can be less: loops count where they are left, and a failure leaves out that place.
     #[cfg(live)]
     pub(crate) fn taken(&self) -> i64 {
         self.limit - unsafe { (*self.version.heap.run).steps }

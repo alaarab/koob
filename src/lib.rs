@@ -13,7 +13,11 @@ mod script;
 // changing how a program that loads the compiler handles signals.
 #[cfg(live)]
 fn output(result: std::io::Result<()>) {
-    if result.is_err() {
+    if let Err(e) = result {
+        use std::io::Write as _;
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            let _ = writeln!(std::io::stderr(), "could not write the output: {e}");
+        }
         std::process::exit(1);
     }
 }

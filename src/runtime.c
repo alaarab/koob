@@ -3118,6 +3118,12 @@ static void as_it_is(FILE *f) {
 #ifdef JIT
 static int sample_output(int64_t s);
 #endif
+#if !defined(HOSTED) || defined(JIT)
+static COLD _Noreturn void unwritten(void) {
+    if (errno != EPIPE) fprintf(stderr, "could not write the output: %s\n", strerror(errno));
+    _Exit(1);
+}
+#endif
 RT void rt_print(int64_t s) {
 #ifdef JIT
     if (sample_output(s)) return;
@@ -3128,10 +3134,10 @@ RT void rt_print(int64_t s) {
     as_it_is(stdout);
     fwrite(BYTES(OBJ(s)), 1, OBJ(s)->len, stdout);
     putchar('\n');
-    // A closed pipe ends the command, even if the program goes on forever.
-    // A Rust host owns its streams and decides when to stop.
+    // A closed pipe ends the command once the buffer is full, even if the program goes on forever.
+    // Writing out every line would take several times as long. A Rust host owns its streams and decides when to stop.
 #if !defined(HOSTED) || defined(JIT)
-    if (HEAP == &first && (fflush(stdout) || ferror(stdout))) _Exit(1);
+    if (HEAP == &first && ferror(stdout)) unwritten();
 #endif
     PRINTING(0);
     come_back();
@@ -4030,7 +4036,8 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
     // What is left refers to code that is about to go. The texts in the report stay as they are
     // until the next call.
     empty_heap();
-    fflush(stdout);
+    // A program that prints little finds out only here that nobody could read it.
+    if (fflush(stdout) && !code && HEAP == &first) unwritten();
     return code;
 }
 

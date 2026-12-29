@@ -318,10 +318,11 @@ impl Code {
         if let Some(calls) = &self.locs.1 {
             for (k, &site) in trace.sites.iter().take(trace.count as usize).enumerate() {
                 let (file, line) = self.locs.0[site as usize];
-                if file >= self.page_start { continue }
                 let Some(path) = files.get(file) else { continue };
                 if at.is_none() {
-                    at = Some((file, line));
+                    if file < self.page_start {
+                        at = Some((file, line));
+                    }
                     continue;
                 }
                 if k == 6 && trace.count > 12 {
@@ -330,7 +331,10 @@ impl Code {
                 }
                 let Site::Call(f) = calls.sites[site as usize] else { unreachable!() };
                 let name = &self.names[&(f as usize)];
-                why += &format!("\n  in {name}, called from {path}:{line}");
+                why += &format!("\n  in {name}, called from {path}");
+                if file < self.page_start {
+                    why += &format!(":{line}");
+                }
             }
         }
         Outcome::Failed(why, at)

@@ -181,7 +181,7 @@ impl Gen<'_, '_, '_> {
     // In a nested loop the outer blocks are not sealed yet. A constant
     // from an outer scope still looks like a block argument to Cranelift.
     // Recover only literals with a single definition in the entire body.
-    fn scalar(&mut self, r: R) -> Value {
+    pub(super) fn scalar(&mut self, r: R) -> Value {
         let b = self.body;
         let literals = self.literals.get_or_insert_with(|| {
             let mut literals = vec![None; b.regs.len()];

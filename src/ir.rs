@@ -31,6 +31,10 @@ pub enum Bin {
     FEq, FNe, FLt, FLe, FGt, FGe,
 }
 
+impl Bin {
+    pub fn takes_ints(self) -> bool { !matches!(self, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv | Bin::FMin | Bin::FMax | Bin::FEq | Bin::FNe | Bin::FLt | Bin::FLe | Bin::FGt | Bin::FGe) }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Un {
     Not, FNeg, FAbs, Sqrt, Floor, Ceil, ToFloat, ToSingle, Round,
@@ -112,6 +116,10 @@ pub enum Inst {
     /// Takes the steps of a loop where it is left: from its first number to the one it is at. At its limit (`true`) that
     /// can be one more than there are, which stops the program.
     Spent(R, R, bool, Option<u32>),
+    /// Takes the steps that are left into a register, where the loop right after it and all loops in that count them,
+    /// and puts them back. `budget` adds these too, where the number of rounds isn't known.
+    Borrow(R),
+    Settle(R),
     Loop(Vec<Inst>, Option<u32>),
     Break,
     Continue,

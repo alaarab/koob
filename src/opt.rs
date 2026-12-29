@@ -263,6 +263,8 @@ pub fn registers(i: &mut Inst, f: &mut impl FnMut(&mut R, bool)) {
             f(r, true);
         }
         Inst::Spent(a, b, ..) => [a, b].into_iter().for_each(|r| f(r, false)),
+        Inst::Borrow(r) => f(r, true),
+        Inst::Settle(r) => f(r, false),
         Inst::If(c, ..) => f(c, false),
         Inst::Return(v) => v.iter_mut().for_each(|r| f(r, false)),
         Inst::Loop(..) | Inst::Break | Inst::Continue => {}
@@ -1044,7 +1046,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 out.push(Inst::Given(outs, f, args, site));
             }
             // These come after this walk.
-            Inst::Cores { .. } | Inst::Wide { .. } | Inst::Rounds(..) | Inst::Until(..) | Inst::Spent(..) | Inst::Stack { .. } => unreachable!(),
+            Inst::Cores { .. } | Inst::Wide { .. } | Inst::Rounds(..) | Inst::Until(..) | Inst::Spent(..) | Inst::Borrow(..) | Inst::Settle(..) | Inst::Stack { .. } => unreachable!(),
             Inst::Return(v) => out.push(Inst::Return(v.into_iter().map(|r| self.best(r)).collect())),
         }
     }

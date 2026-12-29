@@ -1451,7 +1451,8 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
             return err(e.line, format!("{what} should be int, but it is number. Round it, as in `Math.floor(x)`"));
         }
-        self.fits(t, want, e.line, what)
+        self.fits(t, want, e.line, what)?;
+        empty_as(e, want)
     }
     /// What `a.n(...)` calls, and with which arguments.
     fn spaced<'e>(&self, n: Sym, args: &'e [Expr]) -> (Sym, &'e [Expr]) {
@@ -1859,7 +1860,7 @@ impl<'p, 'a> Checker<'p, 'a> {
         };
         let mut seen: Vec<&Pattern> = vec![];
         let mut out = None;
-        for arm in arms {
+        for (i, arm) in arms.iter().enumerate() {
             let depth = self.vars.len();
             for q in &arm.patterns {
                 self.pattern(q, t, arm)?;
@@ -1879,6 +1880,11 @@ impl<'p, 'a> Checker<'p, 'a> {
                 Some(Ty::Never) => b,
                 Some(Ty::Empty) if b != Ty::Never => {
                     self.fits(Ty::Empty, b, arm.line, "an earlier arm")?;
+                    if b != Ty::Empty {
+                        for earlier in &arms[..i] {
+                            empty_block(&earlier.body, b)?;
+                        }
+                    }
                     b
                 }
                 Some(Ty::Int) if b == Ty::Float => {
@@ -2949,7 +2955,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 let list = p.types.list_of(item);
                 // What was empty before the first item is of the same type.
                 for (x, l) in empty {
-                    self.expr(l, list)?;
+                    empty_as(l, list)?;
                     x.ty.set(l.ty.get());
                 }
                 list
@@ -3035,7 +3041,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 }
                 if ta == Ty::Empty && (matches!(tb, Ty::List(_)) || matches!((&a.kind, tb), (Kind::Object(..), Ty::Map(_)))) {
                     ta = tb;
-                    a.ty.set(tb);
+                    empty_as(a, tb)?;
                 }
                 match (ta, tb) {
                     (Ty::Int, Ty::Int) if *op == Op::Div && !whole => {
@@ -3096,7 +3102,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                     self.fits(ta, tb, e.line, "the first branch")?;
                     if ta == Ty::Empty && matches!(tb, Ty::List(_) | Ty::Map(_)) {
                         // Now we know whether this needs [] or {}.
-                        self.block(a, tb)?;
+                        empty_block(a, tb)?;
                     }
                     return Ok(tb);
                 }
@@ -3385,6 +3391,43 @@ fn apart(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// A later value can tell us what an empty collection holds. Every choice
+/// and spread that produces it needs that type to get its own registers.
+fn empty_as(e: &Expr, ty: Ty) -> Res<()> {
+    if e.ty.get() != Ty::Empty || !matches!(ty, Ty::List(_) | Ty::Map(_)) {
+        return Ok(());
+    }
+    match &e.kind {
+        Kind::List(_) if matches!(ty, Ty::Map(_)) => return err(e.line, "an empty map is `{}`".into()),
+        Kind::Object(..) if matches!(ty, Ty::List(_)) => return err(e.line, "an empty list is `[]`".into()),
+        Kind::List(items) => {
+            for x in items {
+                empty_as(x, ty)?;
+            }
+        }
+        Kind::Spread(x) => empty_as(x, ty)?,
+        Kind::If(_, a, Some(b)) => {
+            empty_block(a, ty)?;
+            empty_block(b, ty)?;
+        }
+        Kind::Block(b) => empty_block(b, ty)?,
+        Kind::Match(_, arms) => {
+            for arm in arms {
+                empty_block(&arm.body, ty)?;
+            }
+        }
+        _ => {}
+    }
+    e.ty.set(ty);
+    Ok(())
+}
+fn empty_block(b: &Block, ty: Ty) -> Res<()> {
+    if let Some(e) = &b.tail {
+        empty_as(e, ty)?;
+    }
+    Ok(())
 }
 
 /// Turns an int into a number where it is used.

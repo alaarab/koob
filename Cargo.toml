@@ -1,6 +1,6 @@
 [package]
 name = "koob"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "A small typed language for games, web pages and tools, written like TypeScript, with tests that rerun within milliseconds"
@@ -14,7 +14,7 @@ default-run = "koob"
 [features]
 default = ["compiler"]
 # The command, the editor support, and `Script::load`, which compiles code while a program runs.
-compiler = ["build", "dep:ab_glyph", "dep:notify", "dep:resvg", "dep:serde_json", "dep:tiny-skia"]
+compiler = ["build", "dep:ab_glyph", "dep:notify", "dep:resvg", "dep:serde_json", "dep:tiny-skia", "dep:wasmparser"]
 # Only `build`, for the build script of a program that has code built in.
 build = ["dep:blake3", "dep:cc", "dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
 
@@ -38,6 +38,7 @@ notify = { version = "9", optional = true }
 resvg = { version = "0.51.0", optional = true, default-features = false, features = ["gif", "image-webp", "raster-images", "svgz"] }
 serde_json = { version = "1", optional = true }
 tiny-skia = { version = "0.12.0", optional = true }
+wasmparser = { version = "0.245", optional = true, default-features = false, features = ["validate"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

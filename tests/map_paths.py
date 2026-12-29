@@ -10,7 +10,13 @@ ext = compiler.stem
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     source = root / f"main.{ext}"
-    source.write_text("""function change(x: int): int { return x + 1 }
+    source.write_text("""function helper(): int { return 2 }
+function f(): int { return 1; helper() }
+test("through f", () => { expect(f() == 1) })
+function action() {}
+test("direct", () => { return; action() })
+test("in an arm", () => { const x = match (1) { 0 => { return; helper() }, _ => 1 } })
+function change(x: int): int { return x + 1 }
 function other(x: int): int { return x - 1 }
 function apply(x: int, f: (x: int) => int): int { return f(x) }
 function via(x: int): int { return apply(x, change) }
@@ -26,6 +32,10 @@ test("negative", () => { expect(apply(1, other)).toBe(0) })
     def view(*args):
         return subprocess.check_output([compiler, "map", root, *args], text=True, timeout=10)
 
+    helper = view("helper", "--tests")
+    assert "used by f" in helper and '"through f"' in helper, helper
+    assert '"in an arm"' in helper, helper
+    assert '"direct"' in view("action", "--tests")
     change = view("change", "--tests")
     assert "positive" in change and '"negative"' not in change, change
     assert "used by via" in change and "used by function " not in change, change

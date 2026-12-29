@@ -14,14 +14,14 @@ use std::collections::{HashMap, HashSet};
 
 const PRELUDE: &str = include_str!("page.txt");
 
-fn type_text(t: &TypeExpr, names: &Names) -> String {
-    match t {
+fn type_text(t: &TypeExpr, names: &Names) -> Option<String> {
+    Some(match t {
         TypeExpr::Name(n) => names.get(*n).into(),
-        TypeExpr::List(t) => format!("{}[]", type_text(t, names)),
-        TypeExpr::With(n, v) => format!("{}<{}>", names.get(*n), v.iter().map(|t| type_text(t, names)).collect::<Vec<_>>().join(", ")),
-        TypeExpr::Known(_) | TypeExpr::Func(..) => unreachable!("only the checker makes these, and a function has no handlers"),
-        TypeExpr::Map(k, v) => format!("Record<{}, {}>", type_text(k, names), type_text(v, names)),
-    }
+        TypeExpr::List(t) => format!("{}[]", type_text(t, names)?),
+        TypeExpr::With(n, v) => format!("{}<{}>", names.get(*n), v.iter().map(|t| type_text(t, names)).collect::<Option<Vec<_>>>()?.join(", ")),
+        TypeExpr::Map(k, v) => format!("Record<{}, {}>", type_text(k, names)?, type_text(v, names)?),
+        TypeExpr::Func(..) | TypeExpr::Known(_) => return None,
+    })
 }
 
 /// The state's name in `view`, and its type.
@@ -98,17 +98,26 @@ pub fn check(files: &[&File], names: &Names, references: bool, then: impl FnOnce
     let view = names.intern("view");
     let start = names.intern("start");
     let has = |n: Sym| files.iter().enumerate().find_map(|(i, f)| Some((i, f.funcs.iter().find(|g| g.name == n)?)));
-    let state = match has(view) {
-        Some((_, f)) if f.params.len() == 1 && !f.params[0].by_ref => State { name: f.params[0].name, ty: type_text(&f.params[0].ty, &names) },
-        Some((i, f)) => return Err(vec![(i, Error { line: f.line, msg: "`view` takes the page's state, as in `function view(app: App): Html`".into() })]),
-        None => {
-            let i = files.iter().position(|f| f.page).unwrap_or(0);
-            return Err(vec![(i, Error { line: 1, msg: "a program with HTML in it needs `function start(): App` and `function view(app: App): Html`".into() })]);
-        }
+    let Some((file, f)) = has(view) else {
+        let i = files.iter().position(|f| f.page).unwrap_or(0);
+        return Err(vec![(i, Error { line: 1, msg: "a program with HTML in it needs `function start(): App` and `function view(app: App): Html`".into() })]);
     };
+    let wrong = |msg| vec![(file, Error { line: f.line, msg })];
+    if f.params.len() != 1 || f.params[0].by_ref {
+        return Err(wrong("`view` takes the page's state, as in `function view(app: App): Html`".into()));
+    }
+    if !f.types.is_empty() {
+        return Err(wrong("`view` needs a concrete state type. Leave out the type parameters, as in `function view(app: App): Html`".into()));
+    }
+    if f.takes_functions() {
+        if let Some(e) = check::handler_error(f, &names) {
+            return Err(vec![(file, e)]);
+        }
+    }
+    let ty = type_text(&f.params[0].ty, &names).ok_or_else(|| wrong("the page's state can't contain a function. Give `view` data, as in `function view(app: App): Html`".into()))?;
+    let state = State { name: f.params[0].name, ty };
     if has(start).is_none() {
-        let (i, f) = has(view).unwrap();
-        return Err(vec![(i, Error { line: f.line, msg: format!("a page also needs `function start(): {}`", state.ty) })]);
+        return Err(wrong(format!("a page also needs `function start(): {}`", state.ty)));
     }
     // The library calls its own functions, also where the program has some with the same names.
     let mut to = rewrite::builtins(&mut names);
@@ -117,8 +126,9 @@ pub fn check(files: &[&File], names: &Names, references: bool, then: impl FnOnce
             to.insert(n, f.name);
         }
     }
-    let parsed = |text: &str, names: &mut Names| parse_own(text, names, &Operations::new()).unwrap_or_else(|e| panic!("page: {e:?}"));
-    let mut prelude = parsed(PRELUDE, &mut names);
+    // A type written back into the page can exceed a parser limit, e.g. Array<T> becomes T[].
+    let parsed = |text: &str, names: &mut Names| parse_own(text, names, &Operations::new()).map_err(|e| wrong(e.msg));
+    let mut prelude = parsed(PRELUDE, &mut names)?;
     // What only the library uses can have any name in the program.
     for f in &prelude.funcs {
         let n = names.get(f.name).to_string();
@@ -135,22 +145,25 @@ pub fn check(files: &[&File], names: &Names, references: bool, then: impl FnOnce
         }
     }
     for (i, f) in files.iter().enumerate().skip(1) {
-        let all = f.structs.iter().map(|s| (s.name, s.line)).chain(f.enums.iter().map(|e| (e.name, e.line)));
+        let all = f.structs.iter().map(|s| (s.name, s.line))
+            .chain(f.enums.iter().map(|e| (e.name, e.line)))
+            .chain(f.consts.iter().map(|c| (c.name, c.line)))
+            .chain(f.funcs.iter().map(|g| (g.name, g.line)));
         if let Some((n, line)) = all.map(|(n, line)| (names.get(n), line)).find(|n| known(n.0)) {
             return Err(vec![(i, Error { line, msg: check::belongs(n) })]);
         }
     }
     prelude = rewrite::renamed(&prelude, &to, &types, &names);
-    let library = |text: &str, names: &mut Names| rewrite::renamed(&parsed(text, names), &to, &HashMap::new(), names);
+    let library = |text: &str, names: &mut Names| parsed(text, names).map(|f| rewrite::renamed(&f, &to, &HashMap::new(), names));
     prelude.file = Some(own);
 
     // First everything is checked but the insides of the handlers, which says what they take along.
-    let mut first = library(&made(&state, &[], 0, |_| String::new()), &mut names);
+    let mut first = library(&made(&state, &[], 0, |_| String::new()), &mut names)?;
     first.file = Some(own + 1);
     let mut captures: HashMap<Sym, Vec<(Sym, String)>> = HashMap::new();
     {
         let all: Vec<&File> = files.iter().copied().chain([&prelude, &first]).collect();
-        let p = check::check(&all, &names, Some(state.name), false)?;
+        let p = check::check_types(&all, &names, Some(state.name), false)?;
         for (n, v) in p.captures.borrow().iter() {
             captures.insert(*n, v.iter().map(|c| (c.0, p.show(c.1))).collect());
         }
@@ -189,13 +202,19 @@ pub fn check(files: &[&File], names: &Names, references: bool, then: impl FnOnce
     let text = made(&state, &known, uses, case);
     // The numbers in the names depend on what was compiled before, so the hash is of other names.
     let tokens = *blake3::hash(made(&state, &known, uses, |i| format!("On{i}")).as_bytes()).as_bytes();
-    let mut second = library(&text, &mut names);
+    let mut second = library(&text, &mut names)?;
     second.file = Some(own + 1);
     second.funcs.iter_mut().for_each(|f| f.print.tokens = tokens);
     second.enums[0].print.tokens = tokens;
     // A type of the program can have the name of a function that `library` changed.
     let types = known.iter().flat_map(|k| &k.captures).map(|c| &c.1).chain([&state.ty]);
-    let used: Vec<Sym> = types.flat_map(|t| parsed(&format!("type T = {{ x: {t} }}"), &mut names).structs.remove(0).print.names).collect();
+    let mut used = vec![];
+    let mut fields = HashMap::new();
+    for t in types {
+        let mut record = parsed(&format!("type T = {{ x: {t} }}"), &mut names)?.structs.remove(0);
+        used.extend(record.print.names);
+        fields.insert(t, record.fields.pop().unwrap().1);
+    }
     second.funcs.iter_mut().map(|f| &mut f.print).chain(second.enums.iter_mut().map(|e| &mut e.print)).for_each(|p| p.names.extend(&used));
 
     let event = names.intern("event of the handler");
@@ -206,10 +225,7 @@ pub fn check(files: &[&File], names: &Names, references: bool, then: impl FnOnce
         let h = k.handler;
         let name = format!("{MADE}.{}", names.get(h.name));
         let name = names.intern(&name);
-        let mut ty = |text: &str| {
-            let f = parsed(&format!("type T = {{ x: {text} }}"), &mut names);
-            f.structs.into_iter().next().unwrap().fields.pop().unwrap().1
-        };
+        let ty = |text: &String| fields[text].clone();
         let param = |name, ty| Param { name, ty, mutable: false, by_ref: false, default: None };
         let mut params = vec![param(state.name, ty(&state.ty)), param(h.event.unwrap_or(event), event_type.clone())];
         params.extend(k.captures.iter().map(|c| param(c.0, ty(&c.1))));

@@ -18,7 +18,7 @@ pub struct Tables {
     pub ready: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Object {
     pub list: Option<u32>,
     pub len: usize,
@@ -131,7 +131,7 @@ pub fn evaluate(p: &mut Program) -> Result<(), Problem> {
             let out = p.tables.values[i].as_mut_ptr();
             if unsafe { script::jit_call(f, script::LIMIT, std::ptr::null(), std::ptr::null(), out, &mut report) } != 0 {
                 // A library operation has no line the caller can edit.
-                let (file, line) = code.place(&report).filter(|&(f, _)| f != 0).unwrap_or((file, c.line));
+                let (file, line) = code.place(&report).filter(|&(f, _)| (1..p.page_start).contains(&f)).unwrap_or((file, c.line));
                 let msg = format!("while computing `{}`: {}", p.names.get(c.name), report.why());
                 return Err((file, Error { line, msg }));
             }

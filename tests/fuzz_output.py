@@ -3,7 +3,7 @@ import os, re
 from subprocess import CompletedProcess
 
 
-CALL = re.compile(r"\n  (?:in \S+, called from .+:\d+|\.\.\. (\d+) calls? omitted \.\.\.)(?=\n|$)")
+CALL = re.compile(r"\n  (?:in \S+, called from (?:page|.+:\d+)|\.\.\. (\d+) calls? omitted \.\.\.)(?=\n|$)")
 
 
 def without_calls(text):
@@ -50,6 +50,7 @@ def check():
     assert not same(failure, result("", 1, "game:3: overflow"))
     assert not same(failure, result("", 0, failure.stderr))
     calls = "game:2: overflow\n  in f, called from game:5\n  ... 1 call omitted ...\n  in g.h, called from a b:7"
+    assert without_calls("overflow\n  in callback, called from page") == "overflow"
     assert without_calls(calls + "\n") == "game:2: overflow\n" and without_calls("x\n  in f, called by\n") == "x\n  in f, called by\n"
     assert same(result("", 1, calls), failure, built=True) and not same(result("", 1, calls), result("", 1, calls), built=True)
     # Outer calls can be missing on Windows, and only there.

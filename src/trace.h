@@ -1,6 +1,6 @@
 // Only jit_run uses this table, which stays still until every helper has finished.
 // The saved frame pointer and return address are two neighbours on x64 and arm64.
-typedef struct { uint32_t count, sites[12]; } Trace;
+typedef struct { uint32_t count, sites[18]; } Trace;
 typedef int (*Record)(const void *, Trace *, uintptr_t);
 static const void *lines;
 static Record record;

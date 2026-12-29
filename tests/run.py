@@ -1299,6 +1299,9 @@ def long_sum():
         tests(path)
         path.write_text("function f(): int { return " + "1+" * 1000 + "1 }")
         assert ":1: this expression is too long" in run(compiler, "test", path, "--no-cache", code=1)
+        # Writing Array<int> as int[] in the page puts it past the same limit.
+        path.write_text("function start(): int { return 0 }\nfunction view(app: Array<int>" + "[]" * 1000 + "): Html { return <main/> }")
+        assert ":2: this expression is too long" in run(compiler, "test", path, "--no-cache", code=1)
     return "the last accepted sum and the first rejected one"
 
 
@@ -1597,6 +1600,118 @@ def page(path, script="page.cjs"):
         return run("node", f"tests/{script}", d + "/index.html", seconds).strip()
 
 
+def page_cache():
+    """Reading T in the handler makes a cycle for the cache, but not for evaluation."""
+    code = '''type App = { n: int }
+function start(): App { return { n: 0 } }
+function view(app: App): Html { return <button onClick={() => app.n = T.length}>Add</button> }
+const T = Page.text(view(start()))
+test("constant", () => { expect(T.length > 0) })
+test("view", () => { expect(Page.text(view(start())).length > 0) })
+test("handler", () => { expect(Page.click(start(), Page.text(view(start()))).n > 0) })
+'''
+    with tempfile.TemporaryDirectory() as d:
+        src = pathlib.Path(d) / f"main.{name}"
+        for old, new in [("Add", "Add"), ("Add", "More"), ("T.length}", "T.length + 1}"), ("const T = ", 'const T = "!" + ')]:
+            code = code.replace(old, new)
+            src.write_text(code)
+            assert "3 passed, 0 cached" in run(compiler, "test", src)
+            assert "0 passed, 3 cached" in run(compiler, "test", src)
+    return "the view, the handler and the constant each change all three hashes"
+
+
+def page_errors():
+    """Page.click failures should point to the call in the program."""
+    with tempfile.TemporaryDirectory() as d:
+        src = pathlib.Path(d) / f"main.{name}"
+        page = '''function start(): int { return 0 }
+function view(app: int): Html {
+  return <button onClick={() => {
+    app = Page.click(app, "Nope")
+  }}>Add</button>
+}
+'''
+        for cmd, body, line in [
+            ("test", 'test("bad", () => { const n = Page.click(start(), "Nope") })', 7),
+            ("run", 'function main() { const n = Page.click(start(), "Nope") }', 7),
+            ("test", 'test("inside", () => { const n = Page.click(start(), "Add") })', 4),
+        ]:
+            src.write_text(page + body)
+            result = start([compiler, cmd, src])
+            text = "".join(finish(result))
+            assert result.returncode == 1 and "page:" not in text, text
+            if sys.platform == "win32":
+                # A failure inside the runtime has no callers on Windows.
+                message = "this expectation is false: the left side is Nope, and the right is Add"
+                if cmd == "run":
+                    assert text.splitlines() == [message], text
+                else:
+                    assert text.splitlines()[1:-1] == [f"  {src}:7: {message}"], text
+            else:
+                assert f"{src.name}:{line}: this expectation is false" in text, text
+        other = src.with_name(f"other.{name}")
+        src.write_text(page)
+        other.write_text('\nconst N = Page.click(start(), "Nope")')
+        text = run(compiler, "test", d, code=1)
+        assert f"{other.name}:2: while computing `N`" in text and "page:" not in text, text
+        src.write_text('import { Z } from "./other"\n' + page)
+        other.write_text("\nexport const Z = [1][3]")
+        text = run(compiler, "test", src, code=1)
+        assert f"{other.name}:2: while computing `Z`" in text and text.count("while computing") == 1, text
+    return "page failures point to the call or the imported constant"
+
+
+jobs["page cache"] = page_cache
+jobs["page errors"] = page_errors
+
+
+def page_constants():
+    """The handler reads the constant later, when the button is clicked."""
+    import queue
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        src = root / f"main.{name}"
+        pages = []
+        for value, read in [("view(start())", "Page.text(P)"), ("Page.text(view(start()))", "P")]:
+            code = f'''type App = {{ text: string }}
+function start(): App {{ return {{ text: "" }} }}
+function view(app: App): Html {{
+  if (app.text != "") return <p>{{app.text}}</p>
+  const suffix = "!"
+  return <button onClick={{() => app.text = {read} + suffix}}>Add</button>
+}}
+const P = {value}
+test("the title", () => {{ expect({read}).toBe("Add") }})
+'''
+            src.write_text(code)
+            results = queue.Queue()
+            with subprocess.Popen([compiler, "watch", src], stdout=subprocess.PIPE, text=True) as watcher:
+                def listen(stream, results):
+                    for line in stream:
+                        results.put(line)
+
+                threading.Thread(target=listen, args=(watcher.stdout, results), daemon=True).start()
+                try:
+                    wait_for(results, "1 passed")
+                    for label in ("Add", "More"):
+                        if label == "More":
+                            src.write_text(code.replace(">Add<", ">More<"))
+                            wait_for(results, "the left side is More")
+                        if os.environ.get("PLAYWRIGHT"):
+                            site = root / str(len(pages))
+                            run(compiler, "web", src, "-o", site)
+                            pages.append(site / "index.html")
+                finally:
+                    watcher.kill()
+                    watcher.wait(timeout=10)
+        if pages:
+            run("node", "tests/page-constants.cjs", *pages)
+    return "watch and Chromium saw both titles" if pages else "watch saw both titles"
+
+
+jobs["constants in a page"] = page_constants
+
+
 def page_memo():
     with tempfile.TemporaryDirectory() as d:
         code = f"tests/page-memo.{name}"
@@ -1609,6 +1724,7 @@ def page_memo():
 
 jobs["lists kept by a page"] = needs_node(page_memo)
 jobs["tests in tests/page"] = lambda: tests("tests/page")
+jobs["tests in tests/page-import"] = lambda: tests("tests/page-import")
 jobs["a page that changes"] = lambda: page("tests/page")
 jobs["tests in tests/page-events"] = lambda: tests("tests/page-events")
 jobs["events of a page"] = lambda: page("tests/page-events", "page-events.cjs")
@@ -1624,6 +1740,7 @@ jobs["shared conditions"] = conditions
 jobs["a match with many arms"] = many_arms
 jobs["cached runtime"] = cached_runtime
 jobs["cached live game"] = needs_node(lambda: run("node", "tests/live_cache.mjs", compiler).strip())
+jobs[f"live replacements {seed}"] = needs_node(lambda: run("node", "tests/fuzz_live.mjs", compiler, seed).strip())
 if sys.platform == "linux":
     jobs["cached live game without wasm-ld in PATH"] = needs_node(lambda: run("env", "-u", "CLANG", "node", "tests/live_cache.mjs", compiler, "--without-linker").strip())
 jobs["an executable in pieces"] = in_pieces

@@ -12,6 +12,7 @@ rnd = random.Random(seed)
 
 sources = [p.read_text() for d in ("tests", "examples") for p in sorted((root / d).rglob(f"*.{name}")) if "fails" not in p.parts]
 sources += [c.split("\n=> ")[0] for c in (root / "tests/errors.txt").read_text().split("\n---\n")]
+sources += [s for s in sources if "function view(" in s and "onClick=" in s] * 4
 # Only cuts sources into pieces to put together again, so it doesn't have to be right.
 pieces = [re.findall(r"\w+|\s+|[^\w\s]+", s) for s in sources]
 words = sorted({w for p in pieces for w in p})

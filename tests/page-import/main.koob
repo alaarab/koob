@@ -1,0 +1,19 @@
+import { App as State } from "./types"
+
+type App = { s: string }
+function start(): State { return { n: 0 } }
+function view(app: State): Html { return <button onClick={() => app.n++}>Add</button> }
+
+const TITLE = Page.text(view(start()))
+test("a constant reads a page with a handler", () => { expect(TITLE == "Add") })
+test("the handler uses the imported state", () => { expect(Page.click(start(), "Add").n == 1) })
+
+const AFTER = Page.click(start(), "Add").n
+test("a constant can click a button", () => { expect(AFTER == 1) })
+
+const LABELS = ["a", "b"]
+function buttons(app: State): Html {
+  return <main>{LABELS.map(x => <button onClick={() => app.n++}>{x}</button>)}</main>
+}
+const TEXT = Page.text(buttons(start()))
+test("a constant reads buttons made from a list", () => { expect(TEXT.includes("a") && TEXT.includes("b")) })

@@ -952,3 +952,103 @@ function f(k: int): Record<int, int> {
   }
 }
 => 4: an empty map is `{}`
+---
+function view(app:()=>App):Html{<main>{button("",()=>app++)}</main>}
+=> 1: the page's state can't contain a function
+---
+type App = { n: int }
+function start(): App { return { n: 0 } }
+function view(app: () => App): Html { return <button onClick={() => app.n++}/> }
+=> 3: `view` gets a function, so it can't have handlers
+---
+function view(app: (() => int)[]): Html { return <main/> }
+=> 1: the page's state can't contain a function
+---
+function view(app: Record<() => int, int>): Html { return <main/> }
+=> 1: the page's state can't contain a function
+---
+type Box<T> = { item: T }
+function view(app: Box<Record<string, () => int>>): Html { return <main/> }
+=> 2: the page's state can't contain a function
+---
+type App = { f: () => int }
+function start(): int { return 0 }
+function view(app: App): Html { return <main/> }
+=> 1: only a parameter can be a function
+---
+function start(): int { return 0 }
+function view<T>(app: T): Html { return <button onClick={() => app++}/> }
+=> 2: `view` needs a concrete state type. Leave out the type parameters
+---
+function start(): int { return 0 }
+function view(app: Missing): Html { return <main/> }
+=> 2: there is no type `Missing`
+---
+function view(app: ): Html { return <main/> }
+=> 1: expected a name, found `)`
+---
+test("a", () => { return; console.log("x") })
+=> 1: `console.log` uses Console, but this test doesn't say so. Fake it with
+---
+test("a", () => {
+  const x = match (1) { 0 => { return; console.log("x") }, _ => 1 }
+})
+=> 2: `console.log` uses Console, but this test doesn't say so. Fake it with
+---
+type App = { n: int }
+function start(): App { return { n: 0 } }
+function view(app: App): Html { return <main/> }
+const ADD: Html = <b onClick={() => app.n++}>x</b>
+=> 4: a handler in a constant needs a function of its own
+---
+function start(): int { return 0 }
+function view(app: int): Html {
+  return <button onClick={() => {
+    const s = Page.text(<b onClick={() => app++}>x</b>)
+  }}>Add</button>
+}
+test("click", () => { expect(Page.click(start(), "Add") == 1) })
+=> 4: a handler can't contain another handler
+---
+function start(): int { return 0 }
+function view<T>(app: T): Html { return <main/> }
+=> 2: `view` needs a concrete state type
+---
+type App = { n: int }
+function start(): App { return { n: 0 } }
+function view(app: App): Html { return <main/> }
+const Html = <b onClick={() => app.n++}>x</b>
+=> 4: `Html` belongs to the language
+---
+function start(): int { return 0 }
+function view(app: int): Html { return <main/> }
+function Handler() {}
+=> 3: `Handler` belongs to the language
+---
+function start(): int { return 0 }
+function view(app: int): Html { return <button onClick={() => app++}>Add</button> }
+const N = Page.click(start(), "Nope")
+=> 3: while computing `N`: this expectation is false
+---
+function start(): int { return 0 }
+function view(app: int): Html { return <button onClick={() => app++}>Add{T}</button> }
+const T = Page.text(view(start()))
+=> 3: the value of `T` depends on itself
+---
+function start(): int { return 0 }
+function view(app: int): Html { return <button onClick={() => app = T.length}>Add</button> }
+const T = Page.text(view(Page.click(start(), "Add")))
+=> 3: the value of `T` depends on itself
+---
+function start(): int { return 0 }
+function view(app: int): Html { return <main/> }
+const X = [1].map(x => Page.text(<b onClick={() => app++}>x</b>))
+=> 3: a handler in a constant needs a function of its own
+---
+function start(): int { return 0 }
+function view(app: int): Html {
+  return <button onClick={() => {
+    const s = [1].map(x => Page.text(<b onClick={() => app++}>x</b>))
+  }}>Add</button>
+}
+=> 4: a handler can't contain another handler

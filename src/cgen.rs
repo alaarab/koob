@@ -199,11 +199,11 @@ pub(crate) fn hot_header(bindings: &str) -> String {
 
 /// Returns the C code, and the table that turns a location's number into a file and line.
 pub fn generate(p: &Program, funcs: &[usize], target: Target, inside: &[String]) -> (String, Locs) {
-    let kernel = lower(p, funcs, &target, None);
+    let kernel = lower(p, funcs, &target, None, |_, _| false);
     emit(p, target, kernel, inside)
 }
 
-fn lower(p: &Program, funcs: &[usize], target: &Target, numbers: Option<&mut Vec<u64>>) -> crate::kernel::Kernel {
+pub(crate) fn lower(p: &Program, funcs: &[usize], target: &Target, numbers: Option<&mut Vec<u64>>, separate: impl Fn(usize, &Body) -> bool) -> crate::kernel::Kernel {
     let mut locs = Locs::default();
     let host = match target {
         Target::Part(given) => Some(given.iter().enumerate().map(|(k, &i)| (i, k as i64)).collect()),
@@ -228,7 +228,7 @@ fn lower(p: &Program, funcs: &[usize], target: &Target, numbers: Option<&mut Vec
         }
     }
     let memo = if let Target::Page(page) = target { Some(&page.memo) } else { None };
-    let (bodies, funcs) = opt::with_memo(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false, memo);
+    let (bodies, funcs) = opt::with_memo(p, &mut locs, funcs, bodies, &mut [], |i| target.needs(i), false, memo, separate);
     crate::kernel::Kernel { bodies, funcs, locs }
 }
 
@@ -236,15 +236,19 @@ pub(crate) fn emit(p: &Program, target: Target, kernel: crate::kernel::Kernel, i
     pieces(p, target, kernel, inside, None)
 }
 
-pub(crate) fn live(p: &Program, funcs: &[usize], target: Target, inside: &[String], numbers: &mut Vec<u64>, groups: &mut Groups) -> (String, Locs) {
-    let kernel = lower(p, funcs, &target, Some(numbers));
-    pieces(p, target, kernel, inside, Some(groups))
+// Either NaN wins. For equal zeros, the sign decides.
+fn extreme(op: Bin, x: &str, y: &str) -> String {
+    let (compare, invert) = if op == Bin::FMin { ("<", "") } else { (">", "!") };
+    format!("{x} != {x} || {x} {compare} {y} || ({x} == {y} && {invert}__builtin_signbit({x})) ? {x} : {y}")
 }
 
 /// Offsets in the single C file. Keep the declarations and literals identical
 /// in every group, so a change to their layout invalidates every user.
 #[derive(Default)]
 pub(crate) struct Groups {
+    pub(crate) direct: bool,
+    pub(crate) settings: bool,
+    pub(crate) texts: HashMap<String, usize>,
     declarations: usize,
     functions: usize,
     memo: usize,
@@ -270,7 +274,7 @@ impl Groups {
     }
 }
 
-fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String], mut groups: Option<&mut Groups>) -> (String, Locs) {
+pub(crate) fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[String], mut groups: Option<&mut Groups>) -> (String, Locs) {
     let live = groups.is_some();
     let crate::kernel::Kernel { bodies, funcs, mut locs } = kernel;
     let funcs = &funcs;
@@ -284,14 +288,64 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
     o.part = matches!(target, Target::Part(_));
     o.live = live;
     // Stable boundaries when the size of a body changes.
-    let width = funcs.len().div_ceil(12).max(1);
+    // A direct base needs all its objects. Leave one of eight slots for the runtime.
+    let direct = groups.as_ref().is_some_and(|g| g.direct);
+    let parts = if direct { 7 } else { 12 };
+    let width = funcs.len().div_ceil(parts).max(1);
     if o.part {
         o.lists = (0..p.types.list_count()).collect();
     }
+    let mut used = HashSet::new();
+    let mut helpers = HashMap::new();
+    let mut extremes = HashSet::new();
+    if direct {
+        for (name, params, ret) in runtime_functions() {
+            helpers.insert(name, (params, ret));
+        }
+    }
+    // Export each helper with its first caller. Changing the call then
+    // changes that group without rebuilding the runtime.
+    let mut export = |code: &mut String, name: &'static str| {
+        if !used.insert(name) || !direct { return; }
+        let Some((params, ret)) = helpers.remove(name) else { return };
+        let params = params.iter().enumerate().map(|(k, &f)| format!("{} a{k}", c_type(f))).collect::<Vec<_>>();
+        let args = (0..params.len()).map(|k| format!("a{k}")).collect::<Vec<_>>().join(", ");
+        let result = ret.map_or("void", c_type);
+        let params = if params.is_empty() { "void".into() } else { params.join(", ") };
+        writeln!(code, r#"__attribute__((export_name("rule_rt_{name}"))) {result} rule_rt_{name}({params}) {{ return rt_{name}({args}); }}"#).unwrap();
+    };
     for (k, (&i, b)) in funcs.iter().zip(&bodies).enumerate() {
+        if live {
+            opt::each(&b.code, &mut |i| match *i {
+                Inst::Runtime(_, "sin" | "cos", ..) => {
+                    export(&mut o.code, "sin");
+                    export(&mut o.code, "cos");
+                }
+                Inst::Runtime(_, "rect", ..) => {
+                    export(&mut o.code, "rect");
+                    export(&mut o.code, "line");
+                }
+                Inst::Runtime(_, "circle", ..) => {
+                    export(&mut o.code, "circle");
+                    export(&mut o.code, "rect");
+                }
+                Inst::Runtime(_, name, ..) => export(&mut o.code, name),
+                Inst::Bin(op @ (Bin::FMin | Bin::FMax), ..) if direct && extremes.insert(op) => {
+                    let name = if op == Bin::FMin { "rule_min" } else { "rule_max" };
+                    let value = extreme(op, "x", "y");
+                    writeln!(o.code, r#"__attribute__((export_name("{name}"))) double {name}(double x, double y) {{ return {value}; }}"#).unwrap();
+                }
+                _ => {}
+            });
+        }
         if o.part {
             o.line = locs.0.len().to_string();
             locs.0.push((p.funcs[i].0, p.funcs[i].1.line));
+        }
+        // A caller must keep the call even if the current body returns
+        // a constant, ignores arguments or never returns.
+        if direct && b.params <= 998 {
+            writeln!(o.code, "__attribute__((weak, noinline, export_name(\"rule{i}\")))").unwrap();
         }
         o.func(i, b);
         if let Some(g) = &mut groups {
@@ -309,10 +363,6 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
     } else {
         if live {
             // Skip parsing whole families of helpers when no one calls them.
-            let mut used = HashSet::new();
-            for b in &bodies {
-                opt::each(&b.code, &mut |i| if let Inst::Runtime(_, name, ..) = i { used.insert(*name); });
-            }
             let calls = |names: &[&str]| names.iter().any(|n| used.contains(n));
             if !calls(&["slice", "slice_eq", "find"]) { s.push_str("#define NO_TEXT_SEARCH\n"); }
             if !calls(&["show"]) { s.push_str("#define NO_SHOW\n"); }
@@ -324,6 +374,32 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
         s.push_str(RUNTIME);
         if live {
             s.push_str("\ntypedef union { int64_t i; double f; } Slot;\nextern const volatile Slot settings[];\n");
+        }
+    }
+    if let Some(g) = groups.as_ref().filter(|g| g.direct) {
+        // Keep exactly the helpers that a replacement body can call.
+        for op in ["add", "sub", "mul"] {
+            let check = if op == "mul" { op.to_string() } else { format!("__builtin_{op}") };
+            writeln!(s, r#"__attribute__((export_name("rule_{op}"))) int64_t rule_{op}(int64_t a, int64_t b, int loc) {{
+    int64_t result;
+    if ({check}_overflow(a, b, &result)) rt_fail(ARITHMETIC, loc);
+    return result;
+}}"#).unwrap();
+        }
+        for (op, sign) in [("div", "/"), ("rem", "%")] {
+            writeln!(s, r#"__attribute__((export_name("rule_{op}"))) int64_t rule_{op}(int64_t a, int64_t b, int loc) {{
+    if (b == 0 || (b == -1 && a == INT64_MIN)) rt_fail(ARITHMETIC, loc);
+    return a {sign} b;
+}}"#).unwrap();
+        }
+        s.push_str(r#"_Static_assert(sizeof(Obj) == 32 && __builtin_offsetof(Obj, len) == 8, "list layout");
+__attribute__((export_name("rule_index"))) void rule_index(int64_t i, int64_t n, int loc) {
+    if ((uint64_t)i >= (uint64_t)n) rt_fail_index(i, n, loc);
+}
+"#);
+        if g.settings {
+            s.push_str(r#"__attribute__((export_name("rule_setting"))) int64_t rule_setting(int i) { return settings[i + 4].i; }
+"#);
         }
     }
     s.push_str("\n// ---- The program ----\n\n");
@@ -361,6 +437,21 @@ fn pieces(p: &Program, target: Target, kernel: crate::kernel::Kernel, inside: &[
         for end in &mut g.ends { *end += s.len(); }
     }
     s.push_str(&o.code);
+    // Only the runtime piece defines these accessors. Each points at
+    // permanent data already present in this build.
+    if let Some(g) = groups.as_mut().filter(|g| g.direct) {
+        if !o.texts.is_empty() {
+            s.push_str("__attribute__((export_name(\"rule_text\"))) int64_t rule_text(int i) {\n    static const Obj *const texts[] = {");
+            for (i, text) in o.texts.iter().enumerate() {
+                g.texts.insert(text.to_string(), i);
+                write!(s, "&t{i}.o,").unwrap();
+            }
+            s.push_str("};\n    return VAL(texts[i]);\n}\n");
+        }
+        for (i, l) in o.lists.iter().enumerate() {
+            writeln!(s, r#"__attribute__((export_name("rule_list{l}"))) int64_t rule_list{l}(void) {{ return VAL(&d{i}); }}"#).unwrap();
+        }
+    }
     if let Target::Page(_) = target {
         check_layouts(p);
     }
@@ -960,9 +1051,7 @@ impl<'a> Out<'a> {
                     Bin::FSub => float("-"),
                     Bin::FMul => float("*"),
                     Bin::FDiv => float("/"),
-                    // Either NaN wins. For equal zeros, the sign decides.
-                    Bin::FMin => format!("r{r} = r{x} != r{x} || r{x} < r{y} || (r{x} == r{y} && __builtin_signbit(r{x})) ? r{x} : r{y};"),
-                    Bin::FMax => format!("r{r} = r{x} != r{x} || r{x} > r{y} || (r{x} == r{y} && !__builtin_signbit(r{x})) ? r{x} : r{y};"),
+                    Bin::FMin | Bin::FMax => format!("r{r} = {};", extreme(*op, &format!("r{x}"), &format!("r{y}"))),
                 }
             }
             Inst::Un(op, r, a) => match op {

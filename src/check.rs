@@ -426,6 +426,8 @@ pub struct Program<'a> {
     pub captures: RefCell<HashMap<Sym, Vec<(Sym, Ty)>>>,
     /// The name of a page's state, which is the parameter of `view`.
     pub state: Option<Sym>,
+    /// Files from here on belong to the page library. Handler bodies keep their original file.
+    pub page_start: usize,
     /// Whether each Float result is rounded to 32 bits, which `const FLOAT_BITS = 32;` asks for.
     pub single: bool,
 }
@@ -1038,8 +1040,27 @@ impl<'a> Program<'a> {
     }
 }
 
+pub fn handler_error(f: &Func, names: &Names) -> Option<Error> {
+    let mut handler = false;
+    html::handlers(&f.body, &mut |_| handler = true);
+    handler.then(|| {
+        let n = names.get(f.name);
+        Error { line: f.line, msg: format!("`{n}` {}, so it can't have handlers. Put them in a function without", if f.types.is_empty() { "gets a function" } else { "has type parameters" }) }
+    })
+}
+
 /// Each error comes with the index of its file.
 pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, references: bool) -> Result<Program<'a>, Vec<(usize, Error)>> {
+    let mut p = check_types(files, names, state, references)?;
+    if p.tables.init.iter().any(Option::is_some) {
+        crate::tables::evaluate(&mut p).map_err(|e| vec![e])?;
+    }
+    Ok(p)
+}
+
+/// The first pass over a page needs the types of constants, but cannot run
+/// them yet. Even a constant of type string can call view and make a handler.
+pub fn check_types<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, references: bool) -> Result<Program<'a>, Vec<(usize, Error)>> {
     let mut errors = vec![];
     let mut p = Program {
         funcs: Grow::default(),
@@ -1075,6 +1096,7 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
         counts: RefCell::default(),
         captures: RefCell::default(),
         state,
+        page_start: files.iter().position(|f| f.file.is_some()).unwrap_or(files.len()),
         single: false,
     };
     for (i, b) in BUILTINS.iter().enumerate() {
@@ -1210,11 +1232,8 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
     // With types that stand for all others first, which finds most mistakes where they are.
     for ((fi, g), all) in p.generics.iter().zip(&stand_ins) {
         let Generic::Func(f) = g else { continue };
-        let mut handler = false;
-        html::handlers(&f.body, &mut |_| handler = true);
-        if handler {
-            let n = names.get(f.name);
-            errors.push((*fi, Error { line: f.line, msg: format!("`{n}` {}, so it can't have handlers. Put them in a function without", if f.types.is_empty() { "gets a function" } else { "has type parameters" }) }));
+        if let Some(e) = handler_error(f, names) {
+            errors.push((*fi, e));
             continue;
         }
         for types in all {
@@ -1276,9 +1295,6 @@ pub fn check<'a>(files: &[&'a File], names: &'a Names, state: Option<Sym>, refer
     }
     if !errors.is_empty() {
         return Err(errors);
-    }
-    if p.tables.init.iter().any(Option::is_some) {
-        crate::tables::evaluate(&mut p).map_err(|e| vec![e])?;
     }
     Ok(p)
 }
@@ -1453,7 +1469,43 @@ impl<'p, 'a> Checker<'p, 'a> {
             return err(e.line, format!("{what} should be int, but it is number. Round it, as in `Math.floor(x)`"));
         }
         self.fits(t, want, e.line, what)?;
-        empty_as(e, want)
+        self.empty_as(e, want)
+    }
+    /// A later value can tell us what an empty collection holds. Every choice
+    /// and spread that produces it needs that type to get its own registers.
+    fn empty_as(&self, e: &Expr, ty: Ty) -> Res<()> {
+        if self.dead_tail || e.ty.get() != Ty::Empty || !matches!(ty, Ty::List(_) | Ty::Map(_)) {
+            return Ok(());
+        }
+        match &e.kind {
+            Kind::List(_) if matches!(ty, Ty::Map(_)) => return err(e.line, "an empty map is `{}`".into()),
+            Kind::Object(..) if matches!(ty, Ty::List(_)) => return err(e.line, "an empty list is `[]`".into()),
+            Kind::List(items) => {
+                for x in items {
+                    self.empty_as(x, ty)?;
+                }
+            }
+            Kind::Spread(x) => self.empty_as(x, ty)?,
+            Kind::If(_, a, Some(b)) => {
+                self.empty_block(a, ty)?;
+                self.empty_block(b, ty)?;
+            }
+            Kind::Block(b) => self.empty_block(b, ty)?,
+            Kind::Match(_, arms) => {
+                for arm in arms {
+                    self.empty_block(&arm.body, ty)?;
+                }
+            }
+            _ => {}
+        }
+        e.ty.set(ty);
+        Ok(())
+    }
+    fn empty_block(&self, b: &Block, ty: Ty) -> Res<()> {
+        if let Some(e) = b.tail.as_ref().filter(|_| b.first_exit().is_none()) {
+            self.empty_as(e, ty)?;
+        }
+        Ok(())
     }
     /// What `a.n(...)` calls, and with which arguments.
     fn spaced<'e>(&self, n: Sym, args: &'e [Expr]) -> (Sym, &'e [Expr]) {
@@ -1514,10 +1566,9 @@ impl<'p, 'a> Checker<'p, 'a> {
         let t = match &b.tail {
             Some(e) if ends => {
                 // Keep the type hint, but never generate code for an arrow in a dead tail.
-                let old = (self.dead_tail, self.of.take());
-                self.dead_tail = true;
+                let old = std::mem::replace(&mut self.dead_tail, true);
                 let result = self.expr(e, want);
-                (self.dead_tail, self.of) = old;
+                self.dead_tail = old;
                 result?
             }
             Some(e) => self.expr(e, want)?,
@@ -1885,7 +1936,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                     self.fits(Ty::Empty, b, arm.line, "an earlier arm")?;
                     if b != Ty::Empty {
                         for earlier in &arms[..i] {
-                            empty_block(&earlier.body, b)?;
+                            self.empty_block(&earlier.body, b)?;
                         }
                     }
                     b
@@ -2075,8 +2126,12 @@ impl<'p, 'a> Checker<'p, 'a> {
             }
         }
     }
+    /// A dead tail still has a caller for messages and references, but makes no code.
+    fn live_caller(&self) -> Option<(bool, usize)> {
+        self.of.filter(|_| !self.dead_tail)
+    }
     fn depends_on(&self, s: u32) {
-        if let Some((test, i)) = self.of {
+        if let Some((test, i)) = self.live_caller() {
             self.p.inferred.borrow_mut().push((test, i, s));
         }
     }
@@ -2492,7 +2547,7 @@ impl<'p, 'a> Checker<'p, 'a> {
         if let (Some((_, n)), Kind::Component(..)) = (changed.first(), &e.kind) {
             return err(e.line, format!("this changes `{}`, and a page can't change while it is shown", p.names.get(*n)));
         }
-        if let Some((test, i)) = self.of {
+        if let Some((test, i)) = self.live_caller() {
             let made = p.func_for(k, types, e.line)?;
             e.made.set(made as u32);
             self.reference(e.line, Global::Func(made));
@@ -2633,7 +2688,7 @@ impl<'p, 'a> Checker<'p, 'a> {
     /// The struct for `x => value` if this looked at it before, with the same types around it.
     fn again(&mut self, e: &Expr, want: &[(Ty, bool)], gives: Option<Ty>) -> Res<Option<Ty>> {
         let p = self.p;
-        let (Some(_), Some(value)) = (self.of, p.written(e)) else { return Ok(None) };
+        let (Some(_), Some(value)) = (self.live_caller(), p.written(e)) else { return Ok(None) };
         let t = value.ty.get();
         let g = p.as_given(t).unwrap();
         let same = |v: &(Sym, Ty, bool)| self.vars.iter().rev().find(|x| x.0 == v.0).is_some_and(|x| x.1 == v.1);
@@ -2650,7 +2705,7 @@ impl<'p, 'a> Checker<'p, 'a> {
     /// `None` if no code comes from this.
     fn give(&mut self, e: &Expr, f: Function, want: Vec<(Ty, bool)>, gives: Ty) -> Res<Option<Ty>> {
         let p = self.p;
-        let Some(of @ (test, i)) = self.of else { return Ok(None) };
+        let Some(of @ (test, i)) = self.live_caller() else { return Ok(None) };
         let (params, body, taken, uses, name) = match f {
             Function::Known(t) => {
                 p.calls.borrow_mut().extend(p.as_given(t).and_then(|g| g.func).map(|f| (test, i, f)));
@@ -2757,7 +2812,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 self.value(a, q.0, "this argument")?;
             }
         }
-        if let (Some((test, i)), Some(f)) = (self.of, g.func) {
+        if let (Some((test, i)), Some(f)) = (self.live_caller(), g.func) {
             p.calls.borrow_mut().push((test, i, f));
             p.write(e, Expr::new(e.line, Kind::Call(n, all)));
         }
@@ -2960,7 +3015,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 let list = p.types.list_of(item);
                 // What was empty before the first item is of the same type.
                 for (x, l) in empty {
-                    empty_as(l, list)?;
+                    self.empty_as(l, list)?;
                     x.ty.set(l.ty.get());
                 }
                 list
@@ -3046,7 +3101,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                 }
                 if ta == Ty::Empty && matches!(tb, Ty::List(_) | Ty::Map(_)) {
                     ta = tb;
-                    empty_as(a, tb)?;
+                    self.empty_as(a, tb)?;
                 }
                 match (ta, tb) {
                     (Ty::Int, Ty::Int) if *op == Op::Div && !whole => {
@@ -3107,7 +3162,7 @@ impl<'p, 'a> Checker<'p, 'a> {
                     self.fits(ta, tb, e.line, "the first branch")?;
                     if ta == Ty::Empty && matches!(tb, Ty::List(_) | Ty::Map(_)) {
                         // Now we know whether this needs [] or {}.
-                        empty_block(a, tb)?;
+                        self.empty_block(a, tb)?;
                     }
                     return Ok(tb);
                 }
@@ -3170,6 +3225,12 @@ impl<'p, 'a> Checker<'p, 'a> {
             Kind::Handler(h) => {
                 if p.page_type("Handler") == Ty::Unit {
                     return err(e.line, "`() => ...` only works in HTML, as in `<button onClick={() => app.count++}>`".into());
+                }
+                if self.constant > 0 {
+                    return err(e.line, "a handler in a constant needs a function of its own. Put the HTML in a function and call it here".into());
+                }
+                if self.owner == "this handler" {
+                    return err(e.line, "a handler can't contain another handler. Put the HTML in a separate function".into());
                 }
                 let mut used = vec![];
                 for (n, x) in &h.captures {
@@ -3396,43 +3457,6 @@ fn apart(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
-}
-
-/// A later value can tell us what an empty collection holds. Every choice
-/// and spread that produces it needs that type to get its own registers.
-fn empty_as(e: &Expr, ty: Ty) -> Res<()> {
-    if e.ty.get() != Ty::Empty || !matches!(ty, Ty::List(_) | Ty::Map(_)) {
-        return Ok(());
-    }
-    match &e.kind {
-        Kind::List(_) if matches!(ty, Ty::Map(_)) => return err(e.line, "an empty map is `{}`".into()),
-        Kind::Object(..) if matches!(ty, Ty::List(_)) => return err(e.line, "an empty list is `[]`".into()),
-        Kind::List(items) => {
-            for x in items {
-                empty_as(x, ty)?;
-            }
-        }
-        Kind::Spread(x) => empty_as(x, ty)?,
-        Kind::If(_, a, Some(b)) => {
-            empty_block(a, ty)?;
-            empty_block(b, ty)?;
-        }
-        Kind::Block(b) => empty_block(b, ty)?,
-        Kind::Match(_, arms) => {
-            for arm in arms {
-                empty_block(&arm.body, ty)?;
-            }
-        }
-        _ => {}
-    }
-    e.ty.set(ty);
-    Ok(())
-}
-fn empty_block(b: &Block, ty: Ty) -> Res<()> {
-    if let Some(e) = b.tail.as_ref().filter(|_| b.first_exit().is_none()) {
-        empty_as(e, ty)?;
-    }
-    Ok(())
 }
 
 /// Turns an int into a number where it is used.

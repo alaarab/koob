@@ -783,3 +783,33 @@ function afterNested(k: int): int {
 test("an unreachable list needs no item type", () => {
   expect(afterNested(0) == 1 && afterNested(1) == 9)
 })
+
+function afterChoice(k: int, c: boolean, m: Record<string, int>): int {
+  const x = match (k) { 0 => { return 9; c ? [...[]] : m }, _ => m }
+  return x.length
+}
+function afterMatch(k: int, m: Record<string, int>): int {
+  const x = match (k) { 0 => { return 9; match (k) { 0 => [], _ => m } }, _ => m }
+  return x.length
+}
+function takeSecond<T>(a: T, b: T): T { return b }
+function beforeCall(m: Record<string, int>): Record<string, int> { return m; takeSecond([...[]], m) }
+test("a later value gives no type to an empty list after return", () => {
+  const m: Record<string, int> = { a: 3 }
+  expect(afterChoice(0, true, m) == 9 && afterChoice(1, true, m) == 1)
+  expect(afterMatch(0, m) == 9 && afterMatch(1, m) == 1)
+  expect(beforeCall(m)["a"] == 3)
+})
+
+function twiceAfter(x: int): int { return x * 2 }
+function applyAfter<T>(x: T, f: (x: T) => T): T { return f(x) }
+function afterArrow(k: int): int {
+  const a = match (k) {
+    0 => { return applyAfter(3, twiceAfter); applyAfter(4, x => x + k) }
+    _ => applyAfter(5, x => x + k)
+  }
+  return applyAfter(a, x => x * 10)
+}
+test("an arrow after an unreachable arrow still runs", () => {
+  expect(afterArrow(0) == 6 && afterArrow(1) == 60)
+})

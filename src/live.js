@@ -26,7 +26,9 @@ function advance() {
   const i = log[now];
   // If the code fails, this step is the one to try again.
   broken = true;
-  wasm.update(...i, STEP);
+  // Spreading before STEP builds another argument array on every replayed tick.
+  wasm.update(i[0], i[1], i[2], i[3], i[4], i[5], i[6], i[7], i[8], i[9],
+    i[10], i[11], i[12], i[13], i[14], i[15], STEP);
   broken = false;
   now++;
   if (now % every === 0 && saved[saved.length - 1].at < now) {
@@ -177,7 +179,10 @@ frame = t => {
 };
 
 async function change(game) {
-  const next = await load(game.wasm);
+  // Decode the whole module at once in browsers that support it.
+  const next = Uint8Array.fromBase64
+    ? (await WebAssembly.instantiate(Uint8Array.fromBase64(game.wasm), { env })).instance.exports
+    : await load(game.wasm);
   await get(game.pictures);
   wasm = next;
   ({ width: WIDTH, height: HEIGHT, locs: LOCS, files: FILES } = game);

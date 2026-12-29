@@ -1,5 +1,14 @@
 # Changes
 
+## 0.1.10
+
+- `koob play` can send the game back sooner by rebuilding only the functions that changed.
+  We compared median times with 0.1.9 on one Linux computer using the tower game, Rocks and Squeeze. For edits we measured from saving to getting the game back.
+  - On one core in the tower game, switching from `Math.sin` to `Math.cos` took 5 ms instead of 28 ms. Adding `Math.floor` took 5 ms instead of 84 ms.
+  - A whole rebuild can take longer. On one core, new label text in the tower game took 85 ms instead of 77 ms. In Rocks, adding a field to the game state took 144 ms instead of 125 ms. Opening the first page took 149 ms instead of 136 ms.
+  - On one core, adding the first `line()` in the tower game went from 39 ms to 7 ms. The extra 1,687 bytes are only in `koob play`. Built games stay the same size.
+- **Fixed.** Koob lets constants call `view`, reports invalid page state types and misplaced handlers without crashing, restores test advice and `koob map` references after `return`, and, when checking unreachable empty collections, accepts them again where only a later value says what they hold.
+
 ## 0.1.9
 
 **Before you update from 0.1.7**

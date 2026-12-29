@@ -1,5 +1,5 @@
 //! Objects for the last live page. A change to numbers alone keeps the work running.
-//! Background compilers read and write pipes, so stopping play leaves no files.
+//! Use pipes when possible. Some linkers need files even for a background build.
 use super::SHARED;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -41,14 +41,14 @@ impl Piece {
         cmd.args(SHARED).args(["--target=wasm32", "-mbulk-memory", "-nostdlib", "-c", "-", "-o", "-"]);
         if self.direct { cmd.arg("-mmutable-globals"); }
         if background.is_some() && self.optimize { cmd.arg("-O1"); }
-        let bytes = run(cmd, self.code.as_bytes(), background)?;
+        let bytes = run(cmd, self.code.as_bytes(), background, None)?;
         let target = if self.optimize && background.is_none() { &self.quick } else { &self.object };
         let _ = target.set(bytes);
         Some(())
     }
 }
 
-fn run(mut cmd: Command, data: &[u8], background: Option<&Mutex<Work>>) -> Option<Vec<u8>> {
+fn run(mut cmd: Command, data: &[u8], background: Option<&Mutex<Work>>, file: Option<&Path>) -> Option<Vec<u8>> {
     if background.is_some() {
         #[cfg(unix)]
         {
@@ -94,14 +94,14 @@ fn run(mut cmd: Command, data: &[u8], background: Option<&Mutex<Work>>) -> Optio
         let at = w.running.iter().position(|c| c.id() == id)?;
         w.running.swap_remove(at)
     };
-    if child.wait().ok()?.success() && written.is_ok() && read.is_ok() && !bytes.is_empty() {
-        Some(bytes)
-    } else { None }
+    if !child.wait().ok()?.success() || written.is_err() || read.is_err() { return None; }
+    if let Some(path) = file { bytes = std::fs::read(path).ok()?; }
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 // Send the objects as one ar archive. With --whole-archive there is no
 // need for a symbol index, or files to clean up if play is killed.
-fn link(linker: &Path, pieces: &[Arc<Piece>], work: &Mutex<Work>) -> Option<Vec<u8>> {
+fn pipe(linker: &Path, pieces: &[Arc<Piece>], work: &Mutex<Work>) -> Option<Vec<u8>> {
     let mut archive = b"!<arch>\n".to_vec();
     for (i, piece) in pieces.iter().enumerate() {
         let bytes = piece.object.get()?;
@@ -111,7 +111,40 @@ fn link(linker: &Path, pieces: &[Arc<Piece>], work: &Mutex<Work>) -> Option<Vec<
     }
     let mut cmd = super::wasm_linker(linker);
     cmd.args(["--export=__stack_pointer", "--whole-archive", "/dev/stdin", "-o", "-"]);
-    run(cmd, &archive, Some(work))
+    run(cmd, &archive, Some(work), None)
+}
+
+pub(super) fn trace(message: &str) {
+    if std::env::var_os("KOOB_LIVE_ROUTE").is_some() { eprintln!("base: {message}"); }
+}
+
+fn link(linker: &Path, pieces: &[Arc<Piece>], work: &Mutex<Work>) -> Option<Vec<u8>> {
+    if pieces.iter().any(|p| p.object.get().is_none()) {
+        trace("background compilation failed");
+        return None;
+    }
+    if cfg!(unix) && std::env::var_os("KOOB_LIVE_FILES").is_none() {
+        if let Some(bytes) = pipe(linker, pieces, work).filter(|b| wasmparser::validate(b).is_ok()) {
+            return Some(bytes);
+        }
+        if work.lock().unwrap().stopped { return None; }
+        trace("pipe link failed, retrying with files");
+    }
+    trace("linking through files");
+    let bytes = crate::objects::temporary(|dir| {
+        let mut cmd = super::wasm_linker(linker);
+        cmd.arg("--export=__stack_pointer");
+        for (i, piece) in pieces.iter().enumerate() {
+            let path = dir.join(format!("{i}.o"));
+            std::fs::write(&path, piece.object.get()?).ok()?;
+            cmd.arg(path);
+        }
+        let wasm = dir.join("game.wasm");
+        cmd.arg("-o").arg(&wasm);
+        run(cmd, &[], Some(work), Some(&wasm))
+    }).ok().flatten().filter(|b| wasmparser::validate(b).is_ok());
+    if bytes.is_none() { trace("file link failed"); }
+    bytes
 }
 
 impl Groups {
@@ -158,7 +191,7 @@ impl Groups {
     pub(super) fn build(&mut self, tool: blake3::Hash, direct: bool, files: Vec<String>, linker: &Path, wasm: &Path) -> bool {
         self.stop();
         self.finish = None;
-        self.linker = (direct && cfg!(unix)).then(|| linker.to_owned());
+        self.linker = direct.then(|| linker.to_owned());
         let count = files.len();
         let same = self.tool.replace(tool) == Some(tool) && self.pieces.len() == count;
         // Count changes separately from compilation still outstanding. In

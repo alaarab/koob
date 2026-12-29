@@ -423,14 +423,12 @@ impl Wasm {
         let (send, receive) = std::sync::mpsc::channel();
         self.pending = Some((game, receive));
         self.groups.on_link(move |mut bytes| {
-            if wasm_key("", 0, &[]).map(|t| t.2) != Some(tool) { return; }
-            let Some(symbols) = direct::Symbols::read(&mut bytes) else { return };
-            let Some(offset) = settings_offset(&bytes, &settings) else { return };
-            if wasmparser::validate(&bytes).is_err() { return; }
+            if wasm_key("", 0, &[]).map(|t| t.2) != Some(tool) { return groups::trace("tools changed"); }
+            let Some(symbols) = direct::Symbols::read(&mut bytes) else { return groups::trace("invalid symbols") };
+            let Some(offset) = settings_offset(&bytes, &settings) else { return groups::trace("missing settings") };
+            if wasmparser::validate(&bytes).is_err() { return groups::trace("invalid optimized game"); }
             let ready = Optimized { symbols, bytes, offset };
-            if send.send(ready).is_ok() && std::env::var_os("KOOB_LIVE_ROUTE").is_some() {
-                eprintln!("base: ready");
-            }
+            if send.send(ready).is_ok() { groups::trace("ready"); }
         });
     }
 
@@ -567,7 +565,7 @@ impl Page {
 
         // Retry from the program so even the attributes and extra exports
         // are gone. Only the ordinary build should report compiler errors.
-        if std::env::var_os("KOOB_LIVE_ROUTE").is_some() { eprintln!("base: direct link failed, retrying ordinary page"); }
+        groups::trace("direct link failed, retrying ordinary page");
         cache.rejected = Some(wasm_key("", 0, &[]).map(|t| t.2));
         let mut plain = None;
         p.checked(|prog| {

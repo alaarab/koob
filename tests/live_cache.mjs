@@ -136,8 +136,9 @@ esac
 case "${tool} $*" in
   "wasm-ld "*--whole-archive*)
     echo linking >> "$LOG"
+    if test -n "$NO_PIPE"; then exit 1; fi
     if test -n "$HOLD"; then
-      for i in $(seq 1 300); do
+      for i in $(seq 1 1200); do
         test -f "$HOLD" && break
         sleep 0.05
       done
@@ -190,7 +191,24 @@ function draw(w: int) uses Canvas { clear(w) }
     await ordinary(8);
     assert.equal(readFileSync(refused, "utf8"), "rejected\n");
     assert(!errors.includes("unsupported stack export"));
-    const adaptive = await play("adaptive", options);
+    for (const id of ["files", "retry"]) {
+      let events = "";
+      const game = await play(id, {
+        ...options, LOG: join(root, id + "-log"), KOOB_LIVE_ROUTE: "1",
+        ...(id === "files" ? { KOOB_LIVE_FILES: "1" } : { NO_PIPE: "1" }),
+      }, small("+"));
+      servers.at(-1).stderr.on("data", chunk => events += chunk);
+      await game(12);
+      await waitFor(() => events.includes("base: ready"), id);
+      assert(events.includes("base: linking through files"), events);
+      assert.equal(events.includes("pipe link failed"), id === "retry");
+      saveSmall(id, "-");
+      await game(8);
+      await waitFor(() => events.includes("base: optimized") && events.includes("route: direct"), id + " edit");
+    }
+    const adaptive = await play("adaptive", { ...options, KOOB_LIVE_ROUTE: "1" });
+    let events = "";
+    servers.at(-1).stderr.on("data", chunk => events += chunk);
     await adaptive(16);
     assert(log().startsWith("whole\n"));
     for (let i = 0; i < 300; i++) {
@@ -314,16 +332,8 @@ function draw(w: int) uses Canvas { clear(score(w)) }
       const mod = new WebAssembly.Module(Buffer.from(bytes, "base64"));
       assert(!WebAssembly.Module.exports(mod).some(e => e.name.startsWith("rule")));
     };
-    const readyAfter = async start => {
-      let previous = "";
-      await waitFor(() => {
-        const work = log().slice(start);
-        const stable = previous === work;
-        previous = work;
-        return stable && work.includes("ready") && work.match(/piece/g).length === work.match(/ready/g).length;
-      }, "rule objects");
-    };
-    const beforeRule = log().length;
+    const readyAfter = start => waitFor(() => events.slice(start).includes("base: ready"), "optimized link");
+    const beforeRule = events.length;
     await rule("+", 2, 14);
     await readyAfter(beforeRule);
     const builtRule = log();
@@ -359,7 +369,7 @@ function draw(w: int) uses Canvas { clear(int(${expression})) }
       renameSync(source + ".tmp", source);
       await adaptive(expected);
     };
-    const beforeDecimal = log().length;
+    const beforeDecimal = events.length;
     await decimal("w / 2", 5);
     await readyAfter(beforeDecimal);
     const builtDecimal = log();

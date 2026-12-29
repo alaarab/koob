@@ -50,7 +50,13 @@ const NO_EFFECT: [&str; 4] = ["list_eq", "rows_eq", "hash_list", "last"];
 /// Optimizes all of a program's functions, and leaves out the ones that no code calls any
 /// more. `needed` says which have to stay.
 pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body], needed: impl Fn(usize) -> bool, share: bool) -> (Vec<Body>, Vec<usize>) {
-    with_memo(p, locs, funcs, bodies, tests, needed, share, None)
+    let (mut bodies, funcs) = with_memo(p, locs, funcs, bodies, tests, needed, share, None);
+    // Only native executables get a second version of a relative window.
+    // Live code expands short loops directly while emitting instructions.
+    if share && std::env::var_os("SKIP_OPTIMIZER").is_none() {
+        bodies.iter_mut().for_each(neighbors::relative);
+    }
+    (bodies, funcs)
 }
 
 pub fn with_memo(

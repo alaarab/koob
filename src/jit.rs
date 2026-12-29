@@ -369,6 +369,8 @@ pub struct Embed {
 
 #[cfg(test)]
 thread_local! {
+    static EXPANDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SAVED_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -594,7 +596,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
         locs = kernel.locs;
         (kernel.bodies, kernel.funcs)
     } else {
-        opt::program(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable)
+        opt::with_memo(p, &mut locs, funcs, bodies, &mut test_bodies, |_| tests.is_empty(), !callable, None)
     };
     if let Some(pr) = &mut profile { pr.first_call = locs.0.len() as u32; }
     let funcs = &kept[..];
@@ -733,7 +735,7 @@ fn compile_inner(p: &Program, funcs: &[usize], tests: &[usize], optimize: bool, 
             b.func.params.ensure_base_srcloc(SourceLoc::new(0));
             let pairs = funcs.get(k).filter(|&&i| i >= p.funcs.len()).map(|_| pairs::Uses::new(body));
             let guards = optimize && profile.is_none();
-            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, uses: None, frames: HashMap::new(), guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, until: false, left: None, left_at: 0, lengths: HashMap::new(), run, profile: profile.as_deref_mut(), place: None };
+            let mut g = Gen { b, output, pairs, module: &mut module, p, ids: &ids, data: &mut data, refs: HashMap::new(), vars, body, literals: None, uses: None, extra: 384, frames: HashMap::new(), guards, choices: None, loops: vec![], line, watch, quick_push, counted: false, until: false, left: None, left_at: 0, lengths: HashMap::new(), run, profile: profile.as_deref_mut(), place: None };
             if funcs.get(k).is_some_and(|i| helped.contains(i)) && profile::calls_runtime(body) {
                 g.find_place();
             }
@@ -838,6 +840,8 @@ struct Gen<'x, 'p, 'a> {
     body: &'x Body,
     literals: Option<Vec<Option<i64>>>,
     uses: Option<Rc<conditions::Uses>>,
+    /// How much more code short loops may add to this function.
+    extra: usize,
     /// Whether small choices may run without a branch, and what that needs to know, once there is one.
     guards: bool,
     choices: Option<Facts>,
@@ -877,6 +881,30 @@ enum Watch {
 mod scan;
 
 const HEADER: i32 = 32;
+
+// Keep an extra value live across growth only in straight runs of code.
+// A loop exit is fine. Other branches can put more pressure on registers.
+fn direct_pushes(code: &[Inst]) -> bool {
+    code.iter().all(|x| match x {
+        Inst::If(_, yes, no) => matches!((&yes[..], &no[..]), ([], [Inst::Break]) | ([Inst::Break], [])),
+        _ => true,
+    })
+}
+
+// Match after reservation, which can replace the whole sequence with extend.
+// A spread may save the returned list only after writing its new item.
+fn pushed_index(new: R, rest: &[Inst]) -> Option<(R, usize)> {
+    let (saved, count) = match rest.first()? {
+        Inst::Copy(dst, src) if *src == new => (*dst, 1),
+        Inst::Store(_, _, src) if *src == new => (new, 1),
+        Inst::Runtime(_, "last", ..) => (new, 0),
+        _ => return None,
+    };
+    let [Inst::Runtime(Some(index), "last", of, _), Inst::KnownItem(_, list, slot, size), ..] = &rest[count..] else { return None };
+    // Wider records already keep several values live across the call to grow.
+    let same = |r| r == new || r == saved;
+    (same(of[0]) && same(*list) && slot == index && *size <= 8).then_some((*index, count))
+}
 
 impl Gen<'_, '_, '_> {
     /// What is in a register. A Float has 64 bits, also if the register has 32.
@@ -1008,7 +1036,7 @@ impl Gen<'_, '_, '_> {
     }
     // Same guard as rt_push. A single owner and a spare slot are both
     // necessary. Shared lists, literals and full blocks go to the runtime.
-    fn push(&mut self, args: &[Value], out: R) {
+    fn push(&mut self, args: &[Value], out: R) -> Value {
         let (list, flags) = (args[0], MemFlagsData::trusted());
         let count = self.b.ins().load(I64, flags, list, 0);
         let len = self.b.ins().load(I64, flags, list, 8);
@@ -1028,6 +1056,7 @@ impl Gen<'_, '_, '_> {
         self.call(self.ids.runtime["push"], args, &[out]);
         self.b.ins().jump(after, &[]);
         self.b.switch_to_block(after);
+        len
     }
     fn item(&mut self, list: Value, i: Value, size: u32) -> Value {
         #[cfg(test)]
@@ -1053,6 +1082,7 @@ impl Gen<'_, '_, '_> {
         self.code(moved.as_deref().unwrap_or(code));
     }
     fn code(&mut self, code: &[Inst]) {
+        let direct = std::cell::LazyCell::new(|| direct_pushes(code));
         let mut tests = if self.profile.is_none() && code.iter().any(|i| matches!(i, Inst::If(..))) { self.uses().tests(code) } else { vec![] };
         let mut at = 0;
         while at < code.len() {
@@ -1062,11 +1092,96 @@ impl Gen<'_, '_, '_> {
             } else if let Some((_, end, test)) = tests.pop_if(|t| t.0 == at) {
                 self.inst(&code[end], Some(&test));
                 at = end + 1;
+            } else if at > 0 && matches!(code[at], Inst::Loop(..)) && self.expand(&code[at - 1], &code[at]) {
+                at += 1;
+            } else if let Inst::Runtime(Some(out), "push", args, site) = &code[at] {
+                // Extra blocks for individual pushes cost too much outside loops.
+                if self.quick_push && !self.loops.is_empty() {
+                    let args = self.get_all([args[0], args[1]]);
+                    let previous = self.b.srcloc();
+                    self.b.set_srcloc(SourceLoc::new(*site));
+                    let len = self.push(&args, *out);
+                    self.b.set_srcloc(previous);
+                    if let Some((index, saved)) = pushed_index(*out, &code[at + 1..]).filter(|_| *direct) {
+                        // Only the integer survives growth. Save and index the new pointer.
+                        if saved == 1 { self.inst(&code[at + 1], None); }
+                        self.set(index, len);
+                        #[cfg(test)]
+                        SAVED_INDEX.set(SAVED_INDEX.get() + 1);
+                        at += saved + 1;
+                    }
+                } else {
+                    self.inst(&code[at], None);
+                }
+                at += 1;
             } else {
                 self.inst(&code[at], None);
                 at += 1;
             }
         }
+    }
+    // Leave the shared IR intact. The native compiler chooses its own unrolling,
+    // and profiling and pre-counted loops need their original control flow.
+    fn expand(&mut self, init: &Inst, inst: &Inst) -> bool {
+        let Inst::Loop(code, at) = inst else { return false };
+        if !self.guards || self.counted || self.until || self.extra == 0 || code.len() > 32 {
+            return false;
+        }
+        let head = usize::from(matches!(code.first(), Some(Inst::Int(..))));
+        let [Inst::Bin(ir::Bin::Lt, c, i, end, _), Inst::If(test, yes, no), work @ .., Inst::Copy(dst, next)]
+            = &code[head..] else { return false };
+        if c != test || !yes.is_empty() || !matches!(no[..], [Inst::Break]) || i != dst {
+            return false;
+        }
+        let Some(by) = work.iter().find_map(|x| match x {
+            Inst::Bin(ir::Bin::AddFast | ir::Bin::Add, r, a, b, _) if r == next && a == i => Some(*b),
+            _ => None,
+        }) else { return false };
+        // The initializer and final copy must be the only writes to i.
+        // No path through the round can change its step or limit.
+        let uses = self.uses();
+        if uses.writes[*next as usize] != 1 || uses.writes[*i as usize] != 2 {
+            return false;
+        }
+        let body = self.body;
+        let numbers = self.literals.get_or_insert_with(|| {
+            let mut values = vec![None; body.regs.len()];
+            opt::each(&body.code, &mut |x| if let Inst::Int(r, n) = *x {
+                if uses.writes[r as usize] == 1 { values[r as usize] = Some(n); }
+            });
+            values
+        });
+        let start = match *init {
+            Inst::Int(r, n) if r == *i => Some(n),
+            Inst::Copy(r, a) if r == *i => numbers[a as usize],
+            _ => None,
+        };
+        let (Some(mut n), Some(end), Some(by)) = (start, numbers[*end as usize], numbers[by as usize]) else { return false };
+        if by <= 0 { return false }
+        let mut turns = 0;
+        while n < end {
+            if turns == 8 { return false }
+            let Some(next) = n.checked_add(by) else { return false };
+            n = next;
+            turns += 1;
+        }
+        if turns < 2 { return false }
+        // Reads stay in order, even those in short-circuited conditions. No
+        // speculative loads, stores, calls or jumps out of an expanded round.
+        let mut plain = true;
+        opt::each(work, &mut |x| plain &= matches!(x, Inst::Bin(..) | Inst::Un(..) | Inst::Copy(..)
+            | Inst::Int(..) | Inst::Float(..) | Inst::If(..) | Inst::KnownItem(..) | Inst::Item(..) | Inst::Load(..)));
+        let cost = opt::size(code) * (turns - 1);
+        if !plain || cost > 128 || cost > self.extra { return false }
+        self.extra -= cost;
+        #[cfg(test)]
+        EXPANDED.set(EXPANDED.get() + turns);
+        for turn in 0..=turns {
+            self.step(*at);
+            self.code(&code[..head + 1]);
+            if turn != turns { self.part(&code[head + 2..]); }
+        }
+        true
     }
     /// Run complete groups of vectors. A worker can start at an odd index,
     /// so even an aligned list needs unaligned vector loads and stores.
@@ -1359,8 +1474,7 @@ impl Gen<'_, '_, '_> {
             Inst::Runtime(out, name, args, site) => {
                 let args: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
                 if let ("last", Some(r)) = (*name, *out) {
-                    // A push returns the list, which may have moved. Read the
-                    // new length there instead of making another runtime call.
+                    // Pop and pushes without a saved index.
                     let len = self.b.ins().load(I64, flags, args[0], 8);
                     let last = self.b.ins().iadd_imm_s(len, -1);
                     self.set(r, last);
@@ -1401,12 +1515,7 @@ impl Gen<'_, '_, '_> {
                 }
                 let previous = self.b.srcloc();
                 if self.profile.is_none() { self.b.set_srcloc(SourceLoc::new(*site)); }
-                // Adding blocks for a long sequence of individual pushes can
-                // nearly double live compilation work. Pay for them in loops only.
-                let in_loop = self.quick_push && !self.loops.is_empty();
-                if in_loop && *name == "push" {
-                    self.push(&args, out.unwrap());
-                } else if *name == "unique" && !self.loops.is_empty() && self.profile.is_none() {
+                if *name == "unique" && !self.loops.is_empty() && self.profile.is_none() {
                     let count = self.b.ins().load(I64, flags, args[0], 0);
                     let alone = self.b.ins().icmp_imm_s(IntCC::Equal, count, 1);
                     let (copy, after) = (self.b.create_block(), self.b.create_block());
@@ -1697,4 +1806,114 @@ impl Gen<'_, '_, '_> {
         };
         self.b.ins().uextend(I64, v)
     }
+}
+
+#[test]
+fn pushed_index_requires_the_returned_list() {
+    assert!(direct_pushes(&[Inst::If(0, vec![], vec![Inst::Break])]));
+    assert!(!direct_pushes(&[Inst::If(0, vec![Inst::Continue], vec![])]));
+    assert!(!direct_pushes(&[Inst::If(0, vec![Inst::Copy(1, 2)], vec![])]));
+    let last = |r| Inst::Runtime(Some(4), "last", vec![r], NO_CALL);
+    let save = || Inst::Copy(1, 3);
+    let item = || Inst::KnownItem(5, 3, 4, 8);
+    assert_eq!(pushed_index(3, &[last(3), item()]), Some((4, 0)));
+    assert_eq!(pushed_index(3, &[last(1), item()]), None);
+    assert_eq!(pushed_index(3, &[save(), last(3), item()]), Some((4, 1)));
+    assert_eq!(pushed_index(3, &[save(), last(1), item()]), Some((4, 1)));
+    assert_eq!(pushed_index(3, &[save(), last(3), Inst::KnownItem(5, 3, 4, 24)]), None);
+    assert_eq!(pushed_index(3, &[save(), last(2), item()]), None);
+    assert_eq!(pushed_index(3, &[Inst::Copy(3, 1), last(3), item()]), None);
+    assert_eq!(pushed_index(3, &[save(), save(), last(3), item()]), None);
+}
+
+#[cfg(live)]
+#[test]
+fn pushed_index_survives_growth_and_detachment() {
+    init_script();
+    let mut project = crate::project::Project::open("", false);
+    project.add("main", "function main(): int {
+        let xs: int[] = []
+        for (let i = 0; i < 64; i++) xs.push(i)
+        let rows = [xs, xs]
+        let other: int[] = []
+        for (let i = 0; i < 4096; i++) {
+            rows[0].push(i)
+            other = [...other, i + 1]
+        }
+        return rows[0][4159] + rows[1].length + other[4095]
+    }");
+    project.checked(|p| {
+        let main = crate::project::entry(p, "main").unwrap();
+        SAVED_INDEX.set(0);
+        let code = compile(p, &[main], &[], true, None);
+        // Reservation removes the first push. The nested write and spread remain.
+        assert_eq!(SAVED_INDEX.get(), 2);
+        match code.run(code.func(main), &[], 0, 16384) {
+            Outcome::Failed(why, _) => assert!(why.contains("ran out of memory"), "{why}"),
+            _ => panic!("growth must respect the memory limit"),
+        }
+        assert!(matches!(code.run(code.func(main), &[], 0, 0), Outcome::Done(8255, 0)));
+        code.free();
+    }).unwrap();
+}
+
+#[cfg(live)]
+#[test]
+fn expand_only_small_fixed_loops() {
+    let mut project = crate::project::Project::open("", false);
+    project.add("loops", "
+        function shifts(x: int): int {
+            let h = 0
+            for (let i = 0; i < 64; i += 8) h = (h ^ (x >> i & 255)) *% 31
+            return h
+        }
+        function offsets(x: int): int {
+            let h = 0
+            const ds = [3, -2, 8, -7]
+            for (const d of ds) if (d < x) h = h * 10 + d
+            return h
+        }
+        function early(x: int): int {
+            let h = 0
+            for (let i = 0; i < 4; i++) { if (i == x) break; h += i }
+            return h
+        }
+        function changing(x: int): int {
+            let h = 0
+            for (let i = 0; i < 4; i++) { if (i == x) i++; h += i }
+            return h
+        }
+        function long(x: int): int {
+            let h = x
+            for (let i = 0; i < 9; i++) h ^= i
+            return h
+        }
+        function varying(x: int): int {
+            let h = 0
+            for (let i = 0; i < x; i++) h += i
+            return h
+        }
+        function overflow(x: int): int {
+            let h = x
+            for (let i = 9223372036854775802; i < 9223372036854775807; i += 2) h ^= i
+            return h
+        }");
+    project.checked(|p| {
+        for (name, turns) in [("shifts", 8), ("offsets", 4), ("early", 0), ("changing", 0), ("long", 0), ("varying", 0), ("overflow", 0)] {
+            let i = crate::project::entry(p, name).unwrap();
+            EXPANDED.set(0);
+            compile(p, &[i], &[], false, None).free();
+            assert_eq!(EXPANDED.get(), 0);
+            compile(p, &[i], &[], true, None).free();
+            assert_eq!(EXPANDED.get(), turns, "{name}");
+        }
+    }).unwrap();
+    let mut s = crate::Script::part(&project, "shifts").unwrap();
+    s.limit = 9;
+    assert!(s.call("shifts", [(-1).into()]).err().unwrap().contains("too long"));
+    s.limit = 10;
+    let expected = (0..8).fold(0_i64, |h, _| (h ^ 255).wrapping_mul(31));
+    assert_eq!(s.call("shifts", [(-1).into()]).unwrap().int(), expected);
+    let s = crate::Script::part(&project, "offsets").unwrap();
+    assert_eq!(s.call("offsets", [4.into()]).unwrap().int(), 273);
 }

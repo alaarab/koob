@@ -1,0 +1,9 @@
+[build]
+target = "wasm32-unknown-unknown"
+jobs = 6
+
+[target.wasm32-unknown-unknown]
+runner = ["python3", "page.py"]
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

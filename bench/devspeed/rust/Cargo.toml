@@ -1,0 +1,9 @@
+[package]
+name = "frost"
+edition = "2021"
+publish = false
+
+[profile.dev]
+incremental = true
+opt-level = 0
+debug = 0

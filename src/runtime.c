@@ -880,11 +880,13 @@ RT int64_t rt_cut(int64_t x, int64_t n) {
     Obj *o = OBJ(x);
     if (o->len == n) return x;
     o->len = n;
-    if (o->count > 1 || (n && (o->cap < 64 || n > o->cap / 4))) return x;
+    // `reuse` gives a list a second owner, who lets go of it after this. An empty one can still be small enough to stay.
+    if (o->cap < 64 ? n || o->count > 1 : n > o->cap / 4) return x;
     // Most of the memory would be wasted.
     int64_t size = o->desc->size, new = rt_list(VAL(o->desc), n);
     memcpy(BYTES(OBJ(new)), BYTES(o), n * size);
-    if (!framed(o)) rt_put(o);
+    if (o->count > 1) o->count--;
+    else if (!framed(o)) rt_put(o);
     return new;
 }
 // Makes room for one more item, which the caller fills in.

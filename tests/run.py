@@ -934,6 +934,38 @@ os.execv(sys.argv[1], sys.argv[1:])
     return f"stops at {usual / 2**30:g} GB unless told otherwise"
 
 
+def filtered_memory():
+    """A list that a filter makes short gives its memory back, wherever it is kept."""
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / f"main.{name}").write_text("""
+type Row = { xs: int[] }
+function short(n: int): int[] {
+  let xs: int[] = []
+  for (let j = 0; j < 100000; j++) xs.push(j)
+  xs = xs.filter(x => x < n)
+  return xs
+}
+function main() uses Console {
+  for (let n = 0; n < 2; n++) {
+    let rows: Row[] = []
+    let kept: int[][] = []
+    for (let i = 0; i < 200; i++) rows.push({ xs: [] })
+    for (const row of rows) {
+      for (let j = 0; j < 100000; j++) row.xs.push(j)
+      row.xs = row.xs.filter(x => x < n)
+      kept.push(short(n))
+    }
+    console.log(rows[199].xs.length, kept[199].length, rows[0].xs == kept[0])
+  }
+}
+""")
+        run(compiler, "build", d, "-o", f"{d}/native")
+        for cmd in ([compiler, "run", d], [f"{d}/native"]):
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, "MAX_MEMORY": "0.125"})
+            assert (r.returncode, r.stdout) == (0, "0 0 true\n1 1 true\n"), (cmd, r)
+    return "400 short lists that were long fit into 0.125 GB"
+
+
 def many_arms():
     """A flat match still has a long chain of branches when the compiler emits it."""
     with tempfile.TemporaryDirectory() as folder:
@@ -1274,6 +1306,7 @@ jobs["cached runtime"] = cached_runtime
 jobs["an executable in pieces"] = in_pieces
 jobs["a program that runs out of stack"] = out_of_stack
 jobs["a program that runs out of memory"] = memory
+jobs["memory of filtered lists"] = filtered_memory
 def new():
     with tempfile.TemporaryDirectory() as d:
         run(compiler, "new", f"{d}/app")

@@ -252,7 +252,8 @@ impl Symbols {
                             Un::FNeg => out.push(0x9a), Un::FAbs => out.push(0x99),
                             Un::Sqrt => out.push(0x9f), Un::Floor => out.push(0x9c),
                             Un::Ceil => out.push(0x9b), Un::ToFloat => out.push(0xb9),
-                            Un::ToSingle | Un::Round => out.extend([0xb6, 0xbb]),
+                            Un::ToSingle => out.extend([0xb4, 0xbb]),
+                            Un::Round => out.extend([0xb6, 0xbb]),
                             _ => return None,
                         }
                     }

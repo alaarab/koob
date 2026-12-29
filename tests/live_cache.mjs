@@ -226,15 +226,18 @@ function draw(w: int) uses Canvas { clear(score(w)) }
       const mod = new WebAssembly.Module(Buffer.from(bytes, "base64"));
       assert(!WebAssembly.Module.exports(mod).some(e => e.name.startsWith("rule")));
     };
+    const readyAfter = async start => {
+      let previous = "";
+      await waitFor(() => {
+        const work = log().slice(start);
+        const stable = previous === work;
+        previous = work;
+        return stable && work.includes("ready") && work.match(/piece/g).length === work.match(/ready/g).length;
+      }, "rule objects");
+    };
     const beforeRule = log().length;
     await rule("+", 2, 14);
-    let previous = "";
-    await waitFor(() => {
-      const work = log().slice(beforeRule);
-      const stable = previous === work;
-      previous = work;
-      return stable && work.includes("ready") && work.match(/piece/g).length === work.match(/ready/g).length;
-    }, "rule objects");
+    await readyAfter(beforeRule);
     const builtRule = log();
     await rule("-", 2, 6);
     await rule("-", 3, 4);
@@ -255,6 +258,26 @@ function draw(w: int) uses Canvas { clear(score(w)) }
     await rule("+", "9223372036854775807", overflow(4), "\n\n");
     await rule("+", 3, 16);
     assert.equal(log(), builtRule);
+    // An integer converted to f32 needs a different instruction from a
+    // double rounded to f32. Check finite values and NaN in the same game.
+    const decimal = async (expression, expected) => {
+      const source = join(root, "adaptive", "main." + name);
+      writeFileSync(source + ".tmp", `const FLOAT_BITS = 32
+function score(x: int): int { return x + 1 }
+function start(): int { return score(10) }
+function update(w: int, input: Input, dt: number): int { return w }
+function draw(w: int) uses Canvas { clear(int(${expression})) }
+`);
+      renameSync(source + ".tmp", source);
+      await adaptive(expected);
+    };
+    const beforeDecimal = log().length;
+    await decimal("w / 2", 5);
+    await readyAfter(beforeDecimal);
+    const builtDecimal = log();
+    await decimal("(w - w) / (w - w)", 0);
+    await decimal("w / 3", 3);
+    assert.equal(log(), builtDecimal);
   }
   const whole = await play("whole", { PIECE: "16000" });
   const original = await whole(16);

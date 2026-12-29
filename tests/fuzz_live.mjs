@@ -4,9 +4,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, parse, resolve } from "node:path";
+import { delimiter, dirname, join, parse, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 const [compiler, seed] = process.argv.slice(2);
@@ -25,7 +25,9 @@ function program(bits, round, fault) {
   const fixed = bad && round % 3 === 0;
   const index = bad && !fixed ? "xs.length" : "n % xs.length";
   const numerator = fault === "overflow" ? "(-9223372036854775807 - 1)" : "n";
-  const divisor = fault === "overflow" ? -1 : fault === "division" ? 0 : 1 + pick(9);
+  // Keep ordinary divisors distinct from the alternative 2, even
+  // when the seed picks the smallest value.
+  const divisor = fault === "overflow" ? -1 : fault === "division" ? 0 : 3 + pick(8);
   return `const FLOAT_BITS = ${bits}
 type Pair = { a: int, b: int }
 type Game = { t: int, total: int, value: number }
@@ -115,7 +117,8 @@ async function server(direct, initial) {
       renameSync(file + ".tmp", file);
     }
     const signal = AbortSignal.timeout(30000);
-    const news = await (await fetch(url + "/next?after=" + after, { signal })).json();
+    const next = async () => (await fetch(url + "/next?after=" + after, { signal })).json();
+    const news = await next() ?? await next();
     assert(news?.ok && news.built && news.version > after, news?.text);
     after = news.version;
     for (let i = 0; !routes.length && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 10));
@@ -129,6 +132,18 @@ async function server(direct, initial) {
 
 let round = 0;
 try {
+  // Both games should use the selected compiler. The direct route
+  // looks for clang on PATH and checks its real folder for wasm-ld.
+  if (process.env.CLANG) {
+    const windows = process.platform === "win32";
+    const name = windows && !process.env.CLANG.toLowerCase().endsWith(".exe") ? process.env.CLANG + ".exe" : process.env.CLANG;
+    const driver = dirname(name) !== "." || name.includes("/") ? resolve(name)
+      : process.env.PATH.split(delimiter).map(dir => join(dir, name)).find(existsSync);
+    assert(driver, "cannot find " + name);
+    if (!windows) symlinkSync(driver, join(root, "clang"));
+    process.env.CLANG = resolve(driver);
+    process.env.PATH = (windows ? dirname(driver) : root) + delimiter + process.env.PATH;
+  }
   let both;
   for (const bits of [32, 64]) {
     for (let i = 0; i <= 16; i++) {
@@ -150,5 +165,5 @@ try {
     child.kill();
     await done;
   }));
-  rmSync(root, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 20 });
 }

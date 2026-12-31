@@ -44,6 +44,14 @@ test("sine and cosine of large angles", () => {
   expect(1 / Math.sin(-0.0) == -1 / 0)
 })
 
+test("lerp reaches both ends and stays finite", () => {
+  expect(lerp(1e20, 1, 1) == 1)
+  expect(lerp(1e20, 1, 0) == 1e20)
+  expect(lerp(-1e308, 1e308, 0.5) == 0)
+  expect(lerp(2, 4, 0.25) == 2.5)
+  expect(lerp(2, 4, 2) == 6)
+})
+
 test("minimum and maximum with NaN", () => {
   const nan = 0 / 0
   expect(Number.isNaN(Math.min(1, nan)) && Number.isNaN(Math.min(nan, 1)))

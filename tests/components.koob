@@ -24,3 +24,13 @@ test("an empty object leaves out a page child", () => {
   expect(Page.text(paragraph(true))).toBe("")
   expect(Page.text(paragraph(false))).toBe("x")
 })
+
+function Pair<T>(x: T, first: () => int, second: () => int): Html {
+  return <p>{first()}{second()}</p>
+}
+function pairView(n: int): Html {
+  return <Pair x={1} second={() => n} first={() => 4} />
+}
+test("callbacks in another order than the parameters", () => {
+  expect(Page.text(pairView(7))).toBe("47")
+})

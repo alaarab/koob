@@ -2496,6 +2496,7 @@ impl<'p, 'a> Checker<'p, 'a> {
         self.uses(name, f.uses, e.line)?;
         // What the functions change, and all that they use.
         let (mut changed, mut used): (Vec<(usize, Sym)>, Vec<(usize, Sym)>) = (vec![], vec![]);
+        let mut ordered = vec![];
         for (at, &(i, a)) in args.iter().enumerate().filter(|a| is_function(a.1.0)) {
             let (want, gives) = p.func_type(&types_of[i], e.line)?;
             self.settle(e.line)?;
@@ -2527,9 +2528,11 @@ impl<'p, 'a> Checker<'p, 'a> {
             changed.extend(taken.iter().filter(|t| t.2).map(|t| (i, t.0)));
             used.extend(taken.iter().map(|t| (i, t.0)));
             if let Some(s) = self.give(a, function, want, gives)? {
-                types.push(s);
+                ordered.push((i, s));
             }
         }
+        ordered.sort_by_key(|x| x.0);
+        types.extend(ordered.into_iter().map(|x| x.1));
         for &(i, a) in args.iter().filter(|a| refs.contains(&a.0)) {
             changed.extend(root(a).map(|n| (i, n)));
         }

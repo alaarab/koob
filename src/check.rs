@@ -2981,6 +2981,26 @@ impl<'p, 'a> Checker<'p, 'a> {
                     t => return err(e.line, format!("{} has no items", p.show(t))),
                 }
             }
+            Kind::EmptyLike(x) => {
+                let t = self.expr(x, Ty::Unit)?;
+                match t {
+                    Ty::List(_) | Ty::Text => t,
+                    _ => return err(e.line, format!("{} has no `slice`", p.show(t))),
+                }
+            }
+            Kind::FromEnd(x, i) => {
+                let t = self.expr(x, Ty::Unit)?;
+                if let Ty::Map(m) = t {
+                    let key = p.types.map(m).0;
+                    self.value(i, key, "the key")?;
+                    return Ok(key);
+                }
+                self.value(i, Ty::Int, "the index")?;
+                match t {
+                    Ty::List(_) | Ty::Text => Ty::Int,
+                    t => return err(e.line, format!("{} has no items", p.show(t))),
+                }
+            }
             Kind::List(items) => {
                 let mut item = match want {
                     Ty::List(l) => p.types.item(l),

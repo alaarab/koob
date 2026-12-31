@@ -1907,9 +1907,15 @@ impl<'p, 'a> Checker<'p, 'a> {
         if matches!(t, Ty::Unit | Ty::Never | Ty::Empty) {
             return err(line, "this has no value to match".into());
         }
-        // Two patterns for the same case are the same, whatever names they give.
-        let same = |a: &Pattern, b: &Pattern| match (a, b) {
-            (Pattern::Case(a, ..), Pattern::Case(b, ..)) => a == b,
+        // Two patterns for the same case are the same, whatever names they give and whether they are a name or a text.
+        let p = self.p;
+        let case = |q: &Pattern| match (q, t) {
+            (Pattern::Case(n, ..), Ty::Enum(e)) => p.types.enums[e as usize].find(*n),
+            (Pattern::Text(s), Ty::Enum(e)) => p.names.find_text(s).and_then(|n| p.types.enums[e as usize].find(n)),
+            _ => None,
+        };
+        let same = |a: &Pattern, b: &Pattern| match (case(a), case(b)) {
+            (Some(a), Some(b)) => a == b,
             _ => a == b,
         };
         let mut seen: Vec<&Pattern> = vec![];

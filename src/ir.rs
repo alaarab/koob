@@ -1753,11 +1753,30 @@ impl<'p, 'a> Lower<'p, 'a> {
                     Val { ty, regs, owned: false }
                 }
             },
+            Kind::FromEnd(x, i) => {
+                if matches!(x.ty.get(), Ty::Map(_)) {
+                    let key = self.key_type(x.ty.get());
+                    return self.owned(i, key);
+                }
+                let (h, t, holder) = self.locate(x);
+                let list = self.read(&h, t);
+                let i = self.expr(i, Ty::Int).regs[0];
+                let out = self.relative_index(i, |_| list.regs[0]);
+                if let Some(h) = holder {
+                    self.done(&h);
+                }
+                self.val(Ty::Int, out)
+            }
             // The name of a function, such as `Math.sqrt`.
             Kind::Field(..) if self.p.written(e).is_some() => self.named_argument(e, want),
             Kind::Field(..) | Kind::Index(..) => self.part(e),
             Kind::List(items) if items.iter().any(|x| matches!(x.kind, Kind::Spread(_))) => {
                 self.spread(items, source)
+            }
+            Kind::EmptyLike(_) => {
+                let Ty::List(_) = source else { unreachable!() };
+                let list = self.runtime("empty_list", vec![], false);
+                Val { ty: source, regs: vec![list], owned: true }
             }
             Kind::List(items) => {
                 let ty = if matches!(source, Ty::List(_)) { source } else { want };
@@ -2970,8 +2989,8 @@ pub fn walk(e: &Expr, f: &mut impl FnMut(&Kind)) {
                 walk(&x.value, f);
             }
         }
-        Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => walk(e, f),
-        Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
+        Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) | Kind::EmptyLike(e) => walk(e, f),
+        Kind::Index(a, b, _) | Kind::FromEnd(a, b) | Kind::Bin(_, a, b) => {
             walk(a, f);
             walk(b, f);
         }

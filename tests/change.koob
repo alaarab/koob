@@ -813,3 +813,29 @@ function afterArrow(k: int): int {
 test("an arrow after an unreachable arrow still runs", () => {
   expect(afterArrow(0) == 6 && afterArrow(1) == 60)
 })
+
+function prepareRow(ref rows: int[][]): int {
+  rows.push([])
+  return 7
+}
+test("splice arguments can create the destination", () => {
+  let rows: int[][] = []
+  rows[0].splice(0, 0, prepareRow(rows))
+  expect(rows).toBe([[7]])
+})
+
+function result99(): int { return 99 }
+test("a call cannot change the map key", () => {
+  let m: Record<int, int> = {}
+  m[-1] = 10
+  m[1] = 20
+  m.at(-1) = result99()
+  expect(m[-1] == 99 && m[1] == 20)
+})
+
+test("only the list behind a map key counts from the end", () => {
+  let m: Record<string, int[]> = { "-1": [1, 2, 3], "x": [4, 5] }
+  const key = "-1"
+  m.at(key).at(-1) = result99()
+  expect(m[key] == [1, 2, 99] && m["x"] == [4, 5])
+})

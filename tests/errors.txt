@@ -877,6 +877,22 @@ type Point = { x: int }; function f(p: Point): int { return p.y }
 enum Side { Left, Right } function f(s: Side): int { return match (s) { Left => 1 } }
 => 1: this `match` also has to cover `Right`
 ---
+enum Color { Red, Blue }
+function code(c: Color): int { return match (c) {
+  Red => 1,
+  "Red" => 2,
+  Blue => 3
+} }
+=> 4: an earlier arm already covers this
+---
+enum Color { Red, Blue }
+function code(c: Color): int { return match (c) {
+  "Red" => 1,
+  Red => 2,
+  Blue => 3
+} }
+=> 4: an earlier arm already covers this
+---
 enum Side { Left, Right } function f(s: Side): int { return match (s) { Left: 1, Right: 2 } }
 => 1: expected `=>`, found `:`
 ---

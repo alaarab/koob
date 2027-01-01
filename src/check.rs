@@ -1907,9 +1907,15 @@ impl<'p, 'a> Checker<'p, 'a> {
         if matches!(t, Ty::Unit | Ty::Never | Ty::Empty) {
             return err(line, "this has no value to match".into());
         }
-        // Two patterns for the same case are the same, whatever names they give.
-        let same = |a: &Pattern, b: &Pattern| match (a, b) {
-            (Pattern::Case(a, ..), Pattern::Case(b, ..)) => a == b,
+        // Two patterns for the same case are the same, whatever names they give and whether they are a name or a text.
+        let p = self.p;
+        let case = |q: &Pattern| match (q, t) {
+            (Pattern::Case(n, ..), Ty::Enum(e)) => p.types.enums[e as usize].find(*n),
+            (Pattern::Text(s), Ty::Enum(e)) => p.names.find_text(s).and_then(|n| p.types.enums[e as usize].find(n)),
+            _ => None,
+        };
+        let same = |a: &Pattern, b: &Pattern| match (case(a), case(b)) {
+            (Some(a), Some(b)) => a == b,
             _ => a == b,
         };
         let mut seen: Vec<&Pattern> = vec![];
@@ -2496,6 +2502,7 @@ impl<'p, 'a> Checker<'p, 'a> {
         self.uses(name, f.uses, e.line)?;
         // What the functions change, and all that they use.
         let (mut changed, mut used): (Vec<(usize, Sym)>, Vec<(usize, Sym)>) = (vec![], vec![]);
+        let mut ordered = vec![];
         for (at, &(i, a)) in args.iter().enumerate().filter(|a| is_function(a.1.0)) {
             let (want, gives) = p.func_type(&types_of[i], e.line)?;
             self.settle(e.line)?;
@@ -2527,9 +2534,11 @@ impl<'p, 'a> Checker<'p, 'a> {
             changed.extend(taken.iter().filter(|t| t.2).map(|t| (i, t.0)));
             used.extend(taken.iter().map(|t| (i, t.0)));
             if let Some(s) = self.give(a, function, want, gives)? {
-                types.push(s);
+                ordered.push((i, s));
             }
         }
+        ordered.sort_by_key(|x| x.0);
+        types.extend(ordered.into_iter().map(|x| x.1));
         for &(i, a) in args.iter().filter(|a| refs.contains(&a.0)) {
             changed.extend(root(a).map(|n| (i, n)));
         }
@@ -2969,6 +2978,26 @@ impl<'p, 'a> Checker<'p, 'a> {
                 match t {
                     Ty::List(l) => p.types.item(l),
                     Ty::Text => Ty::Text,
+                    t => return err(e.line, format!("{} has no items", p.show(t))),
+                }
+            }
+            Kind::EmptyLike(x) => {
+                let t = self.expr(x, Ty::Unit)?;
+                match t {
+                    Ty::List(_) | Ty::Text => t,
+                    _ => return err(e.line, format!("{} has no `slice`", p.show(t))),
+                }
+            }
+            Kind::FromEnd(x, i) => {
+                let t = self.expr(x, Ty::Unit)?;
+                if let Ty::Map(m) = t {
+                    let key = p.types.map(m).0;
+                    self.value(i, key, "the key")?;
+                    return Ok(key);
+                }
+                self.value(i, Ty::Int, "the index")?;
+                match t {
+                    Ty::List(_) | Ty::Text => Ty::Int,
                     t => return err(e.line, format!("{} has no items", p.show(t))),
                 }
             }

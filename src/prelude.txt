@@ -62,7 +62,14 @@ function Math.random(): number uses Random {
 }
 function Number.isNaN(x: number): boolean { return x != x }
 function clamp(x: number, low: number, high: number): number { return Math.max(low, Math.min(x, high)) }
-function lerp(a: number, b: number, t: number): number { return a + (b - a) * t }
+function lerp(a: number, b: number, t: number): number {
+  if (t == 0) return a
+  if (t == 1) return b
+  const way = b - a
+  // Between ends this far apart, the way is too large for a number.
+  if (Math.abs(way) == 1 / 0) return a * (1 - t) + b * t
+  return a + way * t
+}
 function distance(ax: number, ay: number, bx: number, by: number): number { return Math.hypot(bx - ax, by - ay) }
 // Like `%`, but never negative.
 function remainder(a: int, b: int): int {

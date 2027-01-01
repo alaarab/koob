@@ -243,7 +243,11 @@ pub enum Kind {
     Field(Box<Expr>, Sym),
     /// The flag is set for `.at(i)`, where a negative index counts from the end.
     Index(Box<Expr>, Box<Expr>, bool),
+    /// What `.at(i)` means for this place now, before a value that can change its length: in a map it is the key itself.
+    FromEnd(Box<Expr>, Box<Expr>),
     List(Vec<Expr>),
+    /// An empty list with the type of this place, without reading it.
+    EmptyLike(Box<Expr>),
     /// `...list` in a list.
     Spread(Box<Expr>),
     /// `{ name: value }`, for a struct or a map. `...x` gives what the names leave out.
@@ -891,8 +895,8 @@ impl Expr {
                     e.value.each_mut(f);
                 }
             }
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.each_mut(f),
-            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) | Kind::EmptyLike(e) => e.each_mut(f),
+            Kind::Index(a, b, _) | Kind::FromEnd(a, b) | Kind::Bin(_, a, b) => {
                 a.each_mut(f);
                 b.each_mut(f);
             }
@@ -985,8 +989,8 @@ impl Expr {
             Kind::Call(_, v) | Kind::Method(_, v) | Kind::List(v) => v.iter().any(|e| e.ends(what)),
             Kind::Component(_, v) => v.iter().any(|e| e.1.ends(what)),
             Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.ends(what)) || v.iter().any(|e| e.key.ends(what) || e.value.ends(what)),
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => e.ends(what),
-            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.ends(what) || b.ends(what),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) | Kind::EmptyLike(e) => e.ends(what),
+            Kind::Index(a, b, _) | Kind::FromEnd(a, b) | Kind::Bin(_, a, b) => a.ends(what) || b.ends(what),
             Kind::If(c, a, b) => c.ends(what) || a.ends(what) || b.as_ref().is_some_and(|b| b.ends(what)),
             Kind::Block(b) => b.ends(what),
             Kind::Match(x, arms) => x.ends(what) || arms.iter().any(|a| a.body.ends(what)),
@@ -1013,8 +1017,8 @@ impl Expr {
             Kind::Handler(h) => h.captures.iter().any(|c| c.1.touches(n, how)),
             Kind::Each(names, _) if names.contains(&n) => false,
             Kind::Object(x, v) => x.as_ref().is_some_and(|x| x.touches(n, how)) || v.iter().any(|e| e.key.touches(n, how) || e.value.touches(n, how)),
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) => e.touches(n, how),
-            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => a.touches(n, how) || b.touches(n, how),
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Each(_, e) | Kind::Part(_, e) | Kind::With(e, _) | Kind::EmptyLike(e) => e.touches(n, how),
+            Kind::Index(a, b, _) | Kind::FromEnd(a, b) | Kind::Bin(_, a, b) => a.touches(n, how) || b.touches(n, how),
             Kind::If(c, a, b) => c.touches(n, how) || a.touches(n, how) || b.as_ref().is_some_and(|b| b.touches(n, how)),
             Kind::Block(b) => b.touches(n, how),
             Kind::Match(x, arms) => x.touches(n, how) || arms.iter().any(|a| !a.patterns.iter().any(|p| p.names(n)) && a.body.touches(n, how)),
@@ -1242,7 +1246,7 @@ fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, names: &mut Names) {
         Kind::Index(x, i, relative) => {
             pin(x, all, out, names);
             let mut calls = all && !matches!(i.kind, Kind::Int(0..) | Kind::Text(_));
-            i.each_mut(&mut |e| calls |= !matches!(e.kind, Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) | Kind::Field(..) | Kind::Index(..) | Kind::Bin(..) | Kind::Neg(_) | Kind::Not(_)));
+            i.each_mut(&mut |e| calls |= !matches!(e.kind, Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) | Kind::Text(_) | Kind::Var(_) | Kind::Field(..) | Kind::Index(..) | Kind::FromEnd(..) | Kind::Bin(..) | Kind::Neg(_) | Kind::Not(_)));
             if calls {
                 let line = i.line;
                 let mut named = |value| {
@@ -1253,8 +1257,7 @@ fn pin(place: &mut Expr, all: bool, out: &mut Vec<Stmt>, names: &mut Names) {
                 let mut at = named(std::mem::replace(&mut **i, Expr::new(line, Kind::Int(0))));
                 if all && std::mem::take(relative) {
                     let name = names.made_up();
-                    let length = Expr::new(line, Kind::Field(x.clone(), names.intern("length")));
-                    let value = from_end(at.clone(), Expr::new(line, Kind::Bin(Op::Add, Box::new(length), Box::new(at))));
+                    let value = Expr::new(line, Kind::FromEnd(x.clone(), Box::new(at.clone())));
                     out.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } });
                     at = Expr::new(line, Kind::Var(name));
                 }
@@ -1399,6 +1402,7 @@ fn same_but(a: &Expr, x: Sym, b: &Expr, y: Sym) -> bool {
         (Kind::Var(p), Kind::Var(q)) => if *p == x { *q == y } else { p == q && *q != y },
         (Kind::Field(a, f), Kind::Field(b, g)) => f == g && same_but(a, x, b, y),
         (Kind::Index(a, i, u), Kind::Index(b, k, v)) => u == v && same_but(a, x, b, y) && same_but(i, x, k, y),
+        (Kind::FromEnd(a, i), Kind::FromEnd(b, k)) => same_but(a, x, b, y) && same_but(i, x, k, y),
         (Kind::Call(f, v), Kind::Call(g, w)) | (Kind::Method(f, v), Kind::Method(g, w)) => f == g && all(v, w),
         (Kind::Bin(o, a, c), Kind::Bin(p, b, d)) => o == p && same_but(a, x, b, y) && same_but(c, x, d, y),
         (Kind::Int(a), Kind::Int(b)) => a == b,
@@ -1680,7 +1684,7 @@ impl<'a> Parser<'a, '_> {
                 stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: false, ty: None, value } });
             }
             let name = self.made_up();
-            let value = new(Kind::Method(slice, vec![place.clone(), new(Kind::Int(0)), new(Kind::Int(0))]));
+            let value = new(Kind::EmptyLike(Box::new(place.clone())));
             stmts.push(Stmt { line, kind: StmtKind::Let { binding: None, name, mutable: true, ty: None, value } });
             let list = new(Kind::List(std::mem::take(&mut items)));
             stmts.push(Stmt { line, kind: StmtKind::Assign(new(Kind::Var(name)), None, list) });
@@ -2357,8 +2361,8 @@ impl<'a> Parser<'a, '_> {
                     x.iter_mut().for_each(|x| any |= expr(p, x, left));
                     v.iter_mut().for_each(|e| any |= expr(p, &mut e.key, left) | expr(p, &mut e.value, left));
                 }
-                Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => any |= expr(p, e, left),
-                Kind::Index(a, b, _) | Kind::Bin(_, a, b) => any |= expr(p, a, left) | expr(p, b, left),
+                Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) | Kind::EmptyLike(e) => any |= expr(p, e, left),
+                Kind::Index(a, b, _) | Kind::FromEnd(a, b) | Kind::Bin(_, a, b) => any |= expr(p, a, left) | expr(p, b, left),
                 Kind::If(c, a, b) => {
                     any |= expr(p, c, left) | block(p, a, left);
                     b.iter_mut().for_each(|b| any |= block(p, b, left));
@@ -3184,8 +3188,8 @@ impl Replace<'_> {
                 names.iter_mut().for_each(|n| self.bind(n));
                 self.expr(body);
             }
-            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) => self.expr(e),
-            Kind::Index(a, b, _) | Kind::Bin(_, a, b) => {
+            Kind::Field(e, _) | Kind::Neg(e) | Kind::SortKey(_, e) | Kind::Not(e) | Kind::Spread(e) | Kind::Part(_, e) | Kind::With(e, _) | Kind::EmptyLike(e) => self.expr(e),
+            Kind::Index(a, b, _) | Kind::FromEnd(a, b) | Kind::Bin(_, a, b) => {
                 self.expr(a);
                 self.expr(b);
             }

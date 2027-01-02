@@ -30,21 +30,5 @@ The compilers run in a closed container without a network. How to start it is at
 
 ## What came out
 
-Koob 0.1.10 against Rust 1.100.0 and Blood 0.0.30 on an i7-12700K, medians. All tables with the ranges and every single run: [results](results.md).
-
-Where Koob loses:
-
-- **Running time against Rust**: words (2.05 times as long), enemies (2.02), matrix (1.33), fight (1.30), replay (1.26), rollback (1.25), rules (1.17), collatz (1.12)
-  and maze (1.10). Four are within 3 %, and five are faster: contacts (0.95), sparks (0.86), path (0.76), sort (0.68) and fib (0.57) of Rust's time.
-- **Sort doesn't count either, and matrix may change.** Both ran against an older and slower version of our Rust programs. Against today's, Koob loses sort.
-- **Life doesn't count.** The results show it as a win, but our programs in Rust and Blood kept the width of the field from their compilers, while Koob's file tells it. When both know
-  it, Rust is faster than Koob on the computer where we checked it. It will be measured again.
-- **Running time against Blood**: words and matrix take about four times as long, rules, shapes and replay up to 8 % longer, and gravity and fractal about 3 %.
-- **Building again without a change**: 171 ms, Rust 11 and Blood 4. Koob has no quick answer for that case.
-- **Building after one number changed**: 550 ms, Rust in 12 packages 443 and Blood 376. Rust as one package needs 1,548.
-- **Building everything**: 1,241 ms, Rust in 12 packages 1,102. Rust as one package needs 1,544 and Blood 1,712.
-- **Testing without any change**: 31 ms, Blood 5.
-- **Size of a large program**: 725 KiB, Blood 452.
-
-Where it wins: from a changed rule to the answer of the tests it takes 10 to 52 ms with `koob watch` and 34 to 81 ms without, Rust 176 to 877 and Blood 220 to 768.
-A hello is 17 KiB, and the 19 programs are 116.
+[Speed](../../docs/speed.md) has the medians, and [the results](results.md) every single run. [`claims.py`](../claims.py) copies the numbers from there, so none
+stand here. The running times were measured [twice](results-again.md), and both count together.

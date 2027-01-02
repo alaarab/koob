@@ -60,7 +60,7 @@ section:not([class]) + section:not([class]) { padding-top: 0; }
 .lead { margin-top: 18px; }
 .races { display: grid; grid-template-columns: 1fr 1fr; gap: 56px; margin-top: 46px; }
 .races h3 { margin-bottom: 20px; }
-.skewers li { display: grid; grid-template-columns: 3.4rem 1fr 5.4rem; gap: 14px; align-items: center; min-height: 58px; }
+.skewers li { display: grid; grid-template-columns: 3.8rem 1fr 5.4rem; gap: 14px; align-items: center; min-height: 58px; }
 .who { font: 400 1.35rem/1 var(--display); }
 .ms { font: 600 1rem/1 var(--mono); text-align: right; font-variant-numeric: tabular-nums; }
 .blade { position: relative; height: 34px; }
@@ -120,7 +120,7 @@ footer { background: var(--char); color: #f6ecdf; padding-block: 36px; } footer 
   .sign, .races, .pair, .games { grid-template-columns: minmax(0, 1fr); gap: 28px; }
   .races, .pair { gap: 44px; } .ways li { grid-template-columns: minmax(0, 1fr); }
   .games a { display: grid; grid-template-columns: 120px 1fr; column-gap: 18px; } .games img { grid-row: 1 / 3; aspect-ratio: 1; } .games h3 { margin: 4px 0 0; align-self: end; }
-  .ms { font-size: .9rem; } .skewers li { grid-template-columns: 3rem 1fr 4.9rem; gap: 10px; }
+  .ms { font-size: .9rem; } .skewers li { grid-template-columns: 3.6rem 1fr 4.9rem; gap: 10px; }
 }
 @media (max-width: 560px) { nav { gap: 10px 18px; font-size: .95rem; } nav a[href="#play"] { display: none; } .ends i:first-child { display: none; } }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .games img { transition: none; } }
@@ -150,16 +150,20 @@ footer { background: var(--char); color: #f6ecdf; padding-block: 36px; } footer 
 <section>
   <div class="wrap">
     <h2>A shorter skewer is a shorter wait</h2>
-    <p class="lead">Time from saving a one-line edit to the finished tests, in the same generated project of about 36,000 lines and 2,000 tests. Koob runs only the tests that the edit can reach.</p>
+    <p class="lead">Time from saving a one-line edit to the finished tests, in the same generated project of about 40,000 lines and 2,100 tests. Koob runs only the tests that the edit can reach.</p>
     <div class="races">
-      <div><h3>One test reaches the edit</h3><ul class="skewers"><li><span class="who">Koob</span><span class="blade"><i class="meat" style="width:max(1.17%,14px)"></i></span><span class="ms">15 ms</span></li>
-<li><span class="who">Go</span><span class="blade"><i class="meat" style="width:max(28.10%,14px)"></i></span><span class="ms">360 ms</span></li>
-<li><span class="who">Rust</span><span class="blade"><i class="meat" style="width:max(100.00%,14px)"></i></span><span class="ms">1,281 ms</span></li></ul></div>
-      <div><h3>545 tests reach it</h3><ul class="skewers"><li><span class="who">Koob</span><span class="blade"><i class="meat" style="width:max(0.88%,14px)"></i></span><span class="ms">60 ms</span></li>
-<li><span class="who">Rust</span><span class="blade"><i class="meat" style="width:max(20.49%,14px)"></i></span><span class="ms">1,399 ms</span></li>
-<li><span class="who">Go</span><span class="blade"><i class="meat" style="width:max(100.00%,14px)"></i></span><span class="ms">6,829 ms</span></li></ul></div>
+<!-- numbers edits-bars -->
+      <div><h3>One test reaches the edit</h3><ul class="skewers"><li><span class="who">Koob</span><span class="blade"><i class="meat" style="width:max(1.40%,14px)"></i></span><span class="ms">10 ms</span></li>
+<li><span class="who">Rust, split</span><span class="blade"><i class="meat" style="width:max(25.69%,14px)"></i></span><span class="ms">178 ms</span></li>
+<li><span class="who">Blood</span><span class="blade"><i class="meat" style="width:max(31.92%,14px)"></i></span><span class="ms">221 ms</span></li>
+<li><span class="who">Rust</span><span class="blade"><i class="meat" style="width:max(100.00%,14px)"></i></span><span class="ms">694 ms</span></li></ul></div>
+      <div><h3>Many tests reach it</h3><ul class="skewers"><li><span class="who">Koob</span><span class="blade"><i class="meat" style="width:max(8.62%,14px)"></i></span><span class="ms">61 ms</span></li>
+<li><span class="who">Rust, split</span><span class="blade"><i class="meat" style="width:max(48.68%,14px)"></i></span><span class="ms">345 ms</span></li>
+<li><span class="who">Rust</span><span class="blade"><i class="meat" style="width:max(99.16%,14px)"></i></span><span class="ms">704 ms</span></li>
+<li><span class="who">Blood</span><span class="blade"><i class="meat" style="width:max(100.00%,14px)"></i></span><span class="ms">710 ms</span></li></ul></div>
+<!-- /numbers -->
     </div>
-    <p class="fine">On 4 cores: <code>koob watch</code>, <code>go test</code> and <code>cargo test</code>. The project is generated, not a real game. <code>koob watch</code> keeps running, and the other two start anew each time, which makes the lead look larger than it is. When Koob starts anew too, it takes 30 ms against 627 in Rust for one test, measured later on an x86 laptop. In a similar project, Rust split into 12 packages takes 176 to 441 ms and <code>koob watch</code> 10 to 52. <a href="https://github.com/alaarab/koob/blob/main/docs/speed.md">How it was measured</a></p>
+    <p class="fine"><code>koob watch</code> keeps running, and the others start anew each time. The project is generated, not a real game. "Rust, split" has it in 12 packages, and "Rust" in one. <!-- numbers edits-line -->Intel Core i7-12700K, 2027-01-02, 8 cores for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 5 runs<!-- /numbers -->. <a href="https://github.com/alaarab/koob/blob/main/docs/speed.md">How it was measured</a></p>
   </div>
 </section>
 
@@ -196,18 +200,31 @@ test(<u>"a ball falls 4.9 meters in a second"</u>, () => {
 <section class="rust" id="rust">
   <div class="wrap">
     <h2>Rust is the one to beat</h2>
-    <p class="lead">Koob waits far less after an edit. In how fast the finished program runs, Rust is ahead.</p>
-    <ul class="race"><li class="even"><b>rollback</b><span class="lane"><i style="left:65.2%;width:1.5%"></i><u style="left:65.2%"></u></span><em>0.97×</em></li>
-<li class="even"><b>shapes</b><span class="lane"><i style="left:65.7%;width:1.0%"></i><u style="left:65.7%"></u></span><em>0.98×</em></li>
-<li class="even"><b>gravity</b><span class="lane"><i style="left:66.7%;width:1.0%"></i><u style="left:67.6%"></u></span><em>1.02×</em></li>
-<li class="slower"><b>enemies</b><span class="lane"><i style="left:66.7%;width:5.9%"></i><u style="left:72.5%"></u></span><em>1.13×</em></li>
-<li class="slower"><b>fib</b><span class="lane"><i style="left:66.7%;width:13.4%"></i><u style="left:80.0%"></u></span><em>1.32×</em></li>
-<li class="slower"><b>collatz</b><span class="lane"><i style="left:66.7%;width:17.9%"></i><u style="left:84.5%"></u></span><em>1.45×</em></li>
-<li class="slower"><b>primes</b><span class="lane"><i style="left:66.7%;width:22.6%"></i><u style="left:89.3%"></u></span><em>1.60×</em></li>
-<li class="slower"><b>words</b><span class="lane"><i style="left:66.7%;width:26.6%"></i><u style="left:93.3%"></u></span><em>1.74×</em></li>
-<li class="slower"><b>maze</b><span class="lane"><i style="left:66.7%;width:29.1%"></i><u style="left:95.7%"></u></span><em>1.83×</em></li></ul>
+    <p class="lead">Koob waits far less after an edit. How fast the finished program runs is a closer fight. In 19 small programs with one core each, Koob is <!-- numbers one-core-count -->faster in 7, about the same in 7 and slower in 5<!-- /numbers -->. With 8 cores each, it is <!-- numbers all-cores-count -->faster in 5, about the same in 3 and slower in 11<!-- /numbers -->.</p>
+    
+<!-- numbers one-core-bars -->
+<ul class="race"><li class="faster"><b>fib</b><span class="lane"><i style="left:48.2%;width:18.5%"></i><u style="left:48.2%"></u></span><em>0.61×</em></li>
+<li class="faster"><b>rollback</b><span class="lane"><i style="left:56.9%;width:9.8%"></i><u style="left:56.9%"></u></span><em>0.77×</em></li>
+<li class="faster"><b>path</b><span class="lane"><i style="left:58.8%;width:7.9%"></i><u style="left:58.8%"></u></span><em>0.81×</em></li>
+<li class="faster"><b>rules</b><span class="lane"><i style="left:60.6%;width:6.1%"></i><u style="left:60.6%"></u></span><em>0.85×</em></li>
+<li class="faster"><b>maze</b><span class="lane"><i style="left:61.9%;width:4.8%"></i><u style="left:61.9%"></u></span><em>0.88×</em></li>
+<li class="faster"><b>sparks</b><span class="lane"><i style="left:62.3%;width:4.4%"></i><u style="left:62.3%"></u></span><em>0.89×</em></li>
+<li class="faster"><b>fight</b><span class="lane"><i style="left:63.6%;width:3.1%"></i><u style="left:63.6%"></u></span><em>0.92×</em></li>
+<li class="even"><b>contacts</b><span class="lane"><i style="left:65.5%;width:1.1%"></i><u style="left:65.5%"></u></span><em>0.97×</em></li>
+<li class="even"><b>shapes</b><span class="lane"><i style="left:65.9%;width:0.8%"></i><u style="left:65.9%"></u></span><em>0.98×</em></li>
+<li class="even"><b>collatz</b><span class="lane"><i style="left:66.7%;width:0.0%"></i><u style="left:66.7%"></u></span><em>1.00×</em></li>
+<li class="even"><b>replay</b><span class="lane"><i style="left:66.7%;width:0.0%"></i><u style="left:66.7%"></u></span><em>1.00×</em></li>
+<li class="even"><b>matrix</b><span class="lane"><i style="left:66.7%;width:0.4%"></i><u style="left:67.0%"></u></span><em>1.01×</em></li>
+<li class="even"><b>gravity</b><span class="lane"><i style="left:66.7%;width:1.1%"></i><u style="left:67.8%"></u></span><em>1.03×</em></li>
+<li class="even"><b>fractal</b><span class="lane"><i style="left:66.7%;width:1.8%"></i><u style="left:68.5%"></u></span><em>1.05×</em></li>
+<li class="slower"><b>primes</b><span class="lane"><i style="left:66.7%;width:2.2%"></i><u style="left:68.8%"></u></span><em>1.06×</em></li>
+<li class="slower"><b>enemies</b><span class="lane"><i style="left:66.7%;width:6.2%"></i><u style="left:72.9%"></u></span><em>1.18×</em></li>
+<li class="slower"><b>life</b><span class="lane"><i style="left:66.7%;width:8.0%"></i><u style="left:74.7%"></u></span><em>1.24×</em></li>
+<li class="slower"><b>sort</b><span class="lane"><i style="left:66.7%;width:8.0%"></i><u style="left:74.7%"></u></span><em>1.24×</em></li>
+<li class="slower"><b>words</b><span class="lane"><i style="left:66.7%;width:30.8%"></i><u style="left:97.5%"></u></span><em>2.28×</em></li></ul>
+<!-- /numbers -->
     <div class="ends" aria-hidden="true"><b></b><span><i style="left:0">Koob is faster</i><i style="left:66.667%;transform:translateX(-50%)">Rust</i></span><b></b></div>
-    <p class="fine">Koob's time divided by Rust's, on an Apple M4. Koob shares loops between cores by itself and could use four here, while Rust used one. Koob checks every integer for overflow here and Rust doesn't, which is most of what it loses in fib and collatz. When Rust uses all four cores it is ahead in most of them. Until 2 January 2027 five more programs stood here as wins "on one core": fractal, sort, matrix, sparks and life. They were unfair to Rust, so they are gone. With one core each, fractal is even, and Koob loses sort. A new table with one core each follows. <a href="https://github.com/alaarab/koob/blob/main/docs/speed.md">All the tables</a></p>
+    <p class="fine">Koob's time divided by Rust's, with one core each. Up to 5 % apart counts as about the same. Koob checks every integer for overflow here and Rust doesn't. With more cores, Koob shares loops by itself but doesn't find every loop that could be shared, and in Rust we wrote that by hand. <!-- numbers one-core-line -->Intel Core i7-12700K, 2027-01-02, 1 core for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 30 runs<!-- /numbers -->. <a href="https://github.com/alaarab/koob/blob/main/docs/speed.md">All the tables</a></p>
   </div>
 </section>
 
@@ -233,7 +250,7 @@ test(<u>"a ball falls 4.9 meters in a second"</u>, () => {
       <thead><tr><td></td><th scope="col">Koob</th><th scope="col">Rust</th><th scope="col">Blood</th><th scope="col">Rattle</th></tr></thead>
       <tbody>
         <tr><th scope="row">Made for</th><td>Game rules, web pages and small tools</td><td>Anything close to the machine</td><td>General programs, with a large library included</td><td>Programs proven correct, down to the machine code</td></tr>
-        <tr><th scope="row">After an edit</th><td>15 to 60 ms to finished tests in 36,000 lines</td><td>0.2 to 1.4 s in such a project, depending on how it is split</td><td>About 0.2 s to check a one-line change in 3.6 million lines, say its makers</td><td>Its makers aim for less than 100 ms to a program</td></tr>
+        <tr><th scope="row">After an edit</th><td><!-- numbers edits-koob -->10 to 61 ms<!-- /numbers --> to finished tests in about 40,000 lines</td><td><!-- numbers edits-rust -->178 to 345 ms<!-- /numbers --> in the same project in 12 packages</td><td>About 0.2 s to check a one-line change in 3.6 million lines, say its makers</td><td>Its makers aim for less than 100 ms to a program</td></tr>
         <tr><th scope="row">Tests</th><td>Only those the edit reaches, and bots that look for broken rules</td><td>All tests of what was rebuilt</td><td>Skips those that can't have changed, with generated input</td><td>Proofs, written beside the code</td></tr>
         <tr><th scope="row">Memory</th><td>Values, counted by the compiler</td><td>Ownership and lifetimes</td><td>Ownership without lifetimes</td><td>Ownership, and proofs</td></tr>
         <tr><th scope="row">Runs on</th><td>Linux, macOS, Windows, browsers, inside Rust on phones</td><td>Nearly everything</td><td>Linux, macOS, WebAssembly, Windows as an experiment</td><td>Linux on x86</td></tr>

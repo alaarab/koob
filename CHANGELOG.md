@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A loop over `s.words()` finds one word at a time and no longer makes a list of all of them first. If the cores share its rounds, it still does. In embedded scripts such a loop can take another number of steps than before.
+
 ## 0.1.11
 
 **Before you update from 0.1.10**

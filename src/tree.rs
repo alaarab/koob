@@ -26,29 +26,28 @@ struct Tree {
 enum Part { Open, Close }
 
 /// Calls that stand in a function which isn't the one they call are shared, if that is worth it.
-pub fn calls(b: &mut Body, own: usize, trees: &mut HashMap<usize, Option<Trees>>, find: &dyn Fn(usize) -> Option<Trees>, first: usize, chunks: &mut Vec<Body>) {
+pub fn calls(b: &mut Body, own: usize, trees: &mut HashMap<usize, Trees>, first: usize, chunks: &mut Vec<Body>) {
     let mut code = std::mem::take(&mut b.code);
-    replace(&mut code, &mut b.regs, own, trees, find, first, chunks);
+    replace(&mut code, &mut b.regs, own, trees, first, chunks);
     b.code = code;
     b.new_origins();
 }
 pub struct Trees(Tree, usize);
 
-fn replace(code: &mut Vec<Inst>, regs: &mut Vec<bool>, own: usize, trees: &mut HashMap<usize, Option<Trees>>, find: &dyn Fn(usize) -> Option<Trees>, first: usize, chunks: &mut Vec<Body>) {
+fn replace(code: &mut Vec<Inst>, regs: &mut Vec<bool>, own: usize, trees: &mut HashMap<usize, Trees>, first: usize, chunks: &mut Vec<Body>) {
     for i in std::mem::take(code) {
         match i {
             Inst::If(c, mut x, mut y) => {
-                replace(&mut x, regs, own, trees, find, first, chunks);
-                replace(&mut y, regs, own, trees, find, first, chunks);
+                replace(&mut x, regs, own, trees, first, chunks);
+                replace(&mut y, regs, own, trees, first, chunks);
                 code.push(Inst::If(c, x, y));
             }
             Inst::Loop(mut x, at) => {
-                replace(&mut x, regs, own, trees, find, first, chunks);
+                replace(&mut x, regs, own, trees, first, chunks);
                 code.push(Inst::Loop(x, at));
             }
             Inst::Call(outs, f, args, site) if f != own && outs.len() == 1 => {
-                let tree = trees.entry(f).or_insert_with(|| find(f));
-                let Some(Trees(t, places)) = tree.as_mut().filter(|t| t.1 < PLACES) else {
+                let Some(Trees(t, places)) = trees.get_mut(&f).filter(|t| t.1 < PLACES) else {
                     code.push(Inst::Call(outs, f, args, site));
                     continue;
                 };
@@ -115,7 +114,7 @@ pub fn find(f: usize, b: &Body, plain: &Plain) -> Option<Trees> {
         return None;
     }
     // One number gets smaller with each call, and the function calls nothing below a fixed one.
-    (0..b.params as R).filter(|&d| !b.regs[d as usize] && k.writes[d as usize] == 0).find_map(|depth| {
+    (0..b.params as R).filter(|&d| !b.regs[d as usize] && k.writes[d as usize] == 1).find_map(|depth| {
         let steps = sites.iter().map(|(_, args)| match k.defs.get(&args[depth as usize])? {
             Inst::Bin(Bin::Sub | Bin::SubFast, _, a, c, _) if *a == depth => k.int(*c).filter(|c| (1..=64).contains(c)),
             Inst::Bin(Bin::Add | Bin::AddFast, _, a, c, _) if *a == depth => k.int(*c).and_then(i64::checked_neg).filter(|c| (1..=64).contains(c)),
@@ -221,8 +220,8 @@ fn ends(k: &Func, code: &[Inst], f: usize, depth: R, by_one: bool, mut low: Opti
     Some((low, all))
 }
 
-/// The function gets the address of four numbers: where the row is, what to do, how many calls are in the row, and the address of all
-/// arguments of the first one isn't needed. After them come the two that every shared loop with a sum has.
+/// The function gets the address of three numbers: where the row is, what to do, and how many calls are in the row. After them come the
+/// two that every shared loop with a sum has.
 /// A call in the row has its arguments, its result, and where the calls begin that it makes.
 fn worker(t: &Tree, f: usize, site: u32) -> Body {
     let params = t.body.params;

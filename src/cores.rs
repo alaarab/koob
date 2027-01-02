@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 
 #[path = "tally.rs"]
 mod tally;
+#[path = "tree.rs"]
+pub mod tree;
 
 /// Runtime functions that only compute something.
 const PLAIN: [&str; 19] = [
@@ -1212,7 +1214,7 @@ fn chunk(f: &mut Func, original: Vec<Inst>, body: Option<Vec<Inst>>, location: O
         // function on the current thread, including its packed arithmetic.
         let runs = f.reg(false);
         out.push(Inst::Bin(Bin::Lt, runs, l.i, end, 0));
-        let call = Inst::Cores { f: id, args, from: l.i, to: end, outs: vec![], counts: false, alone: false, parallel: Some(many) };
+        let call = Inst::Cores { f: id, args, from: l.i, to: end, outs: vec![], counts: false, alone: false, tree: false, parallel: Some(many) };
         let run = vec![call, Inst::Copy(l.i, end)];
         if bounds.is_empty() {
             out.push(Inst::If(runs, run, vec![]));
@@ -1259,7 +1261,7 @@ fn chunk(f: &mut Func, original: Vec<Inst>, body: Option<Vec<Inst>>, location: O
     for _ in &work.extremes {
         outs.extend([f.reg(false), f.reg(true)]);
     }
-    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: outs.clone(), counts: work.counts, alone: work.alone, parallel: None }];
+    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: outs.clone(), counts: work.counts, alone: work.alone, tree: false, parallel: None }];
     // The sums only count if none of them could have overflowed on the way.
     let mut fine = f.reg(false);
     shared.push(Inst::Int(fine, 1));

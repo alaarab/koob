@@ -1114,57 +1114,7 @@ impl<'p, 'a> Lower<'p, 'a> {
             }
         }
     }
-    /// The text and the two functions that find its words, if `e` is a call of the library's `words`.
-    fn words_of(&self, e: &'p Expr) -> Option<(&'p Expr, usize, usize)> {
-        let (Kind::Method(n, args) | Kind::Call(n, args)) = &e.kind else { return None };
-        let [text] = &args[..] else { return None };
-        // The first file is the library. Its names with a dot are hidden from programs, which can have their own `Text`.
-        let Some(&Global::Func(i)) = self.p.by_name.get(n) else { return None };
-        if self.p.names.plain(*n) != "words" || self.p.funcs[i].0 != 0 || text.ty.get() != Ty::Text || text.cast.get() != Cast::None {
-            return None;
-        }
-        let own = |name: &str| (0..self.p.funcs.len()).find(|&i| self.p.funcs[i].0 == 0 && self.p.names.plain(self.p.funcs[i].1.name) == name);
-        Some((text, own("Text.word").unwrap(), own("Text.word_end").unwrap()))
-    }
-    /// One word at a time. A list of all words would need memory for each, and all at once.
-    fn words_loop(&mut self, name: Sym, (text, word, word_end): (&'p Expr, usize, usize), b: &'p Block, line: u32) {
-        let (p, lent) = (self.p, self.lent.len());
-        let v = self.lend(text, |n| b.changes(n) || p.changing.passes(p.names, b, n));
-        let s = self.copy(&v)[0];
-        self.live.push(Live { name: None, ty: v.ty, regs: vec![s], owned: v.owned });
-        let (end, i, start) = (self.reg(false), self.reg(false), self.int(0));
-        self.emit(Inst::Len(end, s));
-        self.emit(Inst::Copy(i, start));
-        let (code, _) = self.inside(|l| {
-            let find = |l: &mut Self, f: usize, at: R| {
-                let site = l.site(f, line);
-                let regs = [s, at].map(|r| Val { ty: if r == s { Ty::Text } else { Ty::Int }, regs: vec![r], owned: false });
-                l.call_with(f, regs.into(), site).regs[0]
-            };
-            let from = find(l, word, i);
-            let more = l.bin(Bin::Lt, from, end, 0);
-            l.emit(Inst::If(more, vec![], vec![Inst::Break]));
-            let to = find(l, word_end, from);
-            l.emit(Inst::Copy(i, to));
-            let regs = vec![l.runtime("slice", vec![s, from, to], false)];
-            let head = l.head.take();
-            l.loops.push(Round { live: l.live.len(), step: None, left: i });
-            l.live.push(Live { name: Some(name), ty: Ty::Text, regs, owned: true });
-            l.block(b, Ty::Unit);
-            l.loops.pop();
-            l.head = head;
-            l.release_from(l.live.len() - 1);
-            l.live.pop();
-        });
-        self.repeat(code, line);
-        self.release_from(self.live.len() - 1);
-        self.live.pop();
-        self.lent.truncate(lent);
-    }
     fn for_loop(&mut self, name: Sym, from: &'p Expr, b: &'p Block, line: u32) {
-        if let Some(words) = self.words_of(from) {
-            return self.words_loop(name, words, b, line);
-        }
         let loc = self.loc(line);
         let (p, lent) = (self.p, self.lent.len());
         let v = self.lend(from, |n| b.changes(n) || p.changing.passes(p.names, b, n));

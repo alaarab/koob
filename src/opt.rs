@@ -22,6 +22,8 @@ mod halves;
 mod neighbors;
 #[path = "short.rs"]
 mod short;
+#[path = "words.rs"]
+mod words;
 
 /// The number of a value.
 type V = u32;
@@ -179,6 +181,13 @@ fn all(
     for t in tests.iter_mut() {
         skip_misses(&mut t.code);
         cores::body(t, &plain, share.then_some(first), &mut chunks);
+    }
+    let own = |name: &str| funcs.iter().position(|&f| p.funcs[f].0 == 0 && p.names.plain(p.funcs[f].1.name) == name);
+    if let (Some(list), Some(word), Some(end)) = (own("words"), own("Text.word"), own("Text.word_end")) {
+        let (word, end) = (done[word].clone().unwrap(), done[end].clone().unwrap());
+        let w = words::Words { list: funcs[list], word: &word, end: &end };
+        order.iter().for_each(|&k| words::body(done[k].as_mut().unwrap(), &w));
+        tests.iter_mut().for_each(|t| words::body(t, &w));
     }
     let mut called = HashMap::new();
     for &k in &order {

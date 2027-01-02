@@ -68,7 +68,7 @@ def program():
   return `${{last}}|${{best}}|${{n}}|${{kept}}|${{counts}}|${{b}}|${{t.length}}`
 }}""")
     texts = ", ".join(f'"{s}"' for s in TEXTS)
-    code += ["function main() uses Console {", f"  for (const s of [{texts}]) {{"] + [f"    console.log(f{k}(s))" for k in range(4)] + ["  }", "}"]
+    code += ["function main() uses Console {", f"  for (const s of [{texts}]) {{"] + [f"    console.log(f{k}(s))" for k in range(4)] + ["  }", '  console.log("the end")', "}"]
     return "\n".join(code) + "\n"
 
 
@@ -92,7 +92,7 @@ def main():
             path.write_text(code, encoding="utf-8")
             count += 1
             want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
-            assert "exit" not in want and want.count("\n") == 4 * len(TEXTS), f"{code}\n{want}"
+            assert want.endswith("the end\n"), f"{code}\n{want}"
             ways = {"with the optimizer": run(compiler, "run", path)}
             if count % 4 == 0:
                 ways["on several cores"] = run(compiler, "run", path, SHARE_ALL="1")

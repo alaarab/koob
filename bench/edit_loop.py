@@ -19,7 +19,7 @@ EDITS = {"leaf": (50, 4), "hub": (0, 0)}
 
 def run(cmd):
     t = time.perf_counter()
-    r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, env={**os.environ, **conditions.NO_CACHE})
     t = time.perf_counter() - t
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
     return t * 1e3, r.stdout

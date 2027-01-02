@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory() as d:
 
         def cargo(label):
             start = time.perf_counter()
-            subprocess.run(["cargo", "build", "-q", "--release", "--offline"], cwd=project, check=True, env={**os.environ, "CARGO_INCREMENTAL": keep, "CARGO_TARGET_DIR": str(project / "target")})
+            subprocess.run(["cargo", "build", "-q", "--release", "--offline"], cwd=project, check=True, env={**os.environ, **conditions.NO_CACHE, "CARGO_INCREMENTAL": keep, "CARGO_TARGET_DIR": str(project / "target")})
             print(f"{way}: {label}\n{time.perf_counter() - start:.3f} s", flush=True)
             return int(subprocess.check_output([project / "target/release/bench"]))
 

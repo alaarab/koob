@@ -1,6 +1,8 @@
 """The line that each script here prints first, and that stands under every published table."""
 import datetime, os, pathlib, platform, shutil, subprocess, sys
 
+# A cache for compiled code answers from an earlier run, so a script that times cargo runs it with this.
+NO_CACHE = {"RUSTC_WRAPPER": "", "CARGO_BUILD_RUSTC_WRAPPER": "", "RUSTC_WORKSPACE_WRAPPER": ""}
 # What tells its version, for each language that a script compares with.
 VERSIONS = {"Rust": ["rustc", "--version"], "Go": ["go", "version"], "Node": ["node", "--version"], "clang": ["clang", "--version"]}
 
@@ -25,7 +27,9 @@ def show(cores, compiler=None):
     """Prints the computer, the day, the commit, the versions, how many cores each language may use, and the command.
 
     `cores` is a number for each language, such as {"Koob": 1, "Rust": 1}."""
-    at = pathlib.Path(compiler).resolve().parent if compiler else pathlib.Path(__file__).resolve().parent
+    # Not where a link to a folder for builds leads, as that is in no repository.
+    at = pathlib.Path(compiler).absolute().parent if compiler else pathlib.Path(__file__).resolve().parent
+    at = next((p for p in (at, *at.parents) if (p / ".git").exists()), at)
     commit = first_line("git", "rev-parse", "--short", "HEAD", cwd=at) or "unknown"
     if first_line("git", "status", "--porcelain", "--untracked-files=no", cwd=at):
         commit += " with changes"

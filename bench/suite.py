@@ -48,10 +48,11 @@ with tempfile.TemporaryDirectory() as d:
 
 # The clock counts whole milliseconds. Over a few runs the rounding evens out, which the single fastest run wouldn't do.
 fast = lambda all: sum(sorted(all)[:(len(all) + 1) // 2]) / ((len(all) + 1) // 2)
-word = lambda r: "won" if r < 0.95 else "lost" if r > 1.05 else "even"
+word = lambda r: "too short" if r is None else "won" if r < 0.95 else "lost" if r > 1.05 else "even"
 print(f"{runs} runs, {cores} cores, milliseconds. The last two columns are the built program against Rust, each on one core and each on all.")
 print(f"{'':10}" + "".join(f"{w:>11}" for w in ways) + f"{'one core':>14}{'all cores':>14}")
 for p in results:
     ms = {w: fast(times[w][p]) for w in ways}
-    against = [ms["built"] / ms["Rust"], ms["built, all"] / ms["Rust, all"]]
-    print(f"{p:10}" + "".join(f"{ms[w]:11.1f}" for w in ways) + "".join(f"{r:9.2f} {word(r)}" for r in against))
+    # Whole milliseconds say nothing about the ratio of times below 5.
+    against = [ours / theirs if min(ours, theirs) >= 5 else None for ours, theirs in ((ms["built"], ms["Rust"]), (ms["built, all"], ms["Rust, all"]))]
+    print(f"{p:10}" + "".join(f"{ms[w]:11.1f}" for w in ways) + "".join(f"{word(r):>14}" if r is None else f"{r:9.2f} {word(r)}" for r in against))

@@ -86,7 +86,7 @@ fn inner(rounds: &[Inst], lengths: &HashMap<R, Option<R>>) -> Option<R> {
     let (mut branches, mut loops) = (false, false);
     each(rest, &mut |i| {
         branches |= matches!(i, Inst::If(..));
-        loops |= matches!(i, Inst::Loop(..) | Inst::Runtime(..) | Inst::Call(..) | Inst::Given(..));
+        loops |= matches!(i, Inst::Loop(..) | Inst::Call(..) | Inst::Given(..)) || matches!(i, Inst::Runtime(_, name, ..) if *name != "unique");
     });
     let plain = c == going && yes.is_empty() && matches!(no[..], [Inst::Break]);
     (plain && branches && !loops && size(rounds) <= INNER).then(|| lengths.get(end).copied().flatten()).flatten()

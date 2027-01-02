@@ -2438,27 +2438,26 @@ fn pop_without_references_needs_no_general_removal() {
     }).unwrap();
 }
 
-/// The sums that are still checked in each function, after the callers told theirs.
+/// How many sums a whole program still checks.
 #[cfg(test)]
-fn checked_sums(source: &str) -> Vec<(String, usize)> {
+fn checked_sums(source: &str) -> usize {
     let mut project = crate::project::Project::open("", false);
     project.add("sums", source);
+    let mut found = 0;
     project.checked(|p| {
         let funcs: Vec<usize> = (0..p.funcs.len()).collect();
         let bodies = funcs.iter().map(|&i| crate::ir::Lower::func(p, &mut Default::default(), i)).collect();
-        let name = |i: usize| p.names.get(p.funcs[i].1.name).to_string();
-        let (bodies, funcs) = program(p, &mut Default::default(), &funcs, bodies, &mut [], |i| name(i) == "main", true);
-        funcs.iter().zip(&bodies).filter(|(&i, _)| i < p.funcs.len()).map(|(&i, b)| {
-            let mut n = 0;
-            each(&b.code, &mut |i| n += matches!(i, Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..)) as usize);
-            (name(i), n)
-        }).collect()
-    }).unwrap()
+        let main = |i: usize| p.names.get(p.funcs[i].1.name) == "main";
+        let (bodies, _) = program(p, &mut Default::default(), &funcs, bodies, &mut [], main, true);
+        for b in &bodies {
+            each(&b.code, &mut |i| found += matches!(i, Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..)) as usize);
+        }
+    }).unwrap();
+    found
 }
 #[test]
 fn a_sum_needs_no_check_when_all_callers_are_known() {
-    // Too long to go into the caller.
-    let long = "function rule(seed: int): int {
+    let source = "function rule(seed: int): int {
             let next = seed
             let total = 0
             for (let i = 0; i < 1000; i++) {
@@ -2473,12 +2472,12 @@ fn a_sum_needs_no_check_when_all_callers_are_known() {
         function main(): int {
             let all = 0
             for (let i = 0; i < 50; i++) all = Math.max(all, rule(i))
-            return all OTHER
+            return Math.max(all, rule(LAST))
         }";
-    let of = |other: &str| checked_sums(&long.replace("OTHER", other)).into_iter().find(|f| f.0 == "rule").unwrap().1;
-    assert_eq!(of(""), 0);
+    let of = |last: &str| checked_sums(&source.replace("LAST", last));
+    assert_eq!(of("7"), 0);
     // One caller that can give any number is enough to need them again.
-    assert!(of("+ rule(9223372036854775800)") > 0);
+    assert!(of("9223372036854775800") > 0);
 }
 #[test]
 fn a_field_needs_no_check_when_the_steps_are_few() {
@@ -2493,7 +2492,7 @@ fn a_field_needs_no_check_when_the_steps_are_few() {
                 }}
             }}
             return units[3].hp
-        }}"))[0].1;
+        }}"));
     assert_eq!(of("1000", "1 + t % 5"), 0);
     assert!(of("1000", "1 + t % 5 * 1000000000000000000") > 0);
     assert!(of("units.length * 1000000000000000", "1 + t % 500") > 0);

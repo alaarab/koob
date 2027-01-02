@@ -55,10 +55,34 @@ def program():
     else:
         wide = 2
         body = f"const p = {call()}\n  const q = {call()}\n  return {'p * 0.5 + q' if real else rnd.choice(['100 % (p % 50) + q', 'p * 3 - q', 'Math.max(p, q) + 1', '(p * p) % 1009 + (q * 7) % 11'])}"
+    # Another function that gets a result. All results are odd here, so it never gets 0, for which it never ends. It fails for 1.
+    # It is too long to be copied in.
+    if rnd.random() < .25 and not real:
+        wide = 2
+        leaf = f"Math.abs({leaf}) % 1000 * 2 + 3"
+        use = rnd.choice(["steps(p % 50) + steps(q % 64)", "steps(p % 50 * (q % 20))", "steps(p % 128) + q % 9", "(p > q ? steps(p % 50) : steps(q % 50))"])
+        body = f"const p = {call()}\n  const q = {call()}\n  return Math.abs({use}) % 1000 * 2 + 3"
     deep = int(math.log(3000) / math.log(wide))
     bound = ", ".join(["n: int", "a: int"] + (["x: number"] if real else []) + ["xs: int[]"])
     calls = "\n".join(f"  {rnd.choice(['', '', 'for (let t = 0; t < 2; t++) '])}total = total * {'0.5' if real else '3 % 1_000_003'} + f({rnd.choice([deep, deep, last, last + 1, 0, rnd.randrange(deep + 1)])}, {rnd.randrange(60)}, {'1.5, ' if real else ''}xs)\n  console.log(total)" for _ in range(3))
-    return f"""function f({bound}): {kind} {{
+    return f"""function steps(m: int): int {{
+  let n = m
+  let k = 0
+  let low = 1_000_000
+  while (n != 1) {{
+    if (n % 2 == 0) n = Math.floor(n / 2)
+    else n = 3 * n + 1
+    k++
+    if (n < low) low = n
+    if (k % 3 == 0) low += k % 5
+    if (k % 7 == 2) low -= n % 11
+    if (k % 11 == 4) low = (low * 3 + k) % 1009
+    if (k % 13 == 5) low = (low * 5 + n % 17) % 2003
+    if (k % 17 == 6) low = (low * 7 + n % 19) % 3001
+  }}
+  return k + 100 % (m - 1) + low % 2
+}}
+function f({bound}): {kind} {{
   const b = a % 13
   if ({end}) return {leaf}
   {body}
@@ -71,17 +95,29 @@ function main() uses Console {{
 """
 
 
+# An opened call has no results yet. Working on with 0 instead never ended here.
+HANGS = program().split("function f(")[0] + """function f(n: int, a: int): int {
+  if (n < 1) return a % 5 + 2
+  const p = f(n - 1, a * 2 % 101)
+  const q = f(n - 1, a * 3 % 101)
+  return steps(p + q) % 7 + 2
+}
+function main() uses Console { console.log(f(12 + args().length, 5)) }
+"""
 start = time.time()
 count = shared = failed = built = skipped = 0
 at_least = 20
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / f"p.{name}"
     while count < at_least or time.time() < start + seconds:
-        text = program()
+        text = program() if count else HANGS
         path.write_text(text)
 
         def run(*cmd, **env):
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={**os.environ, **env})
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env={**os.environ, **env})
+            except subprocess.TimeoutExpired:
+                return -1, "never ends", ""
             return r.returncode, r.stdout, r.stderr
         want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
         if "1 error" in want[2] or " errors\n" in want[2]:
@@ -89,7 +125,8 @@ with tempfile.TemporaryDirectory() as d:
             assert skipped < 50 + count, f"too many programs that don't compile, such as\n{text}{want[2]}"
             continue
         got = {"one core": run(compiler, "run", path, MAX_CORES="1"), "shared": run(compiler, "run", path, SHARE_ALL="1", MAX_CORES="4")}
-        if count % 8 == 0 and shutil.which("clang"):
+        # Clang may turn a function that calls itself forever into a loop, which never runs out of stack.
+        if count % 8 == 0 and shutil.which("clang") and "out of stack" not in want[2]:
             log = run(compiler, "build", path, "-o", f"{d}/built", SHARE_ALL="1")
             assert log[0] == 0, (text, log)
             got["built"] = run(f"{d}/built", SHARE_ALL="1", MAX_CORES="4")

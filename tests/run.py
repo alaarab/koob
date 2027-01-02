@@ -204,6 +204,32 @@ def one_line():
     return "open pipe, blank line, growth, UTF-8, final line and EOF"
 
 
+def rounds_once():
+    """A loop is written once for each length of a short list. The rounds that cores share in it are still one function in the C."""
+    with tempfile.TemporaryDirectory() as d:
+        code = pathlib.Path(d) / f"main.{name}"
+        code.write_text("""function pairs(add: int, ref xs: int[]): int[] {
+  const some: int = (xs.some(x => x > 3) ? 1 : 0)
+  for (let i = 0; i < (3 % 100); i++) {
+    let sum: int = add
+    xs[(i & 1)] = ((sum - some) % 100)
+  }
+  for (const x of xs.slice(20)) {
+    let all: int[] = xs.map(y => (y % 100))
+    const more: int = (xs.some(y => y > 3) ? 1 : 0)
+  }
+  return xs
+}
+function main() uses Console {
+  let xs = [2, 0 - 2, 0 - 3, 6, 1, 8]
+  console.log(pairs(xs[3], xs).length, xs[0], xs[1], xs[5])
+}
+""")
+        run(compiler, "build", code, "-o", f"{d}/built.exe")
+        for program in ([compiler, "run", code], [f"{d}/built.exe"]):
+            assert run(*program) == "6 5 5 8\n", program
+
+
 def only_text():
     """What comes from outside and isn't UTF-8 stops a program, and says where."""
     bad = {"alone": (b"ab\n\x80c", 4, 2), "cut": (b"12345678\xe2\x82", 9, 1), "long": (b"\xc0\xaf", 1, 1), "half": (b"\n\n\xed\xa0\x80", 3, 3), "far": (b"\xf4\x90\x80\x80", 1, 1), "none": (b"a\xff", 2, 1)}
@@ -1617,6 +1643,7 @@ jobs["closed pipe"] = closed_pipe
 jobs["heap in a crash dump"] = heap_dump
 jobs["one line of console input"] = one_line
 jobs["only text from outside"] = only_text
+jobs["shared rounds are written once"] = rounds_once
 jobs["programs with input"] = programs
 jobs["recording a random start"] = needs_node(lambda: run("node", "tests/random_start.mjs", compiler).strip())
 jobs["scripts with keys and own input"] = lambda: run(sys.executable, "tests/drive_input.py", compiler).strip()

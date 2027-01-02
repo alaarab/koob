@@ -636,12 +636,17 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
 
     // The rounds of a loop that cores share come after the function that has the loop.
     let place: HashMap<usize, usize> = funcs.iter().enumerate().map(|(k, &f)| (f, k)).collect();
+    // A loop that is written once for each length of a list has several calls of the same rounds, which are still one function.
     let mut order: Vec<Vec<usize>> = vec![];
+    let mut ordered = HashSet::new();
     for (k, _) in funcs.iter().enumerate().filter(|f| names.contains_key(f.1)) {
         let mut group = vec![k];
         let mut at = 0;
         while let Some(&k) = group.get(at) {
-            opt::each(&bodies[k].code, &mut |i| if let Inst::Cores { f, .. } = i { group.push(place[f]) });
+            opt::each(&bodies[k].code, &mut |i| match i {
+                Inst::Cores { f, .. } if ordered.insert(*f) => group.push(place[f]),
+                _ => {}
+            });
             at += 1;
         }
         order.push(group);

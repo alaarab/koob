@@ -1055,7 +1055,7 @@ def in_pieces():
         write()
         assert (changed := build()) == 1, changed
         # A function more changes its own piece and perhaps where one ends.
-        funcs[10] = "function more(n: int): int { return n * 5 % 77 }\n" + funcs[10].replace("return n > 0", "return more(n) > 200")
+        funcs[10] = "function more(n: int): int { return n * 5 % 77 }\n" + funcs[10].replace("return n > 0", "return more(n) > 0")
         write()
         assert 1 <= (changed := build()) <= 4, changed
         # A type changes in one file, and others use it: the order of its fields, what they are, and how many.

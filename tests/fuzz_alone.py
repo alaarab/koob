@@ -19,6 +19,8 @@ function numbers(n: int, k: int): int[] { let out: int[] = []; for (let i = 0; i
 function team(n: int, k: int): Unit[] { let all = TEAM; for (let i = 0; i < n; i++) all.push({ hp: mix(i, k) % 50, x: i * 0.5, bag: START[(i + k) % 3] }); return all }
 function total(v: int[]): int { let t = 0; for (const x of v) t = (t * 7 + x) % 100003; return t }
 function score(all: Unit[]): int { let t = 0; for (const u of all) t = (t * 5 + u.hp + total(u.bag)) % 100003; return t }
+function tell(n: int, k: int): int uses Console { const v = numbers(n, k); console.log(n, total(v)); return v.length }
+function text(n: int, k: int): int { let s = ""; for (const x of numbers(n, k)) s += `${x} `; return s.length }
 function hit(ref all: Unit[], k: int) { for (const u of all) { if (u.hp % 3 == k % 3) { u.hp -= k % 5; u.bag.push(k) } } }
 """
 INTS = "v w".split()
@@ -75,6 +77,8 @@ def loop(k):
         # These use a list from outside, or leave something for the next round.
         f"t += total(xs) + {call}", f"xs.push({call} % 50)\n t += xs.length", f"kept = numbers(i % 5, k)\n t += {call}", f"let own = xs\n own.push({call})\n t += total(own)",
         f"t = mix(t, {call})", f"const s = all[i % all.length]\n t += total(s.bag) + {call}", f"rest = [rest[0] + 1]\n t += {call}", f"t += {call}\n if (t > 90000) break",
+        # These print in order, or make texts.
+        f"t += tell(i % 4, k) + {call}", f"t += text(i % 5, k) + {call}",
     ])
     start = rnd.choice(["0", "0", "1", "3"])
     if "xs.push" in body and n == "xs.length":

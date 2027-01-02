@@ -5,6 +5,8 @@ difference. What is measured and how: [README](README.md).
 
 ### Running time on one core
 
+**The row life is unfair to Rust and Blood.** Our programs kept the width of the field from their compilers, while Koob's file tells it. When both know it, Rust is faster than Koob.
+
 | milliseconds | Koob | Rust | Rust, checked | Blood | Blood, AVX2 | Rattle |
 |---|---|---|---|---|---|---|
 | gravity | 34 (33 to 52) | **33 (32 to 46)** | 33 (32 to 36) | 33 (32 to 34) | 33 (32 to 35) | – |
@@ -26,8 +28,6 @@ difference. What is measured and how: [README](README.md).
 | path | **31 (30 to 41)** | 41 (38 to 47) | 41 (40 to 44) | 42 (41 to 46) | 42 (40 to 62) | – |
 | rules | 42 (40 to 53) | **36 (34 to 38)** | 39 (37 to 43) | 39 (37 to 47) | 39 (38 to 42) | – |
 | replay | 58 (56 to 86) | **46 (44 to 63)** | 55 (53 to 60) | 54 (53 to 60) | 53 (51 to 66) | – |
-
-**The row life is unfair to Rust and Blood.** Our programs kept the width of the field from their compilers, while Koob's file tells it. When both know it, Rust is faster than Koob.
 
 Koob's time divided by Rust's, the largest loss first: words 2.05, enemies 2.02, matrix 1.33, fight 1.30, replay 1.26, rollback 1.25, rules 1.17, collatz 1.12, maze 1.10, fractal 1.03, gravity 1.03, primes 1.00, shapes 1.00, contacts 0.95, sparks 0.86, path 0.76, sort 0.68, fib 0.57. Without life.
 

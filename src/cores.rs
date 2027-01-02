@@ -1150,8 +1150,8 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
     let mut bases = HashMap::new();
     for at in &stores {
         let (list, i) = place(at)?;
-        // Each round has one of its own.
-        if f.fresh.contains(&list) && writes[*at as usize] > 0 {
+        // Each round has one of its own, if it is this loop that gets it. The rounds of one inside all share it.
+        if f.fresh.contains(&list) && writes[list as usize] > 0 && writes[*at as usize] > 0 {
             continue;
         }
         let g = group(list);
@@ -1166,7 +1166,7 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
     }
     for at in &loads {
         let (list, i) = place(at)?;
-        if f.fresh.contains(&list) && writes[*at as usize] > 0 {
+        if f.fresh.contains(&list) && writes[list as usize] > 0 && writes[*at as usize] > 0 {
             continue;
         }
         let Some(&(index, writer)) = bases.get(&group(list)) else { continue };

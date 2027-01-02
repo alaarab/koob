@@ -2508,7 +2508,7 @@ STATE Bell job_ready START(BELL_QUIET), job_done START(BELL_QUIET);
 #ifndef _WIN32
 STATE pthread_t helpers[MAX_HELPERS];
 #endif
-STATE int helper_limit START(-1), helper_count, share_all;
+STATE int helper_limit START(-1), helper_count, share_all, backwards;
 STATE struct {
     Rounds rounds;
     const Slot *args;
@@ -2648,6 +2648,7 @@ static void share_job(void) {
         uint64_t offset = (job.next += job.piece) - job.piece;
         if (offset >= (uint64_t)(job.to - job.from)) break;
         int64_t from = job.from + (int64_t)offset;
+        if (backwards) from = job.to - 1 - (int64_t)offset;
         if (from > job.failed_at) break;
         int code = try_rounds(job.rounds, args, from, job.to - from < job.piece ? job.to : from + job.piece, job.alone);
         if (code) {
@@ -2661,6 +2662,8 @@ static void share_job(void) {
 #endif
             }
             unlock(&job_lock);
+            // Those before it are still to come.
+            if (backwards) continue;
             break;
         }
         add_sums(sums, args + n, m, job.counts);
@@ -2737,8 +2740,11 @@ static COLD void configure_helpers(void) {
 #ifdef OWN
     share_room(helper_limit + 1);
 #endif
-    // The tests do this, with pieces of one round.
-    share_all = getenv("SHARE_ALL") != NULL;
+    // The tests do this, with pieces of one round. Backwards, one thread does all of them from the last to the first. So rounds that need
+    // what another one did are wrong each time, and not only when two cores happen to meet.
+    const char *all = getenv("SHARE_ALL");
+    share_all = all != NULL;
+    backwards = all && strcmp(all, "backwards") == 0;
 }
 static COLD void start_helpers(void) {
 #ifdef _WIN32
@@ -2795,12 +2801,12 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         took = nanoseconds() - start;
     }
     double each = share_all ? 1e5 : (double)took / (from - first), rest = each * (to - from);
-    if (rest >= 40000 && !helper_count) {
+    if (rest >= 40000 && !helper_count && !backwards) {
         go_away();
         start_helpers();
         come_back();
     }
-    if (rest < 40000 || !helper_count) {
+    if (rest < 40000 || !helper_count && !backwards) {
         if (from < to) {
             if (!direct(rounds, args, n, retry, from, to, alone)) return;
             add_sums(sums, args + n, m, counts);

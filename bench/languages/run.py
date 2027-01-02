@@ -258,7 +258,9 @@ parts = args or ["edits", "builds", "speed", "cores", "sizes"]
 assert set(parts) <= {"edits", "builds", "speed", "cores", "sizes"}, parts
 cpu = next(line.split(":")[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name"))
 version = lambda *cmd: run(cmd)[1].stdout.splitlines()[0]
-notes += [f"{cpu}, {len(os.sched_getaffinity(0))} threads", f"load at the start {os.getloadavg()[0]:.2f}", version("cargo", "install", "--list", "--root", "/opt/koob").rstrip(":"), version("rustc", "--version"), version("blood", "--version"), version("clang", "--version"), f"{n} turns" if n else "5 turns, 15 for the running times"]
+notes += [f"{cpu}, {len(os.sched_getaffinity(0))} threads", f"load at the start {os.getloadavg()[0]:.2f}", version("cargo", "install", "--list", "--root", "/opt/koob").rstrip(":"), version("rustc", "--version"), version("blood", "--version"), version("clang", "--version"), f"{n} turns" if n else "5 turns, 15 for the running times",
+          time.strftime("%Y-%m-%d"), "cores for each language: " + ("1" if parts == ["speed"] else str(len(os.sched_getaffinity(0))) + ", and 1 in the table for one core" * ("speed" in parts)),
+          "`run.py " + " ".join(sys.argv[1:]) + "`"]
 built = build_suite() if {"speed", "cores", "sizes"} & set(parts) else {}
 if "edits" in parts:
     edits(n or 5)

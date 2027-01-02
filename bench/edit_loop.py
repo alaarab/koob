@@ -3,6 +3,8 @@
 usage: edit_loop.py COMPILER PROJECT ROUNDS [--watch-only]"""
 import os, pathlib, re, statistics, subprocess, sys, time
 
+import conditions
+
 compiler, root, rounds = os.path.abspath(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve(), int(sys.argv[3])
 NAME = pathlib.Path(compiler).name
 TOOLS = {
@@ -31,6 +33,9 @@ def edit(path, func, value):
     path.write_text(text[: s.start(1)] + str(value) + text[s.end(1) :])
 
 
+threads = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+conditions.show({"Koob": threads, "Rust": threads, "Go": threads}, compiler)
+print("`watch` keeps running. Everything else starts anew each time.")
 lines = {k: sum(len(p.read_text().splitlines()) for p in (root / k).rglob(e)) for k, e in (("lang", "*." + NAME), ("rust", "*.rs"), ("go", "*.go"))}
 print("lines", lines)
 for name, (cmd, path) in ({} if "--watch-only" in sys.argv else TOOLS).items():

@@ -63,11 +63,13 @@ pub fn play(p: &mut Project) -> Result<(), String> {
         let (ok, text, page) = prepare(p, start, &mut cache);
         println!("{text}");
         // The game comes first when only a test fails, since playing may show why.
-        let made = page.unwrap_or_else(|| Err(text.clone())).and_then(|page| page.build(p, "-O0", true, &mut cache));
+        let page = page.unwrap_or_else(|| Err(text.clone()));
+        let app = page.as_ref().is_ok_and(|page| page.app);
+        let made = page.and_then(|page| page.build(p, "-O0", true, &mut cache));
         let (page, code, problem) = match made {
             Ok((page, x)) => {
                 let code = format!(
-                    r#"{{"title":{},"width":{},"height":{},"locs":{},"files":{},"pictures":{},"wasm":"{}"}}"#,
+                    r#"{{"app":{app},"title":{},"width":{},"height":{},"locs":{},"files":{},"pictures":{},"wasm":"{}"}}"#,
                     quote(&x.title), x.width, x.height, x.locs, x.files, x.pictures, x.wasm
                 );
                 (Some(page), code, String::new())
@@ -127,7 +129,7 @@ fn answer(mut c: TcpStream) {
         ("200 OK", "application/json", if s.version != 0 && s.version != after { s.news(shown) } else { "null".into() })
     } else if path == "/" {
         s = CHANGED.wait_timeout_while(s, Duration::from_secs(25), |s| s.version == 0).unwrap().0;
-        ("200 OK", "text/html; charset=utf-8", s.page.replace("{{VERSION}}", &s.version.to_string()).replace("const shown = \"{{GAME}}\";", &format!("const shown = \"{}\";", s.id)).replace("{{PROBLEM}}", &s.problem))
+        ("200 OK", "text/html; charset=utf-8", s.page.replace("{{VERSION}}", &s.version.to_string()).replace("const shown = \"{{GAME}}\";", &format!("const shown = \"{}\";", s.id)).replace("{{PROBLEM}}", &s.problem).replace("{{BUILT}}", &s.built.to_string()))
     } else {
         ("404 Not Found", "text/plain", String::new())
     };

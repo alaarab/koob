@@ -11,12 +11,17 @@ sent = (e, ...event) => {
 function opened() {
   problem({{PROBLEM}});
   const all = done;
+  let left = [];
   done = [];
   for (const event of all) {
     // What was done before may not fit the new code. Then the page goes on from there.
-    try { check(event[0]); send(null, ...event); done.push(event); } catch { break; }
+    try { check(event[0]); send(null, ...event); done.push(event); } catch {
+      // While the last save doesn't compile, this is older code. What fails in it waits for the repair.
+      if (!{{BUILT}}) left = all.slice(done.length);
+      break;
+    }
   }
-  sessionStorage.setItem(KEPT, JSON.stringify(done));
+  sessionStorage.setItem(KEPT, JSON.stringify([...done, ...left]));
 }
 function check(path) {
   let piece = top_;

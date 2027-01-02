@@ -66,14 +66,16 @@ def build_suite():
     return {"Koob": out / "koob", "Rust": out / "rust/release/suite", "Rust, checked": out / "checked/release/suite", "Blood": out / "blood2", "Blood, AVX2": out / "blood3"}
 
 
-# Blood's programs are written for one core, so they have no times on all of them.
+# These two can't be split, see ../suite/suite.rs, so they stand on one core in every language.
+ONE_CORE = {"gravity", "shapes"}
+
+
 def speed(n, built, all_cores=False):
     times, results, cores = {}, {}, len(os.sched_getaffinity(0))
-    ways = [w for w in built if not (all_cores and w.startswith("Blood"))]
-    for _, order in turns(n, ways):
+    for _, order in turns(n, built):
         for way in order:
             if all_cores:
-                _, r = run([built[way]] + ["cores"] * way.startswith("Rust"), env={"MAX_CORES": str(cores), "RAYON_NUM_THREADS": str(cores)})
+                _, r = run([built[way]] + ["cores"] * (way != "Koob"), env={k: str(cores) for k in ("MAX_CORES", "RAYON_NUM_THREADS", "BLOOD_THREADS")})
             else:
                 _, r = run(["taskset", "-c", str(sorted(os.sched_getaffinity(0))[:3][-1]), built[way]], env={"MAX_CORES": "1"})
             out = r.stdout.split()
@@ -81,7 +83,7 @@ def speed(n, built, all_cores=False):
             for name, result, ms in zip(out[::3], out[1::3], out[2::3]):
                 # The languages write a fraction differently, so this compares numbers.
                 assert results.setdefault(name, float(result)) == float(result), (way, name, result, results[name])
-                times.setdefault(name, {}).setdefault(way, []).append(int(ms))
+                times.setdefault(name + ", on one core" * (all_cores and name in ONE_CORE), {}).setdefault(way, []).append(int(ms))
     table(f"Running time on all cores, {cores} threads" if all_cores else "Running time on one core", "milliseconds", times, list(built))
     against = {name: statistics.median(by["Koob"]) / max(statistics.median(by["Rust"]), 1) for name, by in times.items()}
     print("\nKoob's time divided by Rust's, the largest loss first: " + ", ".join(f"{name} {r:.2f}" for name, r in sorted(against.items(), key=lambda x: -x[1])) + ".")

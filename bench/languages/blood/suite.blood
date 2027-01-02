@@ -330,27 +330,54 @@ fn show<T: Show>(only: [str], name: str, run: () -> T) needs { std.sys.Stdio } f
     }
 }
 
+fn on_one_core(only: [str]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    show(only, "gravity", run_bodies)?
+    show(only, "matrix", run_matrix)?
+    show(only, "primes", run_primes)?
+    show(only, "sparks", run_sparks)?
+    show(only, "fractal", run_fractal)?
+    show(only, "maze", run_maze)?
+    show(only, "life", run_life)?
+    show(only, "words", run_words)?
+    show(only, "sort", run_sort)?
+    show(only, "shapes", run_shapes)?
+    show(only, "fib") { let n: i64 = 38; fib(n.black_box()) }?
+    show(only, "collatz") { let n: i64 = 3_000_000; collatz(n.black_box()) }?
+    show(only, "enemies", enemies)?
+    show(only, "rollback", rollback)?
+    show(only, "fight") { matches(96, fight) }?
+    show(only, "contacts") { matches(48, contacts) }?
+    show(only, "path") { matches(1500, path) }?
+    show(only, "rules") { matches(128, rules) }?
+    show(only, "replay") { matches(160, replay) }?
+}
+
+fn on_all_cores(only: [str]) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    show(only, "gravity") { run_bodies() }?
+    show(only, "matrix") { cores_matrix() }?
+    show(only, "primes") { cores_primes() }?
+    show(only, "sparks") { cores_sparks() }?
+    show(only, "fractal") { cores_fractal() }?
+    show(only, "maze") { sum_of(std.tasks.par_map_dynamic(rounds(40), 1) { s => let size: i64 = 400; walk_maze(size.black_box(), 400, s) }) }?
+    show(only, "life") { cores_life() }?
+    show(only, "words") { cores_words() }?
+    show(only, "sort") { cores_sort() }?
+    show(only, "shapes") { run_shapes() }?
+    show(only, "fib") { let n: i64 = 38; cores_fib(n.black_box()) }?
+    show(only, "collatz") { let n: u64 = 3_000_000; cores_collatz(n.black_box()) }?
+    show(only, "enemies") { cores_enemies() }?
+    show(only, "rollback") { cores_rollback() }?
+    show(only, "fight") { sum_of(std.tasks.par_map_dynamic(rounds(96), 1) { s => fight(s) }) }?
+    show(only, "contacts") { sum_of(std.tasks.par_map_dynamic(rounds(48), 1) { s => contacts(s) }) }?
+    show(only, "path") { sum_of(std.tasks.par_map_dynamic(rounds(1500), 16) { s => path(s) }) }?
+    show(only, "rules") { sum_of(std.tasks.par_map_dynamic(rounds(128), 1) { s => rules(s) }) }?
+    show(only, "replay") { sum_of(std.tasks.par_map_dynamic(rounds(160), 1) { s => replay(s) }) }?
+}
+
+/// With the argument `cores` on all cores, as the programs in Rust.
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host } {
-        let only = std.os.args()
-        show(only, "gravity", run_bodies)?
-        show(only, "matrix", run_matrix)?
-        show(only, "primes", run_primes)?
-        show(only, "sparks", run_sparks)?
-        show(only, "fractal", run_fractal)?
-        show(only, "maze", run_maze)?
-        show(only, "life", run_life)?
-        show(only, "words", run_words)?
-        show(only, "sort", run_sort)?
-        show(only, "shapes", run_shapes)?
-        show(only, "fib") { let n: i64 = 38; fib(n.black_box()) }?
-        show(only, "collatz") { let n: i64 = 3_000_000; collatz(n.black_box()) }?
-        show(only, "enemies", enemies)?
-        show(only, "rollback", rollback)?
-        show(only, "fight") { matches(96, fight) }?
-        show(only, "contacts") { matches(48, contacts) }?
-        show(only, "path") { matches(1500, path) }?
-        show(only, "rules") { matches(128, rules) }?
-        show(only, "replay") { matches(160, replay) }?
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "cores" { on_all_cores(args[1..])? } else { on_one_core(args)? }
     }
 }

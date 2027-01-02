@@ -118,11 +118,13 @@ pub(crate) struct Func {
     copies: HashMap<R, Vec<R>>,
     /// Those that something computes with, so they can't be lists.
     numbers: HashSet<R>,
+    /// Where a row begins in a list that `rows` made room in, and the counter of the outer loop. No two rounds of that one share an item.
+    rows: HashMap<R, R>,
 }
 impl Func {
     pub fn new(regs: Vec<bool>, params: usize, code: &[Inst]) -> Func {
         let n = regs.len();
-        let mut f = Func { regs, origins: vec![], writes: vec![0; n], reads: vec![0; n], defs: HashMap::new(), copies: HashMap::new(), numbers: HashSet::new() };
+        let mut f = Func { regs, origins: vec![], writes: vec![0; n], reads: vec![0; n], defs: HashMap::new(), copies: HashMap::new(), numbers: HashSet::new(), rows: HashMap::new() };
         f.writes[..params].fill(1);
         count(code, &mut f.writes, &mut f.reads);
         each(code, &mut |i| {
@@ -204,7 +206,9 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
     let before = f.regs.len();
     let code = room(&mut f, code, plain, &mut fallback, first.is_some());
     if f.regs.len() != before {
+        let rows = std::mem::take(&mut f.rows);
         f = Func::new(f.regs, b.params, &code);
+        f.rows = rows;
     }
     b.code = match first {
         Some(first) => {
@@ -437,7 +441,13 @@ fn room(f: &mut Func, code: Vec<Inst>, plain: &Plain, fallback: &mut HashMap<R, 
                 let x = room(f, x, plain, fallback, counts);
                 out.push(Inst::If(c, x, room(f, y, plain, fallback, counts)));
             }
-            Inst::Loop(x, at) => {
+            Inst::Loop(mut x, at) => {
+                if let Some(fits) = Some(&mut x).filter(|_| counts).and_then(|x| rows(f, x, at, plain, fallback, &mut out)) {
+                    let (fits, before) = fits;
+                    let x = room(f, x, plain, fallback, counts);
+                    out.push(Inst::If(fits, before.into_iter().chain([Inst::Loop(x, at)]).collect(), vec![]));
+                    continue;
+                }
                 let mut x = room(f, x, plain, fallback, counts);
                 let mut guard = None;
                 let mut finish = None;
@@ -492,6 +502,83 @@ fn room(f: &mut Func, code: Vec<Inst>, plain: &Plain, fallback: &mut HashMap<R, 
         }
     }
     out
+}
+/// Makes room for all items that a loop in a loop adds to a list, one in each of its rounds, if the inner one always does as many.
+/// Every item then has its place, so the rounds of the outer loop don't depend on each other. `code` is the outer loop, which this changes.
+/// The result says whether there is room, and has what comes right before the loop if so.
+fn rows(f: &mut Func, code: &mut Vec<Inst>, at: Option<u32>, plain: &Plain, fallback: &mut HashMap<R, Inst>, out: &mut Vec<Inst>) -> Option<(R, Vec<Inst>)> {
+    let l = counted(f, code, true)?;
+    let mut loops = (l.at + 2..code.len()).filter(|&k| matches!(code[k], Inst::Loop(..)));
+    let (place, None) = (loops.next()?, loops.next()) else { return None };
+    let Inst::Loop(inner, _) = &code[place] else { unreachable!() };
+    let m = counted(f, inner, true)?;
+    // All that fails or does something has to be in the original loop too, in the same order. Only then may the room come first.
+    if !can_try(code, plain) {
+        return None;
+    }
+    let (mut writes, mut reads) = (vec![0; f.regs.len()], vec![0; f.regs.len()]);
+    count(code, &mut writes, &mut reads);
+    // The inner loop begins at 0 in each round, and its limit is the same in all of them.
+    let start = code[l.at + 2..place].iter().rev().find_map(|i| match i {
+        Inst::Copy(r, a) if *r == m.i => Some(f.int(*a) == Some(0)),
+        _ => None,
+    });
+    if start != Some(true) || writes[m.i as usize] != 2 {
+        return None;
+    }
+    let mut own = HashSet::new();
+    let mut same = true;
+    for i in &inner[..m.at] {
+        registers(&mut i.clone(), &mut |r, w| if w { own.insert(*r); } else { same &= writes[*r as usize] == 0 || own.contains(r) });
+    }
+    if !same || writes[m.limit as usize] != 0 && !own.contains(&m.limit) {
+        return None;
+    }
+    let (k, list, desc) = (m.at + 2..inner.len().saturating_sub(3)).find_map(|k| one_push(f, inner, k).map(|(list, desc)| (k, list, desc)))?;
+    let (Inst::Runtime(Some(new), ..), Inst::KnownItem(to, _, _, size)) = (&inner[k], &inner[k + 3]) else { unreachable!() };
+    let (new, to, size) = (*new, *to, *size);
+    // Nothing else in the outer loop uses the list either.
+    if writes[list as usize] != 1 || reads[list as usize] + reads[new as usize] != 4 {
+        return None;
+    }
+
+    let inner = inner.clone();
+    let end = limit(f, code, &l, out);
+    let width = limit(f, &inner, &m, out);
+    let [n, zero, w, all, d, most, room] = [0; 7].map(|_| f.reg(false));
+    out.extend([
+        Inst::Bin(Bin::Distance, n, end, l.i, 0),
+        Inst::Int(zero, 0),
+        Inst::Bin(Bin::Distance, w, width, zero, 0),
+        Inst::Bin(Bin::MulWrap, all, n, w, 0),
+        Inst::Desc(d, desc),
+        Inst::Int(most, 1 << 31),
+        Inst::Runtime(Some(room), "fits_extend", vec![list, d, all], crate::ir::NO_CALL),
+    ]);
+    // Of numbers this small the product can't be too large. A count above i64::MAX is below 0 here.
+    let mut fits = room;
+    for (op, a, b) in [(Bin::Le, n, most), (Bin::Ge, n, zero), (Bin::Le, w, most)] {
+        let (fine, both) = (f.reg(false), f.reg(false));
+        out.extend([Inst::Bin(op, fine, a, b, 0), Inst::Bin(Bin::And, both, fits, fine, 0)]);
+        fits = both;
+    }
+    fallback.insert(fits, Inst::Loop(code.clone(), at));
+    let [first, len, longer, round, offset, row, index] = [0; 7].map(|_| f.reg(false));
+    let before = vec![
+        Inst::Copy(first, l.i),
+        Inst::Len(len, list),
+        Inst::Runtime(Some(longer), "extend", vec![list, d, all], crate::ir::NO_CALL),
+        Inst::Copy(list, longer),
+    ];
+    let Inst::Loop(inner, _) = &mut code[place] else { unreachable!() };
+    inner.splice(k..k + 4, [Inst::Bin(Bin::AddWrap, index, row, m.i, 0), Inst::KnownItem(to, list, index, size)]);
+    code.splice(place..place, [
+        Inst::Bin(Bin::SubWrap, round, l.i, first, 0),
+        Inst::Bin(Bin::MulWrap, offset, round, w, 0),
+        Inst::Bin(Bin::AddWrap, row, len, offset, 0),
+    ]);
+    f.rows.insert(row, l.i);
+    Some((fits, before))
 }
 /// The list, and its type, that the four instructions at `k` add an item to, if nothing else
 /// in the loop uses it.
@@ -824,7 +911,7 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
     };
     // How far from `i` an index is, if that's the same in each round.
     #[derive(PartialEq, Clone, Copy)]
-    enum Base { Int(i64), Reg(R) }
+    enum Base { Int(i64), Reg(R), Row(R) }
     let base = |mut r: R| {
         for _ in 0..4 {
             if r == l.i {
@@ -835,6 +922,8 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
             }
             match f.defs.get(&r) {
                 Some(Inst::Copy(_, a)) => r = *a,
+                // Somewhere in the row that belongs to this round.
+                Some(Inst::Bin(Bin::AddWrap, _, row, _, _)) if f.rows.get(row) == Some(&l.i) => return Some(Base::Row(*row)),
                 Some(Inst::Bin(Bin::AddFast | Bin::Add | Bin::AddWrap, _, a, b, _)) => {
                     let other = if *a == l.i { *b } else if *b == l.i { *a } else { return None };
                     return f.int(other).map(Base::Int).or((writes[other as usize] == 0).then_some(Base::Reg(other)));

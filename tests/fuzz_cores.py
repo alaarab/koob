@@ -43,7 +43,7 @@ def whole(ints, floats, depth=2):
 
 
 def loop(out):
-    kind = rnd.randrange(14)
+    kind = rnd.randrange(16)
     n = rnd.choice(["xs.length", "n", "n - 1", "ps.length", "60"])
     start = rnd.choice(["0", "0", "0", "1", "3"])
     ints, floats = ["i", "xs[i % xs.length]", "ps[i % ps.length].n", "k", "grid[i % 8][3]"], ["ps[i % ps.length].x", "1.5", "f"]
@@ -95,6 +95,15 @@ def loop(out):
             "t += ys.reduce((s, x) => { ys[3] = s % 1000; s + x }, 1) % 1000",
             "xs = xs.filter(x => x % 13 != k % 13 || xs.length < 40)",
         ]))
+    elif kind >= 14:
+        # A loop in a loop that fills one list. Every item has a known place only if all rows are as long and nothing else uses the list.
+        wide = rnd.choice(["n", "7", "ys.length", "k", "k - 3", "k - 3", "i", "i % 5", "made.length % 9"])
+        value = whole(["i", "j", "k", "xs[(i + j) % xs.length]", "grid[j % 8][i % 60]"], ["f"])
+        before = rnd.choice([""] * 6 + ["made.push(i)", "if (i % 4 == 1) continue", "t += made.length"])
+        inside = rnd.choice([""] * 8 + ["if (j % 3 == 1) continue", "if (j == 5) break", "made.push(j)", f"value += xs[i + j + {rnd.randrange(60)}]", "value += made.length", "k = k + 0"])
+        after = rnd.choice([""] * 6 + ["t += i", "made.push(0 - i)", "xs[i % xs.length] = i"])
+        push = rnd.choice(["made.push(value % 1000)"] * 6 + ["if (j % 2 == 0) made.push(value % 1000)", "made.push(made.length + value % 9)"])
+        out.append(f"{{ let made: int[] = {rnd.choice(['[]', '[]', '[7, 8]', 'xs', 'ys'])}\n for (let i = {rnd.choice(['0', '0', '2'])}; i < {rnd.choice(['n', '9', 'k', '40'])}; i++) {{ {before}\n for (let j = {rnd.choice(['0', '0', '0', '1', 'i'])}; j < {wide}; j++) {{ let value = {value}\n {inside}\n {push} }}\n {after} }}\n t = (t + total(made) % 1000 + made.length) % 1000000\n {rnd.choice(['xs', 'ys'])} = [...made, 1, 2, 3, 4, 5, 6, 7, 8, 9].slice(0, 64) }}")
     elif kind >= 12:
         # The largest or smallest number so far, in each way to write it, also with a sum, two of them, or one that
         # something else reads or writes.

@@ -19,7 +19,7 @@ WORK = pathlib.Path(os.environ["HOME"])
 PROGRAMS = 19
 # Nobody has released a built compiler for Rattle, and its README says that making one takes four to six hours on 12 cores. So it has no times.
 MISSING = ["Rattle"]
-raw, notes = {}, []
+raw, notes, repeated = {}, [], []
 
 
 def run(cmd, cwd=None, env={}, ok=True):
@@ -28,6 +28,37 @@ def run(cmd, cwd=None, env={}, ok=True):
     took = (time.perf_counter() - start) * 1e3
     assert not ok or r.returncode == 0, (cmd, r.stdout[-3000:], r.stderr[-3000:])
     return took, r
+
+
+def timed(cmd, env):
+    """What a program with the 19 writes, and where its times are wrong. Some of them read the time of day, and the system can set that while they
+    run. So this also looks when each result comes, with a clock that only goes forward. They write to a terminal, where each line comes at once."""
+    last, lines, wrong = time.perf_counter(), [], ""
+    ours, theirs = os.openpty()
+    p = subprocess.Popen([str(c) for c in cmd], env={**os.environ, **env}, stdout=theirs)
+    os.close(theirs)
+    rest = b""
+    while True:
+        try:
+            got = os.read(ours, 65536)
+        except OSError:
+            # Linux says this when the other side is closed.
+            break
+        now = time.perf_counter()
+        *new, rest = (rest + got).split(b"\n")
+        for line in new:
+            lines.append(line.decode().strip())
+            if len(lines) % 2:
+                took = (now - last) * 1e3
+            else:
+                # The first one has the start of the program in it.
+                off = took - int(lines[-1])
+                if not -2 < off < (30 if len(lines) == 2 else 3):
+                    wrong = wrong or f"{lines[-2].split()[0]} by {off:.0f} ms"
+                last = now
+    os.close(ours)
+    assert p.wait() == 0, (cmd, lines)
+    return " ".join(lines).split(), wrong
 
 
 def turns(n, ways):
@@ -74,11 +105,16 @@ def speed(n, built, all_cores=False):
     times, results, cores = {}, {}, len(os.sched_getaffinity(0))
     for _, order in turns(n, built):
         for way in order:
-            if all_cores:
-                _, r = run([built[way]] + ["cores"] * (way != "Koob"), env={k: str(cores) for k in ("MAX_CORES", "RAYON_NUM_THREADS", "BLOOD_THREADS")})
+            cmd = [built[way]] + ["cores"] * (all_cores and way != "Koob")
+            if not all_cores:
+                cmd = ["taskset", "-c", str(sorted(os.sched_getaffinity(0))[:3][-1])] + cmd
+            for _ in range(9):
+                out, wrong = timed(cmd, {k: str(cores if all_cores else 1) for k in ("MAX_CORES", "RAYON_NUM_THREADS", "BLOOD_THREADS")})
+                if not wrong:
+                    break
+                repeated.append(f"{way}: {wrong}")
             else:
-                _, r = run(["taskset", "-c", str(sorted(os.sched_getaffinity(0))[:3][-1]), built[way]], env={"MAX_CORES": "1"})
-            out = r.stdout.split()
+                sys.exit(f"the clocks don't agree: {repeated}")
             assert len(out) == 3 * PROGRAMS, (way, r.stdout)
             for name, result, ms in zip(out[::3], out[1::3], out[2::3]):
                 # The languages write a fraction differently, so this compares numbers.
@@ -230,5 +266,6 @@ if "cores" in parts:
     speed(n or 15, built, True)
 if "sizes" in parts:
     sizes(built, projects)
+notes.append(f"{len(repeated)} runs repeated because a time was wrong, as when the system sets its clock" + f" ({', '.join(repeated)})" * bool(repeated))
 notes.append(f"load at the end {os.getloadavg()[0]:.2f}")
 print("\n" + "; ".join(notes) + ".\n\n<details><summary>Every run</summary>\n\n```json\n" + json.dumps(raw) + "\n```\n</details>")

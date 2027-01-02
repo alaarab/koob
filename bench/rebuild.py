@@ -12,7 +12,7 @@ compiler = pathlib.Path(sys.argv[1]).resolve()
 name = compiler.stem
 count = "--perf" in sys.argv
 threads = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-conditions.show({"Koob": threads, "Rust": threads}, compiler)
+conditions.show({"Koob": threads, "Rust": threads}, sys.argv[1])
 with tempfile.TemporaryDirectory() as d:
     root = pathlib.Path(d)
     env = {**os.environ, "XDG_CACHE_HOME": str(root / "cache")}

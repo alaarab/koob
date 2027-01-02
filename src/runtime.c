@@ -2198,12 +2198,19 @@ RT double rt_noise(int64_t n) { return ((uint64_t)rt_hash_int(0, n) >> 11) * 0x1
 // Where keys were found before. A position in here is only a guess, because the map may have
 // changed or be another one, so it counts only if the key really is there. Keys are found
 // in many maps at once, and small ones don't need this.
-#define GUESSES 16384
+// Each thread has a table, and it takes that much of the thread's stack. Only an executable, which
+// makes its own threads, can spend more on it.
+#if defined(HOSTED) || defined(__wasm__)
+#define GUESS_BITS 12
+#else
+#define GUESS_BITS 14
+#endif
+#define GUESSES (1 << GUESS_BITS)
 #define GUESS_FROM 32
 static LOCAL uint32_t guesses[GUESSES];
 static inline uint32_t *guess(int64_t keys, uint64_t h) {
     h = (h ^ (uint64_t)keys >> 4) * 0x9e3779b97f4a7c15u;
-    return &guesses[h >> 50];
+    return &guesses[h >> (64 - GUESS_BITS)];
 }
 static inline uint64_t quick_hash(Obj *o) {
     const char *s = BYTES(o);

@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Koob, a small typed language for games, web pages and tools</title>
+<meta name="description" content="A small typed language written like TypeScript. Tests rerun within milliseconds of a save, and the same program runs at once, as an executable, as a web page or inside Rust.">
+<meta property="og:title" content="Koob">
+<meta property="og:description" content="Save, and the tests have already run. A small typed language for games, web pages and tools.">
+<meta property="og:image" content="https://alaarab.github.io/koob/img/grill.png">
+<meta property="og:url" content="https://alaarab.github.io/koob/">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#f4b71a">
+<link rel="canonical" href="https://alaarab.github.io/koob/">
+<link rel="icon" href="img/icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/lalezar.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face { font-family: Lalezar; src: url(fonts/lalezar.woff2) format("woff2"); font-display: swap; unicode-range: U+0000-00FF, U+2000-206F; }
+@font-face { font-family: Lalezar; src: url(fonts/lalezar-arabic.woff2) format("woff2"); font-display: swap; unicode-range: U+0600-06FF, U+FB50-FDFF, U+FE70-FEFC; }
+@font-face { font-family: Vazirmatn; src: url(fonts/vazirmatn.woff2) format("woff2"); font-weight: 400 800; font-display: swap; }
+@font-face { font-family: "Red Hat Mono"; src: url(fonts/redhatmono.woff2) format("woff2"); font-weight: 400 600; font-display: swap; }
+:root { --saffron: #f4b71a; --rice: #fdfcf8; --char: #17110f; --sumac: #7a1238; --tomato: #b82a12; --basil: #2a6336; --soft: #5d4f49; --line: #e6dfd2;
+  --display: Lalezar, Impact, sans-serif; --text: Vazirmatn, system-ui, sans-serif; --mono: "Red Hat Mono", ui-monospace, Menlo, monospace; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--rice); color: var(--char); font: 1.0625rem/1.65 var(--text); overflow-wrap: break-word; }
+.wrap { width: min(1120px, 100% - 40px); margin-inline: auto; }
+a { color: var(--sumac); text-underline-offset: .18em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 3px; }
+:focus-visible { outline: 3px solid var(--sumac); outline-offset: 3px; }
+h1, h2, h3 { font-family: var(--display); font-weight: 400; line-height: 1; margin: 0; text-wrap: balance; }
+h2 { font-size: clamp(2.3rem, 5.2vw, 3.7rem); }
+h3 { font-size: 1.55rem; }
+p { margin: 0; max-width: 62ch; }
+code, pre { font-family: var(--mono); font-size: .92em; }
+ul { margin: 0; padding: 0; list-style: none; }
+
+.hero { background: var(--saffron); overflow: hidden; }
+nav { display: flex; gap: 10px 26px; flex-wrap: wrap; align-items: center; padding-block: 18px; font-weight: 600; }
+nav a { color: var(--char); text-decoration: none; }
+nav a:hover { text-decoration: underline; }
+nav a:last-child { margin-left: auto; }
+.sign { display: grid; grid-template-columns: auto 1fr; gap: 0 56px; align-items: end; padding-block: 20px 34px; }
+h1 { font-size: clamp(7rem, 21vw, 16.5rem); line-height: .74; letter-spacing: -.02em; padding-top: .1em; }
+.pitch { padding-bottom: 8px; }
+.fa { font: 400 clamp(2.4rem, 5.4vw, 4.2rem)/1 var(--display); color: var(--sumac); display: block; margin-bottom: 14px; text-align: left; }
+.pitch strong { font: 400 clamp(1.7rem, 3.2vw, 2.5rem)/1.06 var(--display); display: block; margin-bottom: 12px; }
+.acts { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 22px; }
+.btn { display: inline-block; padding: 12px 22px; font-weight: 700; text-decoration: none; background: var(--char); color: var(--saffron); border-radius: 999px; }
+.btn.plain { background: none; color: var(--char); box-shadow: inset 0 0 0 2px var(--char); }
+.btn:hover { background: var(--sumac); color: #fff; box-shadow: none; }
+.grill { position: relative; width: min(1120px, 100%); margin-inline: auto; aspect-ratio: 720 / 440; }
+.grill iframe, .grill img { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
+.grill button { position: absolute; inset: auto auto 50% 50%; transform: translate(-50%, 50%); font: 700 1rem var(--text); border: 0; cursor: pointer; }
+.under { max-width: none; padding-block: 10px 30px; font-size: 1rem; }
+.under a { color: inherit; font-weight: 700; }
+
+section { padding-block: clamp(60px, 7.5vw, 96px); }
+section:not([class]) + section:not([class]) { padding-top: 0; }
+.lead { margin-top: 18px; }
+.races { display: grid; grid-template-columns: 1fr 1fr; gap: 56px; margin-top: 46px; }
+.races h3 { margin-bottom: 20px; }
+.skewers li { display: grid; grid-template-columns: 3.4rem 1fr 5.4rem; gap: 14px; align-items: center; min-height: 58px; }
+.who { font: 400 1.35rem/1 var(--display); }
+.ms { font: 600 1rem/1 var(--mono); text-align: right; font-variant-numeric: tabular-nums; }
+.blade { position: relative; height: 34px; }
+.blade::before { content: ""; position: absolute; inset: 14px 0; background: linear-gradient(#dfe2e4 0 2px, #a3a7ab 2px); border-radius: 0 99px 99px 0; }
+.meat { position: absolute; inset: 0 auto 0 0; border-radius: 15px; box-shadow: inset 0 0 0 2px #5a2a14, 2px 4px 0 #17110f22;
+  background: repeating-linear-gradient(97deg, #4d2210 0 3px, #c9793855 3px 5px, transparent 5px 23px), linear-gradient(#c97a3c, #a4521f 38%, #7d3a17); }
+.skewers li:first-child .who, .skewers li:first-child .ms { color: var(--sumac); }
+.fine { font-size: .95rem; color: var(--soft); margin-top: 26px; }
+
+.code { background: var(--char); color: #f6ecdf; }
+.code a { color: var(--saffron); }
+.pair { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 56px; align-items: start; }
+pre { margin: 0; overflow-x: auto; line-height: 1.7; tab-size: 2; }
+.code pre b { font-weight: 600; color: var(--saffron); }
+.code pre i { font-style: normal; color: #ff9a7c; }
+.code pre u { text-decoration: none; color: #a9d6a4; }
+.out { margin-top: 22px; padding-top: 18px; border-top: 1px solid #4a3c36; color: #a9d6a4; }
+.diff li { padding-block: 14px; border-top: 1px solid #4a3c36; }
+.diff li strong { display: block; }
+.diff { margin-top: 26px; }
+
+.rust { background: #f7efe0; }
+.race { margin-top: 40px; }
+.race li { display: grid; grid-template-columns: 5.4rem 1fr 4.2rem; gap: 14px; align-items: center; min-height: 34px; }
+.race b { font-weight: 600; }
+.race em { font: 600 .95rem var(--mono); text-align: right; }
+.lane { position: relative; height: 34px; background: linear-gradient(var(--char), var(--char)) 66.667% 0 / 2px 100% no-repeat; }
+.lane i { position: absolute; top: 13px; height: 8px; background: currentColor; }
+.lane u { position: absolute; top: 8px; width: 18px; height: 18px; margin-left: -9px; border-radius: 50%; background: currentColor; }
+.faster .lane, .faster em { color: var(--basil); } .slower .lane, .slower em { color: var(--tomato); } .even .lane, .even em { color: var(--soft); }
+.ends { display: grid; grid-template-columns: 5.4rem 1fr 4.2rem; gap: 14px; font-size: .95rem; font-weight: 600; }
+.ends span { position: relative; height: 1.6rem; } .ends i { font-style: normal; position: absolute; white-space: nowrap; }
+
+.ways { margin-top: 40px; border-top: 2px solid var(--char); }
+.ways li { display: grid; grid-template-columns: minmax(0, 20rem) 1fr; gap: 6px 40px; padding-block: 18px; border-bottom: 1px solid var(--line); align-items: baseline; }
+.ways code { font-weight: 600; font-size: 1.05rem; color: var(--sumac); }
+
+.scroll { overflow-x: auto; margin-top: 40px; }
+table { border-collapse: collapse; width: 100%; min-width: 860px; table-layout: fixed; }
+th, td { text-align: left; vertical-align: top; padding: 16px 16px; border-bottom: 1px solid var(--line); font-size: 1rem; line-height: 1.5; }
+thead th { font: 400 1.6rem/1 var(--display); border-bottom: 2px solid var(--char); }
+thead td { width: 8rem; } tbody th { font-weight: 700; padding-left: 0; }
+td:nth-child(2) { background: #fdf1cd; } thead th:nth-child(2) { background: var(--saffron); }
+
+.play { background: var(--sumac); color: #fff6ea; }
+.games { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; margin-top: 40px; align-items: start; }
+.games a { color: inherit; text-decoration: none; display: block; }
+.games img { width: 100%; height: auto; aspect-ratio: 4 / 3; object-fit: cover; display: block; background: var(--char); transition: transform .18s ease-out; }
+.games a:hover img { transform: translateY(-6px); }
+.games h3 { margin: 16px 0 4px; }
+
+.start pre { background: #f7efe0; padding: 22px 24px; line-height: 1.9; }
+.start .pair { margin-top: 38px; }
+.yet { margin-top: 14px; } .yet li { padding-block: 9px; border-top: 1px solid var(--line); }
+footer { background: var(--char); color: #f6ecdf; padding-block: 36px; } footer a { color: var(--saffron); } footer .wrap { display: flex; flex-wrap: wrap; gap: 10px 28px; }
+@media (max-width: 820px) {
+  .sign, .races, .pair, .games { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .races, .pair { gap: 44px; } .ways li { grid-template-columns: minmax(0, 1fr); }
+  .games a { display: grid; grid-template-columns: 120px 1fr; column-gap: 18px; } .games img { grid-row: 1 / 3; aspect-ratio: 1; } .games h3 { margin: 4px 0 0; align-self: end; }
+  .ms { font-size: .9rem; } .skewers li { grid-template-columns: 3rem 1fr 4.9rem; gap: 10px; }
+}
+@media (max-width: 560px) { nav { gap: 10px 18px; font-size: .95rem; } nav a[href="#play"] { display: none; } .ends i:first-child { display: none; } }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .games img { transition: none; } }
+</style>
+</head>
+<body>
+<header class="hero">
+  <nav class="wrap" aria-label="Main">
+    <a href="#rust">Against Rust</a><a href="#play">Play</a><a href="#start">Start</a>
+    <a href="https://github.com/alaarab/koob/blob/main/GUIDE.md">Guide</a>
+    <a href="https://github.com/alaarab/koob">GitHub</a>
+  </nav>
+  <div class="wrap sign">
+    <h1>Koob</h1>
+    <div class="pitch">
+      <span class="fa" lang="fa" dir="rtl">کوبیده</span>
+      <strong>Save. The tests already ran.</strong>
+      <p>A small typed language for games, web pages and tools, written like TypeScript. The same program runs at once, as an executable, as a web page or inside Rust.</p>
+      <p class="acts"><a class="btn" href="#start">Get started</a><a class="btn plain" href="https://github.com/alaarab/koob">See the code</a></p>
+    </div>
+  </div>
+  <div class="grill" id="grill"><img src="img/grill.png" width="1440" height="880" alt="Five skewers of koobideh over glowing coals, from raw to charred, and one of grilled tomatoes"></div>
+  <p class="wrap under">This grill is a Koob program, playing itself. Tap a skewer to take over: turn it at gold, serve it when both sides are done. <a href="https://github.com/alaarab/koob/blob/main/examples/grill/grill.koob">Read its code</a></p>
+</header>
+
+<main>
+<section>
+  <div class="wrap">
+    <h2>A shorter skewer is a shorter wait</h2>
+    <p class="lead">Time from saving a one-line edit to the finished tests, in the same generated project of about 36,000 lines and 2,000 tests. Koob runs only the tests that the edit can reach.</p>
+    <div class="races">
+      <div><h3>One test reaches the edit</h3><ul class="skewers"><li><span class="who">Koob</span><span class="blade"><i class="meat" style="width:max(1.17%,14px)"></i></span><span class="ms">15 ms</span></li>
+<li><span class="who">Go</span><span class="blade"><i class="meat" style="width:max(28.10%,14px)"></i></span><span class="ms">360 ms</span></li>
+<li><span class="who">Rust</span><span class="blade"><i class="meat" style="width:max(100.00%,14px)"></i></span><span class="ms">1,281 ms</span></li></ul></div>
+      <div><h3>545 tests reach it</h3><ul class="skewers"><li><span class="who">Koob</span><span class="blade"><i class="meat" style="width:max(0.88%,14px)"></i></span><span class="ms">60 ms</span></li>
+<li><span class="who">Rust</span><span class="blade"><i class="meat" style="width:max(20.49%,14px)"></i></span><span class="ms">1,399 ms</span></li>
+<li><span class="who">Go</span><span class="blade"><i class="meat" style="width:max(100.00%,14px)"></i></span><span class="ms">6,829 ms</span></li></ul></div>
+    </div>
+    <p class="fine">On 4 cores: <code>koob watch</code>, <code>go test</code> and <code>cargo test</code>. The project is generated, not a real game. <a href="https://github.com/alaarab/koob/blob/main/docs/speed.md">How it was measured</a></p>
+  </div>
+</section>
+
+<section class="code">
+  <div class="wrap pair">
+    <div>
+<pre tabindex="0" aria-label="A Koob program"><code><b>type</b> Ball = { y: number, speed: number }
+
+<b>function</b> fall(b: Ball, seconds: number): Ball {
+  b.speed += <i>9.8</i> * seconds
+  b.y += b.speed * seconds
+  <b>return</b> b
+}
+
+test(<u>"a ball falls 4.9 meters in a second"</u>, () => {
+  <b>let</b> b: Ball = { y: <i>0</i>, speed: <i>0</i> }
+  <b>for</b> (<b>let</b> i = <i>0</i>; i &lt; <i>1000</i>; i++) b = fall(b, <i>0.001</i>)
+  expect(Math.abs(b.y - <i>4.9</i>) &lt; <i>0.01</i>)
+})</code></pre>
+      <pre class="out">0 failed, 1 passed</pre>
+    </div>
+    <div>
+      <h2>You can already read it</h2>
+      <ul class="diff">
+        <li><strong>A copy is a copy.</strong> Objects and lists are values. A snapshot of a whole game is <code>const saved = world</code>.</li>
+        <li><strong>Effects are in the signature.</strong> Without <code>uses</code>, the same input always gives the same result, so tests can be cached.</li>
+        <li><strong>The same bits everywhere.</strong> A replay recorded in a browser plays the same in an executable and inside Rust.</li>
+        <li><strong>Bots try to break your rules.</strong> Write what must <code>never</code> happen, and the shortest way to make it happen is saved as a test.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="rust" id="rust">
+  <div class="wrap">
+    <h2>Rust is the one to beat</h2>
+    <p class="lead">Koob waits far less after an edit. How fast the finished program runs is a closer fight. Of 14 small programs on one core, Koob wins five, ties three and loses six. We show all of them.</p>
+    <ul class="race"><li class="faster"><b>fractal</b><span class="lane"><i style="left:3.7%;width:63.0%"></i><u style="left:3.7%"></u></span><em>0.27×</em></li>
+<li class="faster"><b>sort</b><span class="lane"><i style="left:26.1%;width:40.6%"></i><u style="left:26.1%"></u></span><em>0.43×</em></li>
+<li class="faster"><b>life</b><span class="lane"><i style="left:49.5%;width:17.2%"></i><u style="left:49.5%"></u></span><em>0.70×</em></li>
+<li class="faster"><b>matrix</b><span class="lane"><i style="left:57.7%;width:9.0%"></i><u style="left:57.7%"></u></span><em>0.83×</em></li>
+<li class="faster"><b>sparks</b><span class="lane"><i style="left:61.1%;width:5.6%"></i><u style="left:61.1%"></u></span><em>0.89×</em></li>
+<li class="even"><b>rollback</b><span class="lane"><i style="left:65.2%;width:1.5%"></i><u style="left:65.2%"></u></span><em>0.97×</em></li>
+<li class="even"><b>shapes</b><span class="lane"><i style="left:65.7%;width:1.0%"></i><u style="left:65.7%"></u></span><em>0.98×</em></li>
+<li class="even"><b>gravity</b><span class="lane"><i style="left:66.7%;width:1.0%"></i><u style="left:67.6%"></u></span><em>1.02×</em></li>
+<li class="slower"><b>enemies</b><span class="lane"><i style="left:66.7%;width:5.9%"></i><u style="left:72.5%"></u></span><em>1.13×</em></li>
+<li class="slower"><b>fib</b><span class="lane"><i style="left:66.7%;width:13.4%"></i><u style="left:80.0%"></u></span><em>1.32×</em></li>
+<li class="slower"><b>collatz</b><span class="lane"><i style="left:66.7%;width:17.9%"></i><u style="left:84.5%"></u></span><em>1.45×</em></li>
+<li class="slower"><b>primes</b><span class="lane"><i style="left:66.7%;width:22.6%"></i><u style="left:89.3%"></u></span><em>1.60×</em></li>
+<li class="slower"><b>words</b><span class="lane"><i style="left:66.7%;width:26.6%"></i><u style="left:93.3%"></u></span><em>1.74×</em></li>
+<li class="slower"><b>maze</b><span class="lane"><i style="left:66.7%;width:29.1%"></i><u style="left:95.7%"></u></span><em>1.83×</em></li></ul>
+    <div class="ends" aria-hidden="true"><b></b><span><i style="left:0">Koob is faster</i><i style="left:66.667%;transform:translateX(-50%)">Rust</i></span><b></b></div>
+    <p class="fine">Koob's time divided by Rust's, on an Apple M4. Koob checks every integer for overflow here and Rust doesn't, which is most of what it loses in fib and collatz. Against Rust that uses all four cores, Koob wins two, ties four and loses eight. <a href="https://github.com/alaarab/koob/blob/main/docs/speed.md">All the tables</a></p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>One program, served five ways</h2>
+    <ul class="ways">
+      <li><code>koob watch .</code><p>Runs the affected tests again on every save.</p></li>
+      <li><code>koob play .</code><p>Plays a game or page in the browser and changes it while it runs. The game goes on from the same moment.</p></li>
+      <li><code>koob build . -o game</code><p>Makes an optimized executable.</p></li>
+      <li><code>koob web . -o page</code><p>Makes one HTML file. The grill above is 87 kB.</p></li>
+      <li><code>Script::load("rules")</code><p>Runs rules inside a Rust program and takes over new ones without a restart.</p></li>
+    </ul>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Other kitchens</h2>
+    <p class="lead">Two other new languages also want answers quickly. They aim at different things, and for many jobs they are the better choice.</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="Koob, Rust, Blood and Rattle compared">
+    <table>
+      <thead><tr><td></td><th scope="col">Koob</th><th scope="col">Rust</th><th scope="col">Blood</th><th scope="col">Rattle</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Made for</th><td>Game rules, web pages and small tools</td><td>Anything close to the machine</td><td>General programs, with a large library included</td><td>Programs proven correct, down to the machine code</td></tr>
+        <tr><th scope="row">After an edit</th><td>15 to 60 ms to finished tests in 36,000 lines</td><td>1.3 to 1.4 s in the same project</td><td>About 0.2 s to check a one-line change in 3.6 million lines, say its makers</td><td>Its makers aim for less than 100 ms to a program</td></tr>
+        <tr><th scope="row">Tests</th><td>Only those the edit reaches, and bots that look for broken rules</td><td>All tests of what was rebuilt</td><td>Skips those that can't have changed, with generated input</td><td>Proofs, written beside the code</td></tr>
+        <tr><th scope="row">Memory</th><td>Values, counted by the compiler</td><td>Ownership and lifetimes</td><td>Ownership without lifetimes</td><td>Ownership, and proofs</td></tr>
+        <tr><th scope="row">Runs on</th><td>Linux, macOS, Windows, browsers, inside Rust on phones</td><td>Nearly everything</td><td>Linux, macOS, WebAssembly, Windows as an experiment</td><td>Linux on x86</td></tr>
+        <tr><th scope="row">State</th><td>Young, 0.1</td><td>Stable since 2015</td><td>Early pre-alpha</td><td>Research preview, not maintained</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="fine">We measured Koob and Rust. What stands under <a href="https://github.com/anomalyco/blood">Blood</a> and <a href="https://github.com/anthropics/rattle">Rattle</a> comes from their own pages in January 2027. A benchmark of all four is being written.</p>
+  </div>
+</section>
+
+<section class="play" id="play">
+  <div class="wrap">
+    <h2>Fresh off the grill</h2>
+    <ul class="games">
+      <li><a href="play/squeeze/"><img src="img/squeeze.jpg" width="720" height="540" alt="" loading="lazy"><h3>Squeeze</h3><p>Slice fruit, mind the bombs, fill the glass.</p></a></li>
+      <li><a href="play/rocks/"><img src="img/rocks.jpg" width="720" height="540" alt="" loading="lazy"><h3>Rocks</h3><p>A ship, a field of rocks and two thumbs.</p></a></li>
+      <li><a href="play/swarm/"><img src="img/swarm.jpg" width="720" height="540" alt="" loading="lazy"><h3>Swarm</h3><p>20,000 bugs that push each other away.</p></a></li>
+    </ul>
+  </div>
+</section>
+
+<section class="start" id="start">
+  <div class="wrap">
+    <h2>Light the coals</h2>
+    <div class="pair">
+      <div>
+<pre tabindex="0" aria-label="Commands to install Koob"><code>git clone https://github.com/alaarab/koob
+cd koob
+cargo build --release
+target/release/koob new</code></pre>
+        <p class="fine"><code>koob new</code> makes a small puzzle, runs its tests and plays its first two moves. You need Rust. <code>build</code>, <code>web</code> and <code>play</code> also need clang, and the last two lld.</p>
+      </div>
+      <div>
+        <h3>Not done yet</h3>
+        <ul class="yet">
+          <li>No packages and no debugger</li>
+          <li>Functions can't be stored in lists or fields</li>
+          <li>Pages have no routing and can't load from a server</li>
+          <li>Tried in phone simulators, not on a real phone</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+<footer><div class="wrap"><span>MIT or Apache 2.0</span><a href="https://github.com/alaarab/koob">GitHub</a><a href="https://github.com/alaarab/koob/blob/main/GUIDE.md">Guide</a><a href="https://github.com/alaarab/koob/blob/main/CHANGELOG.md">Changes</a></div></footer>
+<script>
+const grill = document.getElementById("grill")
+function light() {
+  const game = document.createElement("iframe")
+  game.src = "play/grill/"
+  game.title = "Grill, a game written in Koob"
+  grill.replaceChildren(grill.querySelector("img"), game)
+}
+if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+  const go = document.createElement("button")
+  go.className = "btn"
+  go.textContent = "Play the grill"
+  go.onclick = light
+  grill.append(go)
+} else light()
+</script>
+</body>
+</html>

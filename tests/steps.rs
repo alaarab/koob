@@ -391,6 +391,11 @@ fn reading_a_long_number_and_moving_many_items_takes_steps() {
         function first(w: World, n: int): int { let m = w.names; for (let i = 0; i < n; i++) { m["a"] = i; delete m["a"] } return m.length }
         function queue(w: World, n: int): int { let xs = w.xs; for (let i = 0; i < n; i++) { xs.push(i); xs.splice(0, 1) } return xs.length }
         function rows(w: World, n: int): int { let xs = w.rows; for (let i = 0; i < n; i++) { xs.push([i]); xs.splice(0, 1) } return xs.length }
+        // Nobody knows how many rounds these have, so they keep the steps in a register. What a round moves or reads still has to count.
+        function open(w: World, n: int): int { let xs = w.xs; let end = n; for (let i = 0; i < end; i++) { xs.push(i); xs.splice(0, 1); if (xs.length == 0) end = 0 } return xs.length }
+        function down(w: World, n: int): int { let xs = w.xs; let left = n; while (left > 0) { xs.push(left); xs.splice(0, 1); left -= 1 } return xs.length }
+        function into(w: World, n: int): int { let m = w.by; let left = n; while (left > 0) { m[1] = left; delete m[1]; left -= 1 } return m.length }
+        function long(w: World, n: int): int { let k = 0; let left = n; while (left > 0) { if (isInt(w.zeros)) k++; left -= 1 } return k }
     "#).unwrap();
     let mut s = Script::load(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
@@ -399,7 +404,8 @@ fn reading_a_long_number_and_moving_many_items_takes_steps() {
     let back = s.restore(&w.save().unwrap()).unwrap();
     // A call, 11 rounds started and 10 done, and in each what it moves or reads.
     for (name, each) in [("read", (n + 1) / 8), ("asks", (n + 1) / 8), ("front", 4 * (n * 8 / 256)), ("end", 0), ("first", 4 * (n * 8 / 256)),
-                         ("queue", n * 8 / 256), ("rows", n * 8 / 256)] {
+                         ("queue", n * 8 / 256), ("rows", n * 8 / 256),
+                         ("open", n * 8 / 256), ("down", n * 8 / 256), ("into", 4 * (n * 8 / 256)), ("long", (n + 1) / 8)] {
         for w in [&w, &back] {
             assert_eq!(needs(&mut s, name, [w.clone(), 10.into()]), 12 + 10 * each, "{name}");
         }

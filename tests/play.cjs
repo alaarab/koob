@@ -312,8 +312,11 @@ test("extra", () => { expect(true) })`;
   late();
   await tab.waitForFunction(() => !window.before && document.querySelector("p"));
   await tab.unroute("**/next?after=*");
+  // Another click in the meantime comes after the one that waits, and doesn't take its place.
+  await tab.getByText("more").dispatchEvent("click");
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "3");
   writeFileSync(file, stops.replace(">up<", ">more<").replace("[8][app.n]", "app.n + 10"));
-  await tab.waitForFunction(() => document.querySelector("p").textContent === "12");
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "13");
   writeFileSync(folder + "/style.css", "main { color: rgb(11, 22, 33) }");
   await tab.waitForFunction(() => document.querySelector("main") && getComputedStyle(document.querySelector("main")).color === "rgb(11, 22, 33)");
   await browser.close();

@@ -9,8 +9,9 @@ compiler, seed = pathlib.Path(sys.argv[1]).resolve(), int(sys.argv[2])
 seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 10
 rnd = random.Random(seed)
 # Each item needs the one before it. A few long rows leave the outer loop on one core, and then the inner one was shared.
-FIXED = """function make(n: int, w: int): number[][] {
+FIXED = """function make(n: int, w: int, b: number[][]): number[][] {
   let out: number[][] = []
+  let t = 1
   for (let i = 0; i < n; i++) {
     let row: number[] = []
     for (let j = 0; j < w; j++) row.push(0)
@@ -20,7 +21,9 @@ FIXED = """function make(n: int, w: int): number[][] {
   return out
 }
 function sum(all: number[][]): number { let t = 0.5; for (const r of all) for (const v of r) t = (t * 5 + v) % 1000003; return t }
-function main() uses Console { console.log(sum(make(3, 200000)), sum(make(40, 5000)), sum(make(2, 300000))) }
+function main() uses Console { let b: number[][] = []
+  for (let k = 0; k < 4; k++) { let r: number[] = []; for (let x = 0; x < 300000; x++) r.push((x * 7 + k) % 13); b.push(r) }
+  console.log(sum(make(3, 200000, b)), sum(make(40, 5000, b)), sum(make(2, 300000, b))) }
 """
 PLACES = ["x", "x", "x", "x - 1", "(x * x) % w", "(x * 7 + 1) % w", "w - 1 - x", "(x + i) % w", "0"]
 
@@ -95,7 +98,8 @@ with tempfile.TemporaryDirectory() as folder:
         if count % 8 == 0:
             made_it = run(compiler, "build", path, "-o", exe)
             assert made_it[0] == 0, made_it
-            ways["built"] = run(exe, SHARE_ALL="1", MAX_CORES="4")
+            for how in "1", f"backwards{count}", f"backwards{count + 1}":
+                ways[f"built, {how}"] = run(exe, SHARE_ALL=how, MAX_CORES="4")
             built += 1
         made += "fits_lists" in run(compiler, "run", path, SHARE_ALL="1", SHOW_CODE="1")[2]
         failed += want[0] != 0

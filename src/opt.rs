@@ -203,8 +203,8 @@ fn all(
     kept.chain(chunks.into_iter().zip(first..)).unzip()
 }
 
-/// For each function in a circle of calls, the largest one of that circle, and of equal ones the one whose name comes first.
-/// Its small helpers are then copied into it, and not the other way round.
+/// For each function in a circle of calls, the one that calls that circle most often, and of equal ones the one whose name comes first.
+/// Its small helpers are then copied into it, and not the other way round. Few edits change that, so the others stay compiled.
 fn firsts(p: &Program, funcs: &[usize], at: &HashMap<usize, usize>, bodies: &[Option<Body>]) -> HashMap<usize, usize> {
     let calls: Vec<Vec<usize>> = bodies.iter().map(|b| {
         let mut all = vec![];
@@ -244,8 +244,11 @@ fn firsts(p: &Program, funcs: &[usize], at: &HashMap<usize, usize>, bodies: &[Op
                 let circle = open.split_off(open.iter().rposition(|&o| o == k).unwrap());
                 circle.iter().for_each(|&c| is_open[c] = false);
                 if circle.len() > 1 {
+                    let members: HashSet<usize> = circle.iter().copied().collect();
                     let first = *circle.iter().min_by_key(|&&c| {
-                        (Reverse(size(&bodies[c].as_ref().unwrap().code)), p.names.get(p.funcs[funcs[c]].1.name), c)
+                        let mut inside = 0;
+                        self::calls(&bodies[c].as_ref().unwrap().code, &mut |f| inside += at.get(&f).is_some_and(|k| members.contains(k)) as usize);
+                        (Reverse(inside), p.names.get(p.funcs[funcs[c]].1.name), c)
                     }).unwrap();
                     firsts.extend(circle.iter().map(|&c| (c, first)));
                 }

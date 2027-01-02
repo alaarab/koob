@@ -38,12 +38,15 @@ class Make:
     def test(self):
         """A condition that is true now and then."""
         r = self.rnd
+        if self.plain and self.counters:
+            a, k = self.counters[-1], r.randrange(8)
+            return f"{a} == {k}", lambda v: v[a] == k
         a, k = r.choice([*self.counters, "n"]), r.randrange(6)
         return r.choice([(f"{a} == {k}", lambda v: v[a] == k), (f"{a} % 3 == {k % 3}", lambda v: math.fmod(v[a], 3) == k % 3),
                          (f"{a} < {k}", lambda v: v[a] < k), (f"{a} >= 0", lambda v: v[a] >= 0), ("n < 0", lambda v: False)])
 
     def block(self, deep, least=1):
-        body = [self.statement(deep) for _ in range(self.rnd.randrange(least, 3 if self.plain else 4))]
+        body = [self.statement(deep) for _ in range(self.rnd.randrange(least, 4))]
         return lambda v: [s(v) for s in body]
 
     def push(self):
@@ -53,7 +56,7 @@ class Make:
 
     def statement(self, deep):
         r = self.rnd
-        kind = r.choice([0, 0, 0, 7, 7, 12, 12, 15]) if self.plain else r.randrange(20)
+        kind = r.choice([0, 0, 0, 0, 7, 12, 12, 12, 15]) if self.plain else r.randrange(20)
         if kind < 7 or not self.counters and kind < 9:
             return self.push()
         if kind < 12 and deep < 3:
@@ -61,7 +64,7 @@ class Make:
         if kind < 15:
             text, test = self.test()
             self.line(f"if ({text}) {{")
-            leave = r.choice([None, None, None, "break", "continue"]) if self.counters else None
+            leave = r.choice([None, "break", "continue"] if self.plain else [None, None, None, "break", "continue"]) if self.counters else None
             if leave:
                 self.line(leave)
                 yes = None
@@ -112,7 +115,7 @@ class Make:
         equal = r.random() < .2
         start = r.choice([None] * 5 + ["last", "n % 4", "grid.length"])
         limit = r.choice([None] * 6 + ["last", "grid.length", "end"])
-        kind = r.choice(["for"] * 6 + ["stale", "stale", "twice", "maybe", "larger"])
+        kind = r.choice(["for"] * 6 + ["while"] * 4 + ["stale", "stale", "twice", "maybe", "larger"])
         at = {"last": lambda v: v["last"], "n % 4": lambda v: v["n"] % 4, "grid.length": lambda v: len(v["grid"]), "end": lambda v: v["end" + i]}
         if limit == "end":
             self.line(f"let end{i} = {end}")
@@ -142,7 +145,7 @@ class Make:
             lower = 0
         text, test = self.test()
         if kind != "for":
-            self.line({"stale": f"{i} = next{i}", "twice": f"{i} += {step}\n{i} += 1", "maybe": f"{i} += {step}\nif ({text}) {i} += 2",
+            self.line({"stale": f"{i} = next{i}", "while": f"{i} += {step}", "twice": f"{i} += {step}\n{i} += 1", "maybe": f"{i} += {step}\nif ({text}) {i} += 2",
                        "larger": f"{i} += {step} + n % 3"}[kind])
         body = self.block(deep + 1)
         self.counters.pop()

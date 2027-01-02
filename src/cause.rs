@@ -13,7 +13,7 @@ pub(crate) struct Changed<'a> {
 }
 
 /// Lines of a file that were edited, one after the other.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Edit {
     file: usize,
     /// The first line and the one after the last, from 0, before and now.
@@ -24,6 +24,8 @@ struct Edit {
 // More than these would take longer than a person waits after a save.
 const EDITS: usize = 16;
 const REPLAYS: usize = 64;
+/// How many lines of an edit are shown, of those before and of those now.
+const SHOWN: usize = 6;
 
 /// The source files of a project by where they are in it.
 pub(crate) fn sources(p: &Project) -> BTreeMap<String, String> {
@@ -87,30 +89,60 @@ pub(crate) fn report(p: &Project, before: &BTreeMap<String, String>, changed: &[
     let mut order: Vec<usize> = (0..changed.len()).collect();
     order.sort_by_key(|&i| changed[i].tick);
     order.truncate(REPLAYS);
-    let mut causes: Vec<Vec<usize>> = edits.iter().map(|_| vec![]).collect();
-    if edits.len() == 1 && whole {
-        causes[0] = (0..changed.len()).collect();
-    } else {
-        for (edit, found) in edits.iter().zip(&mut causes).take(EDITS) {
-            *found = without(p, edit, &files, changed, &order);
+    let only = edits.len() == 1 && whole;
+    let mut causes: Vec<(Edit, Vec<usize>)> = vec![];
+    for edit in edits.iter().take(EDITS) {
+        let all = if only { (0..changed.len()).collect() } else { without(p, edit, &files, changed, &order) };
+        // Lines next to each other are one edit, but perhaps not all of them matter.
+        let lines = edit.old.1 - edit.old.0;
+        let mut rest = all.clone();
+        if !all.is_empty() && (2..=EDITS).contains(&lines) && edit.new.1 - edit.new.0 == lines {
+            for i in 0..lines {
+                let line = Edit { file: edit.file, old: (edit.old.0 + i, edit.old.0 + i + 1), new: (edit.new.0 + i, edit.new.0 + i + 1) };
+                let found = without(p, &line, &files, changed, &order);
+                rest.retain(|i| !found.contains(i));
+                if !found.is_empty() {
+                    causes.push((line, found));
+                }
+            }
+            // Those that were not tried say nothing against the lines that were found.
+            if rest.len() < all.len() {
+                rest.retain(|i| order.contains(i));
+            }
+        }
+        if !rest.is_empty() {
+            causes.push((edit.clone(), rest));
         }
     }
-    for (edit, found) in edits.iter().zip(&causes).filter(|c| !c.1.is_empty()) {
+    for (edit, found) in &causes {
         let (file, old, new) = &files[edit.file];
         let first = found.iter().copied().min_by_key(|&i| changed[i].tick).unwrap();
         let ends = found.iter().filter(|&&i| !changed[i].same_end).count();
         let replays = |n: usize| if n == 1 { "1 replay".to_string() } else { format!("{n} replays") };
-        println!("{}:{}: changed {}, {ends} with another end, first {} at tick {}", names[*file], edit.new.0 + 1, replays(found.len()), changed[first].name, changed[first].tick);
-        let show = |sign: char, lines: &[&str]| if let Some(l) = lines.iter().find(|l| !l.trim().is_empty()) { println!("  {sign} {}", l.trim()) };
+        let lines = if edit.new.1 > edit.new.0 + 1 { format!("{}-{}", edit.new.0 + 1, edit.new.1) } else { (edit.new.0 + 1).to_string() };
+        println!("{}:{lines}: changed {}, {ends} with another end, first {} at tick {}", names[*file], replays(found.len()), changed[first].name, changed[first].tick);
+        let show = |sign: char, lines: &[&str]| {
+            let lines: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+            lines.iter().take(SHOWN).for_each(|l| println!("  {sign} {l}"));
+            match lines.len().saturating_sub(SHOWN) {
+                0 => {}
+                1 => println!("  {sign} and 1 more line"),
+                n => println!("  {sign} and {n} more lines"),
+            }
+        };
         show('-', &old[edit.old.0..edit.old.1]);
         show('+', &new[edit.new.0..edit.new.1]);
     }
-    let alone = order.iter().filter(|i| !causes.iter().any(|c| c.contains(i))).count();
-    if alone > 0 {
-        println!("{alone} of {} changed by no single edit: undoing one alone leaves them as they are or doesn't compile", changed.len());
+    let alone = order.iter().filter(|i| !causes.iter().any(|c| c.1.contains(i))).count();
+    if alone > 0 && edits.len() > EDITS {
+        println!("{alone} of {} changed by none of the {EDITS} edits that were tried, of {}", order.len(), edits.len());
+    } else if alone > 0 {
+        println!("{alone} of {} changed by no single edit: undoing one alone leaves them as they are or doesn't compile", order.len());
+    } else if edits.len() > EDITS {
+        println!("only the first {EDITS} of {} edits were tried", edits.len());
     }
-    if edits.len() > EDITS {
-        println!("only the first {EDITS} of {} edits were undone", edits.len());
+    if order.len() < changed.len() && (!only || causes.iter().any(|c| c.0 != edits[0])) {
+        println!("only the {REPLAYS} earliest of {} changed replays were tried", changed.len());
     }
 }
 

@@ -991,6 +991,15 @@ RT int64_t rt_push(int64_t x, int64_t d) {
     o->len++;
     return VAL(o);
 }
+// How much of a heap was never given out.
+static uint64_t untouched(Heap *h) {
+    char *end = h->region_end;
+#if defined(__linux__) && (!defined(HOSTED) || defined(JIT))
+    // Changing what goes in a dump cannot run out of heap. The entire mapping is available.
+    if (h == &first && h->region) end = h->region + region_limit;
+#endif
+    return h->region_next ? (size_t)(end - h->region_next) : 0;
+}
 // A speculative reservation must not grow the heap or report a failure
 // before an earlier error in the loop. Leave that case to ordinary pushes.
 RT int64_t rt_fits_extend(int64_t x, int64_t d, int64_t n) {
@@ -1003,12 +1012,14 @@ RT int64_t rt_fits_extend(int64_t x, int64_t d, int64_t n) {
     if ((uint64_t)(o->len + n) > (limit - sizeof(Obj)) / desc->size) return 0;
     int k = block_size(sizeof(Obj) + (uint64_t)(o->len + n) * desc->size);
     Heap *h = HEAP;
-    char *end = h->region_end;
-#if defined(__linux__) && (!defined(HOSTED) || defined(JIT))
-    // Changing what goes in a dump cannot run out of heap. The entire mapping is available.
-    if (h == &first && h->region) end = h->region + region_limit;
-#endif
-    return h->free_lists[k] || (h->region_next && ((size_t)1 << k) <= (size_t)(end - h->region_next));
+    return h->free_lists[k] || ((uint64_t)1 << k) <= untouched(h);
+}
+// The same for many lists that become items of x, with n words for all of them. They can't share a free block or the spare places of x,
+// so only what nobody has used yet counts. x itself may need a new block, of up to twice its size.
+RT int64_t rt_fits_lists(int64_t x, int64_t n) {
+    if (!n) return 1;
+    if ((uint64_t)n >> 36 || OBJ(x)->len >> 36) return 0;
+    return 8 * ((uint64_t)n + 2 * (uint64_t)OBJ(x)->len + 2 * sizeof(Obj)) <= untouched(HEAP);
 }
 // Makes room for n more items.
 RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
@@ -4269,7 +4280,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(keep), F(leave), F(copy_words), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(keep), F(leave), F(copy_words), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(fits_lists), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(rows_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),

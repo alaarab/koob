@@ -159,7 +159,7 @@ footer { background: var(--char); color: #f6ecdf; padding-block: 36px; } footer 
 <li><span class="who">Rust</span><span class="blade"><i class="meat" style="width:max(20.49%,14px)"></i></span><span class="ms">1,399 ms</span></li>
 <li><span class="who">Go</span><span class="blade"><i class="meat" style="width:max(100.00%,14px)"></i></span><span class="ms">6,829 ms</span></li></ul></div>
     </div>
-    <p class="fine">On 4 cores: <code>koob watch</code>, <code>go test</code> and <code>cargo test</code>. The project is generated, not a real game. <a href="https://github.com/alaarab/koob/blob/main/docs/speed.md">How it was measured</a></p>
+    <p class="fine">On 4 cores: <code>koob watch</code>, <code>go test</code> and <code>cargo test</code>. The project is generated, not a real game. <code>koob watch</code> keeps running, and the other two start anew each time, which makes the lead look larger than it is. When Koob starts anew too, it takes 30 ms against 627 in Rust for one test, measured later on an x86 laptop. In a similar project, Rust split into 12 packages takes 176 to 441 ms and <code>koob watch</code> 10 to 52. <a href="https://github.com/alaarab/koob/blob/main/docs/speed.md">How it was measured</a></p>
   </div>
 </section>
 
@@ -218,7 +218,7 @@ test(<u>"a ball falls 4.9 meters in a second"</u>, () => {
       <li><code>koob watch .</code><p>Runs the affected tests again on every save.</p></li>
       <li><code>koob play .</code><p>Plays a game or page in the browser and changes it while it runs. The game goes on from the same moment.</p></li>
       <li><code>koob build . -o game</code><p>Makes an optimized executable.</p></li>
-      <li><code>koob web . -o page</code><p>Makes one HTML file. The grill above is 87 kB.</p></li>
+      <li><code>koob web . -o page</code><p>Makes one HTML file. The grill above is 90 kB.</p></li>
       <li><code>Script::load("rules")</code><p>Runs rules inside a Rust program and takes over new ones without a restart.</p></li>
     </ul>
   </div>
@@ -233,7 +233,7 @@ test(<u>"a ball falls 4.9 meters in a second"</u>, () => {
       <thead><tr><td></td><th scope="col">Koob</th><th scope="col">Rust</th><th scope="col">Blood</th><th scope="col">Rattle</th></tr></thead>
       <tbody>
         <tr><th scope="row">Made for</th><td>Game rules, web pages and small tools</td><td>Anything close to the machine</td><td>General programs, with a large library included</td><td>Programs proven correct, down to the machine code</td></tr>
-        <tr><th scope="row">After an edit</th><td>15 to 60 ms to finished tests in 36,000 lines</td><td>1.3 to 1.4 s in the same project</td><td>About 0.2 s to check a one-line change in 3.6 million lines, say its makers</td><td>Its makers aim for less than 100 ms to a program</td></tr>
+        <tr><th scope="row">After an edit</th><td>15 to 60 ms to finished tests in 36,000 lines</td><td>0.2 to 1.4 s in such a project, depending on how it is split</td><td>About 0.2 s to check a one-line change in 3.6 million lines, say its makers</td><td>Its makers aim for less than 100 ms to a program</td></tr>
         <tr><th scope="row">Tests</th><td>Only those the edit reaches, and bots that look for broken rules</td><td>All tests of what was rebuilt</td><td>Skips those that can't have changed, with generated input</td><td>Proofs, written beside the code</td></tr>
         <tr><th scope="row">Memory</th><td>Values, counted by the compiler</td><td>Ownership and lifetimes</td><td>Ownership without lifetimes</td><td>Ownership, and proofs</td></tr>
         <tr><th scope="row">Runs on</th><td>Linux, macOS, Windows, browsers, inside Rust on phones</td><td>Nearly everything</td><td>Linux, macOS, WebAssembly, Windows as an experiment</td><td>Linux on x86</td></tr>

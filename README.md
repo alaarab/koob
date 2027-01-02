@@ -55,6 +55,10 @@ More about each command is in [Tools](docs/tools.md), and all the [examples](doc
 | One test reaches the edit | **15 ms** | 1,281 ms | 360 ms |
 | 545 tests reach it | **60 ms** | 1,399 ms | 6,829 ms |
 
+`koob watch` keeps running, and the other two start anew each time. That makes the lead look larger than it is: when Koob starts anew too, it takes 30 ms
+against 627 in Rust for one test, measured later on an x86 laptop. Rust also gets quicker when the project is split. In a similar one, Rust in 12 packages
+takes 176 to 441 ms and `koob watch` 10 to 52. [How it was measured](docs/speed.md)
+
 **Running.** Here Rust is still ahead. Time of 9 small programs divided by Rust's, on an Apple M4, so over 1 is slower than Rust. Koob shares loops between
 cores by itself and could use 4 here, while Rust used one:
 
@@ -115,7 +119,7 @@ test("clicking", () => {
 | | Koob | Rust | Blood | Rattle |
 |---|---|---|---|---|
 | Made for | Game rules, web pages, small tools | Anything close to the machine | General programs | Programs proven correct |
-| After an edit | 15 to 60 ms to finished tests in 36,000 lines | 1.3 to 1.4 s in the same project | About 0.2 s to check one line in 3.6 million | Aims for under 100 ms to a program |
+| After an edit | 15 to 60 ms to finished tests in 36,000 lines | 0.2 to 1.4 s in such a project, depending on how it is split | About 0.2 s to check one line in 3.6 million | Aims for under 100 ms to a program |
 | Tests | Only those the edit reaches, and bots | All tests of what was rebuilt | Skips those that can't have changed, with generated input | Proofs beside the code |
 | Memory | Values, counted by the compiler | Ownership and lifetimes | Ownership without lifetimes | Ownership and proofs |
 | Runs on | Linux, macOS, Windows, browsers, inside Rust on phones | Nearly everything | Linux, macOS, WebAssembly, Windows as an experiment | Linux on x86 |

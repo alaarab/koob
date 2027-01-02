@@ -672,8 +672,11 @@ static void own_done(void) {
     own_empty();
 #ifdef _WIN32
     if (VirtualFree(own.region, own.region_end - own.region, MEM_DECOMMIT)) own.region_end = own.region;
-#else
+#elif defined(__linux__)
     madvise(own.region, used, MADV_DONTNEED);
+#else
+    // macOS keeps the memory after `madvise`. `own_grow` gets new addresses for the next loop.
+    if (munmap(own.region, own_room) == 0) own.region = own.region_next = own.region_end = NULL;
 #endif
 }
 #endif

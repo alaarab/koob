@@ -861,7 +861,7 @@ static inline void work(int64_t n) {
 }
 
 // Items that make room for another one, or close the gap it leaves, cost a step for every 256 bytes.
-static inline void moves(int64_t bytes) { work((uint64_t)bytes / 256); }
+static inline void moved_bytes(int64_t bytes) { work((uint64_t)bytes / 256); }
 
 static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
     int64_t unit = d->size;
@@ -957,7 +957,7 @@ RT int64_t rt_remove(int64_t x, int64_t i, int64_t loc) {
     Obj *o = OBJ(x);
     if ((uint64_t)i >= (uint64_t)o->len) rt_fail_index(i, o->len, loc);
     const Desc *d = o->desc;
-    moves((o->len - 1 - i) * d->size);
+    moved_bytes((o->len - 1 - i) * d->size);
     // Popping a plain item changes only the length.
     if (d->refs) {
         char *at = ITEM(o, d, i);
@@ -2301,7 +2301,7 @@ RT int64_t rt_known(int64_t at, int64_t loc) {
 // Makes room for one item. Whoever calls this has to fill it.
 RT int64_t rt_insert(int64_t x, int64_t d, int64_t i) {
     int64_t size = ((const Desc *)(uintptr_t)d)->size;
-    moves((OBJ(x)->len - i) * size);
+    moved_bytes((OBJ(x)->len - i) * size);
     x = rt_push(x, d);
     char *at = BYTES(OBJ(x)) + i * size;
     memmove(at + size, at, (OBJ(x)->len - 1 - i) * size);

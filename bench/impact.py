@@ -82,6 +82,9 @@ def read_report(n):
             status = f"{2 * (n % 2)} of 3 replays changed, 0 not compared" if n else "baseline: 3 replays"
             assert status in line, line
             return found
+        elif line.startswith("  ") or ": changed 2 replays, " in line:
+            # The first value that differs, and which edit it was.
+            assert found, line
         elif "edited function" not in line:
             raise AssertionError(line)
     raise AssertionError("watcher stopped")

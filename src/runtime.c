@@ -992,7 +992,7 @@ RT int64_t rt_push(int64_t x, int64_t d) {
     return VAL(o);
 }
 // How much of a heap was never given out.
-static uint64_t untouched(Heap *h) {
+static uint64_t room_left(Heap *h) {
     char *end = h->region_end;
 #if defined(__linux__) && (!defined(HOSTED) || defined(JIT))
     // Changing what goes in a dump cannot run out of heap. The entire mapping is available.
@@ -1012,14 +1012,14 @@ RT int64_t rt_fits_extend(int64_t x, int64_t d, int64_t n) {
     if ((uint64_t)(o->len + n) > (limit - sizeof(Obj)) / desc->size) return 0;
     int k = block_size(sizeof(Obj) + (uint64_t)(o->len + n) * desc->size);
     Heap *h = HEAP;
-    return h->free_lists[k] || ((uint64_t)1 << k) <= untouched(h);
+    return h->free_lists[k] || ((uint64_t)1 << k) <= room_left(h);
 }
 // The same for many lists that become items of x, with n words for all of them. They can't share a free block or the spare places of x,
 // so only what nobody has used yet counts. x itself may need a new block, of up to twice its size.
 RT int64_t rt_fits_lists(int64_t x, int64_t n) {
     if (!n) return 1;
     if ((uint64_t)n >> 36 || OBJ(x)->len >> 36) return 0;
-    return 8 * ((uint64_t)n + 2 * (uint64_t)OBJ(x)->len + 2 * sizeof(Obj)) <= untouched(HEAP);
+    return 8 * ((uint64_t)n + 2 * (uint64_t)OBJ(x)->len + 2 * sizeof(Obj)) <= room_left(HEAP);
 }
 // Makes room for n more items.
 RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {

@@ -189,7 +189,8 @@ fn one_check_per_test_run() {
     std::fs::write(&a, "expect check() == 2\n").unwrap();
     test("1 failed, 0 passed, 1 cached");
     std::fs::write(source, code.replace("return 1", "return 2")).unwrap();
-    assert_eq!(test("0 failed, 2 passed, 0 cached"), (2, 2));
+    // Only the one that names it is played again.
+    assert_eq!(test("0 failed, 1 passed, 1 cached"), (2, 2));
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(cached, (1, 1));
 }

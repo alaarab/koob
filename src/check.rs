@@ -2892,10 +2892,29 @@ impl<'p, 'a> Checker<'p, 'a> {
     }
     fn expr(&mut self, e: &Expr, want: Ty) -> Res<Ty> {
         e.cast.set(Cast::None);
-        let t = self.find_type(e, want)?;
+        let t = self.find_type(e, want);
+        #[cfg(live)]
+        if t.is_err() {
+            self.member_in(e);
+        }
+        let t = t?;
         // From here on, an empty list is of the type that it is used as.
         e.ty.set(if t == Ty::Empty && matches!(want, Ty::List(_) | Ty::Map(_)) { want } else { t });
         Ok(t)
+    }
+    /// An editor asks for the members of a value in `e`. What is wrong with `e`, such as an argument that isn't there yet,
+    /// can keep the check from getting to it.
+    #[cfg(live)]
+    fn member_in(&mut self, e: &Expr) {
+        let Some((file, site, _)) = self.p.names.member else { return };
+        if file != self.file || matches!(e.kind, Kind::Field(..)) {
+            return;
+        }
+        let mut found = None;
+        e.clone().each_mut(&mut |x| if x.site == site && matches!(x.kind, Kind::Field(..)) { found = Some(x.clone()) });
+        if let Some(x) = found {
+            let _ = self.expr(&x, Ty::Unit);
+        }
     }
     fn find_type(&mut self, e: &Expr, want: Ty) -> Res<Ty> {
         let p = self.p;

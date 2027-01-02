@@ -39,6 +39,11 @@ function edit(names: string[], counts: Record<string, int>, rows: Row[]) {
     assert labels("rows[0].") == {"tags"}
     assert "join" not in labels("rows.")
     assert lists <= labels("names.", "map(n => n) }")
+    # Other parts of the call or the record can still be missing.
+    for before in ("edit(names, rows[0].", "edit(rows[0].", "let all = rows; all.push({ other: rows[0].", "const r: Row = { tags: names, more: rows[0].", "const n = { a: 1, b: rows[0].",
+                   "names.slice(1, 2, rows[0].", "const n = missing(1, rows[0].", "rows.map(r => edit(names, r."):
+        for after in ("", "\n}"):
+            assert labels(before, after) == {"tags"}, (before, after, labels(before, after))
     for expr in ("// names.", "const s = `names.", 'const s = "names.', "/* names.", "missing.", "counts.length."):
         assert not labels(expr), expr
     assert "." in e.capabilities["completionProvider"]["triggerCharacters"]

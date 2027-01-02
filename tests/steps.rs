@@ -372,6 +372,40 @@ fn functions_that_call_each_other_take_the_same_steps_in_every_order() {
     }
 }
 
+/// What a long value makes an operation do counts, and equally much for equal values.
+#[test]
+fn reading_a_long_number_and_moving_many_items_takes_steps() {
+    let path = std::env::temp_dir().join(format!("{NAME}-moving-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, r#"
+        type World = { zeros: string, by: Record<int, int>, names: Record<string, int>, xs: int[], rows: int[][] }
+        function world(n: int, dummy: int): World {
+            let w: World = { zeros: "", by: {}, names: {}, xs: [], rows: [] }
+            for (let i = 0; i < n; i++) { w.zeros += "0"; w.by[i + 10] = i; w.names[`k${i + n}`] = i; w.xs.push(i); w.rows.push([i]) }
+            w.zeros += "7"
+            return w
+        }
+        function read(w: World, n: int): int { let k = 0; for (let i = 0; i < n; i++) k += parseInt(w.zeros); return k }
+        function asks(w: World, n: int): int { let k = 0; for (let i = 0; i < n; i++) if (isInt(w.zeros)) k++; return k }
+        function front(w: World, n: int): int { let m = w.by; for (let i = 0; i < n; i++) { m[1] = i; delete m[1] } return m.length }
+        function end(w: World, n: int): int { let m = w.by; for (let i = 0; i < n; i++) { m[1000000] = i; delete m[1000000] } return m.length }
+        function first(w: World, n: int): int { let m = w.names; for (let i = 0; i < n; i++) { m["a"] = i; delete m["a"] } return m.length }
+        function queue(w: World, n: int): int { let xs = w.xs; for (let i = 0; i < n; i++) { xs.push(i); xs.splice(0, 1) } return xs.length }
+        function rows(w: World, n: int): int { let xs = w.rows; for (let i = 0; i < n; i++) { xs.push([i]); xs.splice(0, 1) } return xs.length }
+    "#).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let n = 32_000_i64;
+    let w = s.call("world", [n.into(), 0.into()]).unwrap();
+    let back = s.restore(&w.save().unwrap()).unwrap();
+    // A call, 11 rounds started and 10 done, and in each what it moves or reads.
+    for (name, each) in [("read", (n + 1) / 8), ("asks", (n + 1) / 8), ("front", 4 * (n * 8 / 256)), ("end", 0), ("first", 4 * (n * 8 / 256)),
+                         ("queue", n * 8 / 256), ("rows", n * 8 / 256)] {
+        for w in [&w, &back] {
+            assert_eq!(needs(&mut s, name, [w.clone(), 10.into()]), 12 + 10 * each, "{name}");
+        }
+    }
+}
+
 /// Each round copies the whole text once, whichever way two places came to share it.
 #[test]
 fn a_text_that_is_kept_somewhere_else_costs_its_copy() {

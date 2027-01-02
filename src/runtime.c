@@ -938,8 +938,31 @@ static inline void work(int64_t n) {
 // Items that make room for another one, or close the gap it leaves, cost a step for every 256 bytes.
 static inline void moved_bytes(int64_t bytes) { work((uint64_t)bytes / 256); }
 
+// The last block of a heap can become larger where it is. That saves the copy, and the memory of the old block. Gives back whether it did.
+static int grow_here(Obj *o, const Desc *d, int64_t room) {
+    Heap *h = HEAP;
+    int k = size_of(o);
+    char *at = (char *)o, *end = at + ((size_t)1 << k);
+    // The block has to be in the piece that the heap is at now. `rt_alloc` can leave a line free after a large one.
+    if (!h->region || at < h->region || (end != h->region_next && !(k >= 11 && end + 64 == h->region_next))) return 0;
+    uint64_t bytes;
+    if (__builtin_mul_overflow((uint64_t)(o->len + room), (uint64_t)d->size, &bytes) || bytes > (INT64_C(1) << 40) - sizeof(Obj)) return 0;
+    int to = block_size(bytes + sizeof(Obj));
+    if (to <= k || to >= 8 * sizeof(size_t)) return 0;
+    size_t size = (size_t)1 << to;
+    // At the end of the heap the usual way says what is wrong, or finds a free block.
+    if (size > (size_t)(h->region_end - at)) return 0;
+    h->region_next = at + size;
+#if !defined(HOSTED) && !defined(CHECK_MEMORY)
+    if (to >= 11 && h->region_end - h->region_next >= 64) h->region_next += 64;
+#endif
+    ALLOW(o, size);
+    o->cap = ((int64_t)size - (int64_t)sizeof(Obj)) / d->size;
+    return 1;
+}
 static COLD Obj *list_copy(Obj *o, const Desc *d, int64_t room) {
     int64_t unit = d->size;
+    if (o->count == 1 && !framed(o) && grow_here(o, d, room)) return o;
     Obj *n = list_alloc(d, o->len + room);
     n->len = o->len;
     memcpy(SLOTS(n), SLOTS(o), o->len * unit);

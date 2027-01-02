@@ -289,7 +289,13 @@ test("extra", () => { expect(true) })`;
   await tab.waitForFunction(() => document.getElementById("error").textContent.includes("The page stopped"));
   let late;
   const held = new Promise(go => late = go);
-  await tab.route("**/next?after=*", async route => { await held; await route.fulfill({ json: late.answer }).catch(() => {}); });
+  // Only the request that waits gets the late answer. The same one again would load the page again and again.
+  await tab.route("**/next?after=*", async route => {
+    await held;
+    const json = late.answer;
+    late.answer = null;
+    await (json ? route.fulfill({ json }) : route.continue()).catch(() => {});
+  });
   const before = await tab.evaluate(() => [version, shown]);
   // The request that is on its way already gets the first of these, and it changes nothing here.
   writeFileSync(file, stops.replace("expect(true)", "expect(4 == 4)") + "\nfunction");

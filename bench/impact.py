@@ -11,7 +11,10 @@ import sys
 import tempfile
 import time
 
+import conditions
+
 compiler, rounds = sys.argv[1], int(sys.argv[2])
+conditions.show({"Koob": conditions.all_threads()}, compiler)
 seconds = int(sys.argv[3]) if len(sys.argv) > 3 else 2
 ticks = seconds * 60
 assert 2 <= seconds <= 1092 and rounds > 0 and sys.platform == "linux"
@@ -79,6 +82,9 @@ def read_report(n):
             status = f"{2 * (n % 2)} of 3 replays changed, 0 not compared" if n else "baseline: 3 replays"
             assert status in line, line
             return found
+        elif line.startswith("  ") or ": changed 2 replays, " in line:
+            # The first value that differs, and which edit it was.
+            assert found, line
         elif "edited function" not in line:
             raise AssertionError(line)
     raise AssertionError("watcher stopped")

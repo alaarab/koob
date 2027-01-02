@@ -7,9 +7,12 @@ import sys
 import tempfile
 import time
 
+import conditions
+
 compiler = Path(sys.argv[1])
 saves = int(sys.argv[2]) if len(sys.argv) > 2 else 5
 rocks = sys.argv[3:] == ["rocks"]
+conditions.show({"Koob": conditions.all_threads()}, compiler)
 game = """function start(): int { return 0 }
 function step(w: int, input: int): int {
   if (input == 0) return 0
@@ -58,7 +61,16 @@ with tempfile.TemporaryDirectory() as folder:
                     detail = watcher.stdout.readline().strip()
                     expected = "world.score: 1 -> -1" if rocks else f"world: {j + 1} -> {-j - 1}"
                     assert detail == expected, detail
-                assert watcher.stdout.readline().strip() == f"{changed} of 500 replays changed, 0 not compared"
+                if changed:
+                    # Which edit it was.
+                    line = watcher.stdout.readline()
+                    assert ": changed 500 replays, " in line, line
+                    # The lines before and after that edit are indented.
+                    while (line := watcher.stdout.readline()).startswith("  "):
+                        pass
+                else:
+                    line = watcher.stdout.readline()
+                assert line.strip() == f"{changed} of 500 replays changed, 0 not compared"
                 print(f"save {i + 1}: {(time.perf_counter() - start) * 1000:.1f} ms", flush=True)
         finally:
             watcher.kill()

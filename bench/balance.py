@@ -9,8 +9,11 @@ import subprocess
 import sys
 from time import perf_counter_ns
 
+import conditions
+
 compiler, built, rust = sys.argv[1:4]
 rounds = int(sys.argv[4]) if len(sys.argv) > 4 else 9
+conditions.show({"Koob": conditions.all_threads(), "Rust": conditions.all_threads()}, compiler)
 assert rounds > 0
 live = [compiler, "run", "examples/balance"]
 programs = {"live": live, "built": [built], "Rust": [rust]}

@@ -31,9 +31,10 @@ def run(cmd, cwd=None, env={}, ok=True):
 
 
 def timed(cmd, env):
-    """What a program with the 19 writes, and where its times are wrong. Some of them read the time of day, and the system can set that while they
-    run. So this also looks when each result comes, with a clock that only goes forward. They write to a terminal, where each line comes at once."""
-    last, lines, wrong = time.perf_counter(), [], ""
+    """What a program with the 19 writes, how long each of them took, and where its own times are wrong. It only writes whole milliseconds, and some
+    languages read the time of day for them, which the system can set meanwhile. So this looks when each result comes, with a clock that only goes
+    forward, and uses the program's own time to check that. They write to a terminal, where each line comes at once."""
+    last, lines, times, wrong = time.perf_counter(), [], [], ""
     ours, theirs = os.openpty()
     p = subprocess.Popen([str(c) for c in cmd], env={**os.environ, **env}, stdout=theirs)
     os.close(theirs)
@@ -55,10 +56,12 @@ def timed(cmd, env):
                 off = took - int(lines[-1])
                 if not -2 < off < (30 if len(lines) == 2 else 3):
                     wrong = wrong or f"{lines[-2].split()[0]} by {off:.0f} ms"
+                # So the first one has only its own time.
+                times.append(round(took, 2) if len(lines) > 2 else int(lines[-1]))
                 last = now
     os.close(ours)
     assert p.wait() == 0, (cmd, lines)
-    return " ".join(lines).split(), wrong
+    return " ".join(lines).split(), times, wrong
 
 
 def turns(n, ways):
@@ -109,19 +112,19 @@ def speed(n, built, all_cores=False):
             if not all_cores:
                 cmd = ["taskset", "-c", str(sorted(os.sched_getaffinity(0))[:3][-1])] + cmd
             for _ in range(9):
-                out, wrong = timed(cmd, {k: str(cores if all_cores else 1) for k in ("MAX_CORES", "RAYON_NUM_THREADS", "BLOOD_THREADS")})
+                out, took, wrong = timed(cmd, {k: str(cores if all_cores else 1) for k in ("MAX_CORES", "RAYON_NUM_THREADS", "BLOOD_THREADS")})
                 if not wrong:
                     break
                 repeated.append(f"{way}: {wrong}")
             else:
                 sys.exit(f"the clocks don't agree: {repeated}")
             assert len(out) == 3 * PROGRAMS, (way, out)
-            for name, result, ms in zip(out[::3], out[1::3], out[2::3]):
+            for name, result, ms in zip(out[::3], out[1::3], took, strict=True):
                 # The languages write a fraction differently, so this compares numbers.
                 assert results.setdefault(name, float(result)) == float(result), (way, name, result, results[name])
-                times.setdefault(name + ", on one core" * (all_cores and name in ONE_CORE), {}).setdefault(way, []).append(int(ms))
+                times.setdefault(name + ", on one core" * (all_cores and name in ONE_CORE), {}).setdefault(way, []).append(ms)
     table(f"Running time on all cores, {cores} threads" if all_cores else "Running time on one core", "milliseconds", times, list(built))
-    against = {name: statistics.median(by["Koob"]) / max(statistics.median(by["Rust"]), 1) for name, by in times.items()}
+    against = {name: statistics.median(by["Koob"]) / statistics.median(by["Rust"]) for name, by in times.items()}
     print("\nKoob's time divided by Rust's, the largest loss first: " + ", ".join(f"{name} {r:.2f}" for name, r in sorted(against.items(), key=lambda x: -x[1])) + ".")
 
 
@@ -255,7 +258,9 @@ parts = args or ["edits", "builds", "speed", "cores", "sizes"]
 assert set(parts) <= {"edits", "builds", "speed", "cores", "sizes"}, parts
 cpu = next(line.split(":")[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name"))
 version = lambda *cmd: run(cmd)[1].stdout.splitlines()[0]
-notes += [f"{cpu}, {len(os.sched_getaffinity(0))} threads", f"load at the start {os.getloadavg()[0]:.2f}", version("cargo", "install", "--list", "--root", "/opt/koob").rstrip(":"), version("rustc", "--version"), version("blood", "--version"), version("clang", "--version"), f"{n} turns" if n else "5 turns, 15 for the running times"]
+notes += [f"{cpu}, {len(os.sched_getaffinity(0))} threads", f"load at the start {os.getloadavg()[0]:.2f}", version("cargo", "install", "--list", "--root", "/opt/koob").rstrip(":"), version("rustc", "--version"), version("blood", "--version"), version("clang", "--version"), f"{n} turns" if n else "5 turns, 15 for the running times",
+          time.strftime("%Y-%m-%d"), "cores for each language: " + ("1" if parts == ["speed"] else str(len(os.sched_getaffinity(0))) + ", and 1 in the table for one core" * ("speed" in parts)),
+          "`run.py " + " ".join(sys.argv[1:]) + "`"]
 built = build_suite() if {"speed", "cores", "sizes"} & set(parts) else {}
 if "edits" in parts:
     edits(n or 5)

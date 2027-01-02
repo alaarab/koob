@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 import platform
+import sys
 import re
 import shutil
 import signal
@@ -14,6 +15,8 @@ import time
 from pathlib import Path
 
 from edits import EDITS, files, generate
+
+import conditions
 
 
 def instructions():
@@ -136,5 +139,6 @@ if __name__ == "__main__":
     parser.add_argument("--count", action="store_true", help="count instructions instead of timing")
     parser.add_argument("--pause", type=Path, help="stop before an edit if this file exists")
     args = parser.parse_args()
+    conditions.show({"Koob": conditions.all_threads()}, args.compiler, out=sys.stderr)
     with tempfile.TemporaryDirectory() as folder:
         run(args, Path(folder))

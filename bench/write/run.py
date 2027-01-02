@@ -4,11 +4,15 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import platform
+import sys
 import re
 from statistics import median
 import subprocess
 import tempfile
 from time import perf_counter_ns
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import conditions
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
@@ -157,6 +161,7 @@ def main():
     parser.add_argument("--test-cost", type=int, default=0, metavar="N", help="measure N fresh test invocations per mode")
     parser.add_argument("cases", nargs="*", help=", ".join(programs))
     args = parser.parse_args()
+    conditions.show({"Koob": 1, "Rust": 1})
     with tempfile.TemporaryDirectory() as d:
         temp = Path(d)
         count = temp / "count"

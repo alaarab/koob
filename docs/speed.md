@@ -1,94 +1,122 @@
 # Speed
 
-On 4 cores, for the same generated project in each language (36,000 to 41,000 lines, 2,000
-tests). Time from saving a one-line edit to the test results:
+`bench/claims.py` writes the tables between marks from [the results](../bench/languages/results.md), and a test fails if one differs. How they were measured stands in
+[`bench/languages`](../bench/languages/README.md).
 
-| | Koob `watch` | `go test` | `cargo test` |
+## After an edit
+
+From saving one line to the answer of the tests, in the same generated project of 39,000 to 42,000 lines with 2,100 tests. The tests are tiny, so this is about
+compiling. `koob watch` keeps running. The others start anew each time, and so can Koob:
+
+<!-- numbers edits -->
+| | Koob `watch`, keeps running | Koob, started anew | Rust in 12 packages | Rust in one package | Blood |
+|---|---|---|---|---|---|
+| One test reaches the edit | **10 ms** | 36 ms | 178 ms | 694 ms | 221 ms |
+| Many tests reach it | **61 ms** | 87 ms | 345 ms | 704 ms | 710 ms |
+<!-- /numbers -->
+
+<!-- numbers edits-command -->Intel Core i7-12700K, 2027-01-02, 8 cores for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 5 runs, `bench/languages/run.py edits`<!-- /numbers -->.
+
+Testing again without any change takes <!-- numbers edits-unchanged -->30 ms, in Rust 59 and in Blood 5<!-- /numbers --> ms.
+
+## Optimized builds
+
+Of the same project. **Rust in 12 packages is faster than Koob in every one of these.** Rust can also be told to keep
+what didn't change, with `CARGO_INCREMENTAL=1`, which isn't measured here. `python3 bench/rebuild.py target/release/koob` does that with another project.
+
+<!-- numbers builds -->
+| milliseconds | Koob | Rust | Rust, 12 packages | Blood | Koob / fastest Rust |
+|---|---|---|---|---|---|
+| everything | 1,367 | 1,474 | 1,019 | 1,636 | 1.34 |
+| one number changed | 624 | 1,484 | 448 | 371 | 1.39 |
+| nothing changed | 237 | 10.7 | 11.9 | 5.1 | 22.21 |
+<!-- /numbers -->
+
+<!-- numbers builds-command -->Intel Core i7-12700K, 2027-01-02, 8 cores for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 5 runs, `bench/languages/run.py sizes`<!-- /numbers -->.
+
+The size of the executables. Blood is ahead in the large one:
+
+<!-- numbers sizes -->
+| KiB | Koob | Rust | Blood |
 |---|---|---|---|
-| A function that one test reaches | 15 ms | 360 ms | 1,281 ms |
-| A function that 545 tests reach | 60 ms | 6,829 ms | 1,399 ms |
+| a program that says hello | 17 | 4,387 | 104 |
+| a program that says hello, stripped | 14 | 329 | 104 |
+| the 19 programs | 130 | 986 | 524 |
+| the 19 programs, stripped | 120 | 683 | 524 |
+| the project of 2,000 functions | 726 | 860 | 452 |
+| the project of 2,000 functions, stripped | 703 | 714 | 452 |
+<!-- /numbers -->
 
-`python3 bench/generate.py OUT 100 koob`, then `python3 bench/edit_loop.py target/release/koob OUT 5`.
+## Running time
 
-**These times make the lead look larger than it is.** `koob watch` keeps running with the project in memory, while `cargo test` and `go test` start anew each
-time. And this Rust is one package. Measured again on 2 January 2027:
+19 small programs, which give the same results in every language. Koob checks every integer for overflow, as Blood does, so there is also Rust that does. The last column divides by the fastest Rust of the row.
 
-| | Koob | Rust | Where |
-|---|---|---|---|
-| Both start anew, one test reaches the edit | 30 ms, `koob test` | 627 ms | This project on 4 cores of an x86 laptop that was also doing other work, Rust 1.100.0 |
-| Both start anew, 545 tests reach it | 88 ms | 644 ms | The same |
-| `koob watch` against Rust in 12 packages | 10 to 52 ms | 176 to 441 ms | A [similar project](../bench/languages/README.md) on an i7-12700K, Koob 0.1.10, Rust 1.100.0 |
+With one core each:
 
-The first table is from 24 December 2026, with Koob 0.1.0. We didn't write down its computer. The tests are tiny, so all of this is about compiling, not about testing.
+<!-- numbers one-core-all -->
+| milliseconds | Koob | Rust | Rust, checked | Blood | Koob / fastest Rust |
+|---|---|---|---|---|---|
+| gravity | 33 | 32 | 32 | 32 | 1.03 |
+| matrix | 10.7 | 10.7 | 10.7 | 11.7 | 1.01 |
+| primes | 10.9 | 10.3 | 12.4 | 11.5 | 1.06 |
+| sparks | 25 | 28 | 27 | 28 | 0.90 |
+| fractal | 60 | 57 | 57 | 58 | 1.05 |
+| maze | 34 | 39 | 44 | 56 | 0.88 |
+| life | 38 | 30 | 33 | 32 | 1.24 |
+| words | 25 | 10.8 | 11.2 | 9.9 | 2.28 |
+| sort | 30 | 25 | 25 | 59 | 1.24 |
+| shapes | 13.1 | 13.4 | 13.3 | 13.5 | 0.99 |
+| fib | 45 | 73 | 141 | 120 | 0.61 |
+| collatz | 374 | 374 | 580 | 558 | 1.00 |
+| enemies | 47 | 40 | 42 | 83 | 1.18 |
+| rollback | 24 | 31 | 29 | 42 | 0.82 |
+| fight | 36 | 39 | 51 | 54 | 0.92 |
+| contacts | 37 | 38 | 61 | 56 | 0.97 |
+| path | 31 | 38 | 40 | 42 | 0.81 |
+| rules | 30 | 35 | 38 | 38 | 0.85 |
+| replay | 44 | 44 | 55 | 57 | 1.00 |
+<!-- /numbers -->
 
-An optimized executable of 2,000 generated functions (36,000 lines) on an Apple M4, in seconds:
+<!-- numbers one-core-command -->Intel Core i7-12700K, 2027-01-02, 1 core for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 30 runs, `bench/languages/run.py speed --turns 15`<!-- /numbers -->.
 
-| | Koob `build` | `cargo build --release` |
-|---|---|---|
-| All of it | 2.0 to 2.4 | 5.9 to 6.2 |
+On all cores. Koob shares loops by itself but doesn't find every loop that could be shared. In Rust and Blood we wrote that by hand. Two programs can't get
+faster that way and stay on one core:
 
-Until 2 January 2027 a second row said that Koob is also faster after a change to one line, 0.4 against 4.8 to 6.1. That was unfair: `cargo build --release` only
-keeps what didn't change if it is asked to, with `CARGO_INCREMENTAL=1`. Then **Rust is faster**, 0.24 to 0.27 s against 0.60 to 0.70, for a function that nothing else
-calls, on an x86 laptop that was also doing other work. The Rust is also one crate there. Koob keeps the pieces that didn't change in the user's folder for caches.
-Run `python3 bench/rebuild.py target/release/koob` for a clean build, an edit and an unchanged build, or add `--perf` on Linux for instruction and cache counts.
+<!-- numbers all-cores-all -->
+| milliseconds | Koob | Rust | Rust, checked | Blood | Koob / fastest Rust |
+|---|---|---|---|---|---|
+| gravity, on one core | 34 | 33 | 33 | 34 | 1.03 |
+| matrix | 4.8 | 3.8 | 4.6 | 5.7 | 1.27 |
+| primes | 9.8 | 1.0 | 2.0 | 1.3 | 9.62 |
+| sparks | 10.9 | 3.8 | 5.5 | 16.4 | 2.86 |
+| fractal | 7.9 | 8.6 | 11.5 | 8.2 | 0.92 |
+| maze | 9.6 | 6.7 | 8.1 | 10.1 | 1.42 |
+| life | 6.4 | 7.4 | 12.6 | 5.6 | 0.87 |
+| words | 25 | 2.8 | 3.4 | 3.2 | 8.79 |
+| sort | 30 | 15.4 | 16.9 | 19.5 | 1.96 |
+| shapes, on one core | 13.0 | 13.8 | 13.7 | 13.5 | 0.95 |
+| fib | 10.0 | 9.9 | 19.4 | 18.9 | 1.01 |
+| collatz | 53 | 49 | 81 | 77 | 1.07 |
+| enemies | 53 | 7.1 | 7.3 | 21 | 7.42 |
+| rollback | 27 | 4.6 | 5.1 | 7.8 | 5.86 |
+| fight | 8.4 | 5.9 | 7.5 | 9.3 | 1.41 |
+| contacts | 6.5 | 5.9 | 8.9 | 9.2 | 1.10 |
+| path | 4.7 | 6.9 | 7.0 | 6.5 | 0.68 |
+| rules | 4.5 | 5.2 | 5.5 | 5.6 | 0.87 |
+| replay | 6.6 | 6.6 | 7.9 | 8.8 | 1.01 |
+<!-- /numbers -->
 
-Running time in `bench/speed`, in milliseconds:
+<!-- numbers all-cores-command -->Intel Core i7-12700K, 2027-01-02, 8 cores for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 30 runs, `bench/languages/run.py cores --turns 15`<!-- /numbers -->.
 
-| | Koob `build` | Koob `run` | Rust `-O` | Go |
-|---|---|---|---|---|
-| fib(40) | 767 | 692 | 378 | 682 |
-| Collatz up to 3 million | 1,212 | 1,620 | 651 | 1,115 |
-| 1,000 enemies, 20,000 ticks | 279 | 270 | 190 | 288 |
-| The same with 8 ticks of rollback, 1,000 ticks | 120 | 117 | 88 | |
+`python3 bench/suite.py 15` compares the same programs on your computer, without Blood.
 
-`python3 bench/suite.py 15` compares 19 programs with the same in ordinary Rust. The table below covers the original 14 on an Apple M4 with 4 cores, in milliseconds.
-The five additions run independent matches so Rust can use all cores. They cover 200 fighters with targets, stun and burning,
-collisions among 384 discs, finding a route around walls, looking up combat rules and replaying a tick after a correction.
-For instruction and cache counts, pass names to either executable, for example `perf stat -e instructions:u,cache-misses:u ./built fight replay`
-or `perf stat -e instructions:u,cache-misses:u ./suite cores fight replay`.
-Koob shares loops between cores by itself. The Rust runs once on one core and once with rayon wherever its loops or calls can be
-shared. Koob checks every integer for overflow, so there is also Rust that does. The last two columns are Koob `build`, which
-could use all 4 cores, against Rust on one core and on all: under 0.95 is won, over 1.05 is lost.
+## Rules in a game
 
-| | Koob `build` | Koob `run` | Rust | Rust, checked | Rust, all cores | against one core | against all cores |
-|---|---|---|---|---|---|---|---|
-| gravity | 33.0 | 35.5 | 32.5 | 33.0 | 32.4 | even, 1.02 | even, 1.02 |
-| matrix | 41.2 | 44.9 | 49.5 | 49.4 | 15.8 | unfair to Rust | lost, 2.61 |
-| primes | 8.0 | 12.0 | 5.0 | 7.6 | 5.0 | lost, 1.60 | lost, 1.60 |
-| sparks | 15.1 | 14.5 | 16.9 | 16.0 | 21.9 | unfair to Rust | unfair to Rust |
-| fractal | 14.6 | 15.6 | 53.8 | 53.2 | 15.2 | unfair to Rust | even, 0.96 |
-| maze | 34.4 | 61.8 | 18.8 | 27.6 | 5.0 | lost, 1.83 | lost, 6.88 |
-| life | 34.4 | 220.6 | 48.9 | 65.4 | 15.6 | unfair to Rust | lost, 2.21 |
-| words | 28.9 | 33.6 | 16.6 | 16.9 | 13.5 | lost, 1.74 | lost, 2.14 |
-| sort | 6.0 | 6.9 | 14.0 | 15.0 | 13.4 | unfair to Rust | unfair to Rust |
-| shapes | 19.1 | 22.9 | 19.4 | 18.9 | 19.9 | even, 0.98 | even, 0.96 |
-| fib | 85.9 | 129.8 | 65.0 | 83.6 | 16.9 | lost, 1.32 | lost, 5.08 |
-| collatz | 455.2 | 623.4 | 312.9 | 466.5 | 85.2 | lost, 1.45 | lost, 5.34 |
-| enemies | 40.4 | 77.0 | 35.6 | 33.4 | 36.5 | lost, 1.13 | lost, 1.11 |
-| rollback | 20.2 | 34.6 | 20.9 | 20.8 | 20.9 | even, 0.97 | even, 0.97 |
-
-"Against one core" means one core for Rust only, as Koob could use 4. Until 2 January 2027 we called that "on one core" and counted wins with it, which was wrong. So
-what may come from the other cores doesn't count:
-
-- fractal: the 4 cores are the whole lead. With one core each it is even on the computer where we checked it, an i7-12700K.
-- matrix and sort also ran against an older and slower version of our Rust programs. Against today's, with one core each, Koob loses sort there.
-- life: our Rust kept the width of the field from its compiler, while Koob's file tells it. When both know it, Rust is faster there.
-- sparks took longer on all cores than on one, because our Rust waited for all of them after every step. Without that waiting, Rust was faster there, too.
-
-On all cores, primes, enemies and rollback used only one core in Rust, although they can be split, so those three flatter Koob as well. A new table with one core each follows.
-
-The check for overflow is most of what Koob loses
-in fib and Collatz against Rust on one core. On all cores the Rust shares more: Koob doesn't yet share calls of a function to itself, loops that look for
-the largest value, or functions that make lists.
-
-With one core each, a step of `examples/swarm` with 20,000 bugs takes about as long in Koob as in Rust: 3.5 ms against 3.1 to 3.6. JavaScript with Node takes 15.
-Koob shares the loop between cores by itself and then takes 1.5 ms. Our Rust and JavaScript don't share it. In a browser Koob takes about 5 ms.
-
-The rules of those enemies take 14 ns for each enemy and tick in Koob, about 20 ns when a
+The rules of the enemies in `bench/live.rs` take 14 ns for each enemy and tick in Koob, about 20 ns when a
 program in Rust loads them, and about 6,700 ns in
 Rhai 1.27, an interpreter that Rust engines use for scripts.
 
-The numbers in `bench/speed`, of the swarm and of these rules are from 24 December 2026, with Koob 0.1.0. We didn't write down the computer.
+These are from 24 December 2026, with Koob 0.1.0. We didn't write down the computer.
 
 ## Pages
 
@@ -116,3 +144,20 @@ browser each time, and varies by 20% from run to run:
 | Memory with 10,000 rows | 19 MB | 21 MB | 13 MB | 10 MB |
 
 `race.py` puts two of them on one page that races them.
+
+## Where each number comes from
+
+<!-- numbers sources -->
+| Number | Where it comes from |
+|---|---|
+| Running time on one core | [results](../bench/languages/results.md): 12th Gen Intel Core i7-12700K, 1 thread for each language, Koob 0.1.11 at a6355c4 |
+| Running time on all cores, 8 threads | [results](../bench/languages/results.md): 12th Gen Intel Core i7-12700K, 8 threads for each language, Koob 0.1.11 at a6355c4 |
+| From saving a change to the answer of the tests | [results](../bench/languages/results.md): 12th Gen Intel Core i7-12700K, 8 threads for each language, Koob 0.1.11 at a6355c4 |
+| An optimized build of the same project | [results](../bench/languages/results.md): 12th Gen Intel Core i7-12700K, 8 threads for each language, Koob 0.1.11 at a6355c4 |
+| sizes | [results](../bench/languages/results.md): 12th Gen Intel Core i7-12700K, 8 threads for each language, Koob 0.1.11 at a6355c4 |
+| 5 % | EVEN in `bench/claims.py` |
+| 3.6 million | Blood's own page, January 2027 |
+| About 0.2 s | Blood's own page, January 2027 |
+| 100 ms | Rattle's own page, January 2027 |
+| 90 kB | `koob web examples/grill -o page`, the size of page/index.html |
+<!-- /numbers -->

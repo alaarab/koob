@@ -190,7 +190,6 @@ const next = async (query, end = Date.now() + 20000) => {
   // An HTML page keeps its DOM on a test-only save, including when a
   // failure clears. A style edit still has to replace the page.
   const [beforeApp, gameShown] = await page.evaluate(() => [version, shown]);
-  await page.close();
   unlinkSync(replay);
   const app = `type App = { n: int }
 function start(): App { return { n: 1 } }
@@ -206,6 +205,9 @@ test("extra", () => { expect(true) })`;
     if (update.game) break;
     after = update.version;
   }
+  // The tab of the game shows the page now.
+  await page.waitForFunction(() => document.querySelector("main")?.textContent === "1", null, { timeout: 20000 });
+  await page.close();
   const tab = await browser.newPage();
   await tab.goto(await address);
   await tab.waitForSelector("main");
@@ -280,6 +282,41 @@ test("extra", () => { expect(true) })`;
   await tab.waitForFunction(() => { const e = document.getElementById("error"); return !e.hidden && !e.textContent.includes("The page stopped"); });
   writeFileSync(file, stops.replace(">up<", ">more<").replace("[8][app.n]", "app.n + 10"));
   await tab.waitForFunction(() => document.querySelector("p").textContent === "12");
+  // The same if the page comes again with code from before a save that doesn't compile.
+  writeFileSync(file, stops);
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "2");
+  await tab.getByText("stop").click();
+  await tab.waitForFunction(() => document.getElementById("error").textContent.includes("The page stopped"));
+  let late;
+  const held = new Promise(go => late = go);
+  // Only the request that waits gets the late answer. The same one again would load the page again and again.
+  await tab.route("**/next?after=*", async route => {
+    await held;
+    const json = late.answer;
+    late.answer = null;
+    await (json ? route.fulfill({ json }) : route.continue()).catch(() => {});
+  });
+  const before = await tab.evaluate(() => [version, shown]);
+  // The request that is on its way already gets the first of these, and it changes nothing here.
+  writeFileSync(file, stops.replace("expect(true)", "expect(4 == 4)") + "\nfunction");
+  await tab.waitForFunction(v => version > v, before[0]);
+  writeFileSync(file, stops.replace(">up<", ">more<"));
+  for (const end = Date.now() + 20000;; await new Promise(r => setTimeout(r, 20))) {
+    assert(Date.now() < end, "no answer with the new code");
+    const x = await next(`0&game=${before[1]}`, end);
+    if (x?.game && x.id !== before[1]) { late.answer = x; break; }
+  }
+  writeFileSync(file, stops.replace(">up<", ">more<") + "\nfunction");
+  for (const end = Date.now() + 20000; (await next(0, end))?.built !== false;) assert(Date.now() < end, "the broken code was not read");
+  await tab.evaluate(() => window.before = true);
+  late();
+  await tab.waitForFunction(() => !window.before && document.querySelector("p"));
+  await tab.unroute("**/next?after=*");
+  // Another click in the meantime comes after the one that waits, and doesn't take its place.
+  await tab.getByText("more").dispatchEvent("click");
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "3");
+  writeFileSync(file, stops.replace(">up<", ">more<").replace("[8][app.n]", "app.n + 10"));
+  await tab.waitForFunction(() => document.querySelector("p").textContent === "13");
   writeFileSync(folder + "/style.css", "main { color: rgb(11, 22, 33) }");
   await tab.waitForFunction(() => document.querySelector("main") && getComputedStyle(document.querySelector("main")).color === "rgb(11, 22, 33)");
   await browser.close();

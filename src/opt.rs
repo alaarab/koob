@@ -9,6 +9,7 @@
 use crate::check::{Cell, Program};
 use crate::{cores, single, small};
 use crate::ir::{Bin, Body, Inst, Locs, Site, Spot, Un, NO_CALL, R};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
@@ -28,6 +29,8 @@ type Range = (i64, i64);
 const ANY: Range = (i64::MIN, i64::MAX);
 /// No list or text is longer than this.
 const LONGEST: i64 = 1 << 48;
+/// Any length.
+const LENGTH: Range = (0, LONGEST);
 
 /// The runtime's number for overflow and division by zero.
 const ARITHMETIC: i64 = 2;
@@ -90,6 +93,7 @@ fn all(
     let mut done: Vec<Option<Body>> = bodies.iter().map(|_| None).collect();
     let mut in_order = vec![];
     let (mut known, mut found) = (Known::default(), Map::default());
+    let firsts = firsts(p, funcs, &at, &bodies);
     // What a function calls comes before it, except in a circle.
     for start in 0..bodies.len() {
         let mut todo = vec![(start, false)];
@@ -117,6 +121,11 @@ fn all(
                 done[k] = Some(b);
                 in_order.push(k);
             } else if bodies[k].is_some() && !todo.contains(&(k, true)) {
+                // A circle always starts at the same function, whoever calls it first. Which calls stay counts as steps.
+                if let Some(&first) = firsts.get(&k).filter(|&&f| f != k && bodies[f].is_some() && !todo.contains(&(f, true))) {
+                    todo.extend([(k, false), (first, false)]);
+                    continue;
+                }
                 todo.push((k, true));
                 calls(&bodies[k].as_ref().unwrap().code, &mut |f| todo.extend(at.get(&f).map(|&k| (k, false))));
             }
@@ -194,6 +203,61 @@ fn all(
     }
     let kept = done.into_iter().map(Option::unwrap).zip(funcs.iter().copied()).filter(|(_, i)| keep.contains(i));
     kept.chain(chunks.into_iter().zip(first..)).unzip()
+}
+
+/// For each function in a circle of calls, the one that calls that circle most often, and of equal ones the one whose name comes first.
+/// Its small helpers are then copied into it, and not the other way round. Few edits change that, so the others stay compiled.
+fn firsts(p: &Program, funcs: &[usize], at: &HashMap<usize, usize>, bodies: &[Option<Body>]) -> HashMap<usize, usize> {
+    let calls: Vec<Vec<usize>> = bodies.iter().map(|b| {
+        let mut all = vec![];
+        calls(&b.as_ref().unwrap().code, &mut |f| all.extend(at.get(&f)));
+        all.sort_unstable();
+        all.dedup();
+        all
+    }).collect();
+    // Tarjan's way to find them, without recursion: a long chain of calls must not need a deep stack.
+    const NEW: usize = usize::MAX;
+    let (mut number, mut low) = (vec![NEW; calls.len()], vec![NEW; calls.len()]);
+    let (mut open, mut is_open, mut count) = (vec![], vec![false; calls.len()], 0);
+    let mut firsts = HashMap::new();
+    for start in 0..calls.len() {
+        let mut walk = if number[start] == NEW { vec![(start, 0)] } else { vec![] };
+        while let Some(&mut (k, ref mut next)) = walk.last_mut() {
+            if *next == 0 {
+                (number[k], low[k]) = (count, count);
+                count += 1;
+                open.push(k);
+                is_open[k] = true;
+            }
+            if let Some(&to) = calls[k].get(*next) {
+                *next += 1;
+                if number[to] == NEW {
+                    walk.push((to, 0));
+                } else if is_open[to] {
+                    low[k] = low[k].min(number[to]);
+                }
+                continue;
+            }
+            walk.pop();
+            if let Some(&(up, _)) = walk.last() {
+                low[up] = low[up].min(low[k]);
+            }
+            if low[k] == number[k] {
+                let circle = open.split_off(open.iter().rposition(|&o| o == k).unwrap());
+                circle.iter().for_each(|&c| is_open[c] = false);
+                if circle.len() > 1 {
+                    let members: HashSet<usize> = circle.iter().copied().collect();
+                    let first = *circle.iter().min_by_key(|&&c| {
+                        let mut inside = 0;
+                        self::calls(&bodies[c].as_ref().unwrap().code, &mut |f| inside += at.get(&f).is_some_and(|k| members.contains(k)) as usize);
+                        (Reverse(inside), p.names.get(p.funcs[funcs[c]].1.name), c)
+                    }).unwrap();
+                    firsts.extend(circle.iter().map(|&c| (c, first)));
+                }
+            }
+        }
+    }
+    firsts
 }
 
 /// After small lists have chosen their storage, a filter can be writing to its
@@ -365,7 +429,7 @@ fn body_with(p: &Program, b: &mut Body, known: Option<&Known>, given: &[Range]) 
             join(&mut o.seen[r], given.get(r).copied().unwrap_or(ANY));
         }
         let mut fields = std::mem::take(&mut o.fields);
-        if fields::steps(&mut fields, &code, &o.seen) {
+        if fields::steps(&mut fields, &code, &o.seen, b.params) {
             o = start(regs);
             (o.fields, o.left) = (fields, left);
             b.code = o.block(code);
@@ -1592,7 +1656,15 @@ impl<'p, 'a> Opt<'p, 'a> {
                 self.made.insert(Key::Len(v), vals[1]);
                 self.make_unique(v);
             }
-            "push" | "insert" | "remove" | "cut" => self.make_unique(v),
+            "push" => {
+                // Exactly one item more than before.
+                let before = self.len(vals[0]);
+                let (least, most) = self.range[before as usize];
+                let len = self.len(v);
+                self.range[len as usize] = ((least + 1).min(LONGEST), (most + 1).min(LONGEST));
+                self.make_unique(v);
+            }
+            "insert" | "remove" | "cut" => self.make_unique(v),
             "last" => self.narrow(v, -1, LONGEST),
             _ => {}
         }
@@ -1810,18 +1882,18 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
         }
         let mut limits = self.limits(&code, &watch, &defs);
-        let enter = |o: &mut Self, limits: &[(Range, i64)]| {
+        let enter = |o: &mut Self, limits: &[(Range, Range)]| {
             for &s in &spots {
                 o.write_spot(s);
             }
-            for (&r, &(range, longest)) in watch.iter().zip(limits) {
+            for (&r, &(range, length)) in watch.iter().zip(limits) {
                 if !kept.contains(&r) {
                     let v = o.value();
                     o.range[v as usize] = range;
                     o.put(r, v);
-                    if longest < LONGEST {
+                    if length != LENGTH {
                         let n = o.len(v);
-                        o.range[n as usize] = (0, longest);
+                        o.range[n as usize] = length;
                     }
                 }
             }
@@ -1840,7 +1912,7 @@ impl<'p, 'a> Opt<'p, 'a> {
             let size = size(&code);
             if let Some(before) = before.filter(|_| !again && size <= self.left) {
                 let better = self.limits(&code, &watch, &defs);
-                if better.iter().zip(&limits).any(|(a, b)| a.0.0 > b.0.0 || a.0.1 < b.0.1 || a.1 < b.1) {
+                if better.iter().zip(&limits).any(|(a, b)| a.0.0 > b.0.0 || a.0.1 < b.0.1 || a.1.0 > b.1.0 || a.1.1 < b.1.1) {
                     self.left -= size;
                     self.found = before;
                     for &r in &watch {
@@ -1858,10 +1930,16 @@ impl<'p, 'a> Opt<'p, 'a> {
         for (r, n) in outside {
             join(&mut self.seen[r as usize], n);
         }
+        // A loop that ends has added something in each round that it had to do.
+        let least: Vec<i64> = watch.iter().zip(&limits).map(|(&r, l)| self.added_items(&code, r, l.1, &defs)).collect();
         enter(self, &limits);
+        for (&r, least) in watch.iter().zip(least).filter(|l| l.1 > 0 && !kept.contains(l.0)) {
+            let n = self.len(self.get(r)) as usize;
+            self.range[n].0 = self.range[n].0.max(least).min(self.range[n].1);
+        }
     }
     /// The numbers that each of these registers can have when a round begins, and how long a list in it can be.
-    fn limits(&self, code: &[Inst], watch: &[R], defs: &Map<R, Vec<Def>>) -> Vec<(Range, i64)> {
+    fn limits(&self, code: &[Inst], watch: &[R], defs: &Map<R, Vec<Def>>) -> Vec<(Range, Range)> {
         let rounds = self.rounds(code, defs);
         let mut nested = Map::default();
         if rounds.is_some() {
@@ -1869,16 +1947,16 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
         watch.iter().map(|&r| {
             if self.regs[r as usize] {
-                return (ANY, LONGEST);
+                return (ANY, LENGTH);
             }
             let times = rounds.and_then(|n| n.checked_mul(nested.get(&r).copied().unwrap_or(1)));
-            (self.bounds(r, defs, times), times.and_then(|n| self.longest(r, defs, n)).unwrap_or(LONGEST))
+            (self.bounds(r, defs, times), self.lengths(r, defs, times).unwrap_or(LENGTH))
         }).collect()
     }
-    /// How long the list in `r` can get, if a loop only adds items to it.
-    fn longest(&self, r: R, defs: &Map<R, Vec<Def>>, times: i128) -> Option<i64> {
+    /// How long the list in `r` is at least and at most when a round begins, if a loop only adds items to it.
+    fn lengths(&self, r: R, defs: &Map<R, Vec<Def>>, times: Option<i128>) -> Option<Range> {
         let &before = self.made.get(&Key::Len(self.get(r))).filter(|_| self.known.is_some())?;
-        let mut pushes = 0;
+        let (mut pushes, mut removes) = (0, false);
         for d in in_loop(&defs[&r]) {
             let Def::Copy(mut a) = *d else { return None };
             for depth in 0.. {
@@ -1887,14 +1965,145 @@ impl<'p, 'a> Opt<'p, 'a> {
                 }
                 let Some(&[Def::Copy(b) | Def::Unique(b) | Def::Push(b) | Def::Remove(b)]) = defs.get(&a).map(|d| &d[..]) else { return None };
                 pushes += matches!(defs[&a][0], Def::Push(_)) as i128;
+                removes |= matches!(defs[&a][0], Def::Remove(_));
                 a = b;
                 if depth == 8 {
                     return None;
                 }
             }
         }
-        let all = times.checked_mul(pushes)?.checked_add(self.range[before as usize].1 as i128)?;
-        (all < LONGEST as i128).then_some(all as i64)
+        let before = self.range[before as usize];
+        // What is added can be added to what the list was before, if something kept that.
+        let least = if removes { 0 } else { before.0.max(0) };
+        let most = times.and_then(|n| n.checked_mul(pushes)?.checked_add(before.1 as i128)).map_or(LONGEST, |n| n.min(LONGEST as i128) as i64);
+        Some((least, most))
+    }
+    /// How long the list in `r` is at least after the loop, or 0. `length` is what it can be when a round begins.
+    fn added_items(&self, code: &[Inst], r: R, length: Range, defs: &Map<R, Vec<Def>>) -> i64 {
+        if self.regs[r as usize] || length == LENGTH {
+            return 0;
+        }
+        let Some(&before) = self.made.get(&Key::Len(self.get(r))) else { return 0 };
+        let Some(items @ 1..) = self.grows(after_condition(code), r, defs) else { return 0 };
+        // What its counter starts from is still known here.
+        let rounds = self.rounds_at_least(code, |i| (self.get(i) != 0).then(|| self.range[self.get(i) as usize].1), defs);
+        let all = rounds.saturating_mul(items).saturating_add(self.range[before as usize].0.max(0) as i128);
+        all.min(length.1 as i128) as i64
+    }
+    /// How many items the code adds at least to the list in `r` on every way to its end, or None if the list can also lose some.
+    fn grows(&self, code: &[Inst], r: R, defs: &Map<R, Vec<Def>>) -> Option<i128> {
+        // How many items more than the list a copy of it has, and the most that a number can be that is set right here.
+        let (mut copies, mut numbers) = (Map::<R, i128>::default(), Map::<R, i64>::default());
+        // After something that can go to the next round or leave, nothing is sure to happen.
+        let (mut all, mut sure) = (0i128, true);
+        for i in code {
+            let (to, from, more) = match *i {
+                Inst::Copy(x, y) => {
+                    let n = numbers.get(&y).copied().or_else(|| defs.get(&y).is_none().then(|| self.range[self.get(y) as usize].1).filter(|_| self.get(y) != 0));
+                    match n {
+                        Some(n) => numbers.insert(x, n),
+                        None => numbers.remove(&x),
+                    };
+                    (x, y, 0)
+                }
+                Inst::Runtime(Some(x), "unique", ref v, _) => (x, v[0], 0),
+                Inst::Runtime(Some(x), "push", ref v, _) => (x, v[0], 1),
+                ref i => {
+                    let inside = match i {
+                        Inst::If(_, x, y) => {
+                            let (a, b) = (self.grows(x, r, defs)?, self.grows(y, r, defs)?);
+                            if leaves_round(x) || leaves_round(y) {
+                                sure = false;
+                            }
+                            a.min(b)
+                        }
+                        Inst::Loop(x, _) => self.grows(after_condition(x), r, defs)?.saturating_mul(self.rounds_at_least(x, |i| numbers.get(&i).copied(), defs)),
+                        Inst::Break | Inst::Continue => {
+                            sure = false;
+                            0
+                        }
+                        _ => 0,
+                    };
+                    let nested = matches!(i, Inst::If(..) | Inst::Loop(..));
+                    let mut writes = vec![];
+                    if nested {
+                        writes = written(std::slice::from_ref(i));
+                    } else {
+                        registers(&mut cores::shallow(i), &mut |x, w| if w { writes.push(*x) });
+                    }
+                    for x in writes {
+                        if x == r {
+                            if !nested {
+                                return None;
+                            }
+                            copies.clear();
+                        }
+                        copies.remove(&x);
+                        numbers.remove(&x);
+                    }
+                    if let Inst::Int(x, n) = *i {
+                        numbers.insert(x, n);
+                    }
+                    if sure {
+                        all = all.saturating_add(inside);
+                    }
+                    continue;
+                }
+            };
+            if !matches!(i, Inst::Copy(..)) {
+                numbers.remove(&to);
+            }
+            let n = if from == r { Some(more) } else { copies.get(&from).map(|n| n + more) };
+            if to == r {
+                // Anything else can be shorter, such as what the list was some time ago.
+                let n = n?;
+                if sure {
+                    all = all.saturating_add(n);
+                }
+                copies.clear();
+            } else if let Some(n) = n {
+                copies.insert(to, n);
+            } else {
+                copies.remove(&to);
+            }
+        }
+        Some(all)
+    }
+    /// How many rounds the loop does at least before its condition ends it, as nothing else can. `first` says the most that a counter can start from.
+    fn rounds_at_least(&self, code: &[Inst], first: impl Fn(R) -> Option<i64>, defs: &Map<R, Vec<Def>>) -> i128 {
+        self.sure_rounds(code, first, defs).unwrap_or(0)
+    }
+    /// Whether each round works out anew what `added` follows from `a` to `i`. What is from before the loop can be from a much larger `i`.
+    fn steps_in(&self, code: &[Inst], a: R, i: R, defs: &Map<R, Vec<Def>>, depth: u32) -> bool {
+        a == i || depth < 8 && writes_to(code, a) && match defs.get(&a).map(|d| &d[..]) {
+            Some(&[Def::Copy(b) | Def::Sub(b, _)]) => self.steps_in(code, b, i, defs, depth + 1),
+            Some(&[Def::Add(x, y)]) => self.steps_in(code, if self.added(x, i, defs, depth + 1).is_some() { x } else { y }, i, defs, depth + 1),
+            _ => false,
+        }
+    }
+    fn sure_rounds(&self, code: &[Inst], first: impl Fn(R) -> Option<i64>, defs: &Map<R, Vec<Def>>) -> Option<i128> {
+        let start = code.iter().position(|i| !matches!(i, Inst::Int(..) | Inst::Len(..) | Inst::Bin(..)))?;
+        let Inst::If(c, yes, no) = &code[start] else { return None };
+        let Some(&[Def::Less(i, end, equal)]) = defs.get(c).map(|d| &d[..]) else { return None };
+        if !yes.is_empty() || !matches!(no[..], [Inst::Break]) || !writes_to(&code[..start], *c) || code[start + 1..].iter().any(breaks) {
+            return None;
+        }
+        // The lowest that it can ever be, also if the loop changes it.
+        let end = match defs.get(&end).map(|d| &d[..]) {
+            None if self.get(end) != 0 => self.range[self.get(end) as usize].0,
+            Some(_) if let Some(n) = self.all_numbers(end, defs) => n.0,
+            Some(&[Def::Int(n)]) => n,
+            _ => return None,
+        };
+        // At most one step in each round, and none in a loop inside of it.
+        let mut step = None;
+        let mut writes = 0;
+        each(code, &mut |x| registers(&mut cores::shallow(x), &mut |r, w| writes += (w && *r == i) as u32));
+        outside_loops(code, &mut |x| if let Inst::Copy(r, a) = x { if *r == i { step = Some(*a) } });
+        let step = step.filter(|&a| writes == 1 && self.steps_in(code, a, i, defs, 0))?;
+        let most = self.added(step, i, defs, 0)?.1.max(1);
+        let way = end as i128 + equal as i128 - first(i)? as i128;
+        Some(if way > 0 { (way + most - 1) / most } else { 0 })
     }
     /// How often a write can happen per round of the outer loop, for those in loops inside of it.
     fn nested_writes(&self, code: &[Inst], times: i128, defs: &Map<R, Vec<Def>>, nested: &mut Map<R, i128>) {
@@ -2102,6 +2311,34 @@ impl<'p, 'a> Opt<'p, 'a> {
     }
 }
 
+/// Whether the code can leave the loop that it is in before its condition does. What leaves the function never gets to what comes after the loop.
+fn breaks(i: &Inst) -> bool {
+    match i {
+        Inst::Break => true,
+        Inst::If(_, x, y) => x.iter().chain(y).any(breaks),
+        _ => false,
+    }
+}
+/// What a round does once the condition of its loop is true. Only such rounds are counted.
+fn after_condition(code: &[Inst]) -> &[Inst] {
+    match code.iter().position(|i| !matches!(i, Inst::Int(..) | Inst::Len(..) | Inst::Bin(..))) {
+        Some(at) if matches!(&code[at], Inst::If(_, yes, no) if yes.is_empty() && matches!(no[..], [Inst::Break])) => &code[at + 1..],
+        _ => code,
+    }
+}
+fn leaves_round(code: &[Inst]) -> bool {
+    code.iter().any(|i| breaks(i) || continues(i))
+}
+/// Calls `f` with each instruction that a round of the loop runs at most once.
+fn outside_loops(code: &[Inst], f: &mut impl FnMut(&Inst)) {
+    for i in code {
+        f(i);
+        if let Inst::If(_, x, y) = i {
+            outside_loops(x, f);
+            outside_loops(y, f);
+        }
+    }
+}
 /// Whether the code, or what is nested in it, writes to `r`.
 pub(crate) fn writes_to(code: &[Inst], r: R) -> bool {
     let mut found = false;
@@ -2459,6 +2696,10 @@ fn pop_without_references_needs_no_general_removal() {
 /// How many sums a whole program still checks.
 #[cfg(test)]
 fn checked_sums(source: &str) -> usize {
+    checked(source, |i| matches!(i, Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..)))
+}
+#[cfg(test)]
+fn checked(source: &str, counts: impl Fn(&Inst) -> bool) -> usize {
     let mut project = crate::project::Project::open("", false);
     project.add("sums", source);
     let mut found = 0;
@@ -2468,7 +2709,7 @@ fn checked_sums(source: &str) -> usize {
         let main = |i: usize| p.names.get(p.funcs[i].1.name) == "main";
         let (bodies, _) = program(p, &mut Default::default(), &funcs, bodies, &mut [], main, true);
         for b in &bodies {
-            each(&b.code, &mut |i| found += matches!(i, Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..)) as usize);
+            each(&b.code, &mut |i| found += counts(i) as usize);
         }
     }).unwrap();
     found
@@ -2496,6 +2737,49 @@ fn a_sum_needs_no_check_when_all_callers_are_known() {
     assert_eq!(of("7"), 0);
     // One caller that can give any number is enough to need them again.
     assert!(of("9223372036854775800") > 0);
+}
+/// Reading an item is checked unless the list is sure to be that long.
+#[test]
+fn a_place_needs_no_check_in_a_list_that_was_filled() {
+    let of = |fill: &str, side: &str| checked(&format!("function main(): int {{
+            let grid: int[] = []
+            {fill}
+            let all = 0
+            for (let t = 0; t < 50; t++) {{
+                grid[t * 7 % {side}] = t
+                all += grid[t * 31 % {side}]
+            }}
+            return all
+        }}"), |i| matches!(i, Inst::Item(..)));
+    let row = "for (let x = 0; x < 200; x++) grid.push(x)";
+    assert_eq!(of(row, "200"), 0);
+    assert!(of(row, "201") > 0);
+    let field = "for (let y = 0; y < 20; y++) for (let x = 0; x < 10; x++) { if (x == y) grid.push(1)\nelse grid.push(0) }";
+    assert_eq!(of(field, "200"), 0);
+    assert!(of(field, "201") > 0);
+    assert_eq!(of("for (let x = 0; x < 200; x += 2) { grid.push(x)\ngrid.push(x) }", "200"), 0);
+    let pushed = "grid.push(1)\n".repeat(20);
+    assert_eq!(of(&pushed, "20"), 0);
+    assert!(of(&pushed, "21") > 0);
+    assert_eq!(of(&format!("{pushed}for (let x = 0; x < 180; x++) grid.push(x)\n"), "200"), 0);
+    assert!(of(&format!("{pushed}for (let x = 0; x < 180; x++) grid.push(x)\ngrid.pop()"), "200") > 0);
+    for fewer in [
+        "for (let x = 0; x < 200; x++) if (x != 7) grid.push(x)",
+        "for (let x = 0; x < 200; x++) { if (x == 7) continue\ngrid.push(x) }",
+        "for (let x = 0; x < 200; x++) { if (x == 7) break\ngrid.push(x) }",
+        "for (let x = 0; x < 200; x++) { grid.push(x)\nif (x == 7) break }",
+        "let x = 0\nwhile (x < 200) { x++\nif (x == 7) continue\ngrid.push(x) }",
+        "for (let x = 0; x < 200; x++) grid.push(x)\nfor (let x = 0; x < 2; x++) { grid.push(x)\nif (x >= 0) grid.pop()\nif (x >= 0) grid.pop() }",
+        "for (let x = 0; x < 200; x++) { if (x == 7) x++\ngrid.push(x) }",
+        "for (let x = 0; x < 200; x++) { grid.push(x)\nif (x == 7) grid = [] }",
+        "for (let x = 0; x < 200; x++) { grid.push(x)\nif (x == 7) grid.pop() }",
+        "let old = grid\nfor (let x = 0; x < 200; x++) { grid.push(x)\nif (x == 7) grid = old }",
+        "let x = 0\nfor (let y = 0; y < 20; y++) { if (y == 0) x = 0\nwhile (x < 10) { grid.push(x)\nx++ } }",
+        "let x = 300\nfor (let y = 0; y < 20; y++) { const next = x + 1\nx = 0\nwhile (x < 10) { grid.push(x)\nx = next } }",
+        "let n = 200\nfor (let x = 0; x < n; x++) { grid.push(x)\nn -= 1 }",
+    ] {
+        assert!(of(fewer, "200") > 0, "{fewer}");
+    }
 }
 #[test]
 fn a_field_needs_no_check_when_the_steps_are_few() {

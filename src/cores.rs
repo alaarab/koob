@@ -23,6 +23,10 @@ const ENOUGH: u64 = 8000;
 /// Sums must stay below this, which is far enough from overflow for rounding not to matter.
 const SAFE: f64 = (1u64 << 62) as f64;
 
+/// What a worker puts next to a largest or smallest number, where the size of a sum is otherwise. `add_sums` knows them.
+const LARGEST: f64 = -1.0;
+const LOWEST: f64 = -2.0;
+
 /// A function without side effects can still fail, for example on division by zero.
 pub struct Estimate {
     cost: u64,
@@ -133,7 +137,12 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
     if !any {
         return;
     }
-    let code = std::mem::take(&mut b.code);
+    let mut code = std::mem::take(&mut b.code);
+    if first.is_some() {
+        let (mut writes, mut reads) = (vec![0; b.regs.len()], vec![0; b.regs.len()]);
+        count(&code, &mut writes, &mut reads);
+        plain_choices(&mut code, &b.regs, &writes, &reads);
+    }
     let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code);
     let mut fallback = HashMap::new();
     // Both changes in room (reserving space and counting matches)
@@ -585,9 +594,86 @@ fn short(f: &Func, l: &Counted) -> bool {
     from_zero && f.int(l.limit).is_some_and(|n| n <= FEW) && std::env::var_os("SHARE_ALL").is_none()
 }
 
+/// Writes `best = Math.max(best, x)` and `best = Math.max(x, best)` as `if (x > best) best = x`.
+fn plain_choices(code: &mut Vec<Inst>, regs: &[bool], writes: &[u32], reads: &[u32]) {
+    let mut k = 0;
+    while k < code.len() {
+        if let [Inst::Bin(op, c, a, b, at), Inst::Copy(t, first), Inst::If(test, yes, no), Inst::Copy(best, last), ..] = &code[k..] {
+            let (op, c, a, b, at, t, first, best) = (*op, *c, *a, *b, *at, *t, *first, *best);
+            if let ([Inst::Copy(to, second)], true) = (&yes[..], no.is_empty() && *test == c && *last == t && reads[c as usize] == 1) {
+                let second = *second;
+                // The choice is used just here, and is one of the two that are compared.
+                let fine = *to == t && writes[t as usize] == 2 && reads[t as usize] == 1 && !regs[best as usize] && first != second
+                    && t != best && (first, second) != (t, t) && [(a, b), (b, a)].contains(&(first, second));
+                let op = match op {
+                    Bin::Gt | Bin::Ge | Bin::Lt | Bin::Le if first == best => Some(op),
+                    Bin::Gt if second == best => Some(Bin::Le),
+                    Bin::Ge if second == best => Some(Bin::Lt),
+                    Bin::Lt if second == best => Some(Bin::Ge),
+                    Bin::Le if second == best => Some(Bin::Gt),
+                    _ => None,
+                };
+                if let (true, Some(op)) = (fine, op) {
+                    let x = if first == best { second } else { first };
+                    code.splice(k..k + 4, [Inst::Bin(op, c, a, b, at), Inst::If(c, vec![Inst::Copy(best, x)], vec![])]);
+                }
+            }
+        }
+        match &mut code[k] {
+            Inst::If(_, x, y) => {
+                plain_choices(x, regs, writes, reads);
+                plain_choices(y, regs, writes, reads);
+            }
+            Inst::Loop(x, _) => plain_choices(x, regs, writes, reads),
+            _ => {}
+        }
+        k += 1;
+    }
+}
+/// The registers that a loop only raises to a larger number, `if (x > best) best = x`, or only lowers, and then true.
+/// The order of the rounds doesn't matter for them, nor does it if several cores begin with the same number.
+fn extremes(f: &Func, code: &[Inst], i: R, writes: &[u32], reads: &[u32]) -> Vec<(R, bool)> {
+    fn find(f: &Func, code: &[Inst], all: &mut Vec<(R, bool)>) {
+        for (k, inst) in code.iter().enumerate() {
+            match inst {
+                Inst::If(test, yes, no) => {
+                    // Nothing can come between the comparison and the copy, or it might compare something else.
+                    if let (Some(Inst::Bin(op, c, a, b, _)), [Inst::Copy(best, x)], []) = (k.checked_sub(1).map(|k| &code[k]), &yes[..], &no[..]) {
+                        let larger = match op {
+                            Bin::Gt | Bin::Ge => Some(a),
+                            Bin::Lt | Bin::Le => Some(b),
+                            _ => None,
+                        };
+                        if c == test && f.reads[*c as usize] == 1 && a != b && !f.regs[*best as usize] && [(a, b), (b, a)].contains(&(x, best)) {
+                            all.extend(larger.map(|l| (*best, l == best)));
+                        }
+                    }
+                    find(f, yes, all);
+                    find(f, no, all);
+                }
+                Inst::Loop(x, _) => find(f, x, all),
+                _ => {}
+            }
+        }
+    }
+    let mut all = vec![];
+    find(f, code, &mut all);
+    let found = all.clone();
+    // Nothing else may read or write it, and it goes only one way.
+    all.retain(|&(r, lower)| {
+        let n = found.iter().filter(|&&x| x == (r, lower)).count() as u32;
+        r != i && n == writes[r as usize] && n == reads[r as usize]
+    });
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
 struct Work {
     /// The registers that the loop only adds to.
     sums: Vec<R>,
+    /// Those that hold the largest number so far, or the smallest.
+    extremes: Vec<(R, bool)>,
     /// Each sum increases by at most one per round, so check before writing.
     counts: bool,
     /// Pairs of lists that must be distinct at loop entry.
@@ -614,8 +700,9 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
         });
         s != l.i && adds > 0 && adds == writes[s as usize] && adds == reads[s as usize]
     });
+    let extremes = extremes(f, code, l.i, &writes, &reads);
     // Everything else has to be new in each round, and not needed after the loop.
-    let shared = |r: R| r != l.i && !sums.contains(&r);
+    let shared = |r: R| r != l.i && !sums.contains(&r) && !extremes.iter().any(|e| e.0 == r);
     if changed.iter().any(|&r| shared(r) && f.reads[r as usize] != reads[r as usize]) {
         return None;
     }
@@ -644,10 +731,14 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
             _ => true,
         })
     }
-    let counts = !sums.is_empty() && sums.iter().all(|&s| writes[s as usize] == 1) && increments(f, code, &sums, false);
+    let counts = !sums.is_empty() && extremes.is_empty() && sums.iter().all(|&s| writes[s as usize] == 1) && increments(f, code, &sums, false);
     let mut apart = vec![];
     if stores.is_empty() {
-        return (!sums.is_empty()).then_some(Work { sums, counts, apart });
+        return (!sums.is_empty() || !extremes.is_empty()).then_some(Work { sums, extremes, counts, apart });
+    }
+    // The same for a largest number.
+    if !extremes.is_empty() {
+        return None;
     }
     // An unbounded sum may have to start over, which it can't after a change.
     if !sums.is_empty() && !counts {
@@ -724,7 +815,7 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
             passes |= args.iter().any(|&a| bases.contains_key(&group(a)));
         }
     });
-    (!passes).then_some(Work { sums, counts, apart })
+    (!passes).then_some(Work { sums, extremes, counts, apart })
 }
 /// Whether each round writes the registers in `changed` before it reads them.
 fn new_each_round(code: &[Inst], changed: &HashSet<R>, known: &mut HashSet<R>) -> bool {
@@ -851,6 +942,7 @@ fn enough_rounds(cost: u64) -> i64 {
 fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, work: &Work, id: usize, plain: &Plain, out: &mut Vec<Inst>) -> Body {
     let code = &original[..];
     let sums = &work.sums;
+    let results = !sums.is_empty() || !work.extremes.is_empty();
     let end = limit(f, code, l, out);
     // The function gets the address of its arguments, and which rounds to do.
     let (args_at, from, to) = (0, 1, 2);
@@ -878,6 +970,9 @@ fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, 
             inner.push(Inst::Copy(n, from));
         } else if sums.contains(r) {
             inner.push(Inst::Int(n, 0));
+        } else if work.extremes.iter().any(|e| e.0 == *r) {
+            args.push(*r);
+            inner.push(Inst::Load(n, args_at, slot(args.len() - 1, false)));
         } else if !changed.contains(r) {
             inner.push(match f.defs.get(r) {
                 Some(Inst::Int(_, x)) => Inst::Int(n, *x),
@@ -904,7 +999,7 @@ fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, 
         body = measure(body, &totals, &mut regs);
     }
     let mut bounds = vec![];
-    if sums.is_empty() && work.apart.is_empty() {
+    if !results && work.apart.is_empty() {
         if let Some(Vectors { cell, ops, check }) = packed(f, code, l, &changed) {
             bounds = check;
             let mut wide = Inst::Wide { i: l.i, end: R::MAX, cell, ops };
@@ -921,6 +1016,17 @@ fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, 
     for (k, &(sum, total)) in totals.iter().enumerate() {
         inner.push(Inst::Store(args_at, slot(args.len() + 2 * k, false), sum));
         inner.push(Inst::Store(args_at, slot(args.len() + 2 * k + 1, true), total));
+    }
+    // The place of the other number says which of two results counts.
+    for (k, &(r, lowest)) in work.extremes.iter().enumerate() {
+        regs.push(true);
+        let kind = regs.len() as R - 1;
+        let at = args.len() + 2 * (sums.len() + k);
+        inner.extend([
+            Inst::Store(args_at, slot(at, false), names[&r]),
+            Inst::Float(kind, if lowest { LOWEST } else { LARGEST }),
+            Inst::Store(args_at, slot(at + 1, true), kind),
+        ]);
     }
     inner.push(Inst::Return(vec![]));
 
@@ -941,7 +1047,7 @@ fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, 
         Inst::Int(enough, enough_rounds(cost(code, plain))),
         Inst::Bin(Bin::Gt, many, rounds, enough, 0),
     ]);
-    if sums.is_empty() && work.apart.is_empty() {
+    if !results && work.apart.is_empty() {
         // No replay or alias fallback. A short loop can call the very same
         // function on the current thread, including its packed arithmetic.
         let runs = f.reg(false);
@@ -990,6 +1096,9 @@ fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, 
             outs.push(f.reg(true));
         }
     }
+    for _ in &work.extremes {
+        outs.extend([f.reg(false), f.reg(true)]);
+    }
     let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: outs.clone(), counts: work.counts, parallel: None }];
     // The sums only count if none of them could have overflowed on the way.
     let mut fine = f.reg(false);
@@ -1014,6 +1123,13 @@ fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, 
             Inst::Bin(Bin::And, both, fine, small, 0),
         ]);
         fine = both;
+    }
+    for (&(r, _), slots) in work.extremes.iter().zip(outs[if work.counts { 1 } else { 2 } * sums.len()..].chunks(2)) {
+        // A loop that has to start over gives back something very large here.
+        let (zero, known, both) = (f.reg(true), f.reg(false), f.reg(false));
+        shared.extend([Inst::Float(zero, 0.0), Inst::Bin(Bin::FLt, known, slots[1], zero, 0), Inst::Bin(Bin::And, both, fine, known, 0)]);
+        fine = both;
+        commit.push(Inst::Copy(r, slots[0]));
     }
     shared.push(Inst::If(fine, commit, vec![]));
     out.push(Inst::If(many, shared, vec![]));

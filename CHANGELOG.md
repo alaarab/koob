@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+## 0.1.11
+
+**Before you update from 0.1.10**
+
+- In an embedded script some calls take more steps than before. Reading a long number with `parseInt` or `isInt` counts a step for every 8 characters, and making room or closing a gap in a list or a map one for every 256 bytes.
+- Functions that call each other can take another number of steps than before. From now on it is the same number in every order of the source, and when other functions are added.
+
+**New**
+
+- `koob impact` names the edit behind each recorded match that ends differently, and the first line that does something else.
+- `koob test` plays only the recordings again that an edit can reach.
+- An editor offers the members of a value while arguments of the call are still missing, or while the record has another mistake.
+- `bench/languages` compares Koob with Rust and Blood in closed containers: the answer after an edit, builds, running time and size.
+
+**Faster**
+
+- Built programs leave out more checks: of sums that the callers, a second look at a loop or the length of a list prove small enough, and of places in a list that a loop has filled.
+- Loops that look for the largest or smallest whole number are shared between the cores, written with `if` or with `Math.max` and `Math.min`. The result is the same as on one core.
+- Short lists that stay the same get a loop for each length. Parts of a text are appended directly, and short texts are compared without a call.
+- Large maps remember more keys, and large blocks of memory no longer share the same places of the cache.
+
+**Fixed**
+
+- `koob play` keeps a click for the repair when the page comes again with older code. The tab of a game that becomes an HTML page loads that page.
+- `m.at(-1) = f()` wrote the wrong key of a map, and `rows[0].splice(0, 0, f(rows))` read the row before `f` could make it.
+- `lerp` reaches both of its ends and stays finite.
+- A `match` that has an enum case twice, as a name and as a text, is reported.
+- A component with two callbacks compiles in every order of its attributes.
+
+**Also**
+
 - Koob has a website, <https://alaarab.github.io/koob/>, with games to play in it. The new example `examples/grill` is on its first page.
 - The README is shorter. Its long chapters are now pages of their own in `docs`.
 

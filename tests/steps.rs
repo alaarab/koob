@@ -348,6 +348,70 @@ fn needs(s: &mut Script, name: &str, args: [koob::Value; 2]) -> i64 {
     low
 }
 
+#[test]
+fn functions_that_call_each_other_take_the_same_steps_in_every_order() {
+    let path = std::env::temp_dir().join(format!("{NAME}-circle-{}.{NAME}", std::process::id()));
+    let a = "function a(s: string, n: int): string { return n == 0 ? s : b(s + \"x\", n - 1) }\n";
+    let b = "function b(s: string, n: int): string { return n == 0 ? c(s, 0) : a(s + \"y\", n - 1) }\n";
+    let c = "function c(s: string, n: int): string { return n == 0 ? s : a(s, n - 1) }\n";
+    let others = ["", "function aa(): string { return b(\"\", 5) }\n", "function other(): string { return c(\"\", 5) + b(\"\", 3) }\n"];
+    let text = "x".repeat(256);
+    let mut found = vec![];
+    for other in others {
+        for order in [[a, b, c], [b, a, c], [c, b, a], [b, c, a]] {
+            for code in [[other, &order.concat()].concat(), [&order.concat(), other].concat()] {
+                std::fs::write(&path, &code).unwrap();
+                let mut s = Script::load(&path).unwrap();
+                found.push((needs(&mut s, "a", [text.as_str().into(), 1.into()]), needs(&mut s, "a", [text.as_str().into(), 40.into()]), code));
+            }
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+    for f in &found {
+        assert_eq!((f.0, f.1), (found[0].0, found[0].1), "{}", f.2);
+    }
+}
+
+/// What a long value makes an operation do counts, and equally much for equal values.
+#[test]
+fn reading_a_long_number_and_moving_many_items_takes_steps() {
+    let path = std::env::temp_dir().join(format!("{NAME}-moving-{}.{NAME}", std::process::id()));
+    std::fs::write(&path, r#"
+        type World = { zeros: string, by: Record<int, int>, names: Record<string, int>, xs: int[], rows: int[][] }
+        function world(n: int, dummy: int): World {
+            let w: World = { zeros: "", by: {}, names: {}, xs: [], rows: [] }
+            for (let i = 0; i < n; i++) { w.zeros += "0"; w.by[i + 10] = i; w.names[`k${i + n}`] = i; w.xs.push(i); w.rows.push([i]) }
+            w.zeros += "7"
+            return w
+        }
+        function read(w: World, n: int): int { let k = 0; for (let i = 0; i < n; i++) k += parseInt(w.zeros); return k }
+        function asks(w: World, n: int): int { let k = 0; for (let i = 0; i < n; i++) if (isInt(w.zeros)) k++; return k }
+        function front(w: World, n: int): int { let m = w.by; for (let i = 0; i < n; i++) { m[1] = i; delete m[1] } return m.length }
+        function end(w: World, n: int): int { let m = w.by; for (let i = 0; i < n; i++) { m[1000000] = i; delete m[1000000] } return m.length }
+        function first(w: World, n: int): int { let m = w.names; for (let i = 0; i < n; i++) { m["a"] = i; delete m["a"] } return m.length }
+        function queue(w: World, n: int): int { let xs = w.xs; for (let i = 0; i < n; i++) { xs.push(i); xs.splice(0, 1) } return xs.length }
+        function rows(w: World, n: int): int { let xs = w.rows; for (let i = 0; i < n; i++) { xs.push([i]); xs.splice(0, 1) } return xs.length }
+        // Nobody knows how many rounds these have, so they keep the steps in a register. What a round moves or reads still has to count.
+        function open(w: World, n: int): int { let xs = w.xs; let end = n; for (let i = 0; i < end; i++) { xs.push(i); xs.splice(0, 1); if (xs.length == 0) end = 0 } return xs.length }
+        function down(w: World, n: int): int { let xs = w.xs; let left = n; while (left > 0) { xs.push(left); xs.splice(0, 1); left -= 1 } return xs.length }
+        function into(w: World, n: int): int { let m = w.by; let left = n; while (left > 0) { m[1] = left; delete m[1]; left -= 1 } return m.length }
+        function long(w: World, n: int): int { let k = 0; let left = n; while (left > 0) { if (isInt(w.zeros)) k++; left -= 1 } return k }
+    "#).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let n = 32_000_i64;
+    let w = s.call("world", [n.into(), 0.into()]).unwrap();
+    let back = s.restore(&w.save().unwrap()).unwrap();
+    // A call, 11 rounds started and 10 done, and in each what it moves or reads.
+    for (name, each) in [("read", (n + 1) / 8), ("asks", (n + 1) / 8), ("front", 4 * (n * 8 / 256)), ("end", 0), ("first", 4 * (n * 8 / 256)),
+                         ("queue", n * 8 / 256), ("rows", n * 8 / 256),
+                         ("open", n * 8 / 256), ("down", n * 8 / 256), ("into", 4 * (n * 8 / 256)), ("long", (n + 1) / 8)] {
+        for w in [&w, &back] {
+            assert_eq!(needs(&mut s, name, [w.clone(), 10.into()]), 12 + 10 * each, "{name}");
+        }
+    }
+}
+
 /// Each round copies the whole text once, whichever way two places came to share it.
 #[test]
 fn a_text_that_is_kept_somewhere_else_costs_its_copy() {

@@ -440,8 +440,14 @@ function draw(w: State) uses Canvas { clear(w.x + w.y) }
       const done = once(server, "close", { signal: AbortSignal.timeout(5000) });
       server.kill();
       await done;
-      await waitFor(() => pids().every(pid => gone(pid) ||
-        /State:\s+Z/.test(readFileSync("/proc/" + pid + "/status", "utf8"))), "compilers to stop");
+      const ended = pid => {
+        try { return gone(pid) || /State:\s+Z/.test(readFileSync("/proc/" + pid + "/status", "utf8")); } catch (e) {
+          // It can go between the two looks.
+          if (e.code === "ENOENT" || e.code === "ESRCH") return true;
+          throw e;
+        }
+      };
+      await waitFor(() => pids().every(ended), "compilers to stop");
       assert.deepEqual(readdirSync(tmp), []);
     }
     // Make a constant and its caller share an optimized object. Hold

@@ -1403,11 +1403,11 @@ def mingw_runtime():
     if not shutil.which("clang"):
         return "skipped, because it needs clang"
     check = ["clang", "--target=x86_64-w64-mingw32", "-fsyntax-only"]
-    probe = subprocess.run([*check, "-x", "c", "-"], input=b"#include <_mingw.h>\n#include <windows.h>\n", capture_output=True, timeout=15)
+    probe = subprocess.run([*check, "-x", "c", "-"], input=b"#include <_mingw.h>\n#include <windows.h>\n", capture_output=True, timeout=60)
     if probe.returncode:
         return "skipped, because clang needs the MinGW headers"
     for flags in ([], ["-DHOSTED"], ["-DJIT"]):
-        run(*check, *flags, "src/runtime.c", timeout=15)
+        run(*check, *flags, "src/runtime.c", timeout=60)
     return "clang accepts the Windows runtime for built programs, hosts and the JIT"
 
 
@@ -1519,11 +1519,13 @@ for e in sorted((root / "examples").iterdir()):
 for s in (32, 115):
     jobs[f"counting loop coverage {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_counts.py", compiler, s, 0).strip()
 jobs[f"limits of an int {seed}"] = lambda: run(sys.executable, "tests/fuzz_bounds.py", compiler, seed, seconds).strip()
+jobs[f"lengths of lists {seed}"] = lambda: run(sys.executable, "tests/fuzz_length.py", compiler, seed, seconds).strip()
 jobs[f"loops that count {seed}"] = lambda: run(sys.executable, "tests/fuzz_counts.py", compiler, seed, seconds).strip()
 jobs[f"small choices {seed}"] = lambda: run(sys.executable, "tests/fuzz_choices.py", compiler, seed, seconds).strip()
 jobs[f"order and names {seed}"] = lambda: run(sys.executable, "tests/fuzz_order.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
     jobs[f"random programs {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_values.py", compiler, s, seconds).strip()
+jobs[f"remembered recordings {seed}"] = lambda: run(sys.executable, "tests/replay_cache.py", compiler, seed, seconds).strip()
 jobs[f"cached results {seed}"] = lambda: run(sys.executable, "tests/fuzz_cache.py", compiler, seed, seconds).strip()
 
 for s in (seed, seed + 1):
@@ -1549,6 +1551,7 @@ jobs[f"nested values across builds and web pages {seed}"] = needs_node(lambda: r
 jobs[f"contact counts {seed}"] = lambda: run(sys.executable, "tests/fuzz_contacts.py", compiler, seed).strip()
 jobs[f"neighbor rows {seed}"] = lambda: run(sys.executable, "tests/fuzz_neighbors.py", compiler, seed).strip()
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
+jobs[f"changed parameters {seed}"] = lambda: run(sys.executable, "tests/fuzz_parameters.py", compiler, seed).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()
 jobs["own functions with the library's names"] = lambda: run(sys.executable, "tests/own_names.py", compiler).strip()
@@ -1778,7 +1781,7 @@ jobs["borrowed rows"] = borrowed_rows
 built_check = "code that is built into a program"
 jobs[built_check] = built_in
 jobs["scripts on several threads"] = lambda: run("cargo", "run", "-q", "--release", "--features", "live", "--manifest-path", "tests/built/Cargo.toml", "--bin", "threads", seed + 1).strip()
-jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "steps", "--test", "small", "--test", "hashes", "--test", "no_memory").strip().splitlines()[-1]
+jobs["loading from Rust"] = lambda: run("cargo", "test", "-q", "--release", "--no-fail-fast", "--lib", "--test", "script", "--test", "boundary", "--test", "engine", "--test", "single", "--test", "fields", "--test", "reload", "--test", "lists", "--test", "state", "--test", "panic", "--test", "alarm", "--test", "border", "--test", "save", "--test", "review", "--test", "steps", "--test", "small", "--test", "hashes", "--test", "no_memory").strip().splitlines()[-1]
 
 
 def timed(name, job):

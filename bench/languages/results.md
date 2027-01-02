@@ -1,6 +1,6 @@
 # Results of 1 January 2027
 
-Each value is the median, with the fastest and the slowest turn behind it. The best of a row is bold, but where the ranges overlap it is no real
+Each value is the median, with the fastest and the slowest turn behind it. Only "first time, nothing kept" is a single run. The best of a row is bold, but where the ranges overlap it is no real
 difference. What is measured and how: [README](README.md).
 
 ### Running time on one core

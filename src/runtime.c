@@ -189,6 +189,8 @@ typedef struct Heap {
     Run run;
     struct Free *free_lists[64];
     char *region, *region_next, *region_end;
+    // The newest block at the end of the region. Nothing that is in use comes after it there.
+    void *last;
     int64_t live;
     // How large the next region will be, and those that are full.
     size_t next_region, remaining;
@@ -752,6 +754,7 @@ static inline Obj *rt_alloc(uint64_t payload, const Desc *d, int64_t unit) {
         size_t n = (size_t)1 << k;
         if (__builtin_expect(n > (size_t)(h->region_end - h->region_next), 0)) region_grow(n);
         f = (Free *)h->region_next;
+        h->last = f;
         h->region_next += n;
 #if !defined(HOSTED) && !defined(CHECK_MEMORY)
         // Blocks that are a power of two apart share the same few places in the cache, and the rows of a table would push
@@ -943,8 +946,8 @@ static int grow_here(Obj *o, const Desc *d, int64_t room) {
     Heap *h = HEAP;
     int k = size_of(o);
     char *at = (char *)o, *end = at + ((size_t)1 << k);
-    // The block has to be in the piece that the heap is at now. `rt_alloc` can leave a line free after a large one.
-    if (!h->region || at < h->region || (end != h->region_next && !(k >= 11 && end + 64 == h->region_next))) return 0;
+    // `rt_alloc` can leave a line free after a large block, which a small one could also fill. Only `last` tells them apart.
+    if (o != h->last || (end != h->region_next && !(k >= 11 && end + 64 == h->region_next))) return 0;
     uint64_t bytes;
     if (__builtin_mul_overflow((uint64_t)(o->len + room), (uint64_t)d->size, &bytes) || bytes > (INT64_C(1) << 40) - sizeof(Obj)) return 0;
     int to = block_size(bytes + sizeof(Obj));

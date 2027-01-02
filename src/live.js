@@ -209,6 +209,8 @@ begin = async () => {
       continue;
     }
     if (!news) continue;
+    // Another kind of page can't take over in this one.
+    if (news.game?.app) return location.reload();
     if (news.game) await change(news.game), shown = news.id;
     const n = news.text.match(/(\d+) failed, (\d+) passed, (\d+) cached/);
     problem = news.ok ? "" : news.text;

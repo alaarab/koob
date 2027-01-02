@@ -3,20 +3,28 @@ const KEPT = "koob events", AGAIN = "koob again";
 // Loading the page by hand starts from the beginning.
 let done = sessionStorage.getItem(AGAIN) ? JSON.parse(sessionStorage.getItem(KEPT) ?? "[]") : [];
 sessionStorage.removeItem(AGAIN);
+// What waits for the repair.
+let left = [];
 sent = (e, ...event) => {
-  done.push(event);
-  sessionStorage.setItem(KEPT, JSON.stringify(done));
+  // It comes after those that wait.
+  (left.length ? left : done).push(event);
+  sessionStorage.setItem(KEPT, JSON.stringify([...done, ...left]));
   send(e, ...event);
 };
 function opened() {
   problem({{PROBLEM}});
   const all = done;
+  left = [];
   done = [];
   for (const event of all) {
     // What was done before may not fit the new code. Then the page goes on from there.
-    try { check(event[0]); send(null, ...event); done.push(event); } catch { break; }
+    try { check(event[0]); send(null, ...event); done.push(event); } catch {
+      // While the last save doesn't compile, this is older code. What fails in it waits for the repair.
+      if (!{{BUILT}}) left = all.slice(done.length);
+      break;
+    }
   }
-  sessionStorage.setItem(KEPT, JSON.stringify(done));
+  sessionStorage.setItem(KEPT, JSON.stringify([...done, ...left]));
 }
 function check(path) {
   let piece = top_;

@@ -388,7 +388,8 @@ pub(crate) struct Page {
     edit: Edit,
     code: String,
     numbers: Vec<u64>,
-    app: bool,
+    /// Whether it is made of HTML.
+    pub app: bool,
     parts: web::Parts,
 }
 

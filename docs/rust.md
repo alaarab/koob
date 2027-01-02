@@ -16,8 +16,8 @@ at once on several threads.
 
 Calls and loop rounds count against `limit`. Some long operations count too, including formatting,
 text search, text concatenation, list comparison and sorting. Comparing equal lists or texts costs the
-same after a save and restore. Parsing an integer, moving map entries and copying a shared list on
-a write can still take time without using steps. A call that runs out of steps reports `took too long`.
+same after a save and restore. Copying a shared list on a write can still take time
+without using steps. A call that runs out of steps reports `took too long`.
 The next call starts with the full budget.
 
 Passing, returning or storing a text costs no extra steps. An append makes a text. Appending to that one again

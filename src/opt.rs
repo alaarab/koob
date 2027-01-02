@@ -190,6 +190,15 @@ fn all(
         small::body(p, t, &reads);
         filter_prefixes(p, t);
     }
+    // Shared rounds can make lists too, see `cores::alone`.
+    for b in &mut chunks {
+        let mut lists = false;
+        each(&b.code, &mut |i| lists |= matches!(i, Inst::Runtime(_, "list", ..)));
+        if lists {
+            small::body(p, b, &reads);
+            filter_prefixes(p, b);
+        }
+    }
     if p.single {
         single::program(done.iter_mut().flatten().chain(tests), first, &mut chunks);
     }

@@ -161,14 +161,24 @@ function trim(s: string): string {
 }
 function words(s: string): string[] {
   let out: string[] = []
-  let i = 0
-  while (i < s.length) {
-    while (i < s.length && Text.space(s.charCodeAt(i))) i++
-    const from = i
-    while (i < s.length && !Text.space(s.charCodeAt(i))) i++
-    if (i > from) out.push(s.slice(from, i))
+  let from = Text.word(s, 0)
+  while (from < s.length) {
+    const to = Text.word_end(s, from)
+    out.push(s.slice(from, to))
+    from = Text.word(s, to)
   }
   return out
+}
+// Where the next word begins and ends. `for (const w of s.words())` calls these itself, and makes no list.
+function Text.word(s: string, from: int): int {
+  let i = from
+  while (i < s.length && Text.space(s.charCodeAt(i))) i++
+  return i
+}
+function Text.word_end(s: string, from: int): int {
+  let i = from
+  while (i < s.length && !Text.space(s.charCodeAt(i))) i++
+  return i
 }
 function repeat(s: string, times: int): string {
   let out = ""

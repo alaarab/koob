@@ -105,7 +105,7 @@ HANGS = program().split("function f(")[0] + """function f(n: int, a: int): int {
 }
 function main() uses Console { console.log(f(12 + args().length, 5)) }
 """
-enough = Enough(seconds, programs=20, shared=5)
+enough = Enough(seconds, programs=20, shared=8)
 count = shared = failed = built = skipped = 0
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / f"p.{name}"

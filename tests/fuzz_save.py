@@ -1,7 +1,7 @@
 """A value that one version of the code saved, and another one reads. Both have random types: the second one has fields and cases that
 moved, went, came, or have another type now. This keeps the value in Python too, and does there what `restore` says it does.
 Usage: python3 tests/fuzz_save.py SEED SECONDS. Give it a folder as a third argument to keep the programs."""
-import collections, copy, json, os, pathlib, random, shutil, subprocess, sys, tempfile
+import collections, copy, json, os, pathlib, random, shutil, subprocess, sys, tempfile, time
 from enough import LONGER, Enough
 
 seed, seconds = int(sys.argv[1]), float(sys.argv[2])

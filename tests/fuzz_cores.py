@@ -168,7 +168,7 @@ function main() uses Console {
         ("if (v > best) best = v", -5000, max, True), ("best = Math.max(v, best)", -5000, max, True), ("best = Math.max(best, v)", 9999, max, True),
         ("if (best > v) best = v", 5000, min, True), ("best = Math.min(v, best)", 5000, min, True), ("best = Math.min(best, v)", -9999, min, True),
         ("if (v > best) { best = v\n at = i }", -5000, max, False), ("if (v > best) best = v\n if (i == 60) best = 0 - 7000", -5000, None, False),
-        ("const old = best\n if (v > old) best = v\n at += best % 2", -5000, max, False),
+        ("const old = best\n if (v > old) best = v\n if (best > 100) at += 1", -5000, max, False),
     ]:
         path.write_text(f"""function f(from: int): int {{
   let best = from
@@ -177,18 +177,22 @@ function main() uses Console {
     const v = i * 7919 % 1009 - 500
     {body}
   }}
-  return best * 1000000 + at * 0
+  return best * 1000000 + at
 }}
 function main() uses Console {{ console.log(f({start})) }}
 """)
-        values, best = [i * 7919 % 1009 - 500 for i in range(200)], start
+        values, best, at = [i * 7919 % 1009 - 500 for i in range(200)], start, 0
         for i, v in enumerate(values):
+            if "at = i" in body and v > best:
+                at = i
             best = better(best, v) if better else max(best, v)
             if not better and i == 60:
                 best = -7000
+            if "at += 1" in body:
+                at += best > 100
         for cores in "1", "4":
             got = run(compiler, "run", path, MAX_CORES=cores, SHARE_ALL="1", SHOW_CODE="1")
-            assert got.returncode == 0 and got.stdout.strip() == str(best * 1000000) and ("Cores {" in got.stderr) == shared_, (body, best, got.stdout, got.stderr[-3000:])
+            assert got.returncode == 0 and got.stdout.strip() == str(best * 1000000 + at) and ("Cores {" in got.stderr) == shared_, (body, best, got.stdout, got.stderr[-3000:])
 
     # Visiting an indexed bucket advances exactly once even on continue.
     path.write_text("""function main() uses Console {

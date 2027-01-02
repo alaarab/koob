@@ -222,6 +222,7 @@ const INTERNAL: [(&str, &str, &str); 51] = [
     ("cut", "ii", "i"),
     ("extend", "iii", "i"),
     ("fits_extend", "iii", "i"),
+    ("fits_lists", "ii", "i"),
     ("unique", "ii", "i"),
     ("push", "ii", "i"),
     ("remove", "iii", "i"),

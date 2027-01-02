@@ -22,7 +22,7 @@ const FRAME: i64 = 2048;
 const LEN: u32 = 8;
 
 /// What only looks at its lists.
-const READS: [&str; 5] = ["list_eq", "rows_eq", "hash_list", "last", "fits_extend"];
+const READS: [&str; 6] = ["list_eq", "rows_eq", "hash_list", "last", "fits_extend", "fits_lists"];
 /// What changes its first list and gives it back, perhaps in another place.
 const CHANGES: [&str; 8] = ["unique", "push", "extend", "shorten", "remove", "cut", "append", "insert"];
 

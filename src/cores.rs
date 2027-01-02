@@ -21,8 +21,8 @@ const PLAIN: [&str; 19] = [
 /// Those that give back their first list, changed.
 const SAME_LIST: [&str; 12] = ["unique", "reuse", "cut", "push", "insert", "remove", "shorten", "sort", "sort_by", "append", "reverse", "extend"];
 /// Those that make, change or free lists, and touch nothing else. None of them makes a text.
-const LISTS: [&str; 22] = [
-    "empty_list", "list", "unique", "reuse", "cut", "push", "fits_extend", "extend", "shorten", "remove", "append", "slice_list", "reverse",
+const LISTS: [&str; 23] = [
+    "empty_list", "list", "unique", "reuse", "cut", "push", "fits_extend", "fits_lists", "extend", "shorten", "remove", "append", "slice_list", "reverse",
     "insert", "last", "retain", "release", "sort", "sort_by", "list_eq", "rows_eq", "find",
 ];
 /// Rounds that make lists are worth sharing even if there are few of them, if each does at least this much.
@@ -606,7 +606,7 @@ fn tables(f: &mut Func, code: &mut Vec<Inst>, at: Option<u32>, plain: &Plain, fa
         Inst::Bin(Bin::MulWrap, need, sum, n, 0),
         Inst::Desc(d, all_desc),
         Inst::Int(most, 1 << 20),
-        Inst::Runtime(Some(room), "fits_extend", vec![all, d, need], crate::ir::NO_CALL),
+        Inst::Runtime(Some(room), "fits_lists", vec![all, need], crate::ir::NO_CALL),
     ]);
     let mut fits = room;
     for (op, a, b) in [(Bin::Le, n, most), (Bin::Ge, n, zero), (Bin::Le, w, most), (Bin::Ge, w, zero)] {

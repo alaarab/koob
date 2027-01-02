@@ -42,7 +42,7 @@ class Game:
             f = rng.randrange(N)
             text = [f"expect f{f}(world) > {rng.randrange(-5, 15)}"]
             if rng.random() < .3:
-                text.append(rng.choice(["expect LIMIT > 4", "expect world.near(2)", "draw", "expect size({ a: 1, b: 2 }) == 3"]))
+                text.append(rng.choice(["expect LIMIT > 4", "expect world.near(2)", "draw", "expect size({ a: 1, b: 2 }) == 3", "expect `${{ a: 1, b: 2 }}` == \"{ a: 1, b: 2 }\""]))
             self.plays.append(text)
 
     def write(self, d):
@@ -64,7 +64,9 @@ class Game:
         text = "\n".join(self.plays[k])
         roots = {self.step} | {int(f) for f in re.findall(r"\bf(\d+)\b", text)} | ({self.draw} if "draw" in text else set())
         return (k, *((f, self.add[f]) for f in sorted(reached(self.calls, roots))), "LIMIT" in text and self.limit,
-                "draw" in text and self.color, "size" in text and self.shape)
+                "draw" in text and self.color,
+                # A record without a name can be of any type.
+                self.shape)
 
 
 start, games, edits, again = time.time(), 0, 0, 0

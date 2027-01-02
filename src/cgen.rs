@@ -687,6 +687,25 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         }
     }
     let written = Rc::new(written);
+    // Clang puts a function that is called in one place right there, and knows more about its numbers then. A loop that makes lists is
+    // written twice, as shared rounds and as it was for when one fails. That second call must not change this.
+    let mut lone = HashSet::new();
+    if !several {
+        let mut sites = vec![0; funcs.len()];
+        let mut shared = vec![];
+        for b in &bodies {
+            opt::each(&b.code, &mut |i| match i {
+                Inst::Call(_, f, ..) => sites[place[f]] += 1,
+                Inst::Cores { f, alone: true, .. } => shared.push(place[f]),
+                _ => {}
+            });
+        }
+        for k in shared {
+            opt::each(&bodies[k].code, &mut |i| if let Inst::Call(_, f, ..) = i { lone.insert(place[f]); });
+        }
+        lone.retain(|&k: &usize| sites[k] == 2);
+    }
+
     let code = |s: &mut String, n: usize| {
         let mut o = Out::new(p);
         o.names = written.clone();
@@ -701,6 +720,8 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
             o.func(funcs[k], &bodies[k]);
             if seen(k) {
                 o.code.replace_range(start..start + "static ".len(), "");
+            } else if !several && lone.contains(&k) {
+                o.code.insert_str(start, "__attribute__((always_inline)) inline ");
             }
         }
         o.shapes(heads.iter().map(|&k| &bodies[k]), s);

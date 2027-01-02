@@ -65,7 +65,12 @@ with tempfile.TemporaryDirectory() as folder:
                     # Which edit it was.
                     line = watcher.stdout.readline()
                     assert ": changed 500 replays, " in line, line
-                assert watcher.stdout.readline().strip() == f"{changed} of 500 replays changed, 0 not compared"
+                    # The lines before and after that edit are indented.
+                    while (line := watcher.stdout.readline()).startswith("  "):
+                        pass
+                else:
+                    line = watcher.stdout.readline()
+                assert line.strip() == f"{changed} of 500 replays changed, 0 not compared"
                 print(f"save {i + 1}: {(time.perf_counter() - start) * 1000:.1f} ms", flush=True)
         finally:
             watcher.kill()

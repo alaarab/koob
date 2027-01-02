@@ -1585,6 +1585,7 @@ jobs[f"contact counts {seed}"] = lambda: run(sys.executable, "tests/fuzz_contact
 jobs[f"neighbor rows {seed}"] = lambda: run(sys.executable, "tests/fuzz_neighbors.py", compiler, seed).strip()
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"rounds that make lists on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_alone.py", compiler, seed, seconds).strip()
+jobs[f"functions that call themselves on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_trees.py", compiler, seed, seconds).strip()
 jobs[f"changed parameters {seed}"] = lambda: run(sys.executable, "tests/fuzz_parameters.py", compiler, seed).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()

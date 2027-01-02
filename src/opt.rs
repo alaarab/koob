@@ -155,8 +155,21 @@ fn all(
     // take long to build. The functions always come in the same order here, so the same ones get their share.
     let all: usize = order.iter().map(|&k| size(&done[k].as_ref().unwrap().code)).sum();
     let mut left = SMALL.max(all / 8);
+    let mut trees = HashMap::new();
+    if share {
+        for &k in &order {
+            let b = done[k].as_ref().unwrap();
+            // Rounded numbers need more than the slots of a call.
+            if !(p.single && b.regs.contains(&true)) {
+                trees.extend(cores::tree::find(funcs[k], b, &plain).map(|t| (funcs[k], t)));
+            }
+        }
+    }
     for &k in &order {
         let b = done[k].as_mut().unwrap();
+        if !trees.is_empty() {
+            cores::tree::calls(b, funcs[k], &mut trees, first, &mut chunks);
+        }
         if share {
             inline_self(b, funcs[k], locs, &mut left);
         }

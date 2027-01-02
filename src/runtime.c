@@ -2745,7 +2745,8 @@ static COLD void start_helpers(void) {
 #endif
     helper_limit = helper_count;
 }
-// `how` is 1 for bounded counts, and 2 for rounds that make lists. Those have sums, so that they can start over.
+static void share_calls(Rounds work, Slot *args, int64_t n);
+// `how` is 1 for bounded counts, and 2 for rounds that make lists. Those have sums, so that they can start over. 4 is for a call, see below.
 RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to, int64_t how) {
     int64_t counts = how & 1;
     int alone = how >> 1;
@@ -2757,6 +2758,10 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         go_away();
         configure_helpers();
         come_back();
+    }
+    if (how & 4) {
+        share_calls(rounds, args, n);
+        return;
     }
     if (helper_limit == 0 || in_rounds) {
         // Only rounds that make lists themselves can have such a loop in them. This is then already in the heap of this thread, and
@@ -2822,6 +2827,47 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         if (job.code) replay(sums, m);
     }
     memcpy(args + n, sums, m * sizeof *sums);
+}
+// A function that calls itself, and only computes something. `work` opens a call: the ones it makes go to the end of a row. Once there are
+// enough, the cores do all that wait, and then the open ones get their results, from the last one back. Each has `n` arguments, its
+// result, and where its own calls begin. After the arguments come the result of all and whether there is one. The caller does it alone otherwise.
+enum { CALLS = 4096, ENOUGH_CALLS = 512 };
+static void share_calls(Rounds work, Slot *args, int64_t n) {
+    args[n].i = args[n + 1].i = 0;
+    if (helper_limit == 0 || in_rounds) return;
+    go_away();
+    Slot *row = malloc((size_t)CALLS * (n + 2) * sizeof *row);
+    come_back();
+    if (!row) return;
+    memcpy(row, args, n * sizeof *row);
+    Slot head[5] = {{.i = VAL(row)}, {.i = 1}, {.i = 1}};
+    int64_t open = 0;
+    int code = 0;
+    while (!code && open < head[2].i && head[2].i < ENOUGH_CALLS) {
+        int64_t more = (ENOUGH_CALLS - head[2].i) / 8 + 1, wait = head[2].i - open;
+        more = more < wait ? more : wait;
+        code = try_rounds(work, head, open, open + more, 0);
+        open += more;
+    }
+    int good = !code && head[2].i <= CALLS;
+    if (good && open < head[2].i) {
+        head[1].i = 0;
+        rt_cores(VAL(work), VAL(head), 3, 2, open, head[2].i, 0);
+        good = head[4].f == 0;
+    }
+    if (good) {
+        head[1].i = 2;
+        code = try_rounds(work, head, 0, open, 0);
+        good = !code;
+    }
+    if (good) args[n] = row[n], args[n + 1].i = 1;
+    go_away();
+    free(row);
+    come_back();
+    if (code == TIMEOUT) rt_fail(code, fail_loc);
+#ifdef JIT
+    if (!good) thread.trap_address = 0, trace.count = 0;
+#endif
 }
 #endif
 

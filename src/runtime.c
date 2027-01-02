@@ -948,7 +948,8 @@ static int grow_here(Obj *o, const Desc *d, int64_t room) {
     uint64_t bytes;
     if (__builtin_mul_overflow((uint64_t)(o->len + room), (uint64_t)d->size, &bytes) || bytes > (INT64_C(1) << 40) - sizeof(Obj)) return 0;
     int to = block_size(bytes + sizeof(Obj));
-    if (to <= k || to >= 8 * sizeof(size_t)) return 0;
+    // One that was in use before is likely still in the cache, and no new memory.
+    if (to <= k || to >= 8 * sizeof(size_t) || h->free_lists[to]) return 0;
     size_t size = (size_t)1 << to;
     // At the end of the heap the usual way says what is wrong, or finds a free block.
     if (size > (size_t)(h->region_end - at)) return 0;

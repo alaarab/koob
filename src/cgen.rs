@@ -123,7 +123,7 @@ struct Out<'a> {
     choices: Option<choices::Facts>,
 }
 
-/// See `Out::few_rounds`.
+/// See `Out::some_rounds`.
 fn numbers(b: &Body) -> (HashMap<R, i64>, HashMap<R, Vec<Option<i64>>>) {
     let (mut numbers, mut writes) = (HashMap::new(), vec![0u32; b.regs.len()]);
     writes[..b.params].fill(1);
@@ -852,14 +852,14 @@ fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
 }
 
 impl<'a> Out<'a> {
-    /// Whether a loop is known to have so few rounds that clang may write out each of them.
-    fn few_rounds(&self, code: &[Inst]) -> bool {
-        const FEW: u64 = 8;
+    /// Whether a loop is known to have more rounds than are worth writing out, but so few that clang might. With more it never does,
+    /// and then it may still take two or four rounds at once.
+    fn some_rounds(&self, code: &[Inst]) -> bool {
         let Some(Inst::Bin(Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge, _, a, b, _)) = code.iter().find(|i| matches!(i, Inst::Bin(..))) else { return false };
         let (i, limit) = if self.numbers.contains_key(b) { (a, b) } else { (b, a) };
         let (Some(&limit), Some(starts)) = (self.numbers.get(limit), self.starts.get(i)) else { return false };
-        // The step isn't a number that the register is set to, but the result of an addition.
-        starts.iter().any(|s| s.is_some()) && starts.iter().flatten().all(|s| s.abs_diff(limit) <= FEW)
+        // The next number comes from an addition, so it isn't among them.
+        starts.iter().flatten().any(|s| (9..=64).contains(&s.abs_diff(limit)))
     }
     fn new(p: &'a Program) -> Out<'a> {
         Out {
@@ -1276,7 +1276,7 @@ impl<'a> Out<'a> {
                 // Copies of a loop for each round of the one around it take clang several times as long with every round, up to days.
                 let mut nested = false;
                 opt::each(code, &mut |i| nested |= matches!(i, Inst::Loop(..)));
-                if nested && !self.few_rounds(code) {
+                if nested && self.some_rounds(code) {
                     self.code.push_str("#pragma clang loop unroll(disable)\n");
                 }
                 self.code.push_str("for (;;) {\n");

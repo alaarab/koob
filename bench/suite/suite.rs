@@ -4,6 +4,7 @@
 mod game;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write;
 use std::hint::black_box;
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -46,12 +47,8 @@ fn grid(n: usize, k: usize) -> Vec<Vec<f64>> {
 fn multiply(a: &[Vec<f64>], b: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
     let mut out = vec![];
     for y in 0..n {
-        let mut row = vec![];
-        for x in 0..n {
-            let mut s = 0.0;
-            for k in 0..n { s += a[y][k] * b[k][x]; }
-            row.push(s);
-        }
+        let mut row = vec![0.0; n];
+        for (a, b) in a[y].iter().zip(b) { for (r, b) in row.iter_mut().zip(b) { *r += a * b; } }
         out.push(row);
     }
     out
@@ -126,19 +123,19 @@ fn walk_maze(w: i64, h: i64, salt: i64) -> i64 {
     far + at
 }
 fn run_life() -> i64 {
-    let w = black_box(512i64);
-    let mut now: Vec<bool> = (0..w * w).map(|i| i * 31 % 7 < 3).collect();
+    const W: i64 = 512;
+    let mut now: Vec<bool> = (0..black_box(W * W)).map(|i| i * 31 % 7 < 3).collect();
     for _ in 0..50 {
         let mut next = vec![];
-        for y in 0..w {
-            for x in 0..w {
+        for y in 0..W {
+            for x in 0..W {
                 let mut n = 0;
                 for dy in -1..2 {
                     for dx in -1..2 {
-                        if (dx != 0 || dy != 0) && now[((y + dy + w) % w * w + (x + dx + w) % w) as usize] { n += 1; }
+                        if (dx != 0 || dy != 0) && now[((y + dy + W) % W * W + (x + dx + W) % W) as usize] { n += 1; }
                     }
                 }
-                next.push(n == 3 || n == 2 && now[(y * w + x) as usize]);
+                next.push(n == 3 || n == 2 && now[(y * W + x) as usize]);
             }
         }
         now = next;
@@ -147,7 +144,7 @@ fn run_life() -> i64 {
 }
 fn run_words() -> i64 {
     let mut text = String::new();
-    for i in 0..black_box(300_000i64) { text += &("w".to_string() + &(i * 7919 % 5000).to_string() + " "); }
+    for i in 0..black_box(300_000i64) { write!(text, "w{} ", i * 7919 % 5000).unwrap(); }
     let mut counts: HashMap<&str, i64> = HashMap::new();
     for w in text.split_whitespace() { *counts.entry(w).or_insert(0) += 1; }
     counts.values().max().unwrap() * 100_000 + counts.len() as i64
@@ -155,7 +152,7 @@ fn run_words() -> i64 {
 fn run_sort() -> i64 {
     let mut seed = black_box(42i64);
     let mut xs: Vec<i64> = (0..1_000_000).map(|_| { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; seed }).collect();
-    xs.sort();
+    xs.sort_unstable();
     xs[0] + xs[500_000]
 }
 enum Shape { Circle(f64), Box(f64, f64), Line(#[allow(dead_code)] f64) }
@@ -249,11 +246,11 @@ fn rollback_from(first: usize, start: Level) -> i64 {
 mod cores {
     use super::*;
     fn multiply(a: &[Vec<f64>], b: &[Vec<f64>], n: usize) -> Vec<Vec<f64>> {
-        (0..n).into_par_iter().map(|y| (0..n).map(|x| {
-            let mut s = 0.0;
-            for k in 0..n { s += a[y][k] * b[k][x]; }
-            s
-        }).collect()).collect()
+        a.par_iter().map(|a| {
+            let mut row = vec![0.0; n];
+            for (a, b) in a.iter().zip(b) { for (r, b) in row.iter_mut().zip(b) { *r += a * b; } }
+            row
+        }).collect()
     }
     pub fn run_matrix() -> f64 {
         let n = black_box(400);
@@ -262,7 +259,7 @@ mod cores {
     }
     // Each thread crosses out in a part of its own that fits in its cache.
     pub fn run_primes() -> i64 {
-        const PART: usize = 1 << 17;
+        const PART: usize = 1 << 15;
         let n = black_box(5_000_000usize);
         let (mut small, mut i) = (vec![true; n.isqrt() + 1], 2);
         while i * i < small.len() {
@@ -270,9 +267,10 @@ mod cores {
             i += 1;
         }
         let small: Vec<usize> = (2..small.len()).filter(|&i| small[i]).collect();
-        let mut prime: Vec<bool> = vec![true; n + 1];
-        prime.par_chunks_mut(PART).enumerate().map(|(part, prime)| {
+        (0..n / PART + 1).into_par_iter().map_init(|| vec![true; PART], |all, part| {
             let first = part * PART;
+            let prime = &mut all[..PART.min(n + 1 - first)];
+            prime.fill(true);
             if first == 0 { prime[..2].fill(false); }
             for &i in &small {
                 let mut k = (i * i).max(first.div_ceil(i) * i) - first;
@@ -310,19 +308,19 @@ mod cores {
         (0..n).into_par_iter().map(|py| (0..n).map(|px| escape(px as f64 / 300.0 - 1.5, py as f64 / 300.0 - 1.0, 200)).sum::<i64>()).sum()
     }
     pub fn run_life() -> i64 {
-        let w = black_box(512i64);
-        let mut now: Vec<bool> = (0..w * w).map(|i| i * 31 % 7 < 3).collect();
+        const W: i64 = 512;
+        let mut now: Vec<bool> = (0..black_box(W * W)).map(|i| i * 31 % 7 < 3).collect();
         let mut next = now.clone();
         for _ in 0..50 {
             let old = &now;
-            next.par_chunks_mut(w as usize).enumerate().for_each(|(y, row)| for (x, cell) in row.iter_mut().enumerate() {
+            next.par_chunks_mut(W as usize).enumerate().for_each(|(y, row)| for (x, cell) in row.iter_mut().enumerate() {
                 let (x, y, mut n) = (x as i64, y as i64, 0);
                 for dy in -1..2 {
                     for dx in -1..2 {
-                        if (dx != 0 || dy != 0) && old[((y + dy + w) % w * w + (x + dx + w) % w) as usize] { n += 1; }
+                        if (dx != 0 || dy != 0) && old[((y + dy + W) % W * W + (x + dx + W) % W) as usize] { n += 1; }
                     }
                 }
-                *cell = n == 3 || n == 2 && old[(y * w + x) as usize];
+                *cell = n == 3 || n == 2 && old[(y * W + x) as usize];
             });
             std::mem::swap(&mut now, &mut next);
         }
@@ -333,20 +331,20 @@ mod cores {
         let (n, parts) = (black_box(300_000i64), rayon::current_num_threads() as i64);
         let texts: Vec<String> = (0..parts).into_par_iter().map(|p| {
             let mut text = String::new();
-            for i in n * p / parts..n * (p + 1) / parts { text += &("w".to_string() + &(i * 7919 % 5000).to_string() + " "); }
+            for i in n * p / parts..n * (p + 1) / parts { write!(text, "w{} ", i * 7919 % 5000).unwrap(); }
             text
         }).collect();
         let counts = texts.par_iter().map(|text| {
             let mut counts: HashMap<&str, i64> = HashMap::new();
             for w in text.split_whitespace() { *counts.entry(w).or_insert(0) += 1; }
             counts
-        }).reduce(HashMap::new, |mut a, b| { for (w, n) in b { *a.entry(w).or_insert(0) += n; } a });
+        }).reduce(HashMap::new, |mut a, b| { if a.is_empty() { return b; } for (w, n) in b { *a.entry(w).or_insert(0) += n; } a });
         counts.values().max().unwrap() * 100_000 + counts.len() as i64
     }
     pub fn run_sort() -> i64 {
         let mut seed = black_box(42i64);
         let mut xs: Vec<i64> = (0..1_000_000).map(|_| { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; seed }).collect();
-        xs.par_sort();
+        xs.par_sort_unstable();
         xs[0] + xs[500_000]
     }
     pub fn fib(n: i64) -> i64 {

@@ -46,11 +46,10 @@ fn grid(n: u64, k: u64) -> Vec<Vec<f64>> {
 fn multiply(a: [Vec<f64>], b: [Vec<f64>], n: u64) -> Vec<Vec<f64>> {
     let out: Vec<Vec<f64>> = []
     for y in 0..n {
-        let row: Vec<f64> = []
-        for x in 0..n {
-            let s: f64 = 0.0
-            for k in 0..n { s += a[y][k] * b[k][x] }
-            row.push(s)
+        let row: Vec<f64> = [0.0 for _ in 0..n]
+        for k in 0..n {
+            let f = a[y][k]
+            for x in 0..n { row[x] += f * b[k][x] }
         }
         out.push(move row)
     }
@@ -162,21 +161,22 @@ fn run_maze() -> i64 {
     total
 }
 
+const LIFE_WIDTH: i64 = 512
+
 fn run_life() -> i64 {
-    let size: i64 = 512
-    let w = size.black_box()
-    let now = [i * 31 % 7 < 3 for i in 0..w * w]
+    let cells: i64 = LIFE_WIDTH * LIFE_WIDTH
+    let now = [i * 31 % 7 < 3 for i in 0..cells.black_box()]
     for _ in 0..50u64 {
         let next: Vec<bool> = []
-        for y in 0..w {
-            for x in 0..w {
+        for y in 0..LIFE_WIDTH {
+            for x in 0..LIFE_WIDTH {
                 let n: i64 = 0
                 for dy in -1..2i64 {
                     for dx in -1..2i64 {
-                        if (dx != 0 || dy != 0) && now[((y + dy + w) % w * w + (x + dx + w) % w).to_u64()] { n += 1 }
+                        if (dx != 0 || dy != 0) && now[((y + dy + LIFE_WIDTH) % LIFE_WIDTH * LIFE_WIDTH + (x + dx + LIFE_WIDTH) % LIFE_WIDTH).to_u64()] { n += 1 }
                     }
                 }
-                next.push(n == 3 || n == 2 && now[(y * w + x).to_u64()])
+                next.push(n == 3 || n == 2 && now[(y * LIFE_WIDTH + x).to_u64()])
             }
         }
         now = move next

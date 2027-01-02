@@ -1523,6 +1523,7 @@ jobs[f"small choices {seed}"] = lambda: run(sys.executable, "tests/fuzz_choices.
 jobs[f"order and names {seed}"] = lambda: run(sys.executable, "tests/fuzz_order.py", compiler, seed, seconds).strip()
 for s in (seed, seed + 1):
     jobs[f"random programs {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_values.py", compiler, s, seconds).strip()
+jobs[f"remembered recordings {seed}"] = lambda: run(sys.executable, "tests/replay_cache.py", compiler, seed, seconds).strip()
 jobs[f"cached results {seed}"] = lambda: run(sys.executable, "tests/fuzz_cache.py", compiler, seed, seconds).strip()
 
 for s in (seed, seed + 1):

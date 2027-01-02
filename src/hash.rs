@@ -9,6 +9,8 @@ pub struct Hashes {
     pub tests: Vec<Hash>,
     /// What each function does, with everything that it reaches.
     pub funcs: Vec<Hash>,
+    /// The same for the types, constants and what has type parameters, in the order of `names`.
+    rest: Vec<Hash>,
     /// The functions that each function names.
     pub func_calls: Vec<Vec<usize>>,
     pub test_calls: Vec<Vec<usize>>,
@@ -104,25 +106,51 @@ pub fn hash(p: &Program) -> Hashes {
         d.retain(|&c| c < structs);
     }
     let mut funcs = full;
-    funcs.truncate(structs);
+    let rest = funcs.split_off(structs);
     let mut func_calls = all;
     func_calls.truncate(structs);
     func_calls.iter_mut().for_each(|c| c.retain(|&c| c < structs));
-    Hashes { tests, funcs, func_calls, test_calls }
+    Hashes { tests, funcs, rest, func_calls, test_calls }
 }
 
-/// Changes with anything in the program that the code can use.
-pub fn everything(p: &Program, hashes: &Hashes) -> Hash {
-    let mut h = blake3::Hasher::new();
-    for f in &hashes.funcs {
-        h.update(f);
+/// What code from outside of the program can use, by each word of its name. A recording is such code.
+pub struct Outside {
+    words: std::collections::HashMap<String, Vec<usize>>,
+    all: Vec<Hash>,
+}
+
+impl Outside {
+    pub fn new(p: &Program, hashes: &Hashes) -> Outside {
+        let names = p.funcs.iter().map(|f| f.1.name).chain(p.structs.iter().map(|s| s.1.name)).chain(p.enums.iter().map(|e| e.1.name))
+            .chain(p.consts.iter().map(|c| c.1.name)).chain(p.generics.iter().map(|g| g.1.name()));
+        let (mut words, mut all) = (std::collections::HashMap::<String, Vec<usize>>::new(), vec![]);
+        for (i, (name, hash)) in names.zip(hashes.funcs.iter().chain(&hashes.rest)).enumerate() {
+            let plain = p.names.plain(name);
+            for word in split(&plain) {
+                words.entry(word.into()).or_default().push(i);
+            }
+            // Whether only its own file sees it can change without a change to the definition.
+            let own = plain != p.names.get(name);
+            all.push(*blake3::Hasher::new().update(hash).update(&[own as u8]).update(plain.as_bytes()).finalize().as_bytes());
+        }
+        Outside { words, all }
     }
-    let consts = p.consts.iter().map(|c| &c.1.print);
-    let types = p.structs.iter().map(|s| &s.1.print).chain(p.enums.iter().map(|e| &e.1.print)).chain(p.generics.iter().map(|g| g.1.print()));
-    for x in consts.chain(types) {
-        h.update(&x.tokens);
+    /// Changes with everything that has one of these words in its name, and all that it reaches. More than the text
+    /// uses can have one, but nothing that it uses has none.
+    pub fn of<'w>(&self, text: &'w str, more: impl Iterator<Item = &'w str>) -> Hash {
+        let mut found: Vec<usize> = split(text).chain(more).filter_map(|w| self.words.get(w)).flatten().copied().collect();
+        found.sort_unstable();
+        found.dedup();
+        // Definitions can move without a change.
+        let mut found: Vec<&Hash> = found.into_iter().map(|i| &self.all[i]).collect();
+        found.sort_unstable();
+        let mut h = blake3::Hasher::new();
+        found.into_iter().for_each(|f| { h.update(f); });
+        *h.finalize().as_bytes()
     }
-    *h.finalize().as_bytes()
+}
+fn split(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$').filter(|w| !w.is_empty())
 }
 
 /// Mixes each definition's hash with those of the definitions it names. Definitions that

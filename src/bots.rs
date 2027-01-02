@@ -70,6 +70,8 @@ pub struct Game {
     own_no_input: bool,
     /// Covers all that the rules and the bots can reach.
     hash: Hash,
+    /// The same without the bot and the drawing, which a recording doesn't need.
+    plays: Hash,
 }
 
 impl Game {
@@ -122,7 +124,7 @@ impl Game {
         // Generated finger movements use these even when no game function does.
         all.update(&size.0.to_le_bytes()).update(&size.1.to_le_bytes());
         all.update(env!("BUILD_ID").as_bytes()).update(&[p.single as u8]);
-        for f in [Some(start), Some(func), entry(p, "bot"), entry(p, "draw")].into_iter().flatten() {
+        for f in [Some(start), Some(func)].into_iter().flatten() {
             all.update(&h.funcs[f]);
         }
         let mut rules = vec![];
@@ -137,7 +139,13 @@ impl Game {
             };
             rules.push(Rule { title: r.title.clone(), file, line: r.line, func, before });
         }
+        let plays = *all.finalize().as_bytes();
+        // One that is missing has to count as well, or the other could stand for it.
+        for f in ["bot", "draw"] {
+            all.update(&entry(p, f).map_or([0; 32], |f| h.funcs[f]));
+        }
         Ok(Game {
+            plays,
             input: p.show(input),
             world: show,
             keys,
@@ -727,7 +735,7 @@ type Failure = (Option<(usize, u32)>, String, String);
 pub struct Games {
     game: Game,
     replays: Vec<PathBuf>,
-    all: Hash,
+    outside: Option<hash::Outside>,
 }
 
 impl Games {
@@ -741,9 +749,9 @@ impl Games {
             None => (None, replays[0].display().to_string(), e),
         })?;
         // A recording can use anything in the program, including a function
-        // neither the game nor its rules call. Only its own text varies later.
-        let all = if replays.is_empty() { [0; 32] } else { hash::everything(p, h) };
-        Ok(Some(Self { game, replays, all }))
+        // neither the game nor its rules call. Its text says which.
+        let outside = (!replays.is_empty()).then(|| hash::Outside::new(p, h));
+        Ok(Some(Self { game, replays, outside }))
     }
 }
 
@@ -830,7 +838,7 @@ impl Project {
     /// is only saved if `save` says so.
     pub fn try_rules(&mut self, prepared: Result<Option<Games>, Failure>, work: i64, cached: bool, save: bool) -> Tried {
         let mut out = Tried::default();
-        let Games { game, replays, all } = match prepared {
+        let Games { game, replays, outside } = match prepared {
             Ok(None) => return out,
             Ok(Some(games)) => games,
             Err(e) => {
@@ -856,8 +864,11 @@ impl Project {
                     }
                 };
                 let mut key = blake3::Hasher::new();
-                key.update(&game.hash).update(text.as_bytes());
-                let key = *key.update(&all).finalize().as_bytes();
+                key.update(&game.plays).update(text.as_bytes());
+                // What it calls without its name in the text: a picture draws first.
+                let draws = text.contains("picture").then_some("draw");
+                let outside = outside.as_ref().unwrap().of(&text, draws.into_iter().chain(["noInput"]));
+                let key = *key.update(&outside).finalize().as_bytes();
                 if cached && self.passed.contains(&key) {
                     out.cached += 1;
                     continue;

@@ -10,10 +10,10 @@ use crate::opt::{each, size};
 /// How long a loop can be to count in a register. In a longer one that takes the place of something the rounds need more.
 const SMALL: usize = 64;
 
-/// What a round may call. None of these takes steps, whatever it is given.
-const FREE: [&str; 31] = [
-    "retain", "release", "keep", "leave", "copy_words", "unique", "push", "last", "remove", "insert", "shorten", "list", "empty_list", "cut", "reuse", "char_at", "to_int",
-    "find_int", "find_text", "known", "fmod", "fail", "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "is_int", "is_float",
+/// What a round may call. None of these takes steps, whatever it is given. `remove` and `insert` do for a long list, and `is_int` for a long text.
+const FREE: [&str; 28] = [
+    "retain", "release", "keep", "leave", "copy_words", "unique", "push", "last", "shorten", "list", "empty_list", "cut", "reuse", "char_at", "to_int",
+    "find_int", "find_text", "known", "fmod", "fail", "sin", "cos", "atan2", "exp", "ln", "pow", "noise", "is_float",
 ];
 
 /// The same function for code that counts its steps, or nothing if it has no such loop.
@@ -133,7 +133,7 @@ fn only_loops_that_take_a_known_number_of_steps_count_them_at_once() {
     assert_eq!(look(vec![If(5, vec![Break], vec![Return(vec![])])]), Some((1, 3, 0)));
     assert_eq!(look(vec![run("release")]), Some((1, 1, 0)));
     // These take steps themselves.
-    for other in [run("show"), run("sort"), run("text_eq"), Call(vec![], 0, vec![], 0)] {
+    for other in [run("show"), run("sort"), run("text_eq"), run("remove"), run("insert"), run("is_int"), Call(vec![], 0, vec![], 0)] {
         assert_eq!(look(vec![other]), None);
     }
     // Both loops count in the register that the outer one takes. Only its own way out and `return` put the steps back.

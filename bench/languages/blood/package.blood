@@ -1,0 +1,5 @@
+Package {
+    name: "suite"
+    src: "."
+    entry: "suite.main"
+}

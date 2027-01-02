@@ -61,7 +61,7 @@ class Make:
             return self.push()
         if kind < 12 and deep < 3:
             return self.loop(deep)
-        if kind < 15:
+        if kind < 15 and deep < 4:
             text, test = self.test()
             self.line(f"if ({text}) {{")
             leave = r.choice([None, "break", "continue"] if self.plain else [None, None, None, "break", "continue"]) if self.counters else None
@@ -108,13 +108,14 @@ class Make:
 
     def loop(self, deep):
         r = self.rnd
+        plain = self.plain and r.random() < .9
         i = f"i{self.names}"
         self.names += 1
         first, rounds, step = r.choice([0, 0, 0, 1, 3, -2]), r.choice([1, 2, 3, 5, 8, 20]), r.choice([1, 1, 1, 2, 3])
         end = first + rounds * step - r.choice([0, 0, 1]) if r.random() < .85 else first - r.randrange(3)
         equal = r.random() < .2
-        start = r.choice([None] * 5 + ["last", "n % 4", "grid.length"])
-        limit = r.choice([None] * 6 + ["last", "grid.length", "end"])
+        start = None if plain else r.choice([None] * 5 + ["last", "n % 4", "grid.length"])
+        limit = None if plain else r.choice([None] * 6 + ["last", "grid.length", "end"])
         kind = r.choice(["for"] * 6 + ["while"] * 4 + ["stale", "stale", "twice", "maybe", "larger"])
         at = {"last": lambda v: v["last"], "n % 4": lambda v: v["n"] % 4, "grid.length": lambda v: len(v["grid"]), "end": lambda v: v["end" + i]}
         if limit == "end":
@@ -196,11 +197,11 @@ def function(rnd, name):
         grid = v["grid"]
         long = len(grid)
         # The place stays below a number that the compiler knows, and that the list may not reach.
-        most = max(1, long + rnd.choice([0, 1, 1, 2, 5, 30, 300]))
+        most = max(1, long + rnd.choice([0, 0, 1, 1, 1, 2, 3] if m.plain else [0, 1, 1, 2, 5, 30, 300]))
         places = {k for k in [long - 1, long, rnd.randrange(most)] if 0 <= k < most}
         asks = [(n, k, str(grid[k]) if k < long else None) for k in sorted(places)]
         # Read it after the loops, or in one more, where the compiler looks at it twice.
-        read = rnd.choice(["return grid[k % {0}]", "let t = 0\n  for (let j = 0; j < 3; j++) t = grid[(k + j - j) % {0}]\n  return t"]).format(most)
+        read = rnd.choice(["return grid[k % {0}]", "let t = 0\n  for (let j = 0; j < 3; j++) t += grid[k % {0}]\n  return int(t / 3)"]).format(most)
         text = "\n".join([f"function {name}(n: int, k: int): int {{", "  let grid: int[] = []", "  let side: int[] = []", "  let old: int[] = []",
                           "  let last = 0", "  let turns = 0", *m.lines, "  if (k < 0) return turns + last + side.length + old.length", "  " + read, "}"])
         return text, asks

@@ -1594,7 +1594,15 @@ impl<'p, 'a> Opt<'p, 'a> {
                 self.made.insert(Key::Len(v), vals[1]);
                 self.make_unique(v);
             }
-            "push" | "insert" | "remove" | "cut" => self.make_unique(v),
+            "push" => {
+                // Exactly one item more than before.
+                let before = self.len(vals[0]);
+                let (least, most) = self.range[before as usize];
+                let len = self.len(v);
+                self.range[len as usize] = ((least + 1).min(LONGEST), (most + 1).min(LONGEST));
+                self.make_unique(v);
+            }
+            "insert" | "remove" | "cut" => self.make_unique(v),
             "last" => self.narrow(v, -1, LONGEST),
             _ => {}
         }
@@ -2688,6 +2696,11 @@ fn a_place_needs_no_check_in_a_list_that_was_filled() {
     assert_eq!(of(field, "200"), 0);
     assert!(of(field, "201") > 0);
     assert_eq!(of("for (let x = 0; x < 200; x += 2) { grid.push(x)\ngrid.push(x) }", "200"), 0);
+    let pushed = "grid.push(1)\n".repeat(20);
+    assert_eq!(of(&pushed, "20"), 0);
+    assert!(of(&pushed, "21") > 0);
+    assert_eq!(of(&format!("{pushed}for (let x = 0; x < 180; x++) grid.push(x)\n"), "200"), 0);
+    assert!(of(&format!("{pushed}for (let x = 0; x < 180; x++) grid.push(x)\ngrid.pop()"), "200") > 0);
     for fewer in [
         "for (let x = 0; x < 200; x++) if (x != 7) grid.push(x)",
         "for (let x = 0; x < 200; x++) { if (x == 7) continue\ngrid.push(x) }",

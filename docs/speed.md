@@ -6,55 +6,70 @@
 ## After an edit
 
 From saving one line to the answer of the tests, in the same generated project of 39,000 to 42,000 lines with 2,100 tests. The tests are tiny, so this is about
-compiling. `koob watch` keeps running, and the others start anew each time:
+compiling. `koob watch` keeps running. The others start anew each time, and so can Koob:
 
 <!-- numbers edits -->
-| | Koob `watch` | Rust in 12 packages | Rust in one package | Blood |
-|---|---|---|---|---|
-| One test reaches the edit | **10 ms** | 178 ms | 694 ms | 221 ms |
-| Many tests reach it | **61 ms** | 345 ms | 704 ms | 710 ms |
+| | Koob `watch`, keeps running | Koob, started anew | Rust in 12 packages | Rust in one package | Blood |
+|---|---|---|---|---|---|
+| One test reaches the edit | **10 ms** | 36 ms | 178 ms | 694 ms | 221 ms |
+| Many tests reach it | **61 ms** | 87 ms | 345 ms | 704 ms | 710 ms |
 <!-- /numbers -->
 
 <!-- numbers edits-command -->Intel Core i7-12700K, 2027-01-02, 8 cores for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 5 runs, `bench/languages/run.py edits`<!-- /numbers -->.
 
+Testing again without any change takes <!-- numbers edits-unchanged -->30 ms, in Rust 59 and in Blood 5<!-- /numbers --> ms.
+
 ## Optimized builds
 
-Of the same project. Rust gets quicker when a project is split, and when `CARGO_INCREMENTAL=1` tells it to keep what didn't change, which isn't measured here.
-`python3 bench/rebuild.py target/release/koob` does that with another project.
+Of the same project. **Rust in 12 packages is faster than Koob in every one of these.** Rust can also be told to keep
+what didn't change, with `CARGO_INCREMENTAL=1`, which isn't measured here. `python3 bench/rebuild.py target/release/koob` does that with another project.
 
 <!-- numbers builds -->
-| milliseconds | Koob | Rust | Rust, 12 packages | Blood | Koob / Rust |
+| milliseconds | Koob | Rust | Rust, 12 packages | Blood | Koob / fastest Rust |
 |---|---|---|---|---|---|
-| everything | 1,367 | 1,474 | 1,019 | 1,636 | 0.93 |
-| one number changed | 624 | 1,484 | 448 | 371 | 0.42 |
+| everything | 1,367 | 1,474 | 1,019 | 1,636 | 1.34 |
+| one number changed | 624 | 1,484 | 448 | 371 | 1.39 |
 | nothing changed | 237 | 10.7 | 11.9 | 5.1 | 22.21 |
 <!-- /numbers -->
 
 <!-- numbers builds-command -->Intel Core i7-12700K, 2027-01-02, 8 cores for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 5 runs, `bench/languages/run.py sizes`<!-- /numbers -->.
 
+The size of the executables. Blood is ahead in the large one:
+
+<!-- numbers sizes -->
+| KiB | Koob | Rust | Blood |
+|---|---|---|---|
+| a program that says hello | 17 | 4,387 | 104 |
+| a program that says hello, stripped | 14 | 329 | 104 |
+| the 19 programs | 130 | 986 | 524 |
+| the 19 programs, stripped | 120 | 683 | 524 |
+| the project of 2,000 functions | 726 | 860 | 452 |
+| the project of 2,000 functions, stripped | 703 | 714 | 452 |
+<!-- /numbers -->
+
 ## Running time
 
-19 small programs, which give the same results in every language. Koob checks every integer for overflow, as Blood does, so there is also Rust that does.
+19 small programs, which give the same results in every language. Koob checks every integer for overflow, as Blood does, so there is also Rust that does. The last column divides by the fastest Rust of the row.
 
 With one core each:
 
 <!-- numbers one-core-all -->
-| milliseconds | Koob | Rust | Rust, checked | Blood | Koob / Rust |
+| milliseconds | Koob | Rust | Rust, checked | Blood | Koob / fastest Rust |
 |---|---|---|---|---|---|
 | gravity | 33 | 32 | 32 | 32 | 1.03 |
 | matrix | 10.7 | 10.7 | 10.7 | 11.7 | 1.01 |
 | primes | 10.9 | 10.3 | 12.4 | 11.5 | 1.06 |
-| sparks | 25 | 28 | 27 | 28 | 0.89 |
+| sparks | 25 | 28 | 27 | 28 | 0.90 |
 | fractal | 60 | 57 | 57 | 58 | 1.05 |
 | maze | 34 | 39 | 44 | 56 | 0.88 |
 | life | 38 | 30 | 33 | 32 | 1.24 |
 | words | 25 | 10.8 | 11.2 | 9.9 | 2.28 |
 | sort | 30 | 25 | 25 | 59 | 1.24 |
-| shapes | 13.1 | 13.4 | 13.3 | 13.5 | 0.98 |
+| shapes | 13.1 | 13.4 | 13.3 | 13.5 | 0.99 |
 | fib | 45 | 73 | 141 | 120 | 0.61 |
 | collatz | 374 | 374 | 580 | 558 | 1.00 |
 | enemies | 47 | 40 | 42 | 83 | 1.18 |
-| rollback | 24 | 31 | 29 | 42 | 0.77 |
+| rollback | 24 | 31 | 29 | 42 | 0.82 |
 | fight | 36 | 39 | 51 | 54 | 0.92 |
 | contacts | 37 | 38 | 61 | 56 | 0.97 |
 | path | 31 | 38 | 40 | 42 | 0.81 |
@@ -68,7 +83,7 @@ On all cores. Koob shares loops by itself but doesn't find every loop that could
 faster that way and stay on one core:
 
 <!-- numbers all-cores-all -->
-| milliseconds | Koob | Rust | Rust, checked | Blood | Koob / Rust |
+| milliseconds | Koob | Rust | Rust, checked | Blood | Koob / fastest Rust |
 |---|---|---|---|---|---|
 | gravity, on one core | 34 | 33 | 33 | 34 | 1.03 |
 | matrix | 4.8 | 3.8 | 4.6 | 5.7 | 1.27 |
@@ -79,7 +94,7 @@ faster that way and stay on one core:
 | life | 6.4 | 7.4 | 12.6 | 5.6 | 0.87 |
 | words | 25 | 2.8 | 3.4 | 3.2 | 8.79 |
 | sort | 30 | 15.4 | 16.9 | 19.5 | 1.96 |
-| shapes, on one core | 13.0 | 13.8 | 13.7 | 13.5 | 0.94 |
+| shapes, on one core | 13.0 | 13.8 | 13.7 | 13.5 | 0.95 |
 | fib | 10.0 | 9.9 | 19.4 | 18.9 | 1.01 |
 | collatz | 53 | 49 | 81 | 77 | 1.07 |
 | enemies | 53 | 7.1 | 7.3 | 21 | 7.42 |

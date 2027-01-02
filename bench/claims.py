@@ -30,7 +30,7 @@ for file in (RESULTS, AGAIN):
             assert title not in seen, f"{file} has {title} twice"
             seen.add(title)
             if file == RESULTS:
-                parts[title], computers[title] = part.get("samples"), about
+                parts[title], computers[title] = part.get("samples", part), about
                 continue
             # Everything but the load and the repeated runs has to be the same.
             same = lambda line: re.sub(r"load at the \w+ [\d.]+|\d+ runs repeated[^;]*", "", line)
@@ -54,12 +54,19 @@ def ms(x):
     return f"{x:,.0f} ms"
 
 
+def rust(by):
+    """The fastest way that Rust has in a row, so that Koob is never compared with a slower one."""
+    return min(statistics.median(times) for way, times in by.items() if way.startswith("Rust"))
+
+
 def against_rust(title):
-    """Each program with Koob's time divided by Rust's, and in which group it is."""
+    """Each program with Koob's time divided by Rust's, and in which group it is. On all cores without those that can't be split."""
     groups = {"faster": [], "even": [], "slower": []}
     for row, by in part(title)[0].items():
-        r = round(statistics.median(by["Koob"]) / statistics.median(by["Rust"]), 2)
-        groups["faster" if r < 1 - EVEN else "slower" if r > 1 + EVEN else "even"].append((r, row.split(",")[0]))
+        if row.endswith(", on one core"):
+            continue
+        r = round(statistics.median(by["Koob"]) / rust(by), 2)
+        groups["faster" if r < 1 - EVEN else "slower" if r > 1 + EVEN else "even"].append((r, row))
     return {k: sorted(v) for k, v in groups.items()}
 
 
@@ -95,11 +102,11 @@ def bars(title):
 
 
 def cells(title, ways):
-    """Every program with the median of each language, and Koob's time divided by Rust's."""
-    rows = ["| milliseconds | " + " | ".join(ways) + " | Koob / Rust |", "|---|" + "---|" * (len(ways) + 1)]
+    """Every program with the median of each language, and Koob's time divided by the fastest Rust's."""
+    rows = ["| milliseconds | " + " | ".join(ways) + " | Koob / fastest Rust |", "|---|" + "---|" * (len(ways) + 1)]
     for row, by in part(title)[0].items():
         ms = [statistics.median(by[w]) for w in ways]
-        rows.append(f"| {row} | " + " | ".join(f"{x:,.0f}" if x >= 20 else f"{x:.1f}" for x in ms) + f" | {ms[0] / ms[1]:.2f} |")
+        rows.append(f"| {row} | " + " | ".join(f"{x:,.0f}" if x >= 20 else f"{x:.1f}" for x in ms) + f" | {ms[0] / rust(by):.2f} |")
     return "\n".join(rows)
 
 
@@ -117,16 +124,16 @@ def conditions(title, link=False):
 
 
 def edits():
-    rows = ["| | Koob `watch` | " + " | ".join(RUSTS.values()) + " | Blood |", "|---|---|---|---|---|"]
+    rows = ["| | Koob `watch`, keeps running | Koob, started anew | " + " | ".join(RUSTS.values()) + " | Blood |", "|---|---|---|---|---|---|"]
     for name, row in (("One test reaches the edit", FEW), ("Many tests reach it", MANY)):
-        rows.append(f"| {name} | **{ms(middle(EDIT, row, 'Koob watch'))}** | " + " | ".join(ms(middle(EDIT, row, w)) for w in (*RUSTS, "Blood")) + " |")
+        rows.append(f"| {name} | **{ms(middle(EDIT, row, 'Koob watch'))}** | " + " | ".join(ms(middle(EDIT, row, w)) for w in ("Koob", *RUSTS, "Blood")) + " |")
     return "\n".join(rows)
 
 
 def skewers():
     out = []
     for name, row in (("One test reaches the edit", FEW), ("Many tests reach it", MANY)):
-        times = sorted((middle(EDIT, row, way), who) for way, who in {"Koob watch": "Koob", "Blood": "Blood", "Rust": "Rust", "Rust, 12 packages": "Rust, split"}.items())
+        times = sorted((middle(EDIT, row, way), who) for way, who in {"Koob watch": "Koob", "Koob": "Koob, anew", "Blood": "Blood", "Rust": "Rust", "Rust, 12 packages": "Rust, split"}.items())
         out.append(f'      <div><h3>{name}</h3><ul class="skewers">' + "\n".join(
             f'<li><span class="who">{who}</span><span class="blade"><i class="meat" style="width:max({t / times[-1][0] * 100:.2f}%,14px)"></i></span><span class="ms">{ms(t)}</span></li>'
             for t, who in times) + "</ul></div>")
@@ -136,6 +143,17 @@ def skewers():
 def span(way):
     low, high = (middle(EDIT, row, way) for row in (FEW, MANY))
     return f"{low:,.0f} to {ms(high)}"
+
+
+def unchanged():
+    row = "nothing changed"
+    return f"{ms(middle(EDIT, row, 'Koob'))}, in Rust {min(middle(EDIT, row, w) for w in RUSTS):,.0f} and in Blood {middle(EDIT, row, 'Blood'):,.0f}"
+
+
+def sizes():
+    ways = ["Koob", "Rust", "Blood"]
+    rows = ["| KiB | " + " | ".join(ways) + " |", "|---|---|---|---|"]
+    return "\n".join(rows + [f"| {row} | " + " | ".join(f"{by[w][0]:,.0f}" for w in ways) + " |" for row, by in parts["sizes"].items()])
 
 
 def spread(title):
@@ -156,7 +174,7 @@ def sources():
 BLOCKS = {
     "one-core": lambda: table(ONE), "one-core-count": lambda: count(ONE), "one-core-bars": lambda: bars(ONE), "one-core-spread": lambda: spread(ONE),
     "all-cores": lambda: table(ALL), "all-cores-count": lambda: count(ALL),
-    "edits": edits, "edits-bars": skewers, "edits-koob": lambda: span("Koob watch"), "edits-rust": lambda: span("Rust, 12 packages"), "sources": sources,
+    "edits": edits, "edits-bars": skewers, "edits-koob": lambda: span("Koob watch"), "edits-anew": lambda: span("Koob"), "edits-unchanged": unchanged, "sizes": sizes, "edits-rust": lambda: span("Rust, 12 packages"), "sources": sources,
     "one-core-all": lambda: cells(ONE, ["Koob", "Rust", "Rust, checked", "Blood"]), "all-cores-all": lambda: cells(ALL, ["Koob", "Rust", "Rust, checked", "Blood"]),
     "builds": lambda: cells(BUILD, ["Koob", "Rust", "Rust, 12 packages", "Blood"]),
     "one-core-line": lambda: conditions(ONE), "all-cores-line": lambda: conditions(ALL), "edits-line": lambda: conditions(EDIT),

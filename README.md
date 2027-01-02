@@ -48,34 +48,34 @@ More about each command is in [Tools](docs/tools.md), and all the [examples](doc
 ## Against Rust
 
 **Waiting after an edit.** From saving one line to the finished tests, in the same generated project of about 40,000 lines with 2,100 tests. It isn't a real
-game. `koob watch` keeps running, and the others start anew each time:
+game. `koob watch` keeps running. The others start anew each time, and so can Koob:
 
 <!-- numbers edits -->
-| | Koob `watch` | Rust in 12 packages | Rust in one package | Blood |
-|---|---|---|---|---|
-| One test reaches the edit | **10 ms** | 178 ms | 694 ms | 221 ms |
-| Many tests reach it | **61 ms** | 345 ms | 704 ms | 710 ms |
+| | Koob `watch`, keeps running | Koob, started anew | Rust in 12 packages | Rust in one package | Blood |
+|---|---|---|---|---|---|
+| One test reaches the edit | **10 ms** | 36 ms | 178 ms | 694 ms | 221 ms |
+| Many tests reach it | **61 ms** | 87 ms | 345 ms | 704 ms | 710 ms |
 <!-- /numbers -->
 
 <!-- numbers edits-line -->Intel Core i7-12700K, 2027-01-02, 8 cores for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 5 runs<!-- /numbers -->.
 
-**Running.** Time of 19 small programs divided by Rust's, so under 1 is faster than Rust, and up to 5 % apart counts as about the same. With one core each, Koob is <!-- numbers one-core-count -->faster in 7, about the same in 7 and slower in 5<!-- /numbers -->:
+**Running.** Time of 19 small programs divided by Rust's, always the faster of Rust with and without checks for overflow, so under 1 is faster than Rust, and up to 5 % apart counts as about the same. With one core each, Koob is <!-- numbers one-core-count -->faster in 7, about the same in 7 and slower in 5<!-- /numbers -->:
 
 <!-- numbers one-core -->
 | Koob is faster | About the same | Rust is faster |
 |---|---|---|
 | fib 0.61 | contacts 0.97 | primes 1.06 |
-| rollback 0.77 | shapes 0.98 | enemies 1.18 |
-| path 0.81 | collatz 1.00 | life 1.24 |
+| path 0.81 | shapes 0.99 | enemies 1.18 |
+| rollback 0.82 | collatz 1.00 | life 1.24 |
 | rules 0.85 | replay 1.00 | sort 1.24 |
 | maze 0.88 | matrix 1.01 | words 2.28 |
-| sparks 0.89 | gravity 1.03 | |
+| sparks 0.90 | gravity 1.03 | |
 | fight 0.92 | fractal 1.05 | |
 <!-- /numbers -->
 
 <!-- numbers one-core-line -->Intel Core i7-12700K, 2027-01-02, 1 core for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 30 runs<!-- /numbers -->.
 
-With 8 cores each, Koob is <!-- numbers all-cores-count -->faster in 5, about the same in 3 and slower in 11<!-- /numbers -->. Koob shares loops between cores by itself, but it doesn't
+Two of them can't be split. Of the other 17, with 8 cores each, Koob is <!-- numbers all-cores-count -->faster in 4, about the same in 2 and slower in 11<!-- /numbers -->. Koob shares loops between cores by itself, but it doesn't
 find every loop that could be shared. In Rust we wrote that by hand:
 
 <!-- numbers all-cores -->
@@ -83,9 +83,9 @@ find every loop that could be shared. In Rust we wrote that by hand:
 |---|---|---|
 | path 0.68 | fib 1.01 | collatz 1.07 |
 | life 0.87 | replay 1.01 | contacts 1.10 |
-| rules 0.87 | gravity 1.03 | matrix 1.27 |
+| rules 0.87 | | matrix 1.27 |
 | fractal 0.92 | | fight 1.41 |
-| shapes 0.94 | | maze 1.42 |
+| | | maze 1.42 |
 | | | sort 1.96 |
 | | | sparks 2.86 |
 | | | rollback 5.86 |
@@ -96,7 +96,7 @@ find every loop that could be shared. In Rust we wrote that by hand:
 
 <!-- numbers all-cores-line -->Intel Core i7-12700K, 2027-01-02, 8 cores for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 30 runs<!-- /numbers -->.
 
-Koob checks every integer for overflow, and ordinary Rust doesn't. [Speed](docs/speed.md) has every table and the commands to repeat them, also for web
+Koob checks every integer for overflow, which Rust only does if it is told to. [Speed](docs/speed.md) has every table and the commands to repeat them, also for web
 pages against React and Solid.
 
 ## What is different
@@ -138,7 +138,7 @@ test("clicking", () => {
 | | Koob | Rust | Blood | Rattle |
 |---|---|---|---|---|
 | Made for | Game rules, web pages, small tools | Anything close to the machine | General programs | Programs proven correct |
-| After an edit | <!-- numbers edits-koob -->10 to 61 ms<!-- /numbers --> to finished tests in about 40,000 lines | <!-- numbers edits-rust -->178 to 345 ms<!-- /numbers --> in the same project in 12 packages | About 0.2 s to check one line in 3.6 million | Aims for under 100 ms to a program |
+| After an edit | <!-- numbers edits-koob -->10 to 61 ms<!-- /numbers --> to finished tests in about 40,000 lines, <!-- numbers edits-anew -->36 to 87 ms<!-- /numbers --> if it starts anew | <!-- numbers edits-rust -->178 to 345 ms<!-- /numbers --> in the same project in 12 packages | About 0.2 s to check one line in 3.6 million | Aims for under 100 ms to a program |
 | Tests | Only those the edit reaches, and bots | All tests of what was rebuilt | Skips those that can't have changed, with generated input | Proofs beside the code |
 | Memory | Values, counted by the compiler | Ownership and lifetimes | Ownership without lifetimes | Ownership and proofs |
 | Runs on | Linux, macOS, Windows, browsers, inside Rust on phones | Nearly everything | Linux, macOS, WebAssembly, Windows as an experiment | Linux on x86 |

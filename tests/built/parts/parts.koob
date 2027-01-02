@@ -116,3 +116,8 @@ function copyRounds(text: string, n: int): int {
   for (let i = 0; i < n; i++) size += (text + "x").length
   return size
 }
+function sortedLate(xs: string[]): int {
+  const n = xs.length
+  const ys = xs.sort()
+  return ys.length + n
+}

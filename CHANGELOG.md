@@ -19,6 +19,7 @@
 **Faster**
 
 - Built programs leave out more checks: of sums that the callers, a second look at a loop or the length of a list prove small enough, and of places in a list that a loop has filled.
+- Loops that look for the largest or smallest whole number are shared between the cores, written with `if` or with `Math.max` and `Math.min`. The result is the same as on one core.
 - Short lists that stay the same get a loop for each length. Parts of a text are appended directly, and short texts are compared without a call.
 - Large maps remember more keys, and large blocks of memory no longer share the same places of the cache.
 

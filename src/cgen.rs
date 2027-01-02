@@ -687,8 +687,9 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         }
     }
     let written = Rc::new(written);
-    // Clang puts a function that is called in one place right there, and knows more about its numbers then. A loop that makes lists is
-    // written twice, as shared rounds and as it was for when one fails. That second call must not change this.
+    // Clang puts a function that is called in one place right there, and works the numbers that it always gets into it. A loop that makes
+    // lists is written twice, as shared rounds and as it was for when one fails. That second call must not change this. Without such
+    // numbers a large function is often faster by itself.
     let mut lone = HashSet::new();
     if !several {
         let mut sites = vec![0; funcs.len()];
@@ -701,7 +702,13 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
             });
         }
         for k in shared {
-            opt::each(&bodies[k].code, &mut |i| if let Inst::Call(_, f, ..) = i { lone.insert(place[f]); });
+            let mut fixed = HashSet::new();
+            opt::each(&bodies[k].code, &mut |i| if let Inst::Int(r, _) | Inst::Float(r, _) = i { fixed.insert(*r); });
+            opt::each(&bodies[k].code, &mut |i| if let Inst::Call(_, f, args, _) = i {
+                if args.iter().any(|r| fixed.contains(r)) {
+                    lone.insert(place[f]);
+                }
+            });
         }
         lone.retain(|&k: &usize| sites[k] == 2);
     }

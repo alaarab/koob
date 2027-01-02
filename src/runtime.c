@@ -2678,9 +2678,18 @@ static void share_job(void) {
     if (job.alone) own_done();
 #endif
 }
+#if defined(JIT) && !defined(_WIN32)
+// The signals that whoever starts the helpers lets through.
+static sigset_t helper_signals;
+#endif
 static void *helper(void *unused) {
 #ifdef JIT
+    // macOS makes a thread's own variables when it first uses one, with malloc. A handler that comes in the middle of that, and uses one
+    // too, would wait for the lock that its own thread holds, and macOS ends the program. So signals wait until they are there.
     add_alt_stack();
+#ifndef _WIN32
+    pthread_sigmask(SIG_SETMASK, &helper_signals, NULL);
+#endif
 #endif
     for (uint32_t seen = 0;;) {
         uint32_t turn = job.turn;
@@ -2761,7 +2770,16 @@ static COLD void start_helpers(void) {
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8 << 20);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+#ifdef JIT
+    // A thread begins with the signals of the one that starts it. See `helper`.
+    sigset_t wait;
+    sigemptyset(&wait), sigaddset(&wait, SIGALRM), sigaddset(&wait, SIGPROF);
+    pthread_sigmask(SIG_BLOCK, &wait, &helper_signals);
+#endif
     while (helper_count < helper_limit && !pthread_create(&helpers[helper_count], &attr, helper, NULL)) helper_count++;
+#ifdef JIT
+    pthread_sigmask(SIG_SETMASK, &helper_signals, NULL);
+#endif
     pthread_attr_destroy(&attr);
 #endif
     helper_limit = helper_count;

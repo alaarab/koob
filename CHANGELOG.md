@@ -29,6 +29,7 @@
 **Fixed**
 
 - Programs with hundreds of copies between variables compile quickly.
+- On a Mac, `koob run --profile` and `koob test --profile` no longer end now and then without a word. The signal for a sample could reach a new thread while macOS was still making its variables. The signal for a test's time limit waits for that too.
 - `koob build` no longer hangs on some small loops in loops, which kept clang busy for days. If clang still needs more than 60 seconds of work for one piece, the build says so and tries again without writing out the rounds of loops (not on Windows). `CLANG_SECONDS` sets another limit.
 - `koob play` keeps a click for the repair when the page comes again with older code. The tab of a game that becomes an HTML page loads that page.
 - `m.at(-1) = f()` wrote the wrong key of a map, and `rows[0].splice(0, 0, f(rows))` read the row before `f` could make it.
@@ -39,7 +40,7 @@
 
 **Slower**
 
-- Compiling takes about 12 % more processor time than in 0.1.10, because the compiler proves more. In a generated project with 2,000 tests, the answer after an edit that many of them reach took 52 ms instead of 45 in `koob watch`. After one that a single test reaches it took as long as before.
+- A test run with nothing kept takes about 12 % more processor time than in 0.1.10, most of it for compiling. In a generated project with 2,000 tests, the answer after an edit that many of them reach took 52 ms instead of 45 in `koob watch`. After one that a single test reaches it took about as long as before.
 
 **Corrected**
 

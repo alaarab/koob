@@ -1576,6 +1576,7 @@ if os.name == "posix":
     jobs["runner catches incomplete optimized output"] = lambda: run(sys.executable, "tests/check_fuzz_opt.py").strip()
 jobs["first failure before allocation"] = lambda: run(sys.executable, "tests/first_failure.py", compiler).strip()
 jobs["copy coverage limits"] = copy_coverage
+jobs["clang finishes"] = lambda: run(sys.executable, "tests/clang_ends.py", compiler).strip()
 def needs_node(job):
     return job if shutil.which("node") else lambda: "skipped, because it needs node"
 

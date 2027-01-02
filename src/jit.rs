@@ -1562,6 +1562,11 @@ impl Gen<'_, '_, '_> {
                     let yes = self.b.ins().iconst(I64, 1);
                     self.b.ins().trapnz(yes, TrapCode::INTEGER_OVERFLOW);
                 } else {
+                    if self.watch == Watch::Count && *site != NO_CALL && ir::TAKE_STEPS.contains(name) {
+                        let at = self.b.ins().iconst(I64, unsafe { &raw const (*self.run).place } as i64);
+                        let place = self.b.ins().iconst(I64, *site as i64);
+                        self.b.ins().store(MemFlagsData::trusted(), place, at, 0);
+                    }
                     let number = self.profile.as_ref().map_or(0, |p| p.last_call());
                     self.next_call(number);
                     self.call(self.ids.runtime[name], &args, out.as_slice());

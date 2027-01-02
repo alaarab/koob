@@ -55,19 +55,23 @@ More about each command is in [Tools](docs/tools.md), and all the [examples](doc
 | One test reaches the edit | **15 ms** | 1,281 ms | 360 ms |
 | 545 tests reach it | **60 ms** | 1,399 ms | 6,829 ms |
 
-**Running.** Here Rust is still ahead. Time of 14 small programs divided by Rust's on one core, on an Apple M4, so under 1 is faster than Rust:
+**Running.** Here Rust is still ahead. Time of 13 small programs divided by Rust's on one core, on an Apple M4, so under 1 is faster than Rust:
 
 | Koob is faster | About the same | Rust is faster |
 |---|---|---|
 | fractal 0.27 | rollback 0.97 | enemies 1.13 |
 | sort 0.43 | shapes 0.98 | fib 1.32 |
-| life 0.70 | gravity 1.02 | collatz 1.45 |
-| matrix 0.83 | | primes 1.60 |
-| sparks 0.89 | | words 1.74 |
+| matrix 0.83 | gravity 1.02 | collatz 1.45 |
+| sparks 0.89 | | primes 1.60 |
+| | | words 1.74 |
 | | | maze 1.83 |
 
-Koob checks every integer for overflow and ordinary Rust doesn't, which is most of what it loses in fib and collatz. Against Rust that uses
-all 4 cores, Koob wins two, is even in four and loses eight, by up to 6.9 times. [Speed](docs/speed.md) has every table and the
+A 14th, life, stood here as a win until 2 January 2027. That was unfair: our Koob program told its compiler how wide the field is, and our Rust
+program kept it from Rust's. When both know it, Rust is faster on the computer where we checked it. It comes back when it is measured again.
+Matrix and sort were measured with an older and slower version of our Rust programs, so those two wins may shrink or go. New numbers follow.
+
+Koob checks every integer for overflow and ordinary Rust doesn't, which is most of what it loses in fib and collatz. When Rust uses
+all 4 cores it is ahead in most of them, by up to 6.9 times. [Speed](docs/speed.md) has every table and the
 commands to repeat them, also for web pages against React and Solid.
 
 ## What is different

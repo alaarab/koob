@@ -1,9 +1,11 @@
-"""Compares Koob with Rust and Blood: how soon tests answer after a change, a clean build, running time on one core, and size.
+"""Compares Koob with Rust and Blood: how soon tests answer after a change, a clean build, running time on one core and on all, and size.
 
 usage, from the folder of the repository:
     docker build -t koob-languages -f bench/languages/Dockerfile bench
     docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --cpuset-cpus 0-7 \\
-        --tmpfs /work:exec,size=8g koob-languages [speed|edits|builds|sizes]... [--turns N] > results.md
+        --tmpfs /work:exec,size=8g koob-languages [speed|cores|edits|builds|sizes]... [--turns N] > results.md
+
+One part at a time gives each table a file of its own, with every run in it. `cores` uses all that --cpuset-cpus gives.
 
 The compilers take turns, in a new order each time, so whatever else the computer does slows all of them down.
 The tables have the median and, in brackets, the range. What each run took stands below them as JSON."""
@@ -17,7 +19,7 @@ WORK = pathlib.Path(os.environ["HOME"])
 PROGRAMS = 19
 # Nobody has released a built compiler for Rattle, and its README says that making one takes four to six hours on 12 cores. So it has no times.
 MISSING = ["Rattle"]
-raw, notes = {}, []
+raw, notes, repeated = {}, [], []
 
 
 def run(cmd, cwd=None, env={}, ok=True):
@@ -26,6 +28,37 @@ def run(cmd, cwd=None, env={}, ok=True):
     took = (time.perf_counter() - start) * 1e3
     assert not ok or r.returncode == 0, (cmd, r.stdout[-3000:], r.stderr[-3000:])
     return took, r
+
+
+def timed(cmd, env):
+    """What a program with the 19 writes, and where its times are wrong. Some of them read the time of day, and the system can set that while they
+    run. So this also looks when each result comes, with a clock that only goes forward. They write to a terminal, where each line comes at once."""
+    last, lines, wrong = time.perf_counter(), [], ""
+    ours, theirs = os.openpty()
+    p = subprocess.Popen([str(c) for c in cmd], env={**os.environ, **env}, stdout=theirs)
+    os.close(theirs)
+    rest = b""
+    while True:
+        try:
+            got = os.read(ours, 65536)
+        except OSError:
+            # Linux says this when the other side is closed.
+            break
+        now = time.perf_counter()
+        *new, rest = (rest + got).split(b"\n")
+        for line in new:
+            lines.append(line.decode().strip())
+            if len(lines) % 2:
+                took = (now - last) * 1e3
+            else:
+                # The first one has the start of the program in it.
+                off = took - int(lines[-1])
+                if not -2 < off < (30 if len(lines) == 2 else 3):
+                    wrong = wrong or f"{lines[-2].split()[0]} by {off:.0f} ms"
+                last = now
+    os.close(ours)
+    assert p.wait() == 0, (cmd, lines)
+    return " ".join(lines).split(), wrong
 
 
 def turns(n, ways):
@@ -64,18 +97,30 @@ def build_suite():
     return {"Koob": out / "koob", "Rust": out / "rust/release/suite", "Rust, checked": out / "checked/release/suite", "Blood": out / "blood2", "Blood, AVX2": out / "blood3"}
 
 
-def speed(n, built):
-    times, results = {}, {}
+# These two can't get faster that way, see ../suite/suite.rs, so they stand on one core in every language.
+ONE_CORE = {"gravity", "shapes"}
+
+
+def speed(n, built, all_cores=False):
+    times, results, cores = {}, {}, len(os.sched_getaffinity(0))
     for _, order in turns(n, built):
         for way in order:
-            _, r = run(["taskset", "-c", "2", built[way]], env={"MAX_CORES": "1"})
-            out = r.stdout.split()
-            assert len(out) == 3 * PROGRAMS, (way, r.stdout)
+            cmd = [built[way]] + ["cores"] * (all_cores and way != "Koob")
+            if not all_cores:
+                cmd = ["taskset", "-c", str(sorted(os.sched_getaffinity(0))[:3][-1])] + cmd
+            for _ in range(9):
+                out, wrong = timed(cmd, {k: str(cores if all_cores else 1) for k in ("MAX_CORES", "RAYON_NUM_THREADS", "BLOOD_THREADS")})
+                if not wrong:
+                    break
+                repeated.append(f"{way}: {wrong}")
+            else:
+                sys.exit(f"the clocks don't agree: {repeated}")
+            assert len(out) == 3 * PROGRAMS, (way, out)
             for name, result, ms in zip(out[::3], out[1::3], out[2::3]):
                 # The languages write a fraction differently, so this compares numbers.
                 assert results.setdefault(name, float(result)) == float(result), (way, name, result, results[name])
-                times.setdefault(name, {}).setdefault(way, []).append(int(ms))
-    table("Running time on one core", "milliseconds", times, list(built))
+                times.setdefault(name + ", on one core" * (all_cores and name in ONE_CORE), {}).setdefault(way, []).append(int(ms))
+    table(f"Running time on all cores, {cores} threads" if all_cores else "Running time on one core", "milliseconds", times, list(built))
     against = {name: statistics.median(by["Koob"]) / max(statistics.median(by["Rust"]), 1) for name, by in times.items()}
     print("\nKoob's time divided by Rust's, the largest loss first: " + ", ".join(f"{name} {r:.2f}" for name, r in sorted(against.items(), key=lambda x: -x[1])) + ".")
 
@@ -201,22 +246,26 @@ def sizes(built, projects):
 
 
 args = sys.argv[1:]
-n = 5
+n = None
 if "--turns" in args:
     at = args.index("--turns")
     n = int(args[at + 1])
     del args[at : at + 2]
-parts = args or ["edits", "builds", "speed", "sizes"]
+parts = args or ["edits", "builds", "speed", "cores", "sizes"]
+assert set(parts) <= {"edits", "builds", "speed", "cores", "sizes"}, parts
 cpu = next(line.split(":")[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name"))
 version = lambda *cmd: run(cmd)[1].stdout.splitlines()[0]
-notes += [f"{cpu}, {len(os.sched_getaffinity(0))} threads", f"load at the start {os.getloadavg()[0]:.2f}", version("cargo", "install", "--list", "--root", "/opt/koob").rstrip(":"), version("rustc", "--version"), version("blood", "--version"), version("clang", "--version"), f"{n} turns"]
-built = build_suite() if {"speed", "sizes"} & set(parts) else {}
+notes += [f"{cpu}, {len(os.sched_getaffinity(0))} threads", f"load at the start {os.getloadavg()[0]:.2f}", version("cargo", "install", "--list", "--root", "/opt/koob").rstrip(":"), version("rustc", "--version"), version("blood", "--version"), version("clang", "--version"), f"{n} turns" if n else "5 turns, 15 for the running times"]
+built = build_suite() if {"speed", "cores", "sizes"} & set(parts) else {}
 if "edits" in parts:
-    edits(n)
-projects = builds(n) if {"builds", "sizes"} & set(parts) else {}
+    edits(n or 5)
+projects = builds(n or 5) if {"builds", "sizes"} & set(parts) else {}
 if "speed" in parts:
-    speed(max(n, 15), built)
+    speed(n or 15, built)
+if "cores" in parts:
+    speed(n or 15, built, True)
 if "sizes" in parts:
     sizes(built, projects)
+notes.append(f"{len(repeated)} runs repeated because a time was wrong, as when the system sets its clock" + f" ({', '.join(repeated)})" * bool(repeated))
 notes.append(f"load at the end {os.getloadavg()[0]:.2f}")
 print("\n" + "; ".join(notes) + ".\n\n<details><summary>Every run</summary>\n\n```json\n" + json.dumps(raw) + "\n```\n</details>")

@@ -5,6 +5,8 @@ difference. What is measured and how: [README](README.md).
 
 ### Running time on one core
 
+**The row life is unfair to Rust and Blood.** Our programs kept the width of the field from their compilers, while Koob's file tells it. When both know it, Rust is faster than Koob on the computer where we checked it.
+
 | milliseconds | Koob | Rust | Rust, checked | Blood | Blood, AVX2 | Rattle |
 |---|---|---|---|---|---|---|
 | gravity | 34 (33 to 52) | **33 (32 to 46)** | 33 (32 to 36) | 33 (32 to 34) | 33 (32 to 35) | – |
@@ -27,7 +29,7 @@ difference. What is measured and how: [README](README.md).
 | rules | 42 (40 to 53) | **36 (34 to 38)** | 39 (37 to 43) | 39 (37 to 47) | 39 (38 to 42) | – |
 | replay | 58 (56 to 86) | **46 (44 to 63)** | 55 (53 to 60) | 54 (53 to 60) | 53 (51 to 66) | – |
 
-Koob's time divided by Rust's, the largest loss first: words 2.05, enemies 2.02, matrix 1.33, fight 1.30, replay 1.26, rollback 1.25, rules 1.17, collatz 1.12, maze 1.10, fractal 1.03, gravity 1.03, primes 1.00, shapes 1.00, contacts 0.95, sparks 0.86, path 0.76, sort 0.68, fib 0.57, life 0.38.
+Koob's time divided by Rust's, the largest loss first: words 2.05, enemies 2.02, matrix 1.33, fight 1.30, replay 1.26, rollback 1.25, rules 1.17, collatz 1.12, maze 1.10, fractal 1.03, gravity 1.03, primes 1.00, shapes 1.00, contacts 0.95, sparks 0.86, path 0.76, sort 0.68, fib 0.57. Without life.
 
 12th Gen Intel(R) Core(TM) i7-12700K, 4 threads; load at the start 0.80; koob v0.1.10 (https://github.com/alaarab/koob?tag=v0.1.10#26e36096); rustc 1.100.0 (0ef1bc386 2026-11-09); blood 0.0.30 (#b47e811c, store vintage #0a10e4f8); Debian clang version 19.1.7 (3+b1); 15 turns; load at the end 3.66.
 

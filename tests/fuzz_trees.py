@@ -2,7 +2,8 @@
 Each program has to give the same result, or fail in the same place, as on one core and without the optimizer.
 
 usage: fuzz_trees.py COMPILER SEED [SECONDS]"""
-import math, os, pathlib, random, shutil, subprocess, sys, tempfile, time
+import math, os, pathlib, random, shutil, subprocess, sys, tempfile
+from enough import Enough
 
 compiler, seed = sys.argv[1], int(sys.argv[2])
 seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 10
@@ -104,12 +105,11 @@ HANGS = program().split("function f(")[0] + """function f(n: int, a: int): int {
 }
 function main() uses Console { console.log(f(12 + args().length, 5)) }
 """
-start = time.time()
+enough = Enough(seconds, programs=20, shared=8)
 count = shared = failed = built = skipped = 0
-at_least = 20
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / f"p.{name}"
-    while count < at_least or time.time() < start + seconds:
+    while enough.more(programs=count, shared=shared):
         text = program() if count else HANGS
         path.write_text(text)
 
@@ -143,5 +143,4 @@ with tempfile.TemporaryDirectory() as d:
         shared += "tree: true" in code
         failed += want[0] != 0
         count += 1
-assert shared >= 5, f"only {shared} of {count} programs had calls to share"
-print(f"seed {seed}: {count} programs did the same, {shared} with calls that the cores share. {failed} stopped with a failure, {built} were built")
+print(f"seed {seed}: {count} programs did the same, {shared} with calls that the cores share. {failed} stopped with a failure, {built} were built {enough}")

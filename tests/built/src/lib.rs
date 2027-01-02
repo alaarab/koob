@@ -207,6 +207,13 @@ fn parts(out: &mut String, s: &mut Script) -> Result<(), String> {
     for at in [4, -1, i64::MIN] {
         writeln!(out, "{:?}", s.call("tallied", [tally.clone(), 5.into(), at.into()])).unwrap();
     }
+    // Compiled code says where it is before an operation that takes steps itself.
+    let limit = s.limit;
+    s.limit = 60;
+    let names: Vec<String> = (0..5000).map(|i| format!("name {}", 5000 - i)).collect();
+    let why = s.call("sortedLate", [names.iter().map(|n| n.as_str()).collect::<Vec<_>>().into()]).unwrap_err();
+    assert!(why.ends_with(":121: took too long"), "{why}");
+    s.limit = limit;
     // Each of these fails, and nothing is lost by that.
     let pick = s.quick::<(&[i64], i64), i64>("pick")?;
     s.limit = 1_000_000_000;

@@ -1133,8 +1133,11 @@ impl<'a> Out<'a> {
                     format!("{{ {} x = {}({});{sets} }}", ret_type(&kinds), self.name(*f), pass(args))
                 }
             },
-            Inst::Runtime(out, name, args, _) => {
-                let set = out.map_or(String::new(), |r| format!("r{r} = "));
+            Inst::Runtime(out, name, args, site) => {
+                let mut set = out.map_or(String::new(), |r| format!("r{r} = "));
+                if (self.part || self.hot) && *site != crate::ir::NO_CALL && crate::ir::TAKE_STEPS.contains(name) {
+                    set.insert_str(0, &format!("run->place = {site}; "));
+                }
                 let quick = (self.part || self.hot) && ["retain", "release", "unique", "copy_words", "last", "push", "remove"].contains(name);
                 let how = if quick { "quick" } else { "rt" };
                 format!("{set}{how}_{name}({});", list(args))

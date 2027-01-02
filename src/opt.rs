@@ -1957,6 +1957,8 @@ impl<'p, 'a> Opt<'p, 'a> {
             match i {
                 Inst::Loop(x, _) => {
                     let times = self.known.and_then(|_| self.rounds(x, defs)).and_then(|n| n.checked_mul(times)).unwrap_or(i128::MAX);
+                    // The loop around this one can write to the same register, so one that never runs counts as well.
+                    let times = times.max(1);
                     for r in written(x) {
                         let n = nested.entry(r).or_insert(0);
                         *n = times.max(*n);
@@ -2072,7 +2074,8 @@ impl<'p, 'a> Opt<'p, 'a> {
         let start = code.iter().position(|i| !matches!(i, Inst::Int(..) | Inst::Len(..) | Inst::Bin(..)))?;
         let Inst::If(c, yes, no) = &code[start] else { return None };
         let Some(&[Def::Less(i, end, equal)]) = defs.get(c).map(|d| &d[..]) else { return None };
-        if !yes.is_empty() || !matches!(no[..], [Inst::Break]) {
+        // `defs` can be those of a loop around this one, and a condition from out there is never asked again.
+        if !yes.is_empty() || !matches!(no[..], [Inst::Break]) || !writes_to(&code[..start], *c) {
             return None;
         }
         let end = match defs.get(&end).map(|d| &d[..]) {
@@ -2113,10 +2116,10 @@ impl<'p, 'a> Opt<'p, 'a> {
                 });
             }
         }
-        // It has to run in each round that ends.
+        // It has to run in each round that ends, and start from what `i` is in that round.
         for x in &code[start + 1..] {
             match x {
-                Inst::Copy(r, a) if *r == i && self.added(*a, i, defs, 0).is_some_and(|a| a.0 >= 1) => {
+                Inst::Copy(r, a) if *r == i && made_in(code, *a, i, defs, 0) && self.added(*a, i, defs, 0).is_some_and(|a| a.0 >= 1) => {
                     return Some((end as i128 + equal as i128 - first as i128).max(0));
                 }
                 x if continues(x) => return None,
@@ -2154,6 +2157,21 @@ impl<'p, 'a> Opt<'p, 'a> {
     }
 }
 
+/// Whether the code, or what is nested in it, writes to `r`.
+pub(crate) fn writes_to(code: &[Inst], r: R) -> bool {
+    let mut found = false;
+    each(code, &mut |i| registers(&mut cores::shallow(i), &mut |x, write| found |= write && *x == r));
+    found
+}
+/// Whether the loop works out `a` from `i` in each round anew.
+fn made_in(code: &[Inst], a: R, i: R, defs: &Map<R, Vec<Def>>, depth: u32) -> bool {
+    a == i || depth < 8 && writes_to(code, a) && match defs.get(&a).map(|d| &d[..]) {
+        Some(&[Def::Copy(b) | Def::Sub(b, _)]) => made_in(code, b, i, defs, depth + 1),
+        // Either of them can be what is added.
+        Some(&[Def::Add(x, y)]) => made_in(code, x, i, defs, depth + 1) || made_in(code, y, i, defs, depth + 1),
+        _ => false,
+    }
+}
 /// Whether the code can go to the next round of the loop that it is in.
 fn continues(i: &Inst) -> bool {
     match i {

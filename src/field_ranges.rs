@@ -233,7 +233,8 @@ fn rounds(code: &[Inst], defs: &Map<R, Vec<&Inst>>, seen: &[Range]) -> Option<i1
     let one = |r: R| defs.get(&r).filter(|d| d.len() == 1).map(|d| d[0]);
     let start = code.iter().position(|i| !matches!(i, Inst::Int(..) | Inst::Len(..) | Inst::Bin(..)))?;
     let Inst::If(c, yes, no) = &code[start] else { return None };
-    if !yes.is_empty() || !matches!(no[..], [Inst::Break]) {
+    // Both the condition and the next number have to be worked out anew in each round.
+    if !yes.is_empty() || !matches!(no[..], [Inst::Break]) || !super::writes_to(&code[..start], *c) {
         return None;
     }
     let (i, end, equal) = match *one(*c)? {
@@ -249,6 +250,9 @@ fn rounds(code: &[Inst], defs: &Map<R, Vec<&Inst>>, seen: &[Range]) -> Option<i1
     for x in &code[start + 1..] {
         match *x {
             Inst::Copy(r, a) if r == i => {
+                if !super::writes_to(code, a) {
+                    return None;
+                }
                 let Inst::Bin(Bin::Add | Bin::AddFast, _, x, by, _) = *one(a)? else { return None };
                 let by = if x == i { by } else if by == i { x } else { return None };
                 let ((first, _), (_, last)) = (seen.get(i as usize)?, seen.get(end as usize)?);

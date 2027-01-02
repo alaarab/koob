@@ -140,7 +140,10 @@ class Make:
         i, rounds, step = f"i{self.names}", r.randrange(1, min(budget, 9) + 1), r.choice([1, 1, 1, 2, 5])
         self.names += 1
         first = r.choice([0, 0, 1, 3])
-        end = first + rounds * step
+        if r.random() < .4:
+            return self.early(i, rounds, step, first, budget)
+        # One that never runs says nothing about what the loop around it does.
+        end = first + rounds * step if r.random() < .8 else first - r.randrange(1, 4)
         equal = r.random() < .2
         l = self.line(f"for (let {i} = {first}; {i} {'<=' if equal else '<'} {end}; {i} += {step}) {{")
         self.loops.append(i)
@@ -160,6 +163,48 @@ class Make:
                 except Break:
                     break
                 v[i] = fits(v[i] + step, l)
+        return loop
+
+    def early(self, i, rounds, step, first, budget):
+        """A loop that only a counter of its own ends, as its step or its condition can be from before it."""
+        r = self.rnd
+        kind, limit = r.choice(["step", "condition", "both", "neither"]), first + r.choice([-1, 1, 4, 30]) * step
+        start = self.value(1) if r.random() < .3 else None
+        l = self.line(f"let {i} = {start[0] + ' % 3' if start else first}")
+        self.line(f"let c{i} = 0")
+        if kind in ("step", "both"):
+            self.line(f"const next{i} = {i} + {step}")
+        if kind in ("condition", "both"):
+            self.line(f"const on{i} = {i} < {limit}")
+        self.line(f"while ({f'on{i}' if kind in ('condition', 'both') else f'{i} < {limit}'}) {{")
+        self.depth += 1
+        self.line(f"c{i} += 1")
+        self.line(f"if (c{i} > {rounds}) break")
+        self.line(f"{i} = next{i}" if kind in ("step", "both") else f"{i} += {step}")
+        self.depth -= 1
+        self.loops.append(f"c{i}")
+        self.ints += [i, f"c{i}"]
+        body = self.block(budget // rounds)
+        del self.ints[-2:]
+        self.loops.pop()
+        self.line("}")
+
+        def loop(v):
+            n = start[1](v, l) if start else first
+            v[i] = (n % 3 if n >= 0 else -(-n % 3)) if start else first
+            v[f"c{i}"] = 0
+            after, on = v[i] + step, v[i] < limit
+            while on if kind in ("condition", "both") else v[i] < limit:
+                v[f"c{i}"] += 1
+                if v[f"c{i}"] > rounds:
+                    break
+                v[i] = after if kind in ("step", "both") else v[i] + step
+                try:
+                    body(v)
+                except Continue:
+                    pass
+                except Break:
+                    break
         return loop
 
     def function(self, name):
@@ -225,10 +270,150 @@ def program(rnd):
     return "\n".join(lines) + "\n", want
 
 
+# What was once proven wrongly: an argument, what it prints or the line of the overflow, and the program.
+KNOWN = [
+    (3000000000000000000, 4, '''function go(n: int): int {
+  let sum = 0
+  for (let i = 0; i < 4; i++) {
+    sum += n
+    for (let j = 5; j < 3; j++) sum += 1
+  }
+  return sum
+}
+function main() uses Console { console.log(go(parseInt(args()[0]))) }
+'''),
+    (1, "1", '''function go(from: int): int {
+  let sum = 0
+  for (let i = 0; i < 400; i++) {
+    sum += i
+    for (let j = from % 3 + 5; j < 2; j++) sum += 1
+  }
+  if (sum > 1000) return 1
+  return 0
+}
+function main() uses Console { console.log(go(parseInt(args()[0]))) }
+'''),
+    (1, 4, '''function go(from: int): int {
+  let sum = 0
+  for (let i = 0; i < 4; i++) {
+    sum += 3000000000000000000
+    for (let j = from % 3 + 5; j < 2; j++) sum += 1
+  }
+  return sum
+}
+function main() uses Console { console.log(go(parseInt(args()[0]))) }
+'''),
+    (100, 15, '''function go(n: int): int {
+  let sum = 0
+  let at = 0
+  for (let k = 0; k < 3; k++) {
+    at = at % 3
+    const next = at + 1
+    let c = 0
+    while (at < 10) {
+      at = next
+      sum += 18014398509481984
+      c += 1
+      if (c == n) break
+    }
+  }
+  return sum + 5000000000000000000
+}
+function main() uses Console { console.log(go(parseInt(args()[0]))) }
+'''),
+    (1000, "1", '''function go(n: int): int {
+  let sum = 0
+  let at = 0
+  for (let k = 0; k < 3; k++) {
+    at = at % 3
+    const next = at + 1
+    let c = 0
+    while (at < 10) {
+      at = next
+      sum += 1
+      c += 1
+      if (c == n) break
+    }
+  }
+  if (sum > 1000) return 1
+  return 0
+}
+function main() uses Console { console.log(go(parseInt(args()[0]))) }
+'''),
+    (1000, 9, '''type Unit = { hp: int }
+function go(ref at: int, n: int): int {
+  let units: Unit[] = []
+  for (let k = 0; k < 3; k++) units.push({ hp: 0 })
+  const next = at + 1
+  let c = 0
+  while (at < 10) {
+    at = next
+    units[c % 3].hp -= 36028797018963968
+    c += 1
+    if (c == n) break
+  }
+  return units[0].hp
+}
+function main() uses Console {
+  const n = parseInt(args()[0])
+  for (let i = 0; i < 3; i++) { let k = i
+ console.log(go(k, n)) }
+}
+'''),
+    (1000, 10, '''type Unit = { hp: int }
+function go(ref at: int, n: int): int {
+  let units: Unit[] = []
+  for (let k = 0; k < 3; k++) units.push({ hp: 0 })
+  const next = at + 1
+  let c = 0
+  const on = at < 10
+  while (on) {
+    at += 1
+    units[c % 3].hp -= 36028797018963968
+    c += 1
+    if (c == n) break
+  }
+  return units[0].hp
+}
+function main() uses Console {
+  const n = parseInt(args()[0])
+  for (let i = 0; i < 3; i++) { let k = i
+ console.log(go(k, n)) }
+}
+'''),
+    (400, 16, '''function go(n: int): int {
+  let sum = 0
+  let at = 0
+  let xs: int[] = []
+  for (let k = 0; k < 3; k++) {
+    at = at % 3
+    const next = at + 1
+    let c = 0
+    while (at < 10) {
+      at = next
+      xs.push(c)
+      c += 1
+      if (c == n) break
+    }
+  }
+  return xs.length * 100000000000000000
+}
+function main() uses Console { console.log(go(parseInt(args()[0]))) }
+'''),
+]
+
 start, programs, failed = time.time(), 0, 0
 with tempfile.TemporaryDirectory() as d:
     path, built = pathlib.Path(d) / f"bounds.{pathlib.Path(compiler).name}", pathlib.Path(d) / "built"
     env = {**os.environ, "XDG_CACHE_HOME": d}
+    for arg, want, source in KNOWN:
+        path.write_text(source)
+        p = subprocess.run([compiler, "build", path, "-o", built], capture_output=True, text=True, env=env, timeout=120)
+        assert p.returncode == 0, p.stdout + p.stderr
+        for cmd in [built], [compiler, "run", path]:
+            p = subprocess.run([*cmd, str(arg)], capture_output=True, text=True, env=env, timeout=20)
+            right = p.returncode == 0 and p.stdout.split()[-1:] == [want] if isinstance(want, str) else p.returncode != 0 and f":{want}: integer overflow" in p.stderr + p.stdout
+            assert right, (cmd[0], arg, want, p.stdout, p.stderr, source)
     while programs == 0 or time.time() - start < seconds:
         source, want = program(random.Random(seed * 1000 + programs))
         path.write_text(source)

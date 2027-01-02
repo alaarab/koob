@@ -25,7 +25,7 @@ BY_HAND = {
 parts, computers = {}, {}
 for file in (RESULTS, AGAIN):
     seen = set()
-    for about, samples in re.findall(r"^(.*; load at the start .*)\n\n<details>.*\n\n```json\n(.*)\n```", (root / file).read_text(), re.M):
+    for about, samples in re.findall(r"^(.*; load at the start .*)\n\n<details>.*\n\n```json\n(.*)\n```", (root / file).read_text("utf-8"), re.M):
         for title, part in json.loads(samples).items():
             assert title not in seen, f"{file} has {title} twice"
             seen.add(title)
@@ -175,11 +175,11 @@ def fill(m):
 
 for name in FILES:
     path = root / name
-    old = path.read_text()
+    old = path.read_text("utf-8")
     assert old.count("<!-- numbers ") == old.count("<!-- /numbers -->") == len(MARK.findall(old)), f"{name}: a mark is missing"
     new = MARK.sub(fill, old)
     if "--check" not in sys.argv:
-        path.write_text(new)
+        path.write_text(new, "utf-8")
     elif new != old:
         wrong.append(f"{name}: a number differs from {RESULTS}. Run bench/claims.py.")
     if name in ("README.md", "docs/index.html"):

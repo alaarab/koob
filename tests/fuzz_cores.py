@@ -43,7 +43,7 @@ def whole(ints, floats, depth=2):
 
 
 def loop(out):
-    kind = rnd.randrange(16)
+    kind = rnd.randrange(18)
     n = rnd.choice(["xs.length", "n", "n - 1", "ps.length", "60"])
     start = rnd.choice(["0", "0", "0", "1", "3"])
     ints, floats = ["i", "xs[i % xs.length]", "ps[i % ps.length].n", "k", "grid[i % 8][3]"], ["ps[i % ps.length].x", "1.5", "f"]
@@ -95,6 +95,18 @@ def loop(out):
             "t += ys.reduce((s, x) => { ys[3] = s % 1000; s + x }, 1) % 1000",
             "xs = xs.filter(x => x % 13 != k % 13 || xs.length < 40)",
         ]))
+    elif kind >= 16:
+        # Each round makes a list and adds it to a list of lists. All of them can be made before the loop if they are equally long.
+        wide = rnd.choice(["n", "7", "ys.length", "k", "k - 3", "k - 3", "0", "i", "i % 5", "rows.length"])
+        value = whole(["i", "j", "k", "xs[(i + j) % xs.length]", "grid[j % 8][i % 60]"], ["f"])
+        before = rnd.choice([""] * 6 + ["rows.push([i])", "if (i % 4 == 1) continue", "t += rows.length", "const two = i * 2"])
+        inside = rnd.choice([""] * 8 + ["if (j % 3 == 1) continue", "if (j == 5) break", "row.push(j)", f"value += xs[i + j + {rnd.randrange(60)}]", "value += row.length", "value += rows.length", "value += rows[i % rows.length].length"])
+        push = rnd.choice(["row.push(value % 1000)"] * 6 + ["if (j % 2 == 0) row.push(value % 1000)", "row.push(row.length + value % 9)"])
+        after = rnd.choice([""] * 6 + ["row.push(i)", "if (row.length > 3) row[2] = i", "if (i % 3 == 0) continue", "last = row", "t += row.length"])
+        later = rnd.choice([""] * 6 + ["rows.push(row)", "row[0] = 5", "t += row.length", "rows[0].push(1)"])
+        start = rnd.choice(["[]", "[]", "[[1, 2]]", "grid"])
+        out.append(f"{{ let last = xs\n let rows: int[][] = {start}\n const old = rows\n for (let i = {rnd.choice(['0', '0', '2'])}; i < {rnd.choice(['n', '9', 'k', '40'])}; i++) {{ {before}\n let row: int[] = {rnd.choice(['[]'] * 6 + ['[i]', 'xs'])}\n for (let j = {rnd.choice(['0', '0', '0', '1', 'i'])}; j < {wide}; j++) {{ let value = {value}\n {inside}\n {push} }}\n {after}\n rows.push(row)\n {later} }}\n"
+                   f" for (const r of rows) t = (t * 3 + total(r) % 1000 + r.length) % 1000000\n t += old.length + last.length\n if (rows.length > 1 && rows[1].length > 0) {{ rows[1][0] += 1; rows[0].push(9); t += total(rows[1]) % 1000 + rows[0].length }} }}")
     elif kind >= 14:
         # A loop in a loop that fills one list. Every item has a known place only if all rows are as long and nothing else uses the list.
         wide = rnd.choice(["n", "7", "ys.length", "k", "k - 3", "k - 3", "i", "i % 5", "made.length % 9"])

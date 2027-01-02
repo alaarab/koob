@@ -15,8 +15,12 @@ use std::rc::Rc;
 
 #[path = "field_ranges.rs"]
 mod fields;
+#[path = "halves.rs"]
+mod halves;
 #[path = "neighbors.rs"]
 mod neighbors;
+#[path = "short.rs"]
+mod short;
 
 /// The number of a value.
 type V = u32;
@@ -55,6 +59,10 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
     // Live code expands short loops directly while emitting instructions.
     if share && std::env::var_os("SKIP_OPTIMIZER").is_none() {
         bodies.iter_mut().for_each(neighbors::relative);
+        bodies.iter_mut().for_each(halves::constants);
+        let all: usize = bodies.iter().map(|b| size(&b.code)).sum();
+        let mut left = (10 * SMALL).max(all / 8);
+        bodies.iter_mut().for_each(|b| short::lists(b, &mut left));
     }
     (bodies, funcs)
 }

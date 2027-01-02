@@ -196,12 +196,8 @@ test(<u>"a ball falls 4.9 meters in a second"</u>, () => {
 <section class="rust" id="rust">
   <div class="wrap">
     <h2>Rust is the one to beat</h2>
-    <p class="lead">Koob waits far less after an edit. How fast the finished program runs is a closer fight. Of 13 small programs on one core, Koob wins four, ties three and loses six. We show all of them.</p>
-    <ul class="race"><li class="faster"><b>fractal</b><span class="lane"><i style="left:3.7%;width:63.0%"></i><u style="left:3.7%"></u></span><em>0.27×</em></li>
-<li class="faster"><b>sort</b><span class="lane"><i style="left:26.1%;width:40.6%"></i><u style="left:26.1%"></u></span><em>0.43×</em></li>
-<li class="faster"><b>matrix</b><span class="lane"><i style="left:57.7%;width:9.0%"></i><u style="left:57.7%"></u></span><em>0.83×</em></li>
-<li class="faster"><b>sparks</b><span class="lane"><i style="left:61.1%;width:5.6%"></i><u style="left:61.1%"></u></span><em>0.89×</em></li>
-<li class="even"><b>rollback</b><span class="lane"><i style="left:65.2%;width:1.5%"></i><u style="left:65.2%"></u></span><em>0.97×</em></li>
+    <p class="lead">Koob waits far less after an edit. In how fast the finished program runs, Rust is ahead.</p>
+    <ul class="race"><li class="even"><b>rollback</b><span class="lane"><i style="left:65.2%;width:1.5%"></i><u style="left:65.2%"></u></span><em>0.97×</em></li>
 <li class="even"><b>shapes</b><span class="lane"><i style="left:65.7%;width:1.0%"></i><u style="left:65.7%"></u></span><em>0.98×</em></li>
 <li class="even"><b>gravity</b><span class="lane"><i style="left:66.7%;width:1.0%"></i><u style="left:67.6%"></u></span><em>1.02×</em></li>
 <li class="slower"><b>enemies</b><span class="lane"><i style="left:66.7%;width:5.9%"></i><u style="left:72.5%"></u></span><em>1.13×</em></li>
@@ -211,7 +207,7 @@ test(<u>"a ball falls 4.9 meters in a second"</u>, () => {
 <li class="slower"><b>words</b><span class="lane"><i style="left:66.7%;width:26.6%"></i><u style="left:93.3%"></u></span><em>1.74×</em></li>
 <li class="slower"><b>maze</b><span class="lane"><i style="left:66.7%;width:29.1%"></i><u style="left:95.7%"></u></span><em>1.83×</em></li></ul>
     <div class="ends" aria-hidden="true"><b></b><span><i style="left:0">Koob is faster</i><i style="left:66.667%;transform:translateX(-50%)">Rust</i></span><b></b></div>
-    <p class="fine">Koob's time divided by Rust's, on an Apple M4. Koob checks every integer for overflow here and Rust doesn't, which is most of what it loses in fib and collatz. When Rust uses all four cores it is ahead in most of them. Until 2 January 2027 a 14th program, life, stood here as a win. The comparison was unfair to Rust, so it is out until it is measured again. Matrix and sort were measured with an older and slower version of our Rust programs, and new numbers follow. <a href="https://github.com/alaarab/koob/blob/main/docs/speed.md">All the tables</a></p>
+    <p class="fine">Koob's time divided by Rust's, on an Apple M4. Koob shares loops between cores by itself and could use four here, while Rust used one. Koob checks every integer for overflow here and Rust doesn't, which is most of what it loses in fib and collatz. When Rust uses all four cores it is ahead in most of them. Until 2 January 2027 five more programs stood here as wins "on one core": fractal, sort, matrix, sparks and life. They were unfair to Rust, so they are gone. With one core each, fractal is even, and Koob loses sort. A new table with one core each follows. <a href="https://github.com/alaarab/koob/blob/main/docs/speed.md">All the tables</a></p>
   </div>
 </section>
 

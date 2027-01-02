@@ -1,7 +1,5 @@
 # Changes
 
-## Unreleased
-
 ## 0.1.11
 
 **Before you update from 0.1.10**
@@ -38,6 +36,15 @@
 - A `match` that has an enum case twice, as a name and as a text, is reported.
 - A component with two callbacks compiles in every order of its attributes.
 - When an operation such as sorting, formatting or comparing lists runs out of steps in an embedded script, `took too long` names the file and the line of its call.
+
+**Slower**
+
+- Compiling takes about 12 % more processor time than in 0.1.10, because the compiler proves more. In a generated project with 2,000 tests, the answer after an edit that many of them reach took 52 ms instead of 45 in `koob watch`. After one that a single test reaches it took as long as before.
+
+**Corrected**
+
+- The README and the website compared Koob on up to 4 cores with Rust on one and called it "on one core". Five wins stood there that were unfair to Rust: fractal, sort, matrix, sparks and life. In optimized builds after a change to one line, too, Koob stood there as faster, but Rust is if it may keep what didn't change.
+- Running times, builds and the wait after an edit are measured again with the same number of cores for each language. A test now compares these numbers with the results, and every other number in the README and on the website needs a source.
 
 **Also**
 

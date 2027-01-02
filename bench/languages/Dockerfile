@@ -11,7 +11,7 @@ RUN mkdir /opt/blood /tmp/get && cd /tmp/get \
  && tar -xzf blood-$BLOOD-linux-x86_64.tar.gz -C /opt/blood && rm -rf /tmp/get
 ENV PATH=/opt/blood:$PATH
 # A release, or any state of it: --build-arg KOOB="--rev COMMIT".
-ARG KOOB="--tag v0.1.10"
+ARG KOOB="--tag v0.1.11"
 RUN CARGO_BUILD_JOBS=8 nice -n 19 cargo install -q --locked --root /opt/koob --git https://github.com/alaarab/koob $KOOB koob
 ENV PATH=/opt/koob/bin:$PATH
 COPY suite /bench/suite

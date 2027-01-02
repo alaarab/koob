@@ -2468,6 +2468,13 @@ static void add_sums(Slot *to, const Slot *from, int64_t n, int64_t counts) {
         return;
     }
     for (int64_t k = 0; k < n; k += 2) {
+        // Below 0 it's no size: -1 is for the largest number so far, and -2 for the smallest. 0 is nothing yet.
+        double kind = from[k + 1].f;
+        if (kind < 0) {
+            if (to[k + 1].f == 0 || (kind == -1 ? from[k].i > to[k].i : from[k].i < to[k].i)) to[k] = from[k];
+            to[k + 1].f = kind;
+            continue;
+        }
         to[k].i = (int64_t)((uint64_t)to[k].i + (uint64_t)from[k].i);
         to[k + 1].f += from[k + 1].f;
     }

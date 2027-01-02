@@ -43,7 +43,7 @@ def whole(ints, floats, depth=2):
 
 
 def loop(out):
-    kind = rnd.randrange(12)
+    kind = rnd.randrange(14)
     n = rnd.choice(["xs.length", "n", "n - 1", "ps.length", "60"])
     start = rnd.choice(["0", "0", "0", "1", "3"])
     ints, floats = ["i", "xs[i % xs.length]", "ps[i % ps.length].n", "k", "grid[i % 8][3]"], ["ps[i % ps.length].x", "1.5", "f"]
@@ -95,6 +95,19 @@ def loop(out):
             "t += ys.reduce((s, x) => { ys[3] = s % 1000; s + x }, 1) % 1000",
             "xs = xs.filter(x => x % 13 != k % 13 || xs.length < 40)",
         ]))
+    elif kind >= 12:
+        # The largest or smallest number so far, in each way to write it, also with a sum, two of them, or one that
+        # something else reads or writes.
+        start = rnd.choice(["0", "0 - 1000000", "t % 1000", "1000000"])
+        value, least = whole(ints, floats), rnd.random() < .5
+        name, sign, back = ("min", "<", ">") if least else ("max", ">", "<")
+        same_ = rnd.choice(["", "="])
+        ways = [f"if (v {sign}{same_} best) best = v", f"if (best {back}{same_} v) best = v", f"best = Math.{name}(best, v)", f"best = Math.{name}(v, best)",
+                f"for (let j = 0; j < 3; j++) best = Math.{name}(best, (v + j * i) % 1000)", f"if (i % 3 == 1) best = Math.{name}(best, v)"]
+        more = rnd.choice(["", "", "", "t += v % 1000", "other = Math.max(other, 0 - v)", "if (v < best) t += 1", "if (i == 7) best = 5", "if (v > best) { best = v\n at = i }",
+                           f"best = Math.{'max' if least else 'min'}(best, {rnd.randrange(900)})"])
+        fail = rnd.choice([""] * 8 + [f"v += xs[i + {rnd.randrange(40)}]"])
+        out.append(f"{{ let best = {start}\n let other = 3\n let at = 0\n for (let i = {rnd.choice(['0', '1', 'n'])}; i < {n}; i++) {{ {skip}\n let v = {value}\n {fail}\n {rnd.choice(ways)}\n {more} }}\n t += best % 100000 + other % 1000 + at }}")
     else:
         big = rnd.choice(["9_000_000_000_000_000_000", "4_611_686_018_427_387_000", "300_000_000_000_000_000"])
         out.append(f"for (let i = 0; i < 40; i++) {{ if (i % {rnd.randrange(2, 30)} == 1) t2 += {rnd.choice(['', '0 - '])}{big}; else t2 -= {rnd.choice([big, 'i'])} }}\n t2 = 0")
@@ -149,6 +162,33 @@ function main() uses Console {
     got = run(compiler, "run", path, MAX_CORES="2", SHARE_ALL="1", SHOW_CODE="1")
     want = sum((5 + i) % 1000 if i % 2 == 0 else [4, 8, 15][i % 3] + 1 for i in range(100))
     assert got.returncode == 0 and got.stdout.strip() == str(want) and "Cores {" in got.stderr, got
+
+    # A largest or smallest number is shared if nothing else uses it. Each core begins with the one from before the loop.
+    for body, start, better, shared_ in [
+        ("if (v > best) best = v", -5000, max, True), ("best = Math.max(v, best)", -5000, max, True), ("best = Math.max(best, v)", 9999, max, True),
+        ("if (best > v) best = v", 5000, min, True), ("best = Math.min(v, best)", 5000, min, True), ("best = Math.min(best, v)", -9999, min, True),
+        ("if (v > best) { best = v\n at = i }", -5000, max, False), ("if (v > best) best = v\n if (i == 60) best = 0 - 7000", -5000, None, False),
+        ("const old = best\n if (v > old) best = v\n at += best % 2", -5000, max, False),
+    ]:
+        path.write_text(f"""function f(from: int): int {{
+  let best = from
+  let at = 0
+  for (let i = 0; i < 200; i++) {{
+    const v = i * 7919 % 1009 - 500
+    {body}
+  }}
+  return best * 1000000 + at * 0
+}}
+function main() uses Console {{ console.log(f({start})) }}
+""")
+        values, best = [i * 7919 % 1009 - 500 for i in range(200)], start
+        for i, v in enumerate(values):
+            best = better(best, v) if better else max(best, v)
+            if not better and i == 60:
+                best = -7000
+        for cores in "1", "4":
+            got = run(compiler, "run", path, MAX_CORES=cores, SHARE_ALL="1", SHOW_CODE="1")
+            assert got.returncode == 0 and got.stdout.strip() == str(best * 1000000) and ("Cores {" in got.stderr) == shared_, (body, best, got.stdout, got.stderr[-3000:])
 
     # Visiting an indexed bucket advances exactly once even on continue.
     path.write_text("""function main() uses Console {

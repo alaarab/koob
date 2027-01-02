@@ -40,7 +40,7 @@ class Game:
         self.plays = []
         for k in range(8):
             f = rng.randrange(N)
-            uses, text = {f}, [f"expect f{f}(world) > {rng.randrange(-5, 15)}"]
+            text = [f"expect f{f}(world) > {rng.randrange(-5, 15)}"]
             if rng.random() < .3:
                 text.append(rng.choice(["expect LIMIT > 4", "expect world.near(2)", "draw", "expect size({ a: 1, b: 2 }) == 3"]))
             self.plays.append(text)
@@ -59,15 +59,12 @@ class Game:
         for k, text in enumerate(self.plays):
             (d / f"replays/r{k}.play").write_text("input 1\n0.2\n" + "\n".join(text) + "\n")
 
-    def touches(self, kind, i):
-        """The recordings that an edit can change."""
-        out = set()
-        for k, text in enumerate(self.plays):
-            text = "\n".join(text)
-            roots = {self.step} | {int(f) for f in re.findall(r"\bf(\d+)\b", text)} | ({self.draw} if "draw" in text else set())
-            if {"f": i in reached(self.calls, roots), "limit": "LIMIT" in text, "color": "draw" in text, "shape": "size" in text}[kind]:
-                out.add(k)
-        return out
+    def reaches(self, k):
+        """All that the result of a recording depends on. An edit can also bring back what was there before."""
+        text = "\n".join(self.plays[k])
+        roots = {self.step} | {int(f) for f in re.findall(r"\bf(\d+)\b", text)} | ({self.draw} if "draw" in text else set())
+        return (k, *((f, self.add[f]) for f in sorted(reached(self.calls, roots))), "LIMIT" in text and self.limit,
+                "draw" in text and self.color, "size" in text and self.shape)
 
 
 start, games, edits, again = time.time(), 0, 0, 0
@@ -77,6 +74,7 @@ while games < 3 or time.time() - start < seconds:
         g.write(d)
         failed, _, _ = run(d)
         assert failed == run(d, "--no-cache")[0]
+        good = {g.reaches(k) for k in range(8) if f"r{k}" not in failed}
         for _ in range(8):
             kind, i = rng.choice(["f", "f", "f", "limit", "color", "shape"]), rng.randrange(N)
             if kind == "f":
@@ -91,9 +89,9 @@ while games < 3 or time.time() - start < seconds:
             now, passed, cached = run(d)
             where = (seed, games, kind, i, g.plays, now, passed, cached, failed)
             assert now == run(d, "--no-cache")[0], where
-            # What failed is always played again. Of the rest, only what the edit reaches.
-            least = len(set(range(8)) - g.touches(kind, i) - {int(f[1:]) for f in failed})
-            assert cached == least, (*where, least)
+            known = sum(g.reaches(k) in good for k in range(8))
+            assert cached == known, (*where, known)
+            good |= {g.reaches(k) for k in range(8) if f"r{k}" not in now}
             failed, edits, again = now, edits + 1, again + 8 - cached
         games += 1
 print(f"seed {seed}: {edits} edits of {games} games, {again} of {edits * 8} recordings were played again, and none that failed was missed")

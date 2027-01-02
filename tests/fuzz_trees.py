@@ -32,7 +32,7 @@ def program():
         deeper = rnd.choice([f"n - {down}"] * 9 + [f"n + {-down}", "n - 1 - (a % 2 == 0 ? 1 : 0)", "Math.floor(n / 2)"])
         return f"f({deeper}, {rnd.choice([whole(names), f'(a * 5 + {rnd.randrange(9)}) % 10007', f'(a * 3 + b) % 1009'])} % 100_003, {'x * 0.5 + 1, ' if real else ''}xs)"
     wide = rnd.choice([2, 2, 2, 3])
-    style = rnd.randrange(7)
+    style = rnd.randrange(9)
     if style == 0:
         wide = 2
         body = f"return {call()} {rnd.choice(['+', '-'])} {call()}"
@@ -47,6 +47,11 @@ def program():
         body = f"let r = {call()}\n  r += {call([*ints, 'r']) if not real else call()}\n  {rnd.choice(['', 'if (r > 50) return r - 1'])}\n  return r"
     elif style == 5:
         body = f"let r: {kind} = 0\n  if (a % 3 == 0) {{ r = {call()} + {call()} }} else {{ r = {call()} - {call()} }}\n  return r{'' if real else ' % 1_000_003'}"
+    elif style == 6:
+        # The same, with everything that the second call gets worked out before.
+        body = f"const m = n - 1\n  const z = (a * 5 + b) % 10007\n  let r = {call()}\n  if (r {rnd.choice(['> 5', '< 0', '% 2 != 0', '> 0'])}) r += f(m, z, {'x, ' if real else ''}xs)\n  return r"
+    elif style == 7:
+        body = f"const m = n - 1\n  const r = {call()}\n  if (r {rnd.choice(['> 5', '< 0', '% 2 == 0', '> 0'])}) return r\n  return r + f(m, (a * 3 + 1) % 1009, {'x, ' if real else ''}xs)"
     else:
         wide = 2
         body = f"const p = {call()}\n  const q = {call()}\n  return {'p * 0.5 + q' if real else rnd.choice(['100 % (p % 50) + q', 'p * 3 - q', 'Math.max(p, q) + 1', '(p * p) % 1009 + (q * 7) % 11'])}"

@@ -1,6 +1,6 @@
 //! Content hashes. A definition's hash covers its own tokens and every definition that it
 //! names, so a test whose hash is unchanged would run exactly the same code again.
-use crate::check::{Global, Program, Ty};
+use crate::check::{Generic, Global, Program, Ty};
 use crate::syntax::Print;
 
 pub type Hash = [u8; 32];
@@ -117,6 +117,8 @@ pub fn hash(p: &Program) -> Hashes {
 pub struct Outside {
     words: std::collections::HashMap<String, Vec<usize>>,
     all: Vec<Hash>,
+    /// A `{ ... }` without a name is of the type that has just its fields, so any type can matter to one.
+    types: Vec<usize>,
 }
 
 impl Outside {
@@ -133,12 +135,16 @@ impl Outside {
             let own = plain != p.names.get(name);
             all.push(*blake3::Hasher::new().update(hash).update(&[own as u8]).update(plain.as_bytes()).finalize().as_bytes());
         }
-        Outside { words, all }
+        let structs = p.funcs.len()..p.funcs.len() + p.structs.len();
+        let generics = all.len() - p.generics.len();
+        let types = structs.chain(p.generics.iter().enumerate().filter(|g| matches!(g.1.1, Generic::Struct(_))).map(|g| generics + g.0)).collect();
+        Outside { words, all, types }
     }
     /// Changes with everything that has one of these words in its name, and all that it reaches. More than the text
     /// uses can have one, but nothing that it uses has none.
     pub fn of<'w>(&self, text: &'w str, more: impl Iterator<Item = &'w str>) -> Hash {
         let mut found: Vec<usize> = split(text).chain(more).filter_map(|w| self.words.get(w)).flatten().copied().collect();
+        found.extend(&self.types);
         found.sort_unstable();
         found.dedup();
         // Definitions can move without a change.

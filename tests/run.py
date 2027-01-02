@@ -1577,6 +1577,7 @@ if os.name == "posix":
 jobs["first failure before allocation"] = lambda: run(sys.executable, "tests/first_failure.py", compiler).strip()
 jobs["copy coverage limits"] = copy_coverage
 jobs["clang finishes"] = lambda: run(sys.executable, "tests/clang_ends.py", compiler).strip()
+jobs["hundreds of copies between variables"] = lambda: run(sys.executable, "tests/many_copies.py", compiler).strip()
 def needs_node(job):
     return job if shutil.which("node") else lambda: "skipped, because it needs node"
 

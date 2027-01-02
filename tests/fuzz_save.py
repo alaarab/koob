@@ -2,7 +2,7 @@
 moved, went, came, or have another type now. This keeps the value in Python too, and does there what `restore` says it does.
 Usage: python3 tests/fuzz_save.py SEED SECONDS. Give it a folder as a third argument to keep the programs."""
 import collections, copy, json, os, pathlib, random, shutil, subprocess, sys, tempfile
-from enough import Enough
+from enough import LONGER, Enough
 
 seed, seconds = int(sys.argv[1]), float(sys.argv[2])
 rnd = random.Random(seed)
@@ -224,8 +224,13 @@ def main():
         sys.exit(build.stderr[-2000:])
     binary = pathlib.Path(env.get("CARGO_TARGET_DIR", root / "tests/built/target")) / "release" / ("save.exe" if os.name == "nt" else "save")
     count, enough = 0, Enough(seconds, values=200)
+    started = time.time()
+    # Each of these has to come often enough. Chance alone can leave one out, so it goes on for a while until they all came.
+    def too_rare():
+        return [k for k in ["a type with another name", "a part of a struct is gone", "a part of a enum is gone", "a new part of a struct", "a new part of a enum", "another order in a struct",
+        "another order in a enum", "another type in a struct", "another type in a enum", "a key that is gone", "a case that is gone", "the same case before"] if seen[k] < count / 200]
     world = ("type", "World")
-    while enough.more(values=count):
+    while enough.more(values=count) or too_rare() and time.time() < started + seconds + LONGER:
         d = pathlib.Path(sys.argv[3] if len(sys.argv) > 3 else tempfile.mkdtemp())
         for i in range(50):
             while True:
@@ -248,8 +253,7 @@ def main():
         if len(sys.argv) > 3:
             break
         shutil.rmtree(d)
-    rare = [k for k in ["a type with another name", "a part of a struct is gone", "a part of a enum is gone", "a new part of a struct", "a new part of a enum", "another order in a struct",
-        "another order in a enum", "another type in a struct", "another type in a enum", "a key that is gone", "a case that is gone", "the same case before"] if seen[k] < count / 200]
+    rare = too_rare()
     if rare and len(sys.argv) < 4:
         sys.exit(f"these came too rarely in {count} values: { {k: seen[k] for k in rare} }")
     print(f"seed {seed}: {count} saved values were right in changed code, and in the same {enough}")

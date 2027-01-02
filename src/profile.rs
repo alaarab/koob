@@ -207,6 +207,19 @@ impl Profile {
             opt::each(&b.code, &mut |i| if let Inst::Cores { f, .. } = i { todo.push((*f, whose)) });
         }
         self.rounds = todo.iter().filter_map(|&(f, whose)| Some((f, whose?))).collect();
+        // Shared rounds can have shared loops in them, which belong to the same function.
+        loop {
+            let mut more = vec![];
+            for (i, b) in funcs.iter().zip(bodies) {
+                let Some(&whose) = self.rounds.get(i) else { continue };
+                opt::each(&b.code, &mut |x| if let Inst::Cores { f, .. } = x { more.push((*f, whose)) });
+            }
+            let known = self.rounds.len();
+            self.rounds.extend(more);
+            if self.rounds.len() == known {
+                break;
+            }
+        }
         let mut todo: Vec<usize> = todo.into_iter().map(|t| t.0).collect();
         while let Some(f) = todo.pop() {
             if found.insert(f) {

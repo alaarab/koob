@@ -16,6 +16,7 @@ const START = [[3, 1, 2], [], [9, 8, 7, 6]]
 const TEAM: Unit[] = [{ hp: 5, x: 1.5, bag: [1, 2] }, { hp: 9, x: 0.5, bag: [] }, { hp: 7, x: 2, bag: [4] }]
 function mix(a: int, b: int): int { return (a * 31 + b * 17 + 1000003) % 1009 }
 function numbers(n: int, k: int): int[] { let out: int[] = []; for (let i = 0; i < n; i++) out.push(mix(i, k)); return out }
+function picks(v: int[], n: int, k: int): int[] { let out: int[] = []; for (let i = 0; i < n; i++) out.push(v[(i + k) % v.length] % (i + 1)); return out }
 function team(n: int, k: int): Unit[] { let all = TEAM; for (let i = 0; i < n; i++) all.push({ hp: mix(i, k) % 50, x: i * 0.5, bag: START[(i + k) % 3] }); return all }
 function total(v: int[]): int { let t = 0; for (const x of v) t = (t * 7 + x) % 100003; return t }
 function score(all: Unit[]): int { let t = 0; for (const u of all) t = (t * 5 + u.hp + total(u.bag)) % 100003; return t }
@@ -39,7 +40,7 @@ def step(ints, fails):
     n = whole(ints)
     many = [
         f"{a}.push({n})", f"{a} = {b}", f"{a} = {b}.map(x => mix(x, {n}))", f"{a} = {b}.filter(x => x % 3 != {n} % 3)", f"{a} = {b}.sort()",
-        f"{a} = numbers({n} % 20, {n})", f"{a} = [...{a}, ...{b}].slice(0, 300)", f"if ({a}.length > 2) {a}[{a}.length - 2] = {n}", f"rows.push({a})",
+        f"{a} = numbers({n} % 20, {n})", f"{a} = picks(START[2], {n} % 20, {n})", f"{a} = [...{a}, ...{b}].slice(0, 300)", f"if ({a}.length > 2) {a}[{a}.length - 2] = {n}", f"rows.push({a})",
         f"if (rows.length > 1) rows[1] = {a}", f"if (rows.length > 0) {a} = rows[{n} % rows.length]", f"for (const row of rows) {{ row.push({n}) }}", f"hit(units, {n})",
         f"units = team({n} % 6, {n})", f"const old = units\n hit(units, {n})\n t = mix(t, score(old))", f"units = units.filter(u => u.hp % 4 != {n} % 4)",
         f"if (units.length > 0) units[0].bag = {a}", f"if (units.length > 0) {a} = units[{n} % units.length].bag", f"t = mix(t, total({a}))", "t = mix(t, score(units))",
@@ -74,6 +75,7 @@ def loop(k):
     body = rnd.choice([
         f"t += {call}", f"t += {call}\n u += i % 3", f"const s = {call}\n if (s > best) best = s", f"best = Math.max(best, {call})\n u += 1", f"if (i % 4 == 1) continue\n t += {call}",
         f"let own = numbers(i % 9, k)\n own.push({call})\n t += total(own)", f"let own = [[i], [k, i]]\n own[i % 2].push({call})\n for (const row of own) t += total(row)",
+        f"t += total(picks([i, 7, k + 20], i % 9, k))", f"const s = total(picks(START[0], 5, i))\n if (s > best) best = s",
         # These use a list from outside, or leave something for the next round.
         f"t += total(xs) + {call}", f"xs.push({call} % 50)\n t += xs.length", f"kept = numbers(i % 5, k)\n t += {call}", f"let own = xs\n own.push({call})\n t += total(own)",
         f"t = mix(t, {call})", f"const s = all[i % all.length]\n t += total(s.bag) + {call}", f"rest = [rest[0] + 1]\n t += {call}", f"t += {call}\n if (t > 90000) break",

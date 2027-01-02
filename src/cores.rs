@@ -210,7 +210,7 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
         Some(first) => {
             let groups = groups(&f, &code);
             f.origins = std::mem::take(&mut b.origins);
-            let code = share(&mut f, code, plain, &groups, first, chunks);
+            let code = share(&mut f, code, plain, &groups, first, chunks, &fallback);
             b.origins = std::mem::take(&mut f.origins);
             code
         }
@@ -613,22 +613,30 @@ fn just_made(before: &[Inst], code: &[Inst], groups: &Groups) -> HashMap<R, R> {
     if clear { made } else { HashMap::new() }
 }
 
-fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: usize, chunks: &mut Vec<Body>) -> Vec<Inst> {
+/// `fallback` has the loops that `restore_loops` puts back later.
+fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: usize, chunks: &mut Vec<Body>, fallback: &HashMap<R, Inst>) -> Vec<Inst> {
     let mut out = Vec::with_capacity(code.len());
     for i in code {
         match i {
             Inst::If(c, x, y) => {
-                let x = share(f, x, plain, groups, first, chunks);
-                out.push(Inst::If(c, x, share(f, y, plain, groups, first, chunks)));
+                let x = share(f, x, plain, groups, first, chunks, fallback);
+                out.push(Inst::If(c, x, share(f, y, plain, groups, first, chunks, fallback)));
             }
             Inst::Loop(x, at) => {
                 let l = counted(f, &x, false).filter(|l| !short(f, l) || !is_plain(&x, plain, true) && cost(&x, plain) >= LONG_ROUND);
                 match l.and_then(|l| Some((independent(f, &x, &l, plain, groups, &just_made(&out, &x, groups))?, l))) {
                     Some((work, l)) => {
+                        // Rounds that make lists have loops of their own, which are written as functions too. Clang does better with those.
+                        // Only the shared rounds call them, as the original loop is just for failures.
+                        let body = work.alone.then(|| {
+                            let mut body = share(f, x.clone(), plain, groups, first, chunks, fallback);
+                            restore_loops(&mut body, &mut fallback.clone());
+                            body
+                        });
                         let id = first + chunks.len();
-                        chunks.push(chunk(f, x, at, &l, &work, id, plain, &mut out));
+                        chunks.push(chunk(f, x, body, at, &l, &work, id, plain, &mut out));
                     }
-                    None => out.push(Inst::Loop(share(f, x, plain, groups, first, chunks), at)),
+                    None => out.push(Inst::Loop(share(f, x, plain, groups, first, chunks, fallback), at)),
                 }
             }
             i => out.push(i),
@@ -1000,8 +1008,9 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
 fn enough_rounds(cost: u64) -> i64 {
     if std::env::var_os("SHARE_ALL").is_some() { 0 } else { (ENOUGH / cost).max(1) as i64 }
 }
-/// Writes a loop as a function that does some of its rounds, and calls that.
-fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, work: &Work, id: usize, plain: &Plain, out: &mut Vec<Inst>) -> Body {
+/// Writes a loop as a function that does some of its rounds, and calls that. `body` is what those do, if it isn't the same code.
+#[allow(clippy::too_many_arguments)]
+fn chunk(f: &mut Func, original: Vec<Inst>, body: Option<Vec<Inst>>, location: Option<u32>, l: &Counted, work: &Work, id: usize, plain: &Plain, out: &mut Vec<Inst>) -> Body {
     let code = &original[..];
     let sums = &work.sums;
     let results = !sums.is_empty() || !work.extremes.is_empty();
@@ -1012,9 +1021,9 @@ fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, 
     let mut names: HashMap<R, R> = HashMap::new();
     let mut inner = vec![];
     let mut args = vec![];
-    let changed: HashSet<R> = written(code).into_iter().collect();
+    let mut body = body.unwrap_or_else(|| code.to_vec());
+    let changed: HashSet<R> = written(&body).into_iter().collect();
     let slot = |k: usize, float: bool| Spot { list: u32::MAX - 1, from: 8 * k as u32, cell: if float { Cell::Float } else { Cell::Int } };
-    let mut body = code.to_vec();
     if let Inst::Bin(_, _, _, b, _) = &mut body[l.at] {
         *b = R::MAX;
     }

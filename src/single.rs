@@ -9,14 +9,23 @@ use crate::opt::{each, registers};
 pub fn program<'a>(bodies: impl Iterator<Item = &'a mut Body>, first: usize, chunks: &mut [Body]) {
     for b in bodies {
         body(b, &[]);
-        // Each chunk belongs to one Cores instruction. Its arguments travel
-        // in 64-bit slots, but some are already rounded in the caller.
-        each(&b.code, &mut |i| {
-            if let Inst::Cores { f, args, .. } = i {
-                let rounded: Vec<_> = args.iter().map(|&r| b.is_single(r)).collect();
-                body(&mut chunks[*f - first], &rounded);
-            }
-        });
+        inside(b, first, chunks);
+    }
+}
+/// Each chunk belongs to one Cores instruction. Its arguments travel
+/// in 64-bit slots, but some are already rounded in the caller.
+fn inside(b: &Body, first: usize, chunks: &mut [Body]) {
+    let mut found = vec![];
+    each(&b.code, &mut |i| {
+        if let Inst::Cores { f, args, .. } = i {
+            found.push((*f - first, args.iter().map(|&r| b.is_single(r)).collect::<Vec<_>>()));
+        }
+    });
+    for (k, rounded) in found {
+        body(&mut chunks[k], &rounded);
+        // One that makes lists can have others in it.
+        let chunk = chunks[k].clone();
+        inside(&chunk, first, chunks);
     }
 }
 

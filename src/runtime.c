@@ -2509,6 +2509,7 @@ STATE Bell job_ready START(BELL_QUIET), job_done START(BELL_QUIET);
 STATE pthread_t helpers[MAX_HELPERS];
 #endif
 STATE int helper_limit START(-1), helper_count, share_all, backwards;
+STATE uint32_t left_out;
 STATE struct {
     Rounds rounds;
     const Slot *args;
@@ -2741,10 +2742,11 @@ static COLD void configure_helpers(void) {
     share_room(helper_limit + 1);
 #endif
     // The tests do this, with pieces of one round. Backwards, one thread does all of them from the last to the first. So rounds that need
-    // what another one did are wrong each time, and not only when two cores happen to meet.
+    // what another one did are wrong each time, and not only when two cores happen to meet. A number behind it says which loops to leave out.
     const char *all = getenv("SHARE_ALL");
     share_all = all != NULL;
-    backwards = all && strcmp(all, "backwards") == 0;
+    backwards = all && strncmp(all, "backwards", 9) == 0;
+    if (backwards) left_out = (uint32_t)atoi(all + 9) * 2654435761u + 1;
 }
 static COLD void start_helpers(void) {
 #ifdef _WIN32
@@ -2783,7 +2785,6 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         return;
     }
     // A loop in a loop is only shared if the outer one isn't, as with few rounds. So the tests leave out about every second one.
-    static uint32_t left_out = 1;
     if (backwards && !in_rounds && !alone && !m && ((left_out = left_out * 1103515245 + 12345) >> 16 & 1)) {
         rounds(VAL(args), from, to);
         return;

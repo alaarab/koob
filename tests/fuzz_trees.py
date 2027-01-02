@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory() as d:
             skipped += 1
             assert skipped < 50 + count, f"too many programs that don't compile, such as\n{text}{want[2]}"
             continue
-        got = {"one core": run(compiler, "run", path, MAX_CORES="1"), "shared": run(compiler, "run", path, SHARE_ALL="1", MAX_CORES="4")}
+        got = {"one core": run(compiler, "run", path, MAX_CORES="1"), "shared": run(compiler, "run", path, SHARE_ALL="1", MAX_CORES="4"), "backwards": run(compiler, "run", path, SHARE_ALL=f"backwards{count}", MAX_CORES="4")}
         # Clang may turn a function that calls itself forever into a loop, which never runs out of stack.
         if count % 8 == 0 and shutil.which("clang") and "out of stack" not in want[2]:
             log = run(compiler, "build", path, "-o", f"{d}/built", SHARE_ALL="1")

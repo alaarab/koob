@@ -99,11 +99,13 @@ with tempfile.TemporaryDirectory() as d:
             skipped += 1
             assert skipped < 20 + count, f"too many programs that don't compile, such as\n{text}{want[2]}"
             continue
-        got = {"one core": run(compiler, "run", path, MAX_CORES="1"), "shared": run(compiler, "run", path, MAX_CORES="4", SHARE_ALL="1")}
+        got = {"one core": run(compiler, "run", path, MAX_CORES="1"), "shared": run(compiler, "run", path, MAX_CORES="4", SHARE_ALL="1"),
+               "backwards": run(compiler, "run", path, SHARE_ALL=f"backwards{count}", MAX_CORES="4")}
         if sanitize.exists() and count % 6 == 0:
             log = run(compiler, "build", path, "-o", f"{d}/checked", SHARE_ALL="1", PATH=f"{sanitize}:{os.environ['PATH']}")
             assert log[0] == 0, (text, log)
             got["built"] = run(f"{d}/checked", MAX_CORES="4", SHARE_ALL="1")
+            got["built, backwards"] = run(f"{d}/checked", MAX_CORES="4", SHARE_ALL=f"backwards{count}")
             checked += 1
         for how, r in got.items():
             a, b = [(x[0], x[1], x[2].split("\n")[0].split(": ")[-1].split(",")[0]) for x in (want, r)]

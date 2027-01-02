@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as d:
         shown = run(compiler, "run", path, SHOW_CODE="1", **env)
         here = "alone: true" in shown.stderr
         alone += here
-        got = {"shared": run(compiler, "run", path, **env), "on two cores": run(compiler, "run", path, MAX_CORES="2"), "one core": run(compiler, "run", path, MAX_CORES="1")}
+        got = {"shared": run(compiler, "run", path, **env), "backwards": run(compiler, "run", path, SHARE_ALL=f"backwards{count}", MAX_CORES="4"), "on two cores": run(compiler, "run", path, MAX_CORES="2"), "one core": run(compiler, "run", path, MAX_CORES="1")}
         if here and alone % 6 == 1 and real:
             built += 1
             log = run(compiler, "build", path, "-o", f"{d}/built", SHARE_ALL="1")

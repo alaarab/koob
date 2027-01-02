@@ -42,6 +42,8 @@ pub struct Estimate {
     can_reserve: bool,
     /// Whether it also makes or changes lists. That can only happen in a heap of its own, see `alone`.
     lists: bool,
+    /// Which parameters it computes with, so they are numbers and not lists.
+    numbers: Vec<bool>,
 }
 pub type Plain = HashMap<usize, Estimate>;
 
@@ -51,7 +53,9 @@ pub fn plain<'b>(bodies: impl Iterator<Item = (usize, &'b Body)>) -> Plain {
     for (i, b) in bodies {
         let lists = !is_plain(&b.code, &plain, false);
         if !lists || keeps_to_lists(&b.code, &plain) {
-            plain.insert(i, Estimate { cost: cost(&b.code, &plain), can_reserve: !lists && can_reserve(&b.code, &plain), lists });
+            let f = Func::new(b.regs.clone(), b.params, &b.code).learn(&b.code, &plain);
+            let numbers = (0..b.params).map(|r| f.number(r as R, 4)).collect();
+            plain.insert(i, Estimate { cost: cost(&b.code, &plain), can_reserve: !lists && can_reserve(&b.code, &plain), lists, numbers });
         }
     }
     plain
@@ -151,6 +155,17 @@ impl Func {
         });
         f
     }
+    /// What a called function computes with is a number here, too.
+    fn learn(mut self, code: &[Inst], plain: &Plain) -> Func {
+        each(code, &mut |i| {
+            if let Inst::Call(_, g, args, _) = i {
+                if let Some(e) = plain.get(g) {
+                    self.numbers.extend(args.iter().zip(&e.numbers).filter(|(_, number)| **number).map(|(a, _)| *a));
+                }
+            }
+        });
+        self
+    }
     pub fn reg(&mut self, float: bool) -> R {
         self.regs.push(float);
         self.writes.push(1);
@@ -162,6 +177,8 @@ impl Func {
         self.regs[r as usize] || self.numbers.contains(&r) || match self.defs.get(&r) {
             Some(Inst::Int(..) | Inst::Un(..) | Inst::Len(..)) => true,
             Some(Inst::Copy(_, a)) => depth > 0 && self.number(*a, depth - 1),
+            // A variable that only ever gets numbers.
+            None => depth > 0 && self.copies.get(&r).is_some_and(|all| all.len() == self.writes[r as usize] as usize && all.iter().all(|&a| self.number(a, depth - 1))),
             _ => false,
         }
     }
@@ -202,7 +219,7 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
         count(&code, &mut writes, &mut reads);
         plain_choices(&mut code, &b.regs, &writes, &reads);
     }
-    let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code);
+    let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code).learn(&code, plain);
     let mut fallback = HashMap::new();
     // Both changes in room (reserving space and counting matches)
     // allocate registers. If neither applied, all of the original read
@@ -211,7 +228,7 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
     let code = room(&mut f, code, plain, &mut fallback, first.is_some());
     if f.regs.len() != before {
         let (rows, fresh) = (std::mem::take(&mut f.rows), std::mem::take(&mut f.fresh));
-        f = Func::new(f.regs, b.params, &code);
+        f = Func::new(f.regs, b.params, &code).learn(&code, plain);
         (f.rows, f.fresh) = (rows, fresh);
     }
     b.code = match first {

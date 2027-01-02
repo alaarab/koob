@@ -24,6 +24,8 @@ class Make:
 
     def __init__(self, rnd):
         self.rnd, self.lines, self.names, self.counters, self.free, self.work = rnd, [], 0, [], ["last"], 0
+        # Most of them do little: where much can happen, the compiler doesn't know a length, and can't be wrong about it.
+        self.plain = rnd.random() < .75
 
     def line(self, text):
         self.lines.append("  " * (len(self.counters) + 1) + text)
@@ -41,17 +43,17 @@ class Make:
                          (f"{a} < {k}", lambda v: v[a] < k), (f"{a} >= 0", lambda v: v[a] >= 0), ("n < 0", lambda v: False)])
 
     def block(self, deep, least=1):
-        body = [self.statement(deep) for _ in range(self.rnd.randrange(least, 4))]
+        body = [self.statement(deep) for _ in range(self.rnd.randrange(least, 3 if self.plain else 4))]
         return lambda v: [s(v) for s in body]
 
     def push(self):
-        xs, x = self.rnd.choice(["grid", "grid", "grid", "side"]), self.rnd.choice([*self.counters, "1"])
+        xs, x = self.rnd.choice(["grid", "grid", "grid", "grid" if self.plain else "side"]), self.rnd.choice([*self.counters, "1"])
         self.line(f"{xs}.push({x})")
         return lambda v: v[xs].append(int(x) if x == "1" else v[x])
 
     def statement(self, deep):
         r = self.rnd
-        kind = r.randrange(20)
+        kind = r.choice([0, 0, 0, 7, 7, 12, 12, 15]) if self.plain else r.randrange(20)
         if kind < 7 or not self.counters and kind < 9:
             return self.push()
         if kind < 12 and deep < 3:
@@ -79,8 +81,8 @@ class Make:
                 yes(v)
             return choose
         if kind == 15:
-            self.line("if (grid.length > 2) grid.pop()")
-            return lambda v: v["grid"].pop() if len(v["grid"]) > 2 else None
+            self.line("if (grid.length > 0) grid.pop()")
+            return lambda v: v["grid"].pop() if v["grid"] else None
         if kind == 16:
             what = r.choice(["[]", "[1, 2, 3]", "old", "side"])
             self.line(f"grid = {what}")
@@ -110,13 +112,14 @@ class Make:
         equal = r.random() < .2
         start = r.choice([None] * 5 + ["last", "n % 4", "grid.length"])
         limit = r.choice([None] * 6 + ["last", "grid.length", "end"])
-        kind = r.choice(["for"] * 6 + ["stale", "twice", "maybe", "larger"])
+        kind = r.choice(["for"] * 6 + ["stale", "stale", "twice", "maybe", "larger"])
         at = {"last": lambda v: v["last"], "n % 4": lambda v: v["n"] % 4, "grid.length": lambda v: len(v["grid"]), "end": lambda v: v["end" + i]}
         if limit == "end":
             self.line(f"let end{i} = {end}")
         if kind == "stale":
-            self.line(f"const next{i} = last + {step}")
-            self.line(f"let {i} = last")
+            far = r.choice([5, 40, 300])
+            self.line(f"let {i} = {far}")
+            self.line(f"const next{i} = {i} + {step}")
             self.line(f"{i} = {start or first}")
         bound = {None: str(end), "end": f"end{i}"}.get(limit, limit)
         head = f"{i} {'<=' if equal else '<'} {bound}"
@@ -128,7 +131,7 @@ class Make:
             self.line(f"while ({head}) {{")
         self.counters.append(i)
         # Each loop ends, also where its step isn't what it seems.
-        ends = kind == "stale" or limit == "grid.length"
+        ends = limit == "grid.length"
         if ends:
             self.line("turns++")
             self.line("if (turns > 50) break")
@@ -147,7 +150,7 @@ class Make:
 
         def run(v):
             v["end" + i] = end
-            after = v["last"] + step
+            after = far + step if kind == "stale" else None
             v[i] = at[start](v) if start else first
             while v[i] < (at[limit](v) if limit else end) + equal:
                 self.tick()
@@ -176,9 +179,12 @@ class Make:
 def function(rnd, name):
     while True:
         m = Make(rnd)
-        body = [m.loop(0), *(m.statement(0) for _ in range(rnd.randrange(3)))]
+        before = rnd.choice([0, 0, 1, 4])
+        for _ in range(before):
+            m.line("grid.push(9)")
+        body = [m.loop(0), *(m.statement(0) for _ in range(rnd.randrange(2 if m.plain else 3)))]
         n, v = rnd.randrange(8), {}
-        v = {"n": n, "last": 0, "turns": 0, "grid": [], "side": [], "old": []}
+        v = {"n": n, "last": 0, "turns": 0, "grid": [9] * before, "side": [], "old": []}
         try:
             for s in body:
                 s(v)

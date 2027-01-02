@@ -678,6 +678,11 @@ static inline Obj *rt_alloc(uint64_t payload, const Desc *d, int64_t unit) {
         if (__builtin_expect(n > (size_t)(h->region_end - h->region_next), 0)) region_grow(n);
         f = (Free *)h->region_next;
         h->region_next += n;
+#if !defined(HOSTED) && !defined(CHECK_MEMORY)
+        // Blocks that are a power of two apart share the same few places in the cache, and the rows of a table would push
+        // each other out. One line in between spreads them. Nothing walks over the blocks of an executable.
+        if (k >= 11 && h->region_end - h->region_next >= 64) h->region_next += 64;
+#endif
     }
     Obj *o = (Obj *)f;
     ALLOW(o, (size_t)1 << k);

@@ -36,6 +36,7 @@ Where Koob loses:
 
 - **Running time against Rust**: words (2.05 times as long), enemies (2.02), matrix (1.33), fight (1.30), replay (1.26), rollback (1.25), rules (1.17), collatz (1.12)
   and maze (1.10). Four are within 3 %, and five are faster: contacts (0.95), sparks (0.86), path (0.76), sort (0.68) and fib (0.57) of Rust's time.
+- **Sort doesn't count either, and matrix may change.** Both ran against an older and slower version of our Rust programs. Against today's, Koob loses sort.
 - **Life doesn't count.** The results show it as a win, but our programs in Rust and Blood kept the width of the field from their compilers, while Koob's file tells it. When both know
   it, Rust is faster than Koob on the computer where we checked it. It will be measured again.
 - **Running time against Blood**: words and matrix take about four times as long, rules, shapes and replay up to 8 % longer, and gravity and fractal about 3 %.

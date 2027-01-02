@@ -35,36 +35,41 @@ collisions among 384 discs, finding a route around walls, looking up combat rule
 For instruction and cache counts, pass names to either executable, for example `perf stat -e instructions:u,cache-misses:u ./built fight replay`
 or `perf stat -e instructions:u,cache-misses:u ./suite cores fight replay`.
 Koob shares loops between cores by itself. The Rust runs once on one core and once with rayon wherever its loops or calls can be
-shared. Koob checks every integer for overflow, so there is also Rust that does. The last two columns are Koob `build` against Rust on one core
-and on all: under 0.95 is won, over 1.05 is lost.
+shared. Koob checks every integer for overflow, so there is also Rust that does. The last two columns are Koob `build`, which
+could use all 4 cores, against Rust on one core and on all: under 0.95 is won, over 1.05 is lost.
 
 | | Koob `build` | Koob `run` | Rust | Rust, checked | Rust, all cores | against one core | against all cores |
 |---|---|---|---|---|---|---|---|
 | gravity | 33.0 | 35.5 | 32.5 | 33.0 | 32.4 | even, 1.02 | even, 1.02 |
-| matrix | 41.2 | 44.9 | 49.5 | 49.4 | 15.8 | won, 0.83 | lost, 2.61 |
+| matrix | 41.2 | 44.9 | 49.5 | 49.4 | 15.8 | unfair to Rust | lost, 2.61 |
 | primes | 8.0 | 12.0 | 5.0 | 7.6 | 5.0 | lost, 1.60 | lost, 1.60 |
-| sparks | 15.1 | 14.5 | 16.9 | 16.0 | 21.9 | won, 0.89 | unfair to Rust |
-| fractal | 14.6 | 15.6 | 53.8 | 53.2 | 15.2 | won, 0.27 | even, 0.96 |
+| sparks | 15.1 | 14.5 | 16.9 | 16.0 | 21.9 | unfair to Rust | unfair to Rust |
+| fractal | 14.6 | 15.6 | 53.8 | 53.2 | 15.2 | unfair to Rust | even, 0.96 |
 | maze | 34.4 | 61.8 | 18.8 | 27.6 | 5.0 | lost, 1.83 | lost, 6.88 |
 | life | 34.4 | 220.6 | 48.9 | 65.4 | 15.6 | unfair to Rust | lost, 2.21 |
 | words | 28.9 | 33.6 | 16.6 | 16.9 | 13.5 | lost, 1.74 | lost, 2.14 |
-| sort | 6.0 | 6.9 | 14.0 | 15.0 | 13.4 | won, 0.43 | won, 0.45 |
+| sort | 6.0 | 6.9 | 14.0 | 15.0 | 13.4 | unfair to Rust | unfair to Rust |
 | shapes | 19.1 | 22.9 | 19.4 | 18.9 | 19.9 | even, 0.98 | even, 0.96 |
 | fib | 85.9 | 129.8 | 65.0 | 83.6 | 16.9 | lost, 1.32 | lost, 5.08 |
 | collatz | 455.2 | 623.4 | 312.9 | 466.5 | 85.2 | lost, 1.45 | lost, 5.34 |
 | enemies | 40.4 | 77.0 | 35.6 | 33.4 | 36.5 | lost, 1.13 | lost, 1.11 |
 | rollback | 20.2 | 34.6 | 20.9 | 20.8 | 20.9 | even, 0.97 | even, 0.97 |
 
-Two results don't count, because our Rust was written badly there. In life it kept the width of the field from its compiler, while Koob's file tells it. When both
-know the width, Rust is faster on the computer where we checked it, which is another one. And sparks took longer on all cores than on one, because it waited for all of them after every step. Without that waiting, Rust
-was faster there, too. On all cores, primes, enemies and rollback used only one core in Rust, although they can be split, so those three flatter Koob as well. Matrix and sort are
-from an older and slower version of our Rust programs, too. All of this will be measured again.
+"Against one core" means one core for Rust only, as Koob could use 4. Until 2 January 2027 we called that "on one core" and counted wins with it, which was wrong. So
+what may come from the other cores doesn't count:
 
-Without these, Koob wins 4 against one core, is even in 3 and loses 6. The check for overflow is most of what it loses
-in fib and Collatz on one core. On all cores the Rust shares more: Koob doesn't yet share calls of a function to itself, loops that look for
+- fractal: the 4 cores are the whole lead. With one core each it is even on the computer where we checked it, an i7-12700K.
+- matrix and sort also ran against an older and slower version of our Rust programs. Against today's, with one core each, Koob loses sort there.
+- life: our Rust kept the width of the field from its compiler, while Koob's file tells it. When both know it, Rust is faster there.
+- sparks took longer on all cores than on one, because our Rust waited for all of them after every step. Without that waiting, Rust was faster there, too.
+
+On all cores, primes, enemies and rollback used only one core in Rust, although they can be split, so those three flatter Koob as well. A new table with one core each follows.
+
+The check for overflow is most of what Koob loses
+in fib and Collatz against Rust on one core. On all cores the Rust shares more: Koob doesn't yet share calls of a function to itself, loops that look for
 the largest value, or functions that make lists.
 
-A step of `examples/swarm` with 20,000 bugs takes 1.5 ms in Koob (3.5 on one core), 3.1 to 3.6 ms in
+A step of `examples/swarm` with 20,000 bugs takes 1.5 ms in Koob on several cores (3.5 on one core), 3.1 to 3.6 ms in
 ordinary Rust and 15 ms in JavaScript with Node. In a browser it takes about 5 ms.
 
 The rules of those enemies take 14 ns for each enemy and tick in Koob, about 20 ns when a

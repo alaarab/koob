@@ -2437,3 +2437,64 @@ fn pop_without_references_needs_no_general_removal() {
         }
     }).unwrap();
 }
+
+/// The sums that are still checked in each function, after the callers told theirs.
+#[cfg(test)]
+fn checked_sums(source: &str) -> Vec<(String, usize)> {
+    let mut project = crate::project::Project::open("", false);
+    project.add("sums", source);
+    project.checked(|p| {
+        let funcs: Vec<usize> = (0..p.funcs.len()).collect();
+        let bodies = funcs.iter().map(|&i| crate::ir::Lower::func(p, &mut Default::default(), i)).collect();
+        let name = |i: usize| p.names.get(p.funcs[i].1.name).to_string();
+        let (bodies, funcs) = program(p, &mut Default::default(), &funcs, bodies, &mut [], |i| name(i) == "main", true);
+        funcs.iter().zip(&bodies).filter(|(&i, _)| i < p.funcs.len()).map(|(&i, b)| {
+            let mut n = 0;
+            each(&b.code, &mut |i| n += matches!(i, Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..)) as usize);
+            (name(i), n)
+        }).collect()
+    }).unwrap()
+}
+#[test]
+fn a_sum_needs_no_check_when_all_callers_are_known() {
+    // Too long to go into the caller.
+    let long = "function rule(seed: int): int {
+            let next = seed
+            let total = 0
+            for (let i = 0; i < 1000; i++) {
+                next += i % 7
+                if (next % 3 == 0) total += next % 11
+                if (next % 5 == 1) total -= next % 13
+                if (next % 7 == 2) total += next % 17
+                if (next % 9 == 4) total -= next % 19
+            }
+            return total + next
+        }
+        function main(): int {
+            let all = 0
+            for (let i = 0; i < 50; i++) all = Math.max(all, rule(i))
+            return all OTHER
+        }";
+    let of = |other: &str| checked_sums(&long.replace("OTHER", other)).into_iter().find(|f| f.0 == "rule").unwrap().1;
+    assert_eq!(of(""), 0);
+    // One caller that can give any number is enough to need them again.
+    assert!(of("+ rule(9223372036854775800)") > 0);
+}
+#[test]
+fn a_field_needs_no_check_when_the_steps_are_few() {
+    let of = |rounds: &str, by: &str| checked_sums(&format!("type Unit = {{ hp: int, at: int }}
+        function main(): int {{
+            let units: Unit[] = []
+            for (let i = 0; i < 20; i++) units.push({{ hp: 100, at: i }})
+            for (let t = 0; t < {rounds}; t++) {{
+                for (const u of units) {{
+                    u.hp -= {by}
+                    if (u.hp < 0) u.hp = 100
+                }}
+            }}
+            return units[3].hp
+        }}"))[0].1;
+    assert_eq!(of("1000", "1 + t % 5"), 0);
+    assert!(of("1000", "1 + t % 5 * 1000000000000000000") > 0);
+    assert!(of("units.length * 1000000000000000", "1 + t % 500") > 0);
+}

@@ -1120,10 +1120,10 @@ impl<'p, 'a> Lower<'p, 'a> {
         let [text] = &args[..] else { return None };
         // The first file is the library. Its names with a dot are hidden from programs, which can have their own `Text`.
         let Some(&Global::Func(i)) = self.p.by_name.get(n) else { return None };
-        if self.p.names.get(*n) != "words" || self.p.funcs[i].0 != 0 || text.ty.get() != Ty::Text || text.cast.get() != Cast::None {
+        if self.p.names.plain(*n) != "words" || self.p.funcs[i].0 != 0 || text.ty.get() != Ty::Text || text.cast.get() != Cast::None {
             return None;
         }
-        let own = |name: &str| (0..self.p.funcs.len()).find(|&i| self.p.funcs[i].0 == 0 && self.p.names.get(self.p.funcs[i].1.name) == name);
+        let own = |name: &str| (0..self.p.funcs.len()).find(|&i| self.p.funcs[i].0 == 0 && self.p.names.plain(self.p.funcs[i].1.name) == name);
         Some((text, own("Text.word").unwrap(), own("Text.word_end").unwrap()))
     }
     /// One word at a time. A list of all words would need memory for each, and all at once.

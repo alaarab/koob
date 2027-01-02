@@ -30,7 +30,7 @@ Where Koob loses:
 
 - **Running time against Rust**: words (2.05 times as long), enemies (2.02), matrix (1.33), fight (1.30), replay (1.26), rollback (1.25), rules (1.17), collatz (1.12)
   and maze (1.10). Four are within 3 %, and six are faster: contacts (0.95), sparks (0.86), path (0.76), sort (0.68), fib (0.57) and life (0.38) of Rust's time.
-- **Running time against Blood**: words and matrix take about four times as long, and rules, shapes and replay up to 8 % longer.
+- **Running time against Blood**: words and matrix take about four times as long, rules, shapes and replay up to 8 % longer, and gravity and fractal about 3 %.
 - **Building again without a change**: 171 ms, Rust 11 and Blood 4. Koob has no quick answer for that case.
 - **Building after one number changed**: 550 ms, Rust in 12 packages 443 and Blood 376. Rust as one package needs 1,548.
 - **Building everything**: 1,241 ms, Rust in 12 packages 1,102. Rust as one package needs 1,544 and Blood 1,712.

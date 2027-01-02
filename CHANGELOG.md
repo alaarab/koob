@@ -20,6 +20,7 @@
 
 - Built programs leave out more checks: of sums that the callers, a second look at a loop or the length of a list prove small enough, and of places in a list that a loop has filled.
 - Loops that look for the largest or smallest whole number are shared between the cores, written with `if` or with `Math.max` and `Math.min`. The result is the same as on one core.
+- Loops whose rounds make lists are shared between the cores too, such as `for (let seed = 0; seed < 1000; seed++) wins += play(seed)`. The rounds may get only numbers from outside and give back sums or a largest number. Each core has its own memory for them.
 - Short lists that stay the same get a loop for each length. Parts of a text are appended directly, and short texts are compared without a call.
 - Large maps remember more keys, and large blocks of memory no longer share the same places of the cache.
 

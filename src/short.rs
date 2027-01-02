@@ -82,11 +82,11 @@ fn short(outer: &[Inst]) -> Option<R> {
 
 fn inner(rounds: &[Inst], lengths: &HashMap<R, Option<R>>) -> Option<R> {
     let [Inst::Bin(Bin::Lt, going, _, end, _), Inst::If(c, yes, no), rest @ ..] = rounds else { return None };
-    // Without a branch in it, or with another loop, Clang does as well by itself.
+    // Without a branch in it, or with another loop, Clang does as well by itself. And what takes long hides the gain.
     let (mut branches, mut loops) = (false, false);
     each(rest, &mut |i| {
         branches |= matches!(i, Inst::If(..));
-        loops |= matches!(i, Inst::Loop(..));
+        loops |= matches!(i, Inst::Loop(..) | Inst::Runtime(..) | Inst::Call(..) | Inst::Given(..));
     });
     let plain = c == going && yes.is_empty() && matches!(no[..], [Inst::Break]);
     (plain && branches && !loops && size(rounds) <= INNER).then(|| lengths.get(end).copied().flatten()).flatten()

@@ -1440,6 +1440,17 @@ impl<'p, 'a> Lower<'p, 'a> {
             if self.changes_place(place, e) {
                 return self.assign_changed(place, op, e, ty, line);
             }
+            if let Some(pieces) = self.pieces(place, e, ty) {
+                for e in pieces {
+                    let v = self.expr(e, Ty::Text);
+                    let home = self.home(place, &mut std::iter::empty()).0;
+                    let old = self.read(&home, ty);
+                    let new = self.runtime("concat", vec![old.regs[0], v.regs[0]], false);
+                    self.write(&home, &[new]);
+                    self.done(&v);
+                }
+                return;
+            }
             let v = self.expr(e, ty);
             let v = Val { regs: self.copy(&v), ..v };
             // The indices could run code that changes what `v` borrows.
@@ -1501,6 +1512,37 @@ impl<'p, 'a> Lower<'p, 'a> {
             found |= self.p.calls_given.contains(f) || self.p.changes_args(k).is_some_and(|v| v.iter().any(|a| root(a) == Some(n)));
         });
         found
+    }
+    /// The parts of a text that is put together only to go at the end of a variable. Each part can go there by itself, if no
+    /// later one looks at the variable or leaves in between.
+    fn pieces(&self, place: &Expr, e: &'p Expr, ty: Ty) -> Option<Vec<&'p Expr>> {
+        fn split<'p>(e: &'p Expr, out: &mut Vec<&'p Expr>) {
+            match &e.kind {
+                Kind::Bin(Op::Add, a, b) if a.ty.get() == Ty::Text => {
+                    split(a, out);
+                    split(b, out);
+                }
+                Kind::Text(s) if s.is_empty() => {}
+                _ => out.push(e),
+            }
+        }
+        let Kind::Var(n) = place.kind else { return None };
+        if ty != Ty::Text {
+            return None;
+        }
+        let mut out = vec![];
+        split(e, &mut out);
+        let plain = |b: &Block| b.stmts.is_empty();
+        let mut free = true;
+        walk(e, &mut |k| free &= match k {
+            Kind::Var(m) => *m != n,
+            Kind::Call(f, _) | Kind::Method(f, _) => !self.p.calls_given.contains(f),
+            Kind::If(_, yes, no) => plain(yes) && no.as_ref().is_none_or(plain),
+            Kind::Block(b) => plain(b),
+            Kind::Match(..) => false,
+            _ => true,
+        });
+        (free && out.len() > 1).then_some(out)
     }
     /// `place += e`, where `e` changes the place. What was there before counts, and is read first.
     fn assign_changed(&mut self, place: &'p Expr, op: Op, e: &'p Expr, ty: Ty, line: u32) {

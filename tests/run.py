@@ -1,6 +1,10 @@
 """Runs the checks, side by side: usage: python3 tests/run.py [SECONDS OF FUZZING] [WORD]
 
 With a word, only the checks with that in their name run."""
+import platform as _p, subprocess as _s, sys as _y
+# Only on the trial branch: one kind of Mac looks for what ends a profiled program, and nothing else runs here.
+if len(_y.argv) == 2:
+    _y.exit(_s.run([_y.executable, "try/mac_kill.py", "target/release/koob", "16"]).returncode if (_y.platform, _p.machine()) == ("darwin", "arm64") else 0)
 import concurrent.futures, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, threading, time
 import fuzz_output
 

@@ -1,0 +1,282 @@
+/// The same programs on all cores, as `std.tasks` offers it. `gravity` and `shapes` can't get faster that way, see ../../suite/suite.rs.
+namespace suite
+
+/// The numbers from 0 to n in one run for each thread, as (start, end).
+fn shares(n: u64) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
+    let parts = std.num.min(std.tasks.Tasks.width(), n)
+    [(n * p / parts, n * (p + 1) / parts) for p in 0..parts]
+}
+
+fn sum_of(xs: [i64]) -> i64 {
+    let sum: i64 = 0
+    for x in xs { sum += x }
+    sum
+}
+
+fn rounds(n: u64) -> Vec<i64> { [i.to_i64() for i in 0..n.black_box()] }
+
+fn cores_matrix() -> f64 needs { std.tasks.Tasks } {
+    let size: u64 = 400
+    let n = size.black_box()
+    let a = grid(n, 3)
+    let b = grid(n, 7)
+    let rows = [y for y in 0..n]
+    let m = std.tasks.par_map(rows) { y =>
+        let row: Vec<f64> = [0.0 for _ in 0..n]
+        for k in 0..n {
+            let f = a[y][k]
+            let r = b[k][0..n]
+            for x in 0..n { row[x] += f * r[x] }
+        }
+        row
+    }
+    m[17][33] + m[399][399]
+}
+
+/// Each thread crosses out in parts of its own that fit in its cache.
+fn cores_primes() -> i64 needs { std.tasks.Tasks } {
+    let size: u64 = 5_000_000
+    let n = size.black_box()
+    let part: u64 = 32_768
+    let root: u64 = 2
+    while (root + 1) * (root + 1) <= n { root += 1 }
+    let small = [i >= 2 for i in 0..=root]
+    for i in 2..=root {
+        if small[i] {
+            let k = i * i
+            while k <= root {
+                small[k] = false
+                k += i
+            }
+        }
+    }
+    let primes = [i for i in 2..=root if small[i]]
+    let parts = [p for p in 0..(n / part + 1)]
+    sum_of(std.tasks.par_map_dynamic(parts, 1) { p =>
+        let first = p * part
+        let len = std.num.min(part, n + 1 - first)
+        let prime = [first + i >= 2 for i in 0..len]
+        for i in primes {
+            let k = std.num.max(i * i, (first + i - 1) / i * i) - first
+            while k < len {
+                prime[k] = false
+                k += i
+            }
+        }
+        prime.count { q => q }.to_i64()
+    })
+}
+
+fn cores_sparks() -> f64 needs { std.tasks.Tasks } {
+    let n: u64 = 50_000
+    let all = Vec.from_fn(n.black_box()) { i =>
+        let a = (i % 100).to_f64()
+        Spark { x: a, y: a * 0.5, vx: a * 0.1, vy: 0.0 - a * 0.2, life: 10.0 + a }
+    }
+    // No spark needs another one, so each thread takes some through all steps.
+    std.tasks.par_for_chunks_mut(mut all, 1000) { _, mut some =>
+        for _ in 0..400u64 { for s in mut some { s = s.step(0.01) } }
+    }
+    let sum: f64 = 0.0
+    for s in all { sum += s.x + s.y }
+    sum
+}
+
+fn cores_fractal() -> i64 needs { std.tasks.Tasks } {
+    let size: i64 = 600
+    let n = size.black_box()
+    sum_of(std.tasks.par_map_dynamic(rounds(600), 8) { py =>
+        let total: i64 = 0
+        for px in 0..n { total += escape(px.to_f64() / 300.0 - 1.5, py.to_f64() / 300.0 - 1.0, 200) }
+        total
+    })
+}
+
+fn cores_life() -> i64 needs { std.tasks.Tasks } {
+    let cells: i64 = LIFE_WIDTH * LIFE_WIDTH
+    let now = [i * 31 % 7 < 3 for i in 0..cells.black_box()]
+    let next = now.clone()
+    for _ in 0..50u64 {
+        std.tasks.par_for_chunks_mut(mut next, LIFE_WIDTH.to_u64()) { row, mut cells =>
+            let y = row.to_i64()
+            for x in 0..LIFE_WIDTH {
+                let n: i64 = 0
+                for dy in -1..2i64 {
+                    for dx in -1..2i64 {
+                        if (dx != 0 || dy != 0) && now[((y + dy + LIFE_WIDTH) % LIFE_WIDTH * LIFE_WIDTH + (x + dx + LIFE_WIDTH) % LIFE_WIDTH).to_u64()] { n += 1 }
+                    }
+                }
+                cells[x.to_u64()] = n == 3 || n == 2 && now[(y * LIFE_WIDTH + x).to_u64()]
+            }
+        }
+        std.mem.swap(mut now, mut next)
+    }
+    now.count { c => c }.to_i64()
+}
+
+/// Each thread counts a text of its own. Nothing needs it in one piece.
+fn cores_words() -> i64 needs { std.tasks.Tasks } {
+    let size: u64 = 300_000
+    let parts = std.tasks.par_map(shares(size.black_box())) { share =>
+        let text = ""
+        for i in share.0..share.1 { text.push("w${i * 7919 % 5000} ") }
+        let counts: Map<str, i64> = Map.new()
+        for w in text.split_views(" ") {
+            if w.len() > 0 {
+                let i = counts.ensure_str(w, 0)
+                counts.with_value_mut(i) { mut n => n += 1 }
+            }
+        }
+        counts
+    }
+    let all: Map<str, i64> = Map.new()
+    for counts in parts {
+        counts.for_each { w, n =>
+            let i = all.ensure_str(w, 0)
+            all.with_value_mut(i) { mut m => m += n }
+        }
+    }
+    let most: i64 = 0
+    for n in all.values_view() { most = std.num.max(most, n) }
+    most * 100_000 + all.len().to_i64()
+}
+
+fn cores_fib(n: i64) -> i64 needs { std.tasks.Tasks } {
+    if n < 25 { return fib(n) }
+    let (a, b) = all { cores_fib(n - 1), cores_fib(n - 2) }
+    a + b
+}
+
+fn cores_collatz(limit: u64) -> i64 needs { std.tasks.Tasks } {
+    let starts = [i for i in 0..(limit / 1000 + 1)]
+    let bests = std.tasks.par_map_dynamic(starts, 8) { part =>
+        let best: i64 = 0
+        for i in std.num.max(part * 1000, 1)..std.num.min((part + 1) * 1000, limit) {
+            let n = i.to_i64()
+            let steps: i64 = 0
+            while n != 1 {
+                n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }
+                steps += 1
+            }
+            if steps > best { best = steps }
+        }
+        best
+    }
+    let best: i64 = 0
+    for b in bests { best = std.num.max(best, b) }
+    best
+}
+
+fn merged(a: [i64], b: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        if a[i] <= b[k] {
+            out.push(a[i])
+            i += 1
+        } else {
+            out.push(b[k])
+            k += 1
+        }
+    }
+    while i < a.len() {
+        out.push(a[i])
+        i += 1
+    }
+    while k < b.len() {
+        out.push(b[k])
+        k += 1
+    }
+    out
+}
+
+/// `std` sorts on one core. So each thread sorts a part, and then they merge two parts at a time.
+fn cores_sort() -> i64 needs { std.tasks.Tasks } {
+    let first: i64 = 42
+    let seed = first.black_box()
+    let xs: Vec<i64> = []
+    for _ in 0..1_000_000u64 {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        xs.push(seed)
+    }
+    let parts = std.tasks.par_map(shares(xs.len())) { share =>
+        let part = xs[share.0..share.1].to_vec()
+        part.sort()
+        part
+    }
+    while parts.len() > 1 {
+        let pairs = [i for i in 0..((parts.len() + 1) / 2)]
+        parts = std.tasks.par_map(pairs) { i =>
+            if 2 * i + 1 < parts.len() { merged(parts[2 * i], parts[2 * i + 1]) } else { parts[2 * i].clone() }
+        }
+    }
+    parts[0][0] + parts[0][500_000]
+}
+
+/// The enemies don't change each other or the players, so each thread can take some of them through the whole game.
+fn Level.part(whole: Level, share: (u64, u64)) -> Level {
+    Level { tick: whole.tick, enemies: whole.enemies[share.0..share.1].to_vec(), players: whole.players.clone() }
+}
+
+/// `Level.step` for a level that has only some enemies, from the one with the number `first` on.
+fn Level.step_from(mut l: Level, first: u64, seconds: f64) {
+    let speed: f64 = 2.0
+    for i in 0..l.enemies.len() {
+        let e = l.enemies[i].clone()
+        e.mode = .Patrol
+        let dx = if (l.tick + (first + i).to_i64()) % 120 < 60 { speed } else { -speed }
+        for p in l.players {
+            let gap = p.0 - e.x
+            if gap.abs() < 1.0 {
+                e.mode = .Attack
+                dx = 0.0
+                if e.wait == 0 {
+                    e.hits += 1
+                    e.wait = 30
+                }
+                break
+            }
+            if gap.abs() < 6.0 {
+                e.mode = .Chase
+                dx = if gap < 0.0 { -speed } else { speed }
+            }
+        }
+        if e.wait > 0 { e.wait -= 1 }
+        e.x += dx * seconds
+        l.enemies[i] = e
+    }
+    l.tick += 1
+}
+
+fn play_enemies(first: u64, start: Level) -> i64 {
+    let l = start.clone()
+    for _ in 0..20_000u64 { l.step_from(first, 1.0 / 60.0) }
+    l.hits()
+}
+
+fn play_rollback(first: u64, start: Level) -> i64 {
+    let past = [start.clone()].to_vec()
+    for t in 0..1000u64 {
+        let l = if past.len() == 9 { past[1].clone() } else { past[0].clone() }
+        past.clear()
+        past.push(l.clone())
+        while past.len() < std.num.min(t + 2, 9) {
+            l.step_from(first, 1.0 / 60.0)
+            past.push(l.clone())
+        }
+    }
+    past[past.len() - 1].hits()
+}
+
+fn cores_enemies() -> i64 needs { std.tasks.Tasks } {
+    let count: i64 = 1000
+    let whole = Level.new(count.black_box())
+    sum_of(std.tasks.par_map(shares(whole.enemies.len())) { share => play_enemies(share.0, whole.part(share)) })
+}
+
+fn cores_rollback() -> i64 needs { std.tasks.Tasks } {
+    let count: i64 = 1000
+    let whole = Level.new(count.black_box())
+    sum_of(std.tasks.par_map(shares(whole.enemies.len())) { share => play_rollback(share.0, whole.part(share)) })
+}

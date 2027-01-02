@@ -105,6 +105,9 @@ struct Out<'a> {
     borrowed: bool,
     /// Which registers of the function are pointers to an item.
     places: Vec<bool>,
+    /// The numbers of registers that only ever hold one, and the numbers that others are set to.
+    numbers: HashMap<R, i64>,
+    starts: HashMap<R, Vec<Option<i64>>>,
     /// The lists that have a place in the frame, and how many items are in it.
     frames: HashMap<R, i64>,
     /// Those whose fields have a pointer each in the loop that is being written.
@@ -120,6 +123,23 @@ struct Out<'a> {
     choices: Option<choices::Facts>,
 }
 
+/// See `Out::some_rounds`.
+fn numbers(b: &Body) -> (HashMap<R, i64>, HashMap<R, Vec<Option<i64>>>) {
+    let (mut numbers, mut writes) = (HashMap::new(), vec![0u32; b.regs.len()]);
+    writes[..b.params].fill(1);
+    opt::each(&b.code, &mut |i| {
+        opt::registers(&mut crate::cores::shallow(i), &mut |r, w| writes[*r as usize] += w as u32);
+        if let Inst::Int(r, n) = i {
+            numbers.insert(*r, *n);
+        }
+    });
+    numbers.retain(|&r, _| writes[r as usize] == 1);
+    let mut starts: HashMap<R, Vec<Option<i64>>> = HashMap::new();
+    opt::each(&b.code, &mut |i| if let Inst::Copy(r, a) = i {
+        starts.entry(*r).or_default().push(numbers.get(a).copied());
+    });
+    (numbers, starts)
+}
 fn c_type(float: bool) -> &'static str {
     if float { "double" } else { "int64_t" }
 }
@@ -832,11 +852,20 @@ fn apart(code: &[Inst], b: &Body, places: &[bool]) -> Vec<(R, R, u32)> {
 }
 
 impl<'a> Out<'a> {
+    /// Whether a loop is known to have more rounds than are worth writing out, but so few that clang might. With more it never does,
+    /// and then it may still take two or four rounds at once.
+    fn some_rounds(&self, code: &[Inst]) -> bool {
+        let Some(Inst::Bin(Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge, _, a, b, _)) = code.iter().find(|i| matches!(i, Inst::Bin(..))) else { return false };
+        let (i, limit) = if self.numbers.contains_key(b) { (a, b) } else { (b, a) };
+        let (Some(&limit), Some(starts)) = (self.numbers.get(limit), self.starts.get(i)) else { return false };
+        // The next number comes from an addition, so it isn't among them.
+        starts.iter().flatten().any(|s| (9..=64).contains(&s.abs_diff(limit)))
+    }
     fn new(p: &'a Program) -> Out<'a> {
         Out {
             tables: &p.tables, used: BTreeSet::new(),
             worker: false,
-            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, until: false, left: None, borrowed: false, places: vec![], frames: HashMap::new(), apart: vec![],
+            code: String::new(), packed: HashSet::new(), memo: HashSet::new(), texts: vec![], lists: vec![], names: Rc::default(), counted: false, until: false, left: None, borrowed: false, places: vec![], numbers: HashMap::new(), starts: HashMap::new(), frames: HashMap::new(), apart: vec![],
             part: false, line: String::new(), hot: false, live: false, single: p.single, choices: None,
         }
     }
@@ -956,6 +985,7 @@ impl<'a> Out<'a> {
             }
         }
         self.places = places(b);
+        (self.numbers, self.starts) = numbers(b);
         self.frames.clear();
         for kind in ["int64_t", "double", "float", "char"] {
             let is = |&k: &usize| kind == if self.places[k] { "char" } else { reg_type(b, k) };
@@ -1242,6 +1272,12 @@ impl<'a> Out<'a> {
                     if stores && small {
                         self.code.push_str("#pragma clang loop unroll_count(2)\n");
                     }
+                }
+                // Copies of a loop for each round of the one around it take clang several times as long with every round, up to days.
+                let mut nested = false;
+                opt::each(code, &mut |i| nested |= matches!(i, Inst::Loop(..)));
+                if nested && self.some_rounds(code) {
+                    self.code.push_str("#pragma clang loop unroll(disable)\n");
                 }
                 self.code.push_str("for (;;) {\n");
                 if self.part && !counted && !until {

@@ -34,8 +34,8 @@ function gravity(b: Body[], dt: number): Body[] {
   }
   return b
 }
-function runBodies(): number {
-  let b = bodies(5)
+function runBodies(n: int): number {
+  let b = bodies(n)
   for (let t = 0; t < 1_000_000; t++) b = gravity(b, 0.001)
   return b[0].x
 }
@@ -53,22 +53,22 @@ function multiply(a: number[][], b: number[][], n: int): number[][] {
   let out: number[][] = []
   for (let y = 0; y < n; y++) {
     let row: number[] = []
-    for (let x = 0; x < n; x++) {
-      let s = 0.0
-      for (let k = 0; k < n; k++) s += a[y][k] * b[k][x]
-      row.push(s)
+    for (let x = 0; x < n; x++) row.push(0)
+    for (let k = 0; k < n; k++) {
+      const f = a[y][k]
+      const r = b[k]
+      for (let x = 0; x < n; x++) row[x] += f * r[x]
     }
     out.push(row)
   }
   return out
 }
-function runMatrix(): number {
-  const m = multiply(grid(400, 3), grid(400, 7), 400)
+function runMatrix(n: int): number {
+  const m = multiply(grid(n, 3), grid(n, 7), n)
   return m[17][33] + m[399][399]
 }
 
-function runPrimes(): int {
-  const n = 5_000_000
+function runPrimes(n: int): int {
   let prime: boolean[] = []
   for (let i = 0; i < n + 1; i++) prime.push(i >= 2)
   let i = 2
@@ -91,9 +91,9 @@ function moveSpark(s: Spark, dt: number): Spark {
   return y > 100 ? { x: s.x + s.vx * dt, y: 100, vx: s.vx * 0.9, vy: 0 - vy * 0.5, life: s.life - dt }
   : { x: s.x + s.vx * dt, y, vx: s.vx, vy, life: s.life - dt }
 }
-function runSparks(): number {
+function runSparks(n: int): number {
   let all: Spark[] = []
-  for (let i = 0; i < 50_000; i++) {
+  for (let i = 0; i < n; i++) {
     const a = i % 100
     all.push({ x: a, y: a * 0.5, vx: a * 0.1, vy: 0 - a * 0.2, life: 10 + a })
   }
@@ -113,10 +113,10 @@ function escape(cx: number, cy: number, limit: int): int {
   }
   return i
 }
-function runFractal(): int {
+function runFractal(n: int): int {
   let total = 0
-  for (let py = 0; py < 600; py++) {
-    for (let px = 0; px < 600; px++) {
+  for (let py = 0; py < n; py++) {
+    for (let px = 0; px < n; px++) {
       total += escape(px / 300 - 1.5, py / 300 - 1, 200)
     }
   }
@@ -149,16 +149,16 @@ function walkMaze(w: int, h: int, salt: int): int {
   }
   return far + at
 }
-function runMaze(): int {
+function runMaze(w: int): int {
   let total = 0
-  for (let s = 0; s < 40; s++) total += walkMaze(400, 400, s)
+  for (let s = 0; s < 40; s++) total += walkMaze(w, 400, s)
   return total
 }
 
-function runLife(): int {
+function runLife(cells: int): int {
   const w = 512
   let now: boolean[] = []
-  for (let i = 0; i < w * w; i++) now.push(i * 31 % 7 < 3)
+  for (let i = 0; i < cells; i++) now.push(i * 31 % 7 < 3)
   for (let t = 0; t < 50; t++) {
     let next: boolean[] = []
     for (let y = 0; y < w; y++) {
@@ -181,9 +181,9 @@ function runLife(): int {
   return alive
 }
 
-function runWords(): int {
+function runWords(n: int): int {
   let text = ""
-  for (let i = 0; i < 300_000; i++) text += `w${i * 7919 % 5000} `
+  for (let i = 0; i < n; i++) text += `w${i * 7919 % 5000} `
   let counts: Record<string, int> = {}
   for (const w of text.words()) counts[w] = (counts[w] ?? 0) + 1
   let most = 0
@@ -191,9 +191,9 @@ function runWords(): int {
   return most * 100_000 + counts.length
 }
 
-function runSort(): int {
+function runSort(first: int): int {
   let xs: int[] = []
-  let seed = 42
+  let seed = first
   for (let i = 0; i < 1_000_000; i++) {
     seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
     xs.push(seed)
@@ -210,9 +210,9 @@ function area(s: Shape): number {
     Line(n) => 0
   }
 }
-function runShapes(): number {
+function runShapes(n: int): number {
   let all: Shape[] = []
-  for (let i = 0; i < 100_000; i++) {
+  for (let i = 0; i < n; i++) {
     const a = i % 50
     all.push(i % 3 == 0 ? Shape.Circle(a) : i % 3 == 1 ? Shape.Box(a, 2) : Shape.Line(a))
   }
@@ -239,6 +239,8 @@ function collatz(limit: int): int {
   return best
 }
 
+// This keeps from the compiler how much there is to do, as black_box does in Rust.
+function size(only: string[], n: int): int { return only.length > 1000 ? 0 : n }
 function measure<T>(only: string[], name: string, run: () => T) uses Clock, Console {
   if (only.length == 0 || only.includes(name)) {
     const t = Date.now()
@@ -249,23 +251,23 @@ function measure<T>(only: string[], name: string, run: () => T) uses Clock, Cons
 
 function main() uses Clock, Console {
   const only = args()
-  measure(only, "gravity", () => runBodies())
-  measure(only, "matrix", () => runMatrix())
-  measure(only, "primes", () => runPrimes())
-  measure(only, "sparks", () => runSparks())
-  measure(only, "fractal", () => runFractal())
-  measure(only, "maze", () => runMaze())
-  measure(only, "life", () => runLife())
-  measure(only, "words", () => runWords())
-  measure(only, "sort", () => runSort())
-  measure(only, "shapes", () => runShapes())
-  measure(only, "fib", () => fib(38))
-  measure(only, "collatz", () => collatz(3_000_000))
-  measure(only, "enemies", () => enemies(1000, 20000))
-  measure(only, "rollback", () => rollback(1000, 1000))
-  measure(only, "fight", () => matches(96, fight))
-  measure(only, "contacts", () => matches(48, contacts))
-  measure(only, "path", () => matches(1500, path))
-  measure(only, "rules", () => matches(128, applyRules))
-  measure(only, "replay", () => matches(160, replay))
+  measure(only, "gravity", () => runBodies(size(only, 5)))
+  measure(only, "matrix", () => runMatrix(size(only, 400)))
+  measure(only, "primes", () => runPrimes(size(only, 5_000_000)))
+  measure(only, "sparks", () => runSparks(size(only, 50_000)))
+  measure(only, "fractal", () => runFractal(size(only, 600)))
+  measure(only, "maze", () => runMaze(size(only, 400)))
+  measure(only, "life", () => runLife(size(only, 512 * 512)))
+  measure(only, "words", () => runWords(size(only, 300_000)))
+  measure(only, "sort", () => runSort(size(only, 42)))
+  measure(only, "shapes", () => runShapes(size(only, 100_000)))
+  measure(only, "fib", () => fib(size(only, 38)))
+  measure(only, "collatz", () => collatz(size(only, 3_000_000)))
+  measure(only, "enemies", () => enemies(size(only, 1000), 20000))
+  measure(only, "rollback", () => rollback(size(only, 1000), 1000))
+  measure(only, "fight", () => matches(size(only, 96), fight))
+  measure(only, "contacts", () => matches(size(only, 48), contacts))
+  measure(only, "path", () => matches(size(only, 1500), path))
+  measure(only, "rules", () => matches(size(only, 128), applyRules))
+  measure(only, "replay", () => matches(size(only, 160), replay))
 }

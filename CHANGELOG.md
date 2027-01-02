@@ -26,6 +26,7 @@
 
 **Fixed**
 
+- `koob build` no longer hangs on some small loops in loops, which kept clang busy for days.
 - `koob play` keeps a click for the repair when the page comes again with older code. The tab of a game that becomes an HTML page loads that page.
 - `m.at(-1) = f()` wrote the wrong key of a map, and `rows[0].splice(0, 0, f(rows))` read the row before `f` could make it.
 - `lerp` reaches both of its ends and stays finite.

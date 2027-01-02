@@ -1576,6 +1576,7 @@ if os.name == "posix":
     jobs["runner catches incomplete optimized output"] = lambda: run(sys.executable, "tests/check_fuzz_opt.py").strip()
 jobs["first failure before allocation"] = lambda: run(sys.executable, "tests/first_failure.py", compiler).strip()
 jobs["copy coverage limits"] = copy_coverage
+jobs["clang finishes"] = lambda: run(sys.executable, "tests/clang_ends.py", compiler).strip()
 def needs_node(job):
     return job if shutil.which("node") else lambda: "skipped, because it needs node"
 
@@ -1586,6 +1587,7 @@ jobs[f"neighbor rows {seed}"] = lambda: run(sys.executable, "tests/fuzz_neighbor
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
 jobs[f"rounds that make lists on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_alone.py", compiler, seed, seconds).strip()
 jobs[f"functions that call themselves on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_trees.py", compiler, seed, seconds).strip()
+jobs[f"lists of lists that are made first {seed}"] = lambda: run(sys.executable, "tests/fuzz_made_first.py", compiler, seed, seconds).strip()
 jobs[f"changed parameters {seed}"] = lambda: run(sys.executable, "tests/fuzz_parameters.py", compiler, seed).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()

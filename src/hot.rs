@@ -401,8 +401,7 @@ impl Library {
         let newer = is_x86_feature_detected!("sse4.2") && is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("popcnt") && is_x86_feature_detected!("cmpxchg16b");
         #[cfg(not(target_arch = "x86_64"))]
         let newer = false;
-        // It works while the program runs, so it must not go on for ever either.
-        let mut child = crate::objects::limit(&mut Command::new(std::env::var_os("CLANG").unwrap_or_else(|| "clang".into())))
+        let mut child = Command::new(std::env::var_os("CLANG").unwrap_or_else(|| "clang".into()))
             .args(newer.then_some("-march=x86-64-v2"))
             .args(["-O3", "-std=gnu11", "-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing",
                    "-fno-omit-frame-pointer", "-fPIC", "-shared", "-nostdlib", "-x", "c", "-", "-o", "/proc/self/fd/1"])

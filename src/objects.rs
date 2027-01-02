@@ -26,51 +26,6 @@ fn folder() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// For how many seconds of work clang may try to make the fastest code. CLANG_SECONDS can name others.
-fn patience() -> u64 {
-    std::env::var("CLANG_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60)
-}
-/// Lets a program only compute for that long, and everything it starts. A busy computer doesn't count, as waiting is no work.
-/// Windows has nothing so simple, so it has no limit there.
-pub fn limit(c: &mut Command) -> &mut Command {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let seconds = patience();
-        // Only calls that are allowed between fork and exec.
-        unsafe {
-            c.pre_exec(move || {
-                let mut most: libc::rlimit = std::mem::zeroed();
-                if libc::getrlimit(libc::RLIMIT_CPU, &mut most) == 0 {
-                    most.rlim_cur = (seconds as libc::rlim_t).min(most.rlim_max);
-                    libc::setrlimit(libc::RLIMIT_CPU, &most);
-                }
-                Ok(())
-            });
-        }
-    }
-    c
-}
-/// Runs clang. Some small loops in loops keep it busy for days if it writes out every round, so then it has to do without that.
-pub fn clang(c: &mut Command) -> std::io::Result<bool> {
-    for last in [false, true] {
-        let start = std::time::Instant::now();
-        let out = limit(c).arg("-fno-crash-diagnostics").stdout(Stdio::inherit()).stderr(Stdio::piped()).output()?;
-        let slow = cfg!(unix) && !out.status.success() && start.elapsed().as_secs() >= patience();
-        if !slow {
-            let _ = std::io::stderr().write_all(&out.stderr);
-            return Ok(out.status.success());
-        }
-        if last {
-            println!("clang did not finish within {} seconds of work, twice. CLANG_SECONDS=600 gives it more", patience());
-        } else {
-            println!("clang did not finish within {} seconds of work. Trying again without writing out the rounds of loops, which can make the program slower", patience());
-            c.arg("-fno-unroll-loops");
-        }
-    }
-    Ok(false)
-}
-
 /// The start of each piece's key: everything that its object depends on besides its code. Whatever is added here, each part has its length in
 /// front, so that no two lists of parts look the same.
 fn start<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> blake3::Hasher {
@@ -270,9 +225,9 @@ fn objects(program: &str, flags: &[&str], pieces: &[String], own: &Path, dir: Op
             return Some(object);
         }
         write(&source, code.as_bytes())?;
-        match clang(Command::new(program).args(flags).arg(&source).arg("-o").arg(&object)) {
-            Ok(true) => {}
-            Ok(false) => return None,
+        match Command::new(program).args(flags).arg(&source).arg("-o").arg(&object).status() {
+            Ok(s) if s.success() => {}
+            Ok(_) => return None,
             Err(e) => {
                 println!("could not start {program}, which this command needs: {e}");
                 return None;

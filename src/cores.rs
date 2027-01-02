@@ -21,8 +21,8 @@ const PLAIN: [&str; 19] = [
 /// Those that give back their first list, changed.
 const SAME_LIST: [&str; 12] = ["unique", "reuse", "cut", "push", "insert", "remove", "shorten", "sort", "sort_by", "append", "reverse", "extend"];
 /// Those that make, change or free lists, and touch nothing else. None of them makes a text.
-const LISTS: [&str; 22] = [
-    "empty_list", "list", "unique", "reuse", "cut", "push", "fits_extend", "extend", "shorten", "remove", "append", "slice_list", "reverse",
+const LISTS: [&str; 23] = [
+    "empty_list", "list", "unique", "reuse", "cut", "push", "fits_extend", "fits_lists", "extend", "shorten", "remove", "append", "slice_list", "reverse",
     "insert", "last", "retain", "release", "sort", "sort_by", "list_eq", "rows_eq", "find",
 ];
 /// Rounds that make lists are worth sharing even if there are few of them, if each does at least this much.
@@ -42,6 +42,8 @@ pub struct Estimate {
     can_reserve: bool,
     /// Whether it also makes or changes lists. That can only happen in a heap of its own, see `alone`.
     lists: bool,
+    /// Which parameters it computes with, so they are numbers and not lists.
+    numbers: Vec<bool>,
 }
 pub type Plain = HashMap<usize, Estimate>;
 
@@ -51,7 +53,9 @@ pub fn plain<'b>(bodies: impl Iterator<Item = (usize, &'b Body)>) -> Plain {
     for (i, b) in bodies {
         let lists = !is_plain(&b.code, &plain, false);
         if !lists || keeps_to_lists(&b.code, &plain) {
-            plain.insert(i, Estimate { cost: cost(&b.code, &plain), can_reserve: !lists && can_reserve(&b.code, &plain), lists });
+            let f = Func::new(b.regs.clone(), b.params, &b.code).learn(&b.code, &plain);
+            let numbers = (0..b.params).map(|r| f.number(r as R)).collect();
+            plain.insert(i, Estimate { cost: cost(&b.code, &plain), can_reserve: !lists && can_reserve(&b.code, &plain), lists, numbers });
         }
     }
     plain
@@ -90,7 +94,7 @@ fn alone(f: &Func, code: &[Inst], changed: &HashSet<R>) -> bool {
         registers(&mut shallow(i), &mut |r, w| if !w { *uses.entry(*r).or_default() += 1 });
     });
     uses.iter().all(|(&r, &n)| {
-        changed.contains(&r) || f.number(r, 4) || lengths.get(&r) == Some(&n)
+        changed.contains(&r) || f.number(r) || lengths.get(&r) == Some(&n)
             || matches!(f.defs.get(&r), Some(Inst::Table(..) | Inst::Text(..) | Inst::Desc(..)))
     })
 }
@@ -118,7 +122,7 @@ pub(crate) struct Func {
     defs: HashMap<R, Inst>,
     /// Every register that is copied to one with several writes.
     copies: HashMap<R, Vec<R>>,
-    /// Those that something computes with, so they can't be lists.
+    /// Those that are known to hold a number, and not a list or a text.
     numbers: HashSet<R>,
     /// Where a row begins in a list that `rows` made room in, and the counter of the outer loop. No two rounds of that one share an item.
     rows: HashMap<R, R>,
@@ -149,7 +153,57 @@ impl Func {
                 }
             });
         });
+        f.settle();
         f
+    }
+    /// Adds all variables that only ever get numbers, also if they get them from each other. This looks at each copy once, as a program can
+    /// have very many.
+    fn settle(&mut self) {
+        let mut users = HashMap::<R, Vec<R>>::new();
+        let mut other = vec![];
+        for r in 0..self.regs.len() as R {
+            let from = match self.defs.get(&r) {
+                Some(Inst::Copy(_, a)) => std::slice::from_ref(a),
+                Some(Inst::Int(..) | Inst::Un(..) | Inst::Len(..)) => &[],
+                None => match self.copies.get(&r) {
+                    Some(all) if all.len() == self.writes[r as usize] as usize => &all[..],
+                    _ => {
+                        other.push(r);
+                        continue;
+                    }
+                },
+                _ => {
+                    other.push(r);
+                    continue;
+                }
+            };
+            from.iter().for_each(|a| users.entry(*a).or_default().push(r));
+        }
+        other.retain(|r| !self.number(*r));
+        // What gets something that may be no number may be none either, unless something computes with it.
+        let mut maybe = vec![false; self.regs.len()];
+        other.iter().for_each(|r| maybe[*r as usize] = true);
+        while let Some(a) = other.pop() {
+            for &r in users.get(&a).into_iter().flatten() {
+                if !maybe[r as usize] && !self.number(r) {
+                    maybe[r as usize] = true;
+                    other.push(r);
+                }
+            }
+        }
+        self.numbers.extend((0..self.regs.len() as R).filter(|r| !maybe[*r as usize]));
+    }
+    /// What a called function computes with is a number here, too.
+    fn learn(mut self, code: &[Inst], plain: &Plain) -> Func {
+        each(code, &mut |i| {
+            if let Inst::Call(_, g, args, _) = i {
+                if let Some(e) = plain.get(g) {
+                    self.numbers.extend(args.iter().zip(&e.numbers).filter(|(_, number)| **number).map(|(a, _)| *a));
+                }
+            }
+        });
+        self.settle();
+        self
     }
     pub fn reg(&mut self, float: bool) -> R {
         self.regs.push(float);
@@ -158,12 +212,8 @@ impl Func {
         self.regs.len() as R - 1
     }
     /// Whether it is known to hold a number, and not a list or a text.
-    fn number(&self, r: R, depth: u32) -> bool {
-        self.regs[r as usize] || self.numbers.contains(&r) || match self.defs.get(&r) {
-            Some(Inst::Int(..) | Inst::Un(..) | Inst::Len(..)) => true,
-            Some(Inst::Copy(_, a)) => depth > 0 && self.number(*a, depth - 1),
-            _ => false,
-        }
+    fn number(&self, r: R) -> bool {
+        self.regs[r as usize] || self.numbers.contains(&r)
     }
     /// The number in a register that never holds another one.
     fn int(&self, r: R) -> Option<i64> {
@@ -202,7 +252,7 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
         count(&code, &mut writes, &mut reads);
         plain_choices(&mut code, &b.regs, &writes, &reads);
     }
-    let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code);
+    let mut f = Func::new(std::mem::take(&mut b.regs), b.params, &code).learn(&code, plain);
     let mut fallback = HashMap::new();
     // Both changes in room (reserving space and counting matches)
     // allocate registers. If neither applied, all of the original read
@@ -211,7 +261,7 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
     let code = room(&mut f, code, plain, &mut fallback, first.is_some());
     if f.regs.len() != before {
         let (rows, fresh) = (std::mem::take(&mut f.rows), std::mem::take(&mut f.fresh));
-        f = Func::new(f.regs, b.params, &code);
+        f = Func::new(f.regs, b.params, &code).learn(&code, plain);
         (f.rows, f.fresh) = (rows, fresh);
     }
     b.code = match first {
@@ -507,7 +557,7 @@ fn room(f: &mut Func, code: Vec<Inst>, plain: &Plain, fallback: &mut HashMap<R, 
     }
     out
 }
-/// A loop, and the only one in it, which does the same number of rounds each time.
+/// A loop, and the first one in it, which does the same number of rounds each time.
 struct Nested {
     l: Counted,
     m: Counted,
@@ -518,8 +568,7 @@ struct Nested {
 }
 fn nested(f: &Func, code: &[Inst]) -> Option<Nested> {
     let l = counted(f, code, true)?;
-    let mut loops = (l.at + 2..code.len()).filter(|&k| matches!(code[k], Inst::Loop(..)));
-    let (place, None) = (loops.next()?, loops.next()) else { return None };
+    let place = (l.at + 2..code.len()).find(|&k| matches!(code[k], Inst::Loop(..)))?;
     let Inst::Loop(inner, _) = &code[place] else { unreachable!() };
     let m = counted(f, inner, true)?;
     let (mut writes, mut reads) = (vec![0; f.regs.len()], vec![0; f.regs.len()]);
@@ -544,25 +593,27 @@ fn nested(f: &Func, code: &[Inst]) -> Option<Nested> {
 }
 /// A loop that makes a list in each round, fills it in a loop of its own and adds it to a list of lists. With this, all of them are made
 /// before the loop, as long as they will be, and each round only fills the one that belongs to it. So the cores can share the rounds.
+/// Between the two it may also read and change the items of its list.
 /// The result is the same as for `rows`.
 fn tables(f: &mut Func, code: &mut Vec<Inst>, at: Option<u32>, plain: &Plain, fallback: &mut HashMap<R, Inst>, out: &mut Vec<Inst>) -> Option<(R, Vec<Inst>)> {
     let Nested { l, m, place, writes, reads } = nested(f, code)?;
     let Inst::Loop(inner, _) = &code[place] else { unreachable!() };
     let (writes, reads) = (|r: R| writes[r as usize], |r: R| reads[r as usize]);
     // Only these do anything but compute, so nothing else can see the lists.
-    let (mut pure, mut made, mut pushes, mut counts) = (true, 0, 0, 0);
+    let (mut pure, mut made, mut pushes, mut counts, mut uniques) = (true, 0, 0, 0, 0);
     each(code, &mut |i| match i {
         Inst::Runtime(_, name, ..) => match *name {
             "list" => made += 1,
             "push" => pushes += 1,
             "retain" | "release" => counts += 1,
+            "unique" => uniques += 1,
             name => pure &= name == "last" || PLAIN.contains(&name),
         },
         Inst::Call(_, g, ..) => pure &= plain.get(g).is_some_and(|e| !e.lists),
         Inst::Given(..) | Inst::Cores { .. } => pure = false,
         _ => {}
     });
-    if !pure || made != 1 || pushes != 2 || counts != 0 && counts != 2 {
+    if !pure || made != 1 || pushes != 2 || counts != 0 && counts != 2 || uniques > 1 {
         return None;
     }
     // The new list, and the variable that holds it while it grows.
@@ -578,15 +629,32 @@ fn tables(f: &mut Func, code: &mut Vec<Inst>, at: Option<u32>, plain: &Plain, fa
     let (j, all, all_desc) = (place + 1..code.len().saturating_sub(4)).find_map(|k| one_push(f, code, k).map(|(list, desc)| (k, list, desc)))?;
     let (Inst::Runtime(Some(longer), ..), Inst::KnownItem(last, _, _, 8), Inst::Store(there, cell, value)) = (&code[j], &code[j + 3], &code[j + 4]) else { return None };
     let (longer, last, cell) = (*longer, *last, *cell);
-    let kept = |k: usize, what: &str| matches!(&code[k], Inst::Runtime(None, name, args, _) if *name == what && args[..] == [row]);
+    // Before it changes an item, it makes sure that nobody else has the list. Nobody does.
+    let own = (place + 1..j).find_map(|k| match &code[k..k + 2] {
+        [Inst::Runtime(Some(own), "unique", args, _), Inst::Copy(to, from)] if args[0] == row && *to == row && from == own => Some((k, *own)),
+        _ => None,
+    });
+    if own.is_none() && uniques > 0 {
+        return None;
+    }
+    let same = |r: R| r == row || own.is_some_and(|o| o.1 == r);
+    let kept = |k: usize, what: &str| matches!(&code[k], Inst::Runtime(None, name, args, _) if *name == what && matches!(args[..], [a] if same(a)));
     let counted = counts == 2;
-    if list != row || all == row || *there != last || *value != row || cell.cell != Cell::Int || cell.from != 0 || f.int(zero) != Some(0)
+    if list != row || all == row || *there != last || !same(*value) || cell.cell != Cell::Int || cell.from != 0 || f.int(zero) != Some(0)
         || counted && !(kept(j - 1, "retain") && code.get(j + 5).is_some() && kept(j + 5, "release")) {
         return None;
     }
-    // Nothing else uses any of them.
-    if (writes(row), writes(empty), writes(new), writes(all), writes(longer), writes(last)) != (2, 1, 1, 1, 1, 1)
-        || (reads(row), reads(empty), reads(new), reads(all), reads(longer), reads(last)) != (if counted { 4 } else { 2 }, 1, 3, 1, 3, 1) {
+    // Nothing else uses any of them, apart from items of the new list once it is full.
+    let mut items = 0;
+    code[place + 1..j].iter().for_each(|i| each(std::slice::from_ref(i), &mut |i| {
+        items += matches!(i, Inst::Item(_, a, ..) | Inst::KnownItem(_, a, ..) | Inst::Len(_, a) if same(*a)) as u32;
+    }));
+    let changed = own.is_some() as u32;
+    let (own_writes, own_reads) = own.map_or((0, 0), |o| (writes(o.1), reads(o.1)));
+    if (writes(row), writes(empty), writes(new), writes(all), writes(longer), writes(last)) != (2 + changed, 1, 1, 1, 1, 1)
+        || (reads(empty), reads(new), reads(all), reads(longer), reads(last)) != (1, 3, 1, 3, 1)
+        || own_writes != changed || reads(row) + own_reads != if counted { 4 } else { 2 } + 2 * changed + items
+        || [Some(row), own.map(|o| o.1)].into_iter().flatten().any(|r| f.reads[r as usize] != reads(r)) {
         return None;
     }
 
@@ -606,7 +674,7 @@ fn tables(f: &mut Func, code: &mut Vec<Inst>, at: Option<u32>, plain: &Plain, fa
         Inst::Bin(Bin::MulWrap, need, sum, n, 0),
         Inst::Desc(d, all_desc),
         Inst::Int(most, 1 << 20),
-        Inst::Runtime(Some(room), "fits_extend", vec![all, d, need], crate::ir::NO_CALL),
+        Inst::Runtime(Some(room), "fits_lists", vec![all, need], crate::ir::NO_CALL),
     ]);
     let mut fits = room;
     for (op, a, b) in [(Bin::Le, n, most), (Bin::Ge, n, zero), (Bin::Le, w, most), (Bin::Ge, w, zero)] {
@@ -643,6 +711,12 @@ fn tables(f: &mut Func, code: &mut Vec<Inst>, at: Option<u32>, plain: &Plain, fa
     // Each round takes its own.
     let [round, place_of, slot, mine, mark, spot] = [0; 6].map(|_| f.reg(false));
     code.drain(if counted { j - 1..j + 6 } else { j..j + 5 });
+    if let Some((k, _)) = own {
+        code.drain(k..k + 2);
+    }
+    for i in &mut code[place + 1..] {
+        rename(std::slice::from_mut(i), &mut |r, w| if !w && same(*r) { *r = mine });
+    }
     let Inst::Loop(inner, _) = &mut code[place] else { unreachable!() };
     inner.splice(k..k + 4, [Inst::Bin(Bin::AddWrap, spot, mark, m.i, 0), Inst::KnownItem(to, mine, spot, size)]);
     code.splice(held..=held, [
@@ -662,6 +736,9 @@ fn tables(f: &mut Func, code: &mut Vec<Inst>, at: Option<u32>, plain: &Plain, fa
 /// The result says whether there is room, and has what comes right before the loop if so.
 fn rows(f: &mut Func, code: &mut Vec<Inst>, at: Option<u32>, plain: &Plain, fallback: &mut HashMap<R, Inst>, out: &mut Vec<Inst>) -> Option<(R, Vec<Inst>)> {
     let Nested { l, m, place, writes, reads } = nested(f, code)?;
+    if code[place + 1..].iter().any(|i| matches!(i, Inst::Loop(..))) {
+        return None;
+    }
     // All that fails or does something has to be in the original loop too, in the same order. Only then may the room come first.
     if !can_try(code, plain) {
         return None;
@@ -848,9 +925,11 @@ fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: u
                 let l = counted(f, &x, false).filter(|l| !short(f, l) || !is_plain(&x, plain, true) && cost(&x, plain) >= LONG_ROUND);
                 match l.and_then(|l| Some((independent(f, &x, &l, plain, groups, &just_made(f, &out, &x, groups))?, l))) {
                     Some((work, l)) => {
-                        // Rounds that make lists have loops of their own, which are written as functions too. Clang does better with those.
+                        // Rounds that make or fill lists have loops of their own, which are written as functions too. Clang does better with those.
                         // Only the shared rounds call them, as the original loop is just for failures.
-                        let body = work.alone.then(|| {
+                        let mut rows = false;
+                        each(&x, &mut |i| registers(&mut shallow(i), &mut |r, _| rows |= f.fresh.contains(r)));
+                        let body = (work.alone || rows).then(|| {
                             let mut body = share(f, x.clone(), plain, groups, first, chunks, fallback);
                             restore_loops(&mut body, &mut fallback.clone());
                             body
@@ -1071,6 +1150,10 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
     let mut bases = HashMap::new();
     for at in &stores {
         let (list, i) = place(at)?;
+        // Each round has one of its own, if it is this loop that gets it. The rounds of one inside all share it.
+        if f.fresh.contains(&list) && writes[list as usize] > 0 && writes[*at as usize] > 0 {
+            continue;
+        }
         let g = group(list);
         let b = base(i).filter(|_| writes[*at as usize] > 0)?;
         let (index, writer) = bases.entry(g).or_insert((b, Some(list)));
@@ -1083,6 +1166,9 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
     }
     for at in &loads {
         let (list, i) = place(at)?;
+        if f.fresh.contains(&list) && writes[list as usize] > 0 && writes[*at as usize] > 0 {
+            continue;
+        }
         let Some(&(index, writer)) = bases.get(&group(list)) else { continue };
         if writes[*at as usize] == 0 {
             return None;
@@ -1106,7 +1192,7 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
     let mut passes = false;
     each(code, &mut |i| {
         if let Inst::Call(_, _, args, _) | Inst::Runtime(_, _, args, _) = i {
-            passes |= args.iter().any(|&a| bases.contains_key(&group(a)));
+            passes |= args.iter().any(|&a| bases.contains_key(&group(a)) || f.fresh.contains(&a));
         }
     });
     (!passes).then_some(Work { sums, extremes, counts, apart, alone: false })

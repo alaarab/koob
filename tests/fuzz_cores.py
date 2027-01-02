@@ -543,7 +543,7 @@ function main() uses Console {{
         if want.returncode == 0:
             assert len(want.stdout.splitlines()) == 10, want
         failed += want.returncode != 0
-        got = {"shared": run(compiler, "run", path, SHARE_ALL="1", MAX_CORES="4"), "one core": run(compiler, "run", path)}
+        got = {"shared": run(compiler, "run", path, SHARE_ALL="1", MAX_CORES="4"), "backwards": run(compiler, "run", path, SHARE_ALL=f"backwards{count}", MAX_CORES="4"), "one core": run(compiler, "run", path)}
         shared += "Cores {" in run(compiler, "run", path, SHOW_CODE="1").stderr
         if count % 10 == 1:
             built += 1

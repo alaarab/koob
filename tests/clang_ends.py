@@ -1,7 +1,7 @@
-"""Builds a program that kept clang busy for ever.
+"""Builds a program that kept clang busy for ever, and checks what happens when clang doesn't finish.
 
 usage: clang_ends.py COMPILER"""
-import os, pathlib, subprocess, sys, tempfile, time
+import os, pathlib, shutil, subprocess, sys, tempfile, time
 
 compiler = pathlib.Path(sys.argv[1]).resolve()
 # Found by fuzz_length.py with seed 892936. Clang wrote out all 19 rounds around the innermost loop, and each one took it about twice as long as
@@ -62,4 +62,38 @@ with tempfile.TemporaryDirectory() as folder:
     took = time.time() - start
     assert made.returncode == 0 and not made.stdout and not made.stderr, made
     assert run(built).stdout == want.stdout == run(compiler, "run", source).stdout
-print(f"clang finished in {took:.1f} s")
+    if os.name == "nt":
+        print(f"clang finished in {took:.1f} s")
+        sys.exit()
+
+    # One that never finishes, also in a process of its own as clang has one, unless it may leave the loops alone.
+    real, slow = shutil.which(os.environ.get("CLANG", "clang")), folder / "slow"
+    slow.write_text(f"""#!/bin/sh
+for a in "$@"; do [ "$a" = -fno-unroll-loops ] && [ -z "$NEVER" ] && exec "{real}" "$@"; done
+sh -c 'while :; do :; done'
+exit 1
+""")
+    slow.chmod(0o755)
+    built.unlink()
+    made = run(compiler, "build", source, "-o", built, CLANG=str(slow), CLANG_SECONDS="1")
+    assert made.returncode == 0 and made.stdout.count("\n") == 1 and "did not finish within 1 seconds of work. Trying again" in made.stdout, made
+    assert run(built).stdout == want.stdout
+    # With more time it has to compile again, as what it made in a hurry isn't the best.
+    made = run(compiler, "build", source, "-o", built)
+    assert made.returncode == 0 and not made.stdout and run(built).stdout == want.stdout, made
+    # A mistake that comes late is a mistake, and its words have to be seen.
+    late = folder / "late"
+    late.write_text("#!/bin/sh\nsleep 2\necho 'LLVM ERROR: out of memory' >&2\nexit 1\n")
+    late.chmod(0o755)
+    made = run(compiler, "build", source, "-o", built, CLANG=str(late), CLANG_SECONDS="1", XDG_CACHE_HOME=str(folder / "other"))
+    assert made.returncode != 0 and "LLVM ERROR: out of memory" in made.stderr and "did not finish" not in made.stdout, made
+    built.unlink()
+    made = run(compiler, "build", source, "-o", built, CLANG=str(slow), CLANG_SECONDS="1", NEVER="1")
+    assert made.returncode == 1 and "within 1 seconds of work, twice" in made.stdout and not built.exists(), made
+    # What clang says about a mistake still comes through, and isn't tried twice.
+    wrong = folder / "wrong"
+    wrong.write_text("#!/bin/sh\necho 'no such flag' >&2\nexit 1\n")
+    wrong.chmod(0o755)
+    made = run(compiler, "build", source, "-o", built, CLANG=str(wrong))
+    assert made.returncode == 1 and made.stderr == "no such flag\n" and not made.stdout, made
+print(f"clang finished in {took:.1f} s, and one that never does was stopped")

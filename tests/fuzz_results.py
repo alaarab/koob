@@ -156,6 +156,7 @@ def check(compiler, path, want):
     results = {
         "live": run(compiler, "run", path, MAX_CORES="1"),
         "shared": run(compiler, "run", path, **shared),
+        "backwards": run(compiler, "run", path, SHARE_ALL=f"backwards{random.randrange(99)}", MAX_CORES="4"),
         "plain": run(compiler, "run", path, SKIP_OPTIMIZER="1"),
     }
     run(compiler, "build", path, "-o", exe, **shared)

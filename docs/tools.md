@@ -20,6 +20,8 @@ target/release/koob build examples/count -o count
 cargo run --release --example engine
 ```
 
+Clang may work 60 seconds on one piece of a program. If it needs more, the build says so and tries again with a simpler optimization, which can make the program slower. `CLANG_SECONDS=600` gives it more time. Windows has no limit.
+
 On x86-64, an executable from `koob build` needs a processor with x86-64-v2, which Intel has had since about 2009 and AMD since 2011.
 An older one stops it with "illegal instruction".
 

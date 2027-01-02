@@ -653,6 +653,7 @@ def main():
             ways = {"without the optimizer": run(compiler, "run", path, SKIP_OPTIMIZER="1"), "with the optimizer": run(compiler, "run", path)}
             if count % 4 == 0:
                 ways["on several cores"] = run(compiler, "run", path, SHARE_ALL="1")
+                ways["backwards"] = run(compiler, "run", path, SHARE_ALL=f"backwards{count}", MAX_CORES="4")
             if count % 4 == 1 and clang:
                 checked += 1
                 skip = {"SKIP_OPTIMIZER": "1"} if checked % 4 == 0 else {}

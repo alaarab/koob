@@ -831,7 +831,10 @@ fn without_return(code: &[Inst], outs: &[R], first: R) -> Option<Vec<Inst>> {
 pub fn remove_unused(b: &mut Body) {
     let mut uses = vec![0u32; b.regs.len()];
     count(&mut b.code, &mut uses);
-    while sweep(&mut b.code, &mut uses) {}
+    // What something computes is never a list or a text, and a register never holds both.
+    let mut numbers = b.regs.clone();
+    each(&b.code, &mut |i| if let Inst::Bin(_, r, ..) | Inst::Un(_, r, _) | Inst::Len(r, _) = i { numbers[*r as usize] = true });
+    while sweep(&mut b.code, &mut uses, &numbers) {}
 
     // Callers copy the whole register table. Keep the parameters in order and number the
     // rest as we see them, including unused results of calls that have to stay.
@@ -892,14 +895,33 @@ fn count(code: &mut [Inst], uses: &mut [u32]) {
     }
 }
 /// Goes backwards, so one round finds most chains.
-fn sweep(code: &mut Vec<Inst>, uses: &mut [u32]) -> bool {
+/// Whether a loop or a branch only reads and computes, apart from storing numbers. Then nobody else can give back what `held` holds
+/// or see how many hold it. Leaving the code around it would need another release.
+fn borrows(code: &[Inst], held: R, numbers: &[bool], in_loop: bool) -> bool {
+    code.iter().all(|i| match i {
+        Inst::Int(r, _) | Inst::Float(r, _) | Inst::Text(r, _) | Inst::Table(r, ..) | Inst::Desc(r, _) | Inst::Copy(r, _) | Inst::Un(_, r, _)
+        | Inst::Load(r, ..) | Inst::Len(r, _) | Inst::Bin(_, r, ..) | Inst::Item(r, ..) | Inst::KnownItem(r, ..) => *r != held,
+        Inst::Store(_, _, x) => numbers[*x as usize],
+        Inst::If(_, x, y) => borrows(x, held, numbers, in_loop) && borrows(y, held, numbers, in_loop),
+        Inst::Loop(x, _) => borrows(x, held, numbers, true),
+        Inst::Break | Inst::Continue => in_loop,
+        _ => false,
+    })
+}
+fn sweep(code: &mut Vec<Inst>, uses: &mut [u32], numbers: &[bool]) -> bool {
     let mut gone = vec![false; code.len()];
     let mut any = false;
     let mut release = None;
     for (k, i) in code.iter_mut().enumerate().rev() {
+        if let Inst::If(_, x, y) = i {
+            any |= sweep(x, uses, numbers);
+            any |= sweep(y, uses, numbers);
+        } else if let Inst::Loop(x, _) = i {
+            any |= sweep(x, uses, numbers);
+        }
         // A temporary that only reads an item can borrow it. Match the
-        // same unchanged register in one straight run of reads. A store,
-        // call or branch might change who owns it or observe its count.
+        // same unchanged register in one run of reads. A call or a stored
+        // list might change who owns it or observe its count.
         match i {
             Inst::Runtime(None, "release", args, _) => release = Some((args[0], k)),
             Inst::Runtime(None, "retain", args, _) => {
@@ -919,18 +941,15 @@ fn sweep(code: &mut Vec<Inst>, uses: &mut [u32]) -> bool {
                     release = None;
                 }
             }
+            Inst::If(..) | Inst::Loop(..) | Inst::Store(..) => {
+                if release.is_some_and(|(held, _)| !borrows(std::slice::from_ref(i), held, numbers, false)) {
+                    release = None;
+                }
+            }
             _ => release = None,
         }
         let unused = match i {
-            Inst::If(_, x, y) => {
-                any |= sweep(x, uses);
-                any |= sweep(y, uses);
-                x.is_empty() && y.is_empty()
-            }
-            Inst::Loop(x, _) => {
-                any |= sweep(x, uses);
-                false
-            }
+            Inst::If(_, x, y) => x.is_empty() && y.is_empty(),
             Inst::Copy(a, b) if a == b => true,
             Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem, ..) | Inst::Item(..) => false,
             Inst::Runtime(Some(r), name, _, _) => uses[*r as usize] == 0 && (SAME_AGAIN.contains(name) || NO_EFFECT.contains(name)),

@@ -991,6 +991,15 @@ RT int64_t rt_push(int64_t x, int64_t d) {
     o->len++;
     return VAL(o);
 }
+// How much of a heap was never given out.
+static uint64_t room_left(Heap *h) {
+    char *end = h->region_end;
+#if defined(__linux__) && (!defined(HOSTED) || defined(JIT))
+    // Changing what goes in a dump cannot run out of heap. The entire mapping is available.
+    if (h == &first && h->region) end = h->region + region_limit;
+#endif
+    return h->region_next ? (size_t)(end - h->region_next) : 0;
+}
 // A speculative reservation must not grow the heap or report a failure
 // before an earlier error in the loop. Leave that case to ordinary pushes.
 RT int64_t rt_fits_extend(int64_t x, int64_t d, int64_t n) {
@@ -1003,12 +1012,14 @@ RT int64_t rt_fits_extend(int64_t x, int64_t d, int64_t n) {
     if ((uint64_t)(o->len + n) > (limit - sizeof(Obj)) / desc->size) return 0;
     int k = block_size(sizeof(Obj) + (uint64_t)(o->len + n) * desc->size);
     Heap *h = HEAP;
-    char *end = h->region_end;
-#if defined(__linux__) && (!defined(HOSTED) || defined(JIT))
-    // Changing what goes in a dump cannot run out of heap. The entire mapping is available.
-    if (h == &first && h->region) end = h->region + region_limit;
-#endif
-    return h->free_lists[k] || (h->region_next && ((size_t)1 << k) <= (size_t)(end - h->region_next));
+    return h->free_lists[k] || ((uint64_t)1 << k) <= room_left(h);
+}
+// The same for many lists that become items of x, with n words for all of them. They can't share a free block or the spare places of x,
+// so only what nobody has used yet counts. x itself may need a new block, of up to twice its size.
+RT int64_t rt_fits_lists(int64_t x, int64_t n) {
+    if (!n) return 1;
+    if ((uint64_t)n >> 36 || OBJ(x)->len >> 36) return 0;
+    return 8 * ((uint64_t)n + 2 * (uint64_t)OBJ(x)->len + 2 * sizeof(Obj)) <= room_left(HEAP);
 }
 // Makes room for n more items.
 RT int64_t rt_extend(int64_t x, int64_t d, int64_t n) {
@@ -2497,7 +2508,8 @@ STATE Bell job_ready START(BELL_QUIET), job_done START(BELL_QUIET);
 #ifndef _WIN32
 STATE pthread_t helpers[MAX_HELPERS];
 #endif
-STATE int helper_limit START(-1), helper_count, share_all;
+STATE int helper_limit START(-1), helper_count, share_all, backwards;
+STATE uint32_t left_out;
 STATE struct {
     Rounds rounds;
     const Slot *args;
@@ -2637,6 +2649,7 @@ static void share_job(void) {
         uint64_t offset = (job.next += job.piece) - job.piece;
         if (offset >= (uint64_t)(job.to - job.from)) break;
         int64_t from = job.from + (int64_t)offset;
+        if (backwards) from = job.to - 1 - (int64_t)offset;
         if (from > job.failed_at) break;
         int code = try_rounds(job.rounds, args, from, job.to - from < job.piece ? job.to : from + job.piece, job.alone);
         if (code) {
@@ -2650,6 +2663,8 @@ static void share_job(void) {
 #endif
             }
             unlock(&job_lock);
+            // Those before it are still to come.
+            if (backwards) continue;
             break;
         }
         add_sums(sums, args + n, m, job.counts);
@@ -2726,8 +2741,12 @@ static COLD void configure_helpers(void) {
 #ifdef OWN
     share_room(helper_limit + 1);
 #endif
-    // The tests do this, with pieces of one round.
-    share_all = getenv("SHARE_ALL") != NULL;
+    // The tests do this, with pieces of one round. Backwards, one thread does all of them from the last to the first. So rounds that need
+    // what another one did are wrong each time, and not only when two cores happen to meet. A number behind it says which loops to leave out.
+    const char *all = getenv("SHARE_ALL");
+    share_all = all != NULL;
+    backwards = all && strncmp(all, "backwards", 9) == 0;
+    if (backwards) left_out = (uint32_t)atoi(all + 9) * 2654435761u + 1;
 }
 static COLD void start_helpers(void) {
 #ifdef _WIN32
@@ -2765,6 +2784,11 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         share_calls(rounds, args, n);
         return;
     }
+    // A loop in a loop is only shared if the outer one isn't, as with few rounds. So the tests leave out about every second one.
+    if (backwards && !in_rounds && !alone && !m && ((left_out = left_out * 1103515245 + 12345) >> 16 & 1)) {
+        rounds(VAL(args), from, to);
+        return;
+    }
     if (helper_limit == 0 || in_rounds) {
         // Only rounds that make lists themselves can have such a loop in them. This is then already in the heap of this thread, and
         // after a failure all of them start over.
@@ -2784,12 +2808,12 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         took = nanoseconds() - start;
     }
     double each = share_all ? 1e5 : (double)took / (from - first), rest = each * (to - from);
-    if (rest >= 40000 && !helper_count) {
+    if (rest >= 40000 && !helper_count && !backwards) {
         go_away();
         start_helpers();
         come_back();
     }
-    if (rest < 40000 || !helper_count) {
+    if (rest < 40000 || !helper_count && !backwards) {
         if (from < to) {
             if (!direct(rounds, args, n, retry, from, to, alone)) return;
             add_sums(sums, args + n, m, counts);
@@ -4269,7 +4293,7 @@ int jit_run(int64_t (*f)(void), const int64_t *fakes, int64_t timeout_ms, int64_
 
 #define F(name) {"rt_" #name, (void *)rt_##name}
 static const struct { const char *name; void *address; } table[] = {
-    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(keep), F(leave), F(copy_words), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
+    F(empty_list), F(find_int), F(find_text), F(known), F(insert), F(sort_by), F(fail), F(fail_index), F(out_of_steps), F(out_of_stack), F(free), F(retain), F(release), F(keep), F(leave), F(copy_words), F(list), F(reuse), F(cut), F(extend), F(fits_extend), F(fits_lists), F(cores), F(call_place), F(given), F(unique), F(push), F(remove), F(shorten), F(last),
     F(concat), F(text_eq), F(text_cmp), F(slice), F(slice_eq), F(char), F(int_text), F(bool_text), F(show), F(is_int),
     F(append), F(slice_list), F(reverse), F(find), F(char_at), F(fmod), F(parse_int), F(parse_int_or), F(float_text), F(single_text), F(is_float), F(parse_float), F(checked_float), F(parse_single), F(checked_single), F(list_eq), F(rows_eq), F(hash_int), F(hash_float),
     F(hash_text), F(hash_list), F(sort), F(to_int), F(sin), F(cos), F(atan2), F(exp), F(ln), F(pow), F(noise),

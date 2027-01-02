@@ -167,7 +167,8 @@ def main():
             assert '"reuse"' in shown.stderr, "the filter never tries to reuse its list"
             n = shown.stderr.count("Stack {")
             places, with_places = places + n, with_places + (n > 0)
-            ways = {"live": run(compiler, "run", path), "on several cores": run(compiler, "run", path, SHARE_ALL="1")}
+            ways = {"live": run(compiler, "run", path), "on several cores": run(compiler, "run", path, SHARE_ALL="1"),
+                    "backwards": run(compiler, "run", path, SHARE_ALL=f"backwards{count}", MAX_CORES="4")}
             if clang and count % 6 == 1:
                 out = run(compiler, "build", path, "-o", d / "built", CLANG=str(clang))
                 assert out.returncode == 0, out

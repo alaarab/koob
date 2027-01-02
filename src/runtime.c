@@ -157,6 +157,8 @@ typedef struct {
     const int64_t *given;
     // The number of the call that runs. A text that it made has this at its end, see `rt_concat`.
     int64_t call;
+    // Where the code called the last function that can take steps, or -1.
+    int64_t place;
 } Run;
 // A function that takes its arguments from an array, and leaves its result in another.
 typedef void (*Call)(const int64_t *args, int64_t *result, Run *run);
@@ -932,7 +934,7 @@ static inline int64_t *script_steps(void) {
 static inline void work(int64_t n) {
     if (n < 8) return;
     int64_t *left = script_steps();
-    if (left && (*left -= n) < 0) rt_fail(TIMEOUT, -1);
+    if (left && (*left -= n) < 0) rt_fail(TIMEOUT, script_run()->place);
 }
 
 // Items that make room for another one, or close the gap it leaves, cost a step for every 256 bytes.
@@ -1128,7 +1130,7 @@ static inline void charge(Heap *h, int64_t n) {
     // The command has a timer instead.
     if (OF_PROGRAM(h)) return;
 #endif
-    if ((h->run.steps -= n) < 0) rt_fail(TIMEOUT, -1);
+    if ((h->run.steps -= n) < 0) rt_fail(TIMEOUT, h->run.place);
 }
 static inline int64_t concat_new(int64_t x, int64_t y, int64_t len) {
     Obj *a = OBJ(x), *b = OBJ(y), *o = text_new(len + (a->count == 1 ? a->len : 0));
@@ -1886,7 +1888,7 @@ static int64_t walk_lists(Obj *a, Obj *b, int64_t h, int outside, int64_t *left)
     }
     if (0) {
 over:
-        if (!outside) rt_fail(TIMEOUT, -1);
+        if (!outside) rt_fail(TIMEOUT, script_run()->place);
     }
     if (0) {
 full:
@@ -4030,7 +4032,7 @@ static void call_rows(const int64_t *args, int64_t *result, Run *run) {
     uint8_t *to = (uint8_t *)result;
     for (size_t i = 0; i < rows->len; i++) {
         *rows->index = i;
-        run->steps = rows->steps, run->call++;
+        run->steps = rows->steps, run->place = -1, run->call++;
         rows->call((const int64_t *)from, (int64_t *)to, run);
         from += rows->in_bytes;
         to += rows->out_bytes;
@@ -4041,7 +4043,7 @@ static void call_rows(const int64_t *args, int64_t *result, Run *run) {
 int jit_call(Call f, int64_t steps, const int64_t *given, const int64_t *args, int64_t *result, Report *out) {
     Run *run = &HEAP->run;
     run->given = given;
-    run->steps = steps, run->call++;
+    run->steps = steps, run->place = -1, run->call++;
 #ifdef __wasm__
     void *stack;
     __asm__("global.get __stack_pointer\nlocal.set %0" : "=r"(stack));
@@ -4107,7 +4109,7 @@ static void borrow(const int64_t *args, int64_t *result, Run *run) {
         input[1] = VAL(b->width ? b->indices + i * b->width : b->indices);
         input[2] = b->first + (int64_t)i;
         *b->item = i;
-        run->steps = b->steps, run->call++;
+        run->steps = b->steps, run->place = -1, run->call++;
         b->call(input, result + i, run);
     }
 }

@@ -31,6 +31,7 @@
 - `lerp` reaches both of its ends and stays finite.
 - A `match` that has an enum case twice, as a name and as a text, is reported.
 - A component with two callbacks compiles in every order of its attributes.
+- When an operation such as sorting, formatting or comparing lists runs out of steps in an embedded script, `took too long` names the file and the line of its call.
 
 **Also**
 

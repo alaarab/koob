@@ -680,3 +680,39 @@ fn record_equality_charges_long_inner_lists_even_when_shared() {
         assert!(s.call("same", [1.into()]).unwrap().bool());
     }
 }
+
+/// Whichever operation the steps run out in, the line of its call is named, also from another function or a loop.
+#[test]
+fn an_operation_that_runs_out_of_steps_names_its_line() {
+    let path = std::env::temp_dir().join(format!("{NAME}-long-operation-{}.{NAME}", std::process::id()));
+    // Each of these is line 4 of its function, and the lines before it take almost nothing.
+    let operations = [
+        ("formats", "`${xs}`.length"), ("sorts", "xs.sort().length"), ("sortsBy", "xs.sortBy(x => x.length).length"), ("equal", "(xs == ys ? 1 : 0)"),
+        ("finds", "text.indexOf(\"no such text\")"), ("appends", "(text + other).length"), ("compares", "(text < other ? 1 : 0)"),
+        ("same", "(text == other ? 1 : 0)"), ("reads", "(isInt(digits) ? 1 : 0)"), ("digests", "hash(xs) % 2"),
+    ];
+    let mut code = String::from("type All = { xs: string[], ys: string[], text: string, other: string, digits: string }\n\
+        function all(n: int): All { let xs: string[] = []; for (let i = 0; i < n; i++) xs.push(\"item \" + (n - i)); return { xs: xs, ys: xs, text: \"a\".repeat(n), other: \"a\".repeat(n), digits: \"1\".repeat(n) } }\n");
+    let mut lines = vec![];
+    for (name, operation) in operations {
+        let first = code.lines().count() + 1;
+        code += &format!("function {name}(a: All, n: int): int {{\n  const {{ xs, ys, text, other, digits }} = a\n  const few = \"ab\" + n\n  const k = {operation}\n  return k + few.length\n}}\n\
+            function {name}Inside(a: All, n: int): int {{\n  return {name}(a, n) + 1\n}}\n");
+        lines.push((name, first + 3));
+    }
+    std::fs::write(&path, &code).unwrap();
+    let mut s = Script::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    s.limit = 1 << 30;
+    let made = s.call("all", [20_000.into()]).unwrap();
+    // Nothing is shared in this one, so comparing its lists looks at every item.
+    let all = s.restore(&made.save().unwrap()).unwrap();
+    for (name, line) in lines {
+        for name in [name.to_string(), format!("{name}Inside")] {
+            // Its loop over the keys takes a step for each item, and a loop names the start of its function.
+            s.limit = if name.starts_with("sortsBy") { 20_100 } else { 60 };
+            let why = s.call(&name, [all.clone(), 1.into()]).err().unwrap_or_else(|| panic!("{name} took too few steps"));
+            assert!(why.ends_with(&format!(":{line}: took too long")), "{name} should name line {line}: {why}");
+        }
+    }
+}

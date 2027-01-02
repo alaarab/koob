@@ -176,6 +176,12 @@ pub enum Site {
     Inside(u32, u32),
 }
 pub const NO_CALL: u32 = u32::MAX;
+/// Runtime functions that take steps if they have much to do. Code with a step limit says where it is before it calls one.
+pub const TAKE_STEPS: [&str; 27] = [
+    "append", "concat", "expect_values", "file_exists", "find", "hash_list", "hash_text", "insert", "is_int", "list_eq", "list_same", "parse_int",
+    "parse_int_or", "remove", "reverse", "rows_eq", "show", "slice", "slice_list", "sort", "sort_by", "text_cmp", "text_eq", "text_file",
+    "list_files", "read_file", "write_file",
+];
 
 impl Locs {
     fn profiling(&self) -> bool {
@@ -418,6 +424,8 @@ pub struct Lower<'p, 'a> {
     given: Option<&'p HashMap<usize, i64>>,
     file: usize,
     here: u32,
+    /// The line of what is being lowered, for operations that can run out of steps.
+    line: u32,
     origins: Vec<u32>,
     regs: Vec<bool>,
     code: Vec<Inst>,
@@ -526,7 +534,7 @@ fn literal_operands_are_checked_once() {
 impl<'p, 'a> Lower<'p, 'a> {
     fn new(p: &'p Program<'a>, locs: &'p mut Locs, file: usize, ret: Ty) -> Self {
         Lower {
-            p, locs, file, ret, given: None, here: 0, origins: vec![], refs: &[], regs: vec![], code: vec![], live: vec![], params: 0, loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
+            p, locs, file, ret, given: None, here: 0, line: 0, origins: vec![], refs: &[], regs: vec![], code: vec![], live: vec![], params: 0, loops: vec![], head: None, left: vec![], movable: vec![], moved: vec![], lent: vec![],
         }
     }
     pub fn func(p: &'p Program<'a>, locs: &'p mut Locs, i: usize) -> Body {
@@ -614,7 +622,8 @@ impl<'p, 'a> Lower<'p, 'a> {
             _ => name,
         };
         let r = self.reg(float);
-        self.emit(Inst::Runtime(Some(r), name, args, NO_CALL));
+        let site = self.place_of(name);
+        self.emit(Inst::Runtime(Some(r), name, args, site));
         if !float || !self.p.single {
             return r;
         }
@@ -630,10 +639,14 @@ impl<'p, 'a> Lower<'p, 'a> {
         }
         self.round(r)
     }
+    /// Only scripts have a step limit. In a program of its own the place of a call is for the list of calls.
+    fn place_of(&mut self, name: &str) -> u32 {
+        if self.locs.1.is_none() && self.line != 0 && TAKE_STEPS.contains(&name) { self.loc(self.line) } else { NO_CALL }
+    }
     fn run(&mut self, name: &'static str, args: Vec<R>) {
         // A release has no result register. Keep the line that gives the value back
         // before inlining can make the outer call look like its only location.
-        let site = if name == "release" && self.locs.profiling() { self.here } else { NO_CALL };
+        let site = if name == "release" && self.locs.profiling() { self.here } else { self.place_of(name) };
         self.emit(Inst::Runtime(None, name, args, site));
     }
     fn bin(&mut self, op: Bin, a: R, b: R, loc: u32) -> R {
@@ -997,6 +1010,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         self.emit(if ends { Inst::Break } else { Inst::Continue });
     }
     fn stmt(&mut self, s: &'p Stmt) {
+        self.line = s.line;
         if self.locs.profiling() {
             self.here = self.loc(s.line);
         }
@@ -1688,7 +1702,7 @@ impl<'p, 'a> Lower<'p, 'a> {
         assert!(fits || v.ty == Ty::Never, "internal compiler error on line {}: expected registers for {:?}, got {:?} for {:?}", e.line, ty, v.regs, v.ty);
     }
     fn expr(&mut self, e: &'p Expr, want: Ty) -> Val {
-        let old = self.here;
+        let old = (self.here, std::mem::replace(&mut self.line, e.line));
         if self.locs.profiling() {
             self.here = self.loc(e.line);
         }
@@ -1707,7 +1721,7 @@ impl<'p, 'a> Lower<'p, 'a> {
                 v = self.into_text(v);
             }
         }
-        self.here = old;
+        (self.here, self.line) = old;
         self.check_regs(e, want, &v);
         if v.ty == Ty::Never && want != Ty::Unit {
             // Code after this never runs, but it still needs registers to name.

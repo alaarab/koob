@@ -624,13 +624,16 @@ static COLD _Noreturn void too_much(void) {
 STATE char *region_ready;
 #endif
 #ifdef OWN
-// How many addresses each thread's own heap has. Rounds that need more run on one core.
-static size_t own_room(void) {
+// How many addresses each thread's own heap has. All of them together have as many as the program may use. Rounds that need more run on
+// one core. `configure_helpers` finds this out once, because the heaps are there from then on.
+STATE size_t own_room;
+static COLD void share_room(int threads) {
     if (!region_limit) region_limit = most_memory();
-    return region_limit < (size_t)1 << 32 ? region_limit : (size_t)1 << 32;
+    size_t each = region_limit / threads & ~(size_t)0xffff;
+    own_room = each < (size_t)1 << 32 ? each : (size_t)1 << 32;
 }
 static COLD void own_grow(size_t need) {
-    size_t room = own_room();
+    size_t room = own_room;
     if (!own.region) {
 #ifdef _WIN32
         char *at = VirtualAlloc(NULL, room, MEM_RESERVE, PAGE_READWRITE);
@@ -662,10 +665,10 @@ static void own_empty(void) {
     own.region_next = own.region;
     own.live = 0;
 }
-// After a loop. What took much memory gives it back.
+// After a loop, or rounds that failed. What took much memory gives it back, and much is less if the program may not use a lot.
 static void own_done(void) {
-    size_t used = own.region_next - own.region;
-    if (used < (size_t)64 << 20) return;
+    size_t used = own.region_next - own.region, keep = own_room / 8 < (size_t)64 << 20 ? own_room / 8 : (size_t)64 << 20;
+    if (used <= keep) return;
     own_empty();
 #ifdef _WIN32
     if (VirtualFree(own.region, own.region_end - own.region, MEM_DECOMMIT)) own.region_end = own.region;
@@ -2586,7 +2589,8 @@ static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to, int a
 #ifdef CHECK_MEMORY
         if (!code && own.live) fprintf(stderr, "%lld values were left in the memory of a core\n", (long long)own.live), _exit(99);
 #endif
-        if (code) own_empty();
+        // First give back what it took: `own_empty` forgets how much that was.
+        if (code) own_done(), own_empty();
     }
 #endif
     if (code == STACK) after_overflow();
@@ -2609,6 +2613,9 @@ static int direct(Rounds rounds, Slot *args, int64_t n, int64_t m, int64_t from,
     }
     if (!in_rounds) {
         int code = try_rounds(rounds, args, from, to, alone);
+#ifdef OWN
+        if (alone) own_done();
+#endif
         if (!code) return 1;
         if (code == TIMEOUT) rt_fail(code, fail_loc);
     }
@@ -2711,6 +2718,9 @@ static COLD void configure_helpers(void) {
     const char *most = getenv("MAX_CORES");
     int64_t n = most ? atoi(most) : core_count();
     helper_limit = n <= 1 ? 0 : n > MAX_HELPERS ? MAX_HELPERS : (int)n - 1;
+#ifdef OWN
+    share_room(helper_limit + 1);
+#endif
     // The tests do this, with pieces of one round.
     share_all = getenv("SHARE_ALL") != NULL;
 }

@@ -104,9 +104,9 @@ fn job(seed: u64) -> (String, Vec<Value>) {
             5 => write!(out, "{:?} ", s.call("wrong", [5.into()])).unwrap(),
             6 => {
                 // The thread sanitizer crashes itself when more than 65,536 functions call each other.
-                // Each of these calls takes 64 bytes of a stack of 2 MB, so 30,000 of them only just fit.
+                // Each of these calls takes 64 bytes of a stack of 2 MB. This many leave room, but not if a call takes 16 bytes more.
                 let checked = std::env::var_os("CHECKED").is_some();
-                s.limit = if checked { 20_000 } else { s.limit };
+                s.limit = if checked { 25_000 } else { s.limit };
                 let e = s.call("deep", [0.into()]).unwrap_err();
                 assert!(e.contains(if checked { "took too long" } else { "ran out of stack" }), "{e}");
                 s.limit = 100_000_000;

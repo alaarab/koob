@@ -1263,7 +1263,7 @@ function main() uses Console {
                 most = used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
                 seen[how, cores] = (out, p.returncode, most >> 20)
         assert len({r[:2] for r in seen.values()}) == 1 and seen["built", "1"][1] == 0, seen
-        assert all(r[2] < 700 for r in seen.values()), seen
+        assert all(r[2] < 600 for r in seen.values()), seen
         if os.environ.get("SHOW_MEMORY"): print(seen)
 
 

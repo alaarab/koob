@@ -406,6 +406,16 @@ impl Library {
             .args(["-O3", "-std=gnu11", "-ffp-contract=off", "-fno-math-errno", "-fno-strict-aliasing",
                    "-fno-omit-frame-pointer", "-fPIC", "-shared", "-nostdlib", "-x", "c", "-", "-o", "/proc/self/fd/1"])
             .stdin(Stdio::piped()).stdout(file.try_clone().ok()?).stderr(if cfg!(test) { Stdio::inherit() } else { Stdio::null() }).spawn().ok()?;
+        // Small loops in loops can keep clang busy for days. This sets the limit after the start, as a start that runs code of ours first would
+        // have to mark all memory of the game as shared, and the next writes to it would take long.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let (id, mut most) = (child.id() as libc::pid_t, std::mem::zeroed::<libc::rlimit>());
+            if libc::prlimit(id, libc::RLIMIT_CPU, std::ptr::null(), &mut most) == 0 {
+                most.rlim_cur = (crate::objects::patience() as libc::rlim_t).min(most.rlim_max);
+                libc::prlimit(id, libc::RLIMIT_CPU, &most, std::ptr::null_mut());
+            }
+        }
         let mut input = child.stdin.take()?;
         let sent = input.write_all(header().as_bytes()).and_then(|_| input.write_all(source.as_bytes()));
         drop(input);

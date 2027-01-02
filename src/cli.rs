@@ -322,8 +322,8 @@ fn clang(args: &[&str], source: &Path) -> bool {
     start_clang(std::process::Command::new(clang_name()).args(SHARED).arg(source).args(args))
 }
 fn start_clang(c: &mut std::process::Command) -> bool {
-    match c.status() {
-        Ok(s) => s.success(),
+    match objects::clang(c) {
+        Ok(end) => end != objects::Clang::Failed,
         Err(e) => {
             println!("could not start {}, which this command needs: {e}", clang_name());
             false

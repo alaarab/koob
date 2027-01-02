@@ -22,6 +22,10 @@ function total(v: int[]): int { let t = 0; for (const x of v) t = (t * 7 + x) % 
 function score(all: Unit[]): int { let t = 0; for (const u of all) t = (t * 5 + u.hp + total(u.bag)) % 100003; return t }
 function tell(n: int, k: int): int uses Console { const v = numbers(n, k); console.log(n, total(v)); return v.length }
 function text(n: int, k: int): int { let s = ""; for (const x of numbers(n, k)) s += `${x} `; return s.length }
+function sized(n: int, k: int): int { return total(numbers(n, k)) }
+function pass(n: int, k: int): int { return sized(n, k) + sized(k % 7, 3) }
+function grow(v: int[], k: int): int { let own = v; own.push(k); own[0] = k; return total(own) }
+function either(v: int[], w: int[], k: int): int { return k % 2 == 0 ? grow(v, k) : grow(w, k) }
 function hit(ref all: Unit[], k: int) { for (const u of all) { if (u.hp % 3 == k % 3) { u.hp -= k % 5; u.bag.push(k) } } }
 """
 INTS = "v w".split()
@@ -76,6 +80,10 @@ def loop(k):
         f"t += {call}", f"t += {call}\n u += i % 3", f"const s = {call}\n if (s > best) best = s", f"best = Math.max(best, {call})\n u += 1", f"if (i % 4 == 1) continue\n t += {call}",
         f"let own = numbers(i % 9, k)\n own.push({call})\n t += total(own)", f"let own = [[i], [k, i]]\n own[i % 2].push({call})\n for (const row of own) t += total(row)",
         f"t += total(picks([i, 7, k + 20], i % 9, k))", f"const s = total(picks(START[0], 5, i))\n if (s > best) best = s",
+        # These get a number from outside only to pass it on. It has one value or another.
+        f"t += sized(size, i)", f"t += pass(size, i) + {call}", f"const s = pass(size, i)\n if (s > best) best = s", f"t += pass(size, i) + grow(START[0], i)",
+        # The same with a list, which all rounds would use.
+        f"t += grow(some, i) + sized(size, i)", f"t += either(some, xs, i)", f"t += total(some) + pass(size, i)",
         # These use a list from outside, or leave something for the next round.
         f"t += total(xs) + {call}", f"xs.push({call} % 50)\n t += xs.length", f"kept = numbers(i % 5, k)\n t += {call}", f"let own = xs\n own.push({call})\n t += total(own)",
         f"t = mix(t, {call})", f"const s = all[i % all.length]\n t += total(s.bag) + {call}", f"rest = [rest[0] + 1]\n t += {call}", f"t += {call}\n if (t > 90000) break",
@@ -97,6 +105,20 @@ def run(*cmd, **env):
         sys.exit(f"{keep} never ends with {env}")
 
 
+# A size that is only passed on must not keep the rounds on one core, and a list has to.
+with tempfile.TemporaryDirectory() as d:
+    path = pathlib.Path(d) / f"p.{pathlib.Path(compiler).name}"
+    for what, value, want in ("number", "k > 1 ? 12 : 30", True), ("list", "k > 1 ? [k] : [3, k]", False):
+        kind = "int" if want else "int[]"
+        made = "numbers(a, b)" if want else "[...a, b]"
+        path.write_text(HEAD + f"""function work(a: {kind}, b: int): int {{ let out = {made}; for (let i = 0; i < 9; i++) out.push(i * b); return total(out) }}
+function all(a: {kind}): int {{ let t = 0; for (let i = 0; i < 500; i++) t += work(a, i); return t }}
+function main() uses Console {{ for (let k = 0; k < 3; k++) console.log(all({value})) }}
+""")
+        shown = run(compiler, "run", path, SHOW_CODE="1", SHARE_ALL="1", MAX_CORES="4")
+        assert shown.returncode == 0 and ("alone: true" in shown.stderr) == want, (what, shown.returncode, shown.stderr[-2000:])
+        assert shown.stdout == run(compiler, "run", path, SKIP_OPTIMIZER="1").stdout, what
+
 enough = Enough(seconds, programs=20, alone=10, built=2)
 count = alone = built = failed = checked = 0
 with tempfile.TemporaryDirectory() as d:
@@ -117,6 +139,8 @@ with tempfile.TemporaryDirectory() as d:
   const n = {rnd.choice([1, 20, 90])}
   let [t, u, best] = [0, 0, {rnd.choice([0, 500, 2000])}]
   for (let k = 0; k < 3; k++) {{
+    const size = k == 1 ? n : 12
+    const some = k == 1 ? xs : all[0].bag
     {loops}
     xs = xs.slice(0, 9)
   }}

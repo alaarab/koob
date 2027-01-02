@@ -678,6 +678,11 @@ static inline Obj *rt_alloc(uint64_t payload, const Desc *d, int64_t unit) {
         if (__builtin_expect(n > (size_t)(h->region_end - h->region_next), 0)) region_grow(n);
         f = (Free *)h->region_next;
         h->region_next += n;
+#if !defined(HOSTED) && !defined(CHECK_MEMORY)
+        // Blocks that are a power of two apart share the same few places in the cache, and the rows of a table would push
+        // each other out. One line in between spreads them. Nothing walks over the blocks of an executable.
+        if (k >= 11 && h->region_end - h->region_next >= 64) h->region_next += 64;
+#endif
     }
     Obj *o = (Obj *)f;
     ALLOW(o, (size_t)1 << k);
@@ -1012,10 +1017,19 @@ static Obj *text_new(int64_t len) {
     o->len = len;
     return o;
 }
+// Most pieces are short, and a call of memcpy takes longer than copying them.
+static inline void copy_piece(char *to, const char *from, int64_t n) {
+    if (n == 1) *to = *from;
+    else if (n > 32) memcpy(to, from, n);
+    else if (n >= 16) memcpy(to, from, 16), memcpy(to + n - 16, from + n - 16, 16);
+    else if (n >= 8) memcpy(to, from, 8), memcpy(to + n - 8, from + n - 8, 8);
+    else if (n >= 4) memcpy(to, from, 4), memcpy(to + n - 4, from + n - 4, 4);
+    else if (n) to[0] = from[0], to[n / 2] = from[n / 2], to[n - 1] = from[n - 1];
+}
 static int64_t text_from(const char *s, int64_t len) {
     if (len == 0) return VAL(&rt_empty);
     Obj *o = text_new(len);
-    memcpy(BYTES(o), s, len);
+    copy_piece(BYTES(o), s, len);
     return VAL(o);
 }
 // A script pays for complete blocks of 256 bytes, also for those of the text before, unless
@@ -1036,15 +1050,6 @@ static inline void charge(Heap *h, int64_t n) {
     if (h == &first) return;
 #endif
     if ((h->run.steps -= n) < 0) rt_fail(TIMEOUT, -1);
-}
-// Most pieces are short, and a call of memcpy takes longer than copying them.
-static inline void copy_piece(char *to, const char *from, int64_t n) {
-    if (n == 1) *to = *from;
-    else if (n > 32) memcpy(to, from, n);
-    else if (n >= 16) memcpy(to, from, 16), memcpy(to + n - 16, from + n - 16, 16);
-    else if (n >= 8) memcpy(to, from, 8), memcpy(to + n - 8, from + n - 8, 8);
-    else if (n >= 4) memcpy(to, from, 4), memcpy(to + n - 4, from + n - 4, 4);
-    else if (n) to[0] = from[0], to[n / 2] = from[n / 2], to[n - 1] = from[n - 1];
 }
 static inline int64_t concat_new(int64_t x, int64_t y, int64_t len) {
     Obj *a = OBJ(x), *b = OBJ(y), *o = text_new(len + (a->count == 1 ? a->len : 0));
@@ -1091,16 +1096,31 @@ RT int64_t rt_concat(int64_t x, int64_t y) {
     a->len = len;
     return x;
 }
+// Most texts that are compared are names and words. Two reads that may overlap see all of a short one, without a call.
+static inline int same_bytes(const char *a, const char *b, int64_t n) {
+    if (n > 16) return memcmp(a, b, n) == 0;
+    if (n >= 8) {
+        uint64_t p, q, r, s;
+        memcpy(&p, a, 8), memcpy(&q, b, 8), memcpy(&r, a + n - 8, 8), memcpy(&s, b + n - 8, 8);
+        return ((p ^ q) | (r ^ s)) == 0;
+    }
+    if (n >= 4) {
+        uint32_t p, q, r, s;
+        memcpy(&p, a, 4), memcpy(&q, b, 4), memcpy(&r, a + n - 4, 4), memcpy(&s, b + n - 4, 4);
+        return ((p ^ q) | (r ^ s)) == 0;
+    }
+    return n == 0 || (a[0] == b[0] && a[n >> 1] == b[n >> 1] && a[n - 1] == b[n - 1]);
+}
 RT int64_t jit_text_eq(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
-    return a == b || (a->len == b->len && memcmp(BYTES(a), BYTES(b), a->len) == 0);
+    return a == b || (a->len == b->len && same_bytes(BYTES(a), BYTES(b), a->len));
 }
 RT int64_t rt_text_eq(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
     if (a->len != b->len) return 0;
     if (a->len == 1) return *BYTES(a) == *BYTES(b);
     work(a->len / 8);
-    return a == b || memcmp(BYTES(a), BYTES(b), a->len) == 0;
+    return a == b || same_bytes(BYTES(a), BYTES(b), a->len);
 }
 static inline int64_t compare_text(int64_t x, int64_t y) {
     Obj *a = OBJ(x), *b = OBJ(y);
@@ -2178,12 +2198,19 @@ RT double rt_noise(int64_t n) { return ((uint64_t)rt_hash_int(0, n) >> 11) * 0x1
 // Where keys were found before. A position in here is only a guess, because the map may have
 // changed or be another one, so it counts only if the key really is there. Keys are found
 // in many maps at once, and small ones don't need this.
-#define GUESSES 4096
+// Each thread has a table, and it takes that much of the thread's stack. Only an executable, which
+// makes its own threads, can spend more on it.
+#if defined(HOSTED) || defined(__wasm__)
+#define GUESS_BITS 12
+#else
+#define GUESS_BITS 14
+#endif
+#define GUESSES (1 << GUESS_BITS)
 #define GUESS_FROM 32
 static LOCAL uint32_t guesses[GUESSES];
 static inline uint32_t *guess(int64_t keys, uint64_t h) {
     h = (h ^ (uint64_t)keys >> 4) * 0x9e3779b97f4a7c15u;
-    return &guesses[h >> 52];
+    return &guesses[h >> (64 - GUESS_BITS)];
 }
 static inline uint64_t quick_hash(Obj *o) {
     const char *s = BYTES(o);

@@ -1055,7 +1055,7 @@ def in_pieces():
         write()
         assert (changed := build()) == 1, changed
         # A function more changes its own piece and perhaps where one ends.
-        funcs[10] = "function more(n: int): int { return n * 5 % 77 }\n" + funcs[10].replace("return n > 0", "return more(n) > 200")
+        funcs[10] = "function more(n: int): int { return n * 5 % 77 }\n" + funcs[10].replace("return n > 0", "return more(n) > 0")
         write()
         assert 1 <= (changed := build()) <= 4, changed
         # A type changes in one file, and others use it: the order of its fields, what they are, and how many.
@@ -1518,6 +1518,7 @@ for e in sorted((root / "examples").iterdir()):
 # At the minimum of 60 random programs these both produce just three overflows.
 for s in (32, 115):
     jobs[f"counting loop coverage {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_counts.py", compiler, s, 0).strip()
+jobs[f"limits of an int {seed}"] = lambda: run(sys.executable, "tests/fuzz_bounds.py", compiler, seed, seconds).strip()
 jobs[f"loops that count {seed}"] = lambda: run(sys.executable, "tests/fuzz_counts.py", compiler, seed, seconds).strip()
 jobs[f"small choices {seed}"] = lambda: run(sys.executable, "tests/fuzz_choices.py", compiler, seed, seconds).strip()
 jobs[f"order and names {seed}"] = lambda: run(sys.executable, "tests/fuzz_order.py", compiler, seed, seconds).strip()

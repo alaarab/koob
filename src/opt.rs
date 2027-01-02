@@ -15,8 +15,12 @@ use std::rc::Rc;
 
 #[path = "field_ranges.rs"]
 mod fields;
+#[path = "halves.rs"]
+mod halves;
 #[path = "neighbors.rs"]
 mod neighbors;
+#[path = "short.rs"]
+mod short;
 
 /// The number of a value.
 type V = u32;
@@ -50,11 +54,15 @@ const NO_EFFECT: [&str; 4] = ["list_eq", "rows_eq", "hash_list", "last"];
 /// Optimizes all of a program's functions, and leaves out the ones that no code calls any
 /// more. `needed` says which have to stay.
 pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body], needed: impl Fn(usize) -> bool, share: bool) -> (Vec<Body>, Vec<usize>) {
-    let (mut bodies, funcs) = with_memo(p, locs, funcs, bodies, tests, needed, share, None, |_, _| false);
+    let (mut bodies, funcs) = all(p, locs, funcs, bodies, tests, needed, share, None, |_, _| false, share);
     // Only native executables get a second version of a relative window.
     // Live code expands short loops directly while emitting instructions.
     if share && std::env::var_os("SKIP_OPTIMIZER").is_none() {
         bodies.iter_mut().for_each(neighbors::relative);
+        bodies.iter_mut().for_each(halves::constants);
+        let all: usize = bodies.iter().map(|b| size(&b.code)).sum();
+        let mut left = (10 * SMALL).max(all / 8);
+        bodies.iter_mut().for_each(|b| short::lists(b, &mut left));
     }
     (bodies, funcs)
 }
@@ -62,6 +70,15 @@ pub fn program(p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>,
 pub fn with_memo(
     p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body],
     needed: impl Fn(usize) -> bool, share: bool, memo: Option<&HashSet<usize>>, separate: impl Fn(usize, &Body) -> bool,
+) -> (Vec<Body>, Vec<usize>) {
+    all(p, locs, funcs, bodies, tests, needed, share, memo, separate, false)
+}
+
+/// With `deep`, the whole program is known and may take longer to build.
+#[allow(clippy::too_many_arguments)]
+fn all(
+    p: &Program, locs: &mut Locs, funcs: &[usize], bodies: Vec<Body>, tests: &mut [Body],
+    needed: impl Fn(usize) -> bool, share: bool, memo: Option<&HashSet<usize>>, separate: impl Fn(usize, &Body) -> bool, deep: bool,
 ) -> (Vec<Body>, Vec<usize>) {
     // The tests compare each random program with what it does without this.
     if std::env::var_os("SKIP_OPTIMIZER").is_some() {
@@ -72,6 +89,7 @@ pub fn with_memo(
     let mut bodies: Vec<Option<Body>> = bodies.into_iter().map(Some).collect();
     let mut done: Vec<Option<Body>> = bodies.iter().map(|_| None).collect();
     let mut in_order = vec![];
+    let (mut known, mut found) = (Known::default(), Map::default());
     // What a function calls comes before it, except in a circle.
     for start in 0..bodies.len() {
         let mut todo = vec![(start, false)];
@@ -84,7 +102,11 @@ pub fn with_memo(
                 if !(share && needed(funcs[k]) && many_calls(&b.code)) {
                     inline(&mut b, locs, &|f| at.get(&f).filter(|&&k| small[k]).and_then(|&k| done[k].as_ref()));
                 }
-                body(p, &mut b);
+                let mut f = body_with(p, &mut b, deep.then_some(&known), &[]);
+                if let Some(r) = f.returned.take().filter(|r| r.iter().all(|r| r.0 <= r.1)) {
+                    known.returns.insert(funcs[k], r);
+                }
+                found.insert(k, f);
                 // A call passing and returning a whole record can cost more
                 // than the handler. Only standalone programs get the extra
                 // allowance. In an embedded script every remaining call
@@ -114,6 +136,9 @@ pub fn with_memo(
     }
     // Loops change last, because the walk above doesn't know the instructions this adds.
     let order: Vec<usize> = in_order.iter().copied().filter(|&k| keep.contains(&funcs[k])).collect();
+    if deep && tests.is_empty() {
+        from_callers(p, funcs, &order, &mut done, &needed, &known, found);
+    }
     let plain = if share { cores::plain(order.iter().map(|&k| (funcs[k], done[k].as_ref().unwrap()))) } else { Default::default() };
     let first = p.funcs.len();
     let mut chunks = vec![];
@@ -312,13 +337,80 @@ fn thread_miss(before: &[Inst], body: &mut [Inst]) {
 }
 
 fn body(p: &Program, b: &mut Body) {
+    body_with(p, b, None, &[]);
+}
+/// `given` has the numbers that the parameters can be, if all callers are known.
+fn body_with(p: &Program, b: &mut Body, known: Option<&Known>, given: &[Range]) -> Found {
     let code = std::mem::take(&mut b.code);
-    let mut o = Opt::new(p, std::mem::take(&mut b.regs), b.params);
-    o.fields = fields::infer(&code, o.regs.len(), b.params);
-    b.code = o.block(code);
+    let (params, size) = (b.params, size(&code));
+    let start = |regs: Vec<bool>| {
+        let mut o = Opt::new(p, regs, params);
+        for (r, &range) in given.iter().enumerate() {
+            let v = o.get(r as R);
+            o.range[v as usize] = range;
+        }
+        if known.is_some() {
+            (o.known, o.left) = (known, 8 * size);
+        }
+        o
+    };
+    let mut o = start(std::mem::take(&mut b.regs));
+    o.fields = fields::infer(&code, o.regs.len(), b.params, given);
+    if known.is_some() {
+        let (regs, left) = (o.regs.clone(), o.left);
+        b.code = o.block(code.clone());
+        // Nothing is known about the numbers of a parameter that the caller didn't tell.
+        o.seen.resize(o.regs.len(), NEVER);
+        for r in 0..b.params {
+            join(&mut o.seen[r], given.get(r).copied().unwrap_or(ANY));
+        }
+        let mut fields = std::mem::take(&mut o.fields);
+        if fields::steps(&mut fields, &code, &o.seen) {
+            o = start(regs);
+            (o.fields, o.left) = (fields, left);
+            b.code = o.block(code);
+        }
+    } else {
+        b.code = o.block(code);
+    }
     b.regs = o.regs;
     b.new_origins();
     remove_unused(b);
+    o.found
+}
+
+/// Goes from the callers to what they call, and tells each function which numbers it is called with.
+fn from_callers(p: &Program, funcs: &[usize], order: &[usize], done: &mut [Option<Body>], needed: impl Fn(usize) -> bool, known: &Known, mut found: Map<usize, Found>) {
+    // How many functions that call this one are still to come. In a circle that never gets to zero.
+    let mut callers: Map<usize, usize> = Map::default();
+    let called = |b: &Body| {
+        let mut all = vec![];
+        calls(&b.code, &mut |f| all.push(f));
+        all.sort_unstable();
+        all.dedup();
+        all
+    };
+    for &k in order {
+        called(done[k].as_ref().unwrap()).into_iter().for_each(|f| *callers.entry(f).or_default() += 1);
+    }
+    let mut given: Map<usize, Vec<Range>> = Map::default();
+    for &k in order.iter().rev() {
+        let (f, b) = (funcs[k], done[k].as_mut().unwrap());
+        // The same ones as before, even if nothing calls them any more.
+        let calls = called(b);
+        let all = given.remove(&f).filter(|_| !needed(f) && callers.get(&f) == Some(&0));
+        // Nothing calls it with these numbers if the code that does can't be reached.
+        if let Some(all) = all.filter(|g| g.len() == b.params && g.iter().all(|g| g.0 <= g.1) && g.iter().any(|&g| g != ANY)) {
+            let now = body_with(p, b, Some(known), &all);
+            found.insert(k, now);
+        }
+        for (f, now) in found.remove(&k).unwrap_or_default().given {
+            join_all(given.entry(f).or_insert_with(|| vec![NEVER; now.len()]), now);
+        }
+        for f in calls {
+            *callers.get_mut(&f).unwrap() -= 1;
+        }
+    }
 }
 
 // ---- Walking over instructions ----
@@ -859,6 +951,32 @@ struct Opt<'p, 'a> {
     memory: Map<Spot, u32>,
     states: u32,
     fields: fields::Fields,
+    /// What is known about other functions. Only a build of an executable takes the time for it.
+    known: Option<&'p Known>,
+    /// All numbers that each register got since the loop around it began.
+    seen: Vec<Range>,
+    /// How many instructions may still be looked at a second time.
+    left: usize,
+    found: Found,
+}
+
+/// The numbers that functions return, as far as they have been looked at.
+#[derive(Default)]
+struct Known {
+    returns: Map<usize, Vec<Range>>,
+}
+/// The numbers that a function gives to others, and those that it returns.
+#[derive(Clone, Default)]
+struct Found {
+    given: Map<usize, Vec<Range>>,
+    returned: Option<Vec<Range>>,
+}
+const NEVER: Range = (i64::MAX, i64::MIN);
+fn join(a: &mut Range, b: Range) {
+    *a = (a.0.min(b.0), a.1.max(b.1));
+}
+fn join_all(a: &mut [Range], b: impl IntoIterator<Item = Range>) {
+    a.iter_mut().zip(b).for_each(|(a, b)| join(a, b));
 }
 
 /// What a register gets inside a loop.
@@ -873,6 +991,7 @@ enum Def {
     Less(R, R, bool),
     Len,
     Unique(R),
+    Push(R),
     Remove(R),
     Load,
     Other,
@@ -892,12 +1011,13 @@ impl<'p, 'a> Opt<'p, 'a> {
             descs: Map::default(), less: HashSet::default(),
             mine: HashSet::default(), unique: Map::default(), shares: 0,
             facts: vec![], memory: Map::default(), states: 0, fields: fields::Fields::default(),
+            known: None, seen: vec![], left: 0, found: Found::default(),
         };
         // The first value stands for a register that holds nothing yet.
         o.value();
         for r in 0..params as R {
             let v = o.value();
-            o.set(r, v);
+            o.put(r, v);
         }
         o
     }
@@ -914,6 +1034,16 @@ impl<'p, 'a> Opt<'p, 'a> {
         self.regs.len() as R - 1
     }
     fn set(&mut self, r: R, v: V) {
+        if self.known.is_some() {
+            if self.seen.len() <= r as usize {
+                self.seen.resize(self.regs.len(), NEVER);
+            }
+            join(&mut self.seen[r as usize], self.range[v as usize]);
+        }
+        self.put(r, v);
+    }
+    /// The same, where nothing is written: after a branch, or on the way into a loop.
+    fn put(&mut self, r: R, v: V) {
         let old = self.now[r as usize];
         if old != v {
             self.changed.push((r, old));
@@ -1184,9 +1314,16 @@ impl<'p, 'a> Opt<'p, 'a> {
                         self.mine.remove(&self.get(a));
                     }
                 }
+                let mut known = None;
+                if let Some(k) = self.known {
+                    let now: Vec<Range> = args.iter().map(|&a| self.range[self.get(a) as usize]).collect();
+                    join_all(self.found.given.entry(f).or_insert_with(|| vec![NEVER; now.len()]), now);
+                    known = k.returns.get(&f).filter(|k| k.len() == outs.len());
+                }
                 let args = args.into_iter().map(|a| self.best(a)).collect();
-                for &r in &outs {
+                for (k, &r) in outs.iter().enumerate() {
                     let v = self.value();
+                    self.range[v as usize] = known.map_or(ANY, |n| n[k]);
                     self.set(r, v);
                 }
                 out.push(Inst::Call(outs, f, args, site));
@@ -1205,7 +1342,13 @@ impl<'p, 'a> Opt<'p, 'a> {
             }
             // These come after this walk.
             Inst::Cores { .. } | Inst::Wide { .. } | Inst::Rounds(..) | Inst::Until(..) | Inst::Spent(..) | Inst::Borrow(..) | Inst::Settle(..) | Inst::Stack { .. } => unreachable!(),
-            Inst::Return(v) => out.push(Inst::Return(v.into_iter().map(|r| self.best(r)).collect())),
+            Inst::Return(v) => {
+                if self.known.is_some() {
+                    let now: Vec<Range> = v.iter().map(|&r| self.range[self.get(r) as usize]).collect();
+                    join_all(self.found.returned.get_or_insert_with(|| vec![NEVER; now.len()]), now);
+                }
+                out.push(Inst::Return(v.into_iter().map(|r| self.best(r)).collect()));
+            }
         }
     }
     fn int(&mut self, n: i64) -> V {
@@ -1232,6 +1375,15 @@ impl<'p, 'a> Opt<'p, 'a> {
             return self.give(out, r, v, Inst::Bin(op, r, a, b, loc));
         }
         let ((al, ah), (bl, bh)) = (self.range[x as usize], self.range[y as usize]);
+        // An earlier look found out that this one can't fail. What it gives is still worth knowing.
+        let (op, sure) = match op {
+            Bin::AddFast => (Bin::Add, true),
+            Bin::SubFast => (Bin::Sub, true),
+            Bin::MulFast => (Bin::Mul, true),
+            Bin::DivFast => (Bin::Div, true),
+            Bin::RemFast => (Bin::Rem, true),
+            op => (op, false),
+        };
         if matches!(op, Bin::Eq | Bin::Ne | Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge) {
             let less = |a: V, b: V| self.is_less(a, b);
             // Whether a < b and whether a == b, if that is known.
@@ -1264,7 +1416,7 @@ impl<'p, 'a> Opt<'p, 'a> {
         // Neither backend should have to find out that something always fails.
         let checked = [i64::checked_add, i64::checked_sub, i64::checked_mul, i64::checked_div, i64::checked_rem];
         let by_zero = matches!(op, Bin::Div | Bin::Rem) && (bl, bh) == (0, 0);
-        if by_zero || al == ah && bl == bh && checked.get(op as usize).is_some_and(|f| f(al, bl).is_none()) {
+        if !sure && (by_zero || al == ah && bl == bh && checked.get(op as usize).is_some_and(|f| f(al, bl).is_none())) {
             let (code, at) = (self.reg(false), self.reg(false));
             out.push(Inst::Int(code, ARITHMETIC));
             out.push(Inst::Int(at, loc as i64));
@@ -1292,7 +1444,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 None => (Bin::Mul, Bin::Mul, if al >= 0 && bl >= 0 { (al.saturating_mul(bl), i64::MAX) } else { ANY }),
             },
             Bin::Div | Bin::Rem => {
-                let safe = (bl > 0 || bh < 0) && (al > i64::MIN || bl > -1 || bh < -1);
+                let safe = sure || (bl > 0 || bh < 0) && (al > i64::MIN || bl > -1 || bh < -1);
                 let range = match op {
                     Bin::Div if bl > 0 => wide(|a, b| a / b.max(1)).map(|(l, h)| if al >= 0 { (l.max(0), h) } else { (l, h) }).unwrap_or(ANY),
                     Bin::Rem if bl >= 0 && bh > 0 => (if al >= 0 { 0 } else { al.max(-(bh - 1)) }, if ah <= 0 { 0 } else { ah.min(bh - 1) }),
@@ -1357,6 +1509,12 @@ impl<'p, 'a> Opt<'p, 'a> {
             op => (op, op, ANY),
         };
         let (k1, k2) = if matches!(key, Bin::Add | Bin::Mul | Bin::AddWrap | Bin::MulWrap | Bin::And | Bin::Or | Bin::Xor) && x > y { (y, x) } else { (x, y) };
+        let fast = match fast {
+            Bin::Add if sure => Bin::AddFast,
+            Bin::Sub if sure => Bin::SubFast,
+            Bin::Mul if sure => Bin::MulFast,
+            fast => fast,
+        };
         let v = self.number(Key::Bin(key, k1, k2));
         self.narrow(v, range.0, range.1);
         if self.held(v).is_none() && matches!(fast, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem) {
@@ -1416,6 +1574,10 @@ impl<'p, 'a> Opt<'p, 'a> {
                 let len = self.len(vals[0]);
                 self.made.insert(Key::Len(v), len);
                 self.make_unique(v);
+            }
+            "empty_list" => {
+                let none = self.int(0);
+                self.made.insert(Key::Len(v), none);
             }
             "list" => {
                 self.made.insert(Key::Len(v), vals[1]);
@@ -1523,7 +1685,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 };
                 v
             };
-            self.set(r, v);
+            self.put(r, v);
         }
     }
 
@@ -1570,6 +1732,7 @@ impl<'p, 'a> Opt<'p, 'a> {
                 Inst::Len(r, _) => (r, Def::Len),
                 Inst::Load(r, ..) => (r, Def::Load),
                 Inst::Runtime(Some(r), "unique", ref v, _) => (r, Def::Unique(v[0])),
+                Inst::Runtime(Some(r), "push", ref v, _) => (r, Def::Push(v[0])),
                 Inst::Runtime(Some(r), "remove" | "shorten", ref v, _) => (r, Def::Remove(v[0])),
                 Inst::Store(_, s, _) => {
                     spots.insert(s);
@@ -1635,38 +1798,123 @@ impl<'p, 'a> Opt<'p, 'a> {
             guarded.push(r);
             !shrinks
         });
+        let mut outside = vec![];
         let kept: Vec<R> = stable.into_iter().filter(|&r| guarded.contains(&r) || self.is_unique(self.get(r))).collect();
         if shares {
             self.shares += 1;
         }
 
-        let rounds = self.rounds(&code, &defs);
-        let mut nested = HashSet::new();
-        if rounds.is_some() { nested_writes(&code, &mut nested); }
-        let ranges: Vec<Range> = watch.iter().map(|&r| {
-            if self.regs[r as usize] { ANY } else { self.bounds(r, &defs, rounds.filter(|_| !nested.contains(&r))) }
-        }).collect();
-        for again in [false, true] {
-            for &s in &spots {
-                self.write_spot(s);
+        for &r in &watch {
+            if let Some(n) = self.seen.get_mut(r as usize) {
+                outside.push((r, std::mem::replace(n, NEVER)));
             }
-            for (&r, &range) in watch.iter().zip(&ranges) {
+        }
+        let mut limits = self.limits(&code, &watch, &defs);
+        let enter = |o: &mut Self, limits: &[(Range, i64)]| {
+            for &s in &spots {
+                o.write_spot(s);
+            }
+            for (&r, &(range, longest)) in watch.iter().zip(limits) {
                 if !kept.contains(&r) {
-                    let v = self.value();
-                    self.range[v as usize] = range;
-                    self.set(r, v);
+                    let v = o.value();
+                    o.range[v as usize] = range;
+                    o.put(r, v);
+                    if longest < LONGEST {
+                        let n = o.len(v);
+                        o.range[n as usize] = (0, longest);
+                    }
                 }
             }
-            if !again {
-                let code = code.clone();
-                let (code, ..) = self.aside(&[], |o| {
-                    // Only the loop body knows the entry test succeeded.
-                    for &r in &guarded {
-                        o.make_unique(o.get(r));
+        };
+        for again in [false, true] {
+            let before = self.known.map(|_| self.found.clone());
+            let (new, ..) = self.aside(&[], |o| {
+                enter(o, &limits);
+                // Only the loop body knows the entry test succeeded.
+                for &r in &guarded {
+                    o.make_unique(o.get(r));
+                }
+                o.neighbors(code.clone(), at)
+            });
+            // All that the first look found out is true, so it can set limits for the second one.
+            let size = size(&code);
+            if let Some(before) = before.filter(|_| !again && size <= self.left) {
+                let better = self.limits(&code, &watch, &defs);
+                if better.iter().zip(&limits).any(|(a, b)| a.0.0 > b.0.0 || a.0.1 < b.0.1 || a.1 < b.1) {
+                    self.left -= size;
+                    self.found = before;
+                    for &r in &watch {
+                        if let Some(n) = self.seen.get_mut(r as usize) {
+                            *n = NEVER;
+                        }
                     }
-                    o.neighbors(code, at)
-                });
-                out.extend(code);
+                    limits = better;
+                    continue;
+                }
+            }
+            out.extend(new);
+            break;
+        }
+        for (r, n) in outside {
+            join(&mut self.seen[r as usize], n);
+        }
+        enter(self, &limits);
+    }
+    /// The numbers that each of these registers can have when a round begins, and how long a list in it can be.
+    fn limits(&self, code: &[Inst], watch: &[R], defs: &Map<R, Vec<Def>>) -> Vec<(Range, i64)> {
+        let rounds = self.rounds(code, defs);
+        let mut nested = Map::default();
+        if rounds.is_some() {
+            self.nested_writes(code, 1, defs, &mut nested);
+        }
+        watch.iter().map(|&r| {
+            if self.regs[r as usize] {
+                return (ANY, LONGEST);
+            }
+            let times = rounds.and_then(|n| n.checked_mul(nested.get(&r).copied().unwrap_or(1)));
+            (self.bounds(r, defs, times), times.and_then(|n| self.longest(r, defs, n)).unwrap_or(LONGEST))
+        }).collect()
+    }
+    /// How long the list in `r` can get, if a loop only adds items to it.
+    fn longest(&self, r: R, defs: &Map<R, Vec<Def>>, times: i128) -> Option<i64> {
+        let &before = self.made.get(&Key::Len(self.get(r))).filter(|_| self.known.is_some())?;
+        let mut pushes = 0;
+        for d in in_loop(&defs[&r]) {
+            let Def::Copy(mut a) = *d else { return None };
+            for depth in 0.. {
+                if a == r {
+                    break;
+                }
+                let Some(&[Def::Copy(b) | Def::Unique(b) | Def::Push(b) | Def::Remove(b)]) = defs.get(&a).map(|d| &d[..]) else { return None };
+                pushes += matches!(defs[&a][0], Def::Push(_)) as i128;
+                a = b;
+                if depth == 8 {
+                    return None;
+                }
+            }
+        }
+        let all = times.checked_mul(pushes)?.checked_add(self.range[before as usize].1 as i128)?;
+        (all < LONGEST as i128).then_some(all as i64)
+    }
+    /// How often a write can happen per round of the outer loop, for those in loops inside of it.
+    fn nested_writes(&self, code: &[Inst], times: i128, defs: &Map<R, Vec<Def>>, nested: &mut Map<R, i128>) {
+        for i in code {
+            match i {
+                Inst::Loop(x, _) => {
+                    let times = self.known.and_then(|_| self.rounds(x, defs)).and_then(|n| n.checked_mul(times)).unwrap_or(i128::MAX);
+                    // The loop around this one can write to the same register, so one that never runs counts as well.
+                    let times = times.max(1);
+                    for r in written(x) {
+                        let n = nested.entry(r).or_insert(0);
+                        *n = times.max(*n);
+                    }
+                    self.nested_writes(x, times, defs, nested);
+                }
+                Inst::If(_, x, y) => {
+                    self.nested_writes(x, times, defs, nested);
+                    self.nested_writes(y, times, defs, nested);
+                }
+                _ => {}
             }
         }
     }
@@ -1729,11 +1977,17 @@ impl<'p, 'a> Opt<'p, 'a> {
         }
         shares
     }
+    /// All numbers that the loop writes to `r`, if it was looked at before and nothing from before the loop is read.
+    fn all_numbers(&self, r: R, defs: &Map<R, Vec<Def>>) -> Option<Range> {
+        let &n = self.seen.get(r as usize).filter(|n| n.0 <= n.1)?;
+        (!defs.get(&r)?.iter().any(|d| matches!(d, Def::Before))).then_some(n)
+    }
     /// What is added to `r` to get `a`, in a loop.
     fn added(&self, a: R, r: R, defs: &Map<R, Vec<Def>>, depth: u32) -> Option<(i128, i128)> {
         // The smallest and the largest number that a register can add.
         fn step(o: &Opt, r: R, defs: &Map<R, Vec<Def>>, depth: u32) -> (i128, i128) {
             let (low, high) = match defs.get(&r).map(|d| &d[..]) {
+                Some(_) if let Some(n) = o.all_numbers(r, defs) => n,
                 None => o.range[o.get(r) as usize],
                 Some(&[Def::Int(n)]) => (n, n),
                 Some(&[Def::Copy(a)]) if depth < 8 => return step(o, a, defs, depth + 1),
@@ -1765,23 +2019,52 @@ impl<'p, 'a> Opt<'p, 'a> {
         let start = code.iter().position(|i| !matches!(i, Inst::Int(..) | Inst::Len(..) | Inst::Bin(..)))?;
         let Inst::If(c, yes, no) = &code[start] else { return None };
         let Some(&[Def::Less(i, end, equal)]) = defs.get(c).map(|d| &d[..]) else { return None };
-        if !yes.is_empty() || !matches!(no[..], [Inst::Break]) {
+        // `defs` can be those of a loop around this one, and a condition from out there is never asked again.
+        if !yes.is_empty() || !matches!(no[..], [Inst::Break]) || !writes_to(&code[..start], *c) {
             return None;
         }
         let end = match defs.get(&end).map(|d| &d[..]) {
             None => self.range[self.get(end) as usize].1,
+            Some(_) if let Some(n) = self.all_numbers(end, defs) => n.1,
             Some(&[Def::Int(n)]) => n,
             Some(&[Def::Len]) => LONGEST,
             _ => return None,
         };
-        // Only one place changes `i`, or a second one could take back what the first added. It has to run in each round that ends.
-        if self.get(i) == 0 || in_loop(defs.get(&i)?).count() != 1 {
+        // Only one place in the loop changes `i`, or a second one could take back what the first added.
+        let mut writes = 0;
+        each(code, &mut |x| registers(&mut cores::shallow(x), &mut |r, w| writes += (w && *r == i) as u32));
+        if writes != 1 {
             return None;
         }
+        // Where it starts. A loop in this one can start many times, each time from what another place wrote.
+        let defs_of_i = defs.get(&i)?;
+        let mut first = if self.get(i) != 0 { self.range[self.get(i) as usize].0 } else { i64::MAX };
+        if in_loop(defs_of_i).count() == 1 {
+            if self.get(i) == 0 {
+                return None;
+            }
+        } else {
+            if self.get(i) == 0 && defs_of_i.iter().any(|d| matches!(d, Def::Before)) {
+                return None;
+            }
+            for d in in_loop(defs_of_i) {
+                first = first.min(match *d {
+                    Def::Int(n) => n,
+                    Def::Copy(a) if self.added(a, i, defs, 0).is_some_and(|a| a.0 >= 0) => continue,
+                    Def::Copy(a) => match (defs.get(&a).map(|d| &d[..]), self.all_numbers(a, defs)) {
+                        (None, _) => self.range[self.get(a) as usize].0,
+                        (_, Some(n)) => n.0,
+                        (Some(&[Def::Int(n)]), _) => n,
+                        _ => return None,
+                    },
+                    _ => return None,
+                });
+            }
+        }
+        // It has to run in each round that ends, and start from what `i` is in that round.
         for x in &code[start + 1..] {
             match x {
-                Inst::Copy(r, a) if *r == i && self.added(*a, i, defs, 0).is_some_and(|a| a.0 >= 1) => {
-                    let first = self.range[self.get(i) as usize].0;
+                Inst::Copy(r, a) if *r == i && made_in(code, *a, i, defs, 0) && self.added(*a, i, defs, 0).is_some_and(|a| a.0 >= 1) => {
                     return Some((end as i128 + equal as i128 - first as i128).max(0));
                 }
                 x if continues(x) => return None,
@@ -1819,6 +2102,21 @@ impl<'p, 'a> Opt<'p, 'a> {
     }
 }
 
+/// Whether the code, or what is nested in it, writes to `r`.
+pub(crate) fn writes_to(code: &[Inst], r: R) -> bool {
+    let mut found = false;
+    each(code, &mut |i| registers(&mut cores::shallow(i), &mut |x, write| found |= write && *x == r));
+    found
+}
+/// Whether the loop works out `a` from `i` in each round anew.
+fn made_in(code: &[Inst], a: R, i: R, defs: &Map<R, Vec<Def>>, depth: u32) -> bool {
+    a == i || depth < 8 && writes_to(code, a) && match defs.get(&a).map(|d| &d[..]) {
+        Some(&[Def::Copy(b) | Def::Sub(b, _)]) => made_in(code, b, i, defs, depth + 1),
+        // Either of them can be what is added.
+        Some(&[Def::Add(x, y)]) => made_in(code, x, i, defs, depth + 1) || made_in(code, y, i, defs, depth + 1),
+        _ => false,
+    }
+}
 /// Whether the code can go to the next round of the loop that it is in.
 fn continues(i: &Inst) -> bool {
     match i {
@@ -1827,20 +2125,6 @@ fn continues(i: &Inst) -> bool {
         _ => false,
     }
 }
-/// These writes can happen more than once per round of the outer loop.
-fn nested_writes(code: &[Inst], nested: &mut HashSet<R>) {
-    for i in code {
-        match i {
-            Inst::Loop(x, _) => nested.extend(written(x)),
-            Inst::If(_, x, y) => {
-                nested_writes(x, nested);
-                nested_writes(y, nested);
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Finds what a round of a loop can read before it writes it.
 struct Early {
     /// What has been written for sure, also in order.
@@ -2170,4 +2454,64 @@ fn pop_without_references_needs_no_general_removal() {
             assert_eq!(general, !plain, "{name}: {:?}", b.code);
         }
     }).unwrap();
+}
+
+/// How many sums a whole program still checks.
+#[cfg(test)]
+fn checked_sums(source: &str) -> usize {
+    let mut project = crate::project::Project::open("", false);
+    project.add("sums", source);
+    let mut found = 0;
+    project.checked(|p| {
+        let funcs: Vec<usize> = (0..p.funcs.len()).collect();
+        let bodies = funcs.iter().map(|&i| crate::ir::Lower::func(p, &mut Default::default(), i)).collect();
+        let main = |i: usize| p.names.get(p.funcs[i].1.name) == "main";
+        let (bodies, _) = program(p, &mut Default::default(), &funcs, bodies, &mut [], main, true);
+        for b in &bodies {
+            each(&b.code, &mut |i| found += matches!(i, Inst::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..)) as usize);
+        }
+    }).unwrap();
+    found
+}
+#[test]
+fn a_sum_needs_no_check_when_all_callers_are_known() {
+    let source = "function rule(seed: int): int {
+            let next = seed
+            let total = 0
+            for (let i = 0; i < 1000; i++) {
+                next += i % 7
+                if (next % 3 == 0) total += next % 11
+                if (next % 5 == 1) total -= next % 13
+                if (next % 7 == 2) total += next % 17
+                if (next % 9 == 4) total -= next % 19
+            }
+            return total + next
+        }
+        function main(): int {
+            let all = 0
+            for (let i = 0; i < 50; i++) all = Math.max(all, rule(i))
+            return Math.max(all, rule(LAST))
+        }";
+    let of = |last: &str| checked_sums(&source.replace("LAST", last));
+    assert_eq!(of("7"), 0);
+    // One caller that can give any number is enough to need them again.
+    assert!(of("9223372036854775800") > 0);
+}
+#[test]
+fn a_field_needs_no_check_when_the_steps_are_few() {
+    let of = |rounds: &str, by: &str| checked_sums(&format!("type Unit = {{ hp: int, at: int }}
+        function main(): int {{
+            let units: Unit[] = []
+            for (let i = 0; i < 20; i++) units.push({{ hp: 100, at: i }})
+            for (let t = 0; t < {rounds}; t++) {{
+                for (const u of units) {{
+                    u.hp -= {by}
+                    if (u.hp < 0) u.hp = 100
+                }}
+            }}
+            return units[3].hp
+        }}"));
+    assert_eq!(of("1000", "1 + t % 5"), 0);
+    assert!(of("1000", "1 + t % 5 * 1000000000000000000") > 0);
+    assert!(of("units.length * 1000000000000000", "1 + t % 500") > 0);
 }

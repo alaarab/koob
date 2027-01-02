@@ -7,8 +7,11 @@ import sys
 import tempfile
 import time
 
+import conditions
+
 compiler = Path(sys.argv[1]).resolve()
 rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 15
+conditions.show({"Koob": conditions.all_threads()}, sys.argv[1])
 
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)

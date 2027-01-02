@@ -3,12 +3,16 @@ import argparse
 import base64
 import json
 import platform
+import sys
 import time
 import urllib.request
 from pathlib import Path
 
 from common import ROOT, KOOB, counter, finish, project, save
 from see import server
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import conditions
 
 
 def lines(path):
@@ -118,6 +122,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, default=ROOT)
     args = parser.parse_args()
+    conditions.show({"Koob": conditions.all_threads(), "Rust": conditions.all_threads()})
     read = counter()
     for language, pattern in [("koob", "*.koob"), ("rust", "src/*.rs")]:
         files = list((args.source / language).glob(pattern))

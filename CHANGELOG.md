@@ -23,11 +23,17 @@
 - Built programs leave out more checks: of sums that the callers, a second look at a loop or the length of a list prove small enough, and of places in a list that a loop has filled.
 - Loops that look for the largest or smallest whole number are shared between the cores, written with `if` or with `Math.max` and `Math.min`. The result is the same as on one core.
 - Loops whose rounds make lists are shared between the cores too, such as `for (let seed = 0; seed < 1000; seed++) wins += play(seed)`. The rounds may get only numbers from outside and give back sums or a largest number. Each core has its own memory for them.
+- Loops in loops that fill one list share whole rows, such as the next state of a grid.
+- Functions that only compute something and call themselves several times, such as a search through possible moves, run on several cores if a number that counts down limits how deep they go.
+- Loops that build a list of lists make all of its rows before they start, if the rows are equally long. So the cores can fill them together, and also change a row before it is added, as in multiplying two matrices.
+- A loop that only reads a row and stores numbers doesn't count the row's users any more.
 - Short lists that stay the same get a loop for each length. Parts of a text are appended directly, and short texts are compared without a call.
 - Large maps remember more keys, and large blocks of memory no longer share the same places of the cache.
 
 **Fixed**
 
+- Programs with hundreds of copies between variables compile quickly.
+- On a Mac, `koob run --profile` and `koob test --profile` no longer end now and then without a word. The signal for a sample could reach a new thread while macOS was still making its variables. The signal for a test's time limit waits for that too.
 - `koob build` no longer hangs on some small loops in loops, which kept clang busy for days. If clang still needs more than 60 seconds of work for one piece, the build says so and tries again without writing out the rounds of loops (not on Windows). `CLANG_SECONDS` sets another limit.
 - `koob play` keeps a click for the repair when the page comes again with older code. The tab of a game that becomes an HTML page loads that page.
 - `m.at(-1) = f()` wrote the wrong key of a map, and `rows[0].splice(0, 0, f(rows))` read the row before `f` could make it.
@@ -35,6 +41,15 @@
 - A `match` that has an enum case twice, as a name and as a text, is reported.
 - A component with two callbacks compiles in every order of its attributes.
 - When an operation such as sorting, formatting or comparing lists runs out of steps in an embedded script, `took too long` names the file and the line of its call.
+
+**Slower**
+
+- A test run with nothing kept takes about 12 % more processor time than in 0.1.10, most of it for compiling. In a generated project with 2,000 tests, the answer after an edit that many of them reach took 52 ms instead of 45 in `koob watch`. After one that a single test reaches it took about as long as before.
+
+**Corrected**
+
+- The README and the website compared Koob on up to 4 cores with Rust on one and called it "on one core". Five wins stood there that were unfair to Rust: fractal, sort, matrix, sparks and life. In optimized builds after a change to one line, too, Koob stood there as faster, but Rust is if it may keep what didn't change.
+- Running times, builds and the wait after an edit are measured again with the same number of cores for each language. A test now compares these numbers with the results, and every other number in the README and on the website needs a source.
 
 **Also**
 

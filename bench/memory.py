@@ -1,7 +1,9 @@
 """Compare the same simulation in both languages. Run after cargo build --release.
 Linux x86-64 counts retired user instructions. --time measures wall milliseconds instead.
 """
-import argparse, ctypes, json, os, pathlib, platform, re, signal, statistics, struct, subprocess, tempfile, time
+import argparse, ctypes, json, os, pathlib, platform, re, signal, statistics, struct, subprocess, sys, tempfile, time
+
+import conditions
 
 here = pathlib.Path(__file__).resolve().parent
 name = re.search(r'^name = "(.+)"', (here.parent / "Cargo.toml").read_text(), re.M)[1]
@@ -102,6 +104,7 @@ def events(args, built, rust):
 
 def main():
     args = parser.parse_args()
+    conditions.show({"Koob": 1, "Rust": 1}, out=sys.stderr)
     if args.events and (args.time or args.setup or args.rust_arrays):
         parser.error("--events counts calls in a separate build. Use --size, --case or --scale with it.")
     if min(args.runs, args.size, args.scale) <= 0:

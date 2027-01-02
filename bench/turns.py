@@ -3,12 +3,15 @@ import argparse
 import os
 from pathlib import Path
 import statistics
+import sys
 import subprocess
 import tempfile
 import time
 
 from answer import instructions
 from edits import files
+
+import conditions
 
 INPUTS = "i % {rounds}, i % 2, x, i % 16, i % {streak}, i % {rounds}, x, i % {ticks}"
 RUST = f"""pub mod rules;
@@ -104,5 +107,6 @@ if __name__ == "__main__":
     parser.add_argument("--count", action="store_true")
     parser.add_argument("--pause", type=Path)
     args = parser.parse_args()
+    conditions.show({"Koob": conditions.all_threads()}, args.compiler)
     with tempfile.TemporaryDirectory() as tmp:
         compare(Path(tmp), args)

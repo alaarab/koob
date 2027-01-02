@@ -47,38 +47,57 @@ More about each command is in [Tools](docs/tools.md), and all the [examples](doc
 
 ## Against Rust
 
-**Waiting after an edit.** From saving one line to the finished tests, on 4 cores, in the same generated project of 36,000 to
-41,000 lines with 2,000 tests. It isn't a real game.
+**Waiting after an edit.** From saving one line to the finished tests, in the same generated project of about 40,000 lines with 2,100 tests. It isn't a real
+game. `koob watch` keeps running. The others start anew each time, and so can Koob:
 
-| | Koob `watch` | `cargo test` | `go test` |
-|---|---|---|---|
-| One test reaches the edit | **15 ms** | 1,281 ms | 360 ms |
-| 545 tests reach it | **60 ms** | 1,399 ms | 6,829 ms |
+<!-- numbers edits -->
+| | Koob `watch`, keeps running | Koob, started anew | Rust in 12 packages | Rust in one package | Blood |
+|---|---|---|---|---|---|
+| One test reaches the edit | **10 ms** | 36 ms | 178 ms | 694 ms | 221 ms |
+| Many tests reach it | **61 ms** | 87 ms | 345 ms | 704 ms | 710 ms |
+<!-- /numbers -->
 
-`koob watch` keeps running, and the other two start anew each time. That makes the lead look larger than it is: when Koob starts anew too, it takes 30 ms
-against 627 in Rust for one test, measured later on an x86 laptop. Rust also gets quicker when the project is split. In a similar one, Rust in 12 packages
-takes 176 to 441 ms and `koob watch` 10 to 52. [How it was measured](docs/speed.md)
+<!-- numbers edits-line -->Intel Core i7-12700K, 2027-01-02, 8 cores for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 5 runs<!-- /numbers -->.
 
-**Running.** Here Rust is still ahead. Time of 9 small programs divided by Rust's, on an Apple M4, so over 1 is slower than Rust. Koob shares loops between
-cores by itself and could use 4 here, while Rust used one:
+**Running.** Time of 19 small programs divided by Rust's, always the faster of Rust with and without checks for overflow, so under 1 is faster than Rust, and up to 5 % apart counts as about the same. With one core each, Koob is <!-- numbers one-core-count -->faster in 7, about the same in 7 and slower in 5<!-- /numbers -->:
 
-| About the same | Rust is faster |
-|---|---|
-| rollback 0.97 | enemies 1.13 |
-| shapes 0.98 | fib 1.32 |
-| gravity 1.02 | collatz 1.45 |
-| | primes 1.60 |
-| | words 1.74 |
-| | maze 1.83 |
+<!-- numbers one-core -->
+| Koob is faster | About the same | Rust is faster |
+|---|---|---|
+| fib 0.61 | contacts 0.97 | primes 1.06 |
+| path 0.81 | shapes 0.99 | enemies 1.18 |
+| rollback 0.82 | collatz 1.00 | life 1.24 |
+| rules 0.85 | replay 1.00 | sort 1.24 |
+| maze 0.88 | matrix 1.01 | words 2.28 |
+| sparks 0.90 | gravity 1.03 | |
+| fight 0.92 | fractal 1.05 | |
+<!-- /numbers -->
 
-**Five results are gone, because they were unfair to Rust.** Until 2 January 2027 fractal, sort, matrix, sparks and life stood here as wins "on one core". But
-only Rust used one core. With one core each, fractal is even. Sort and matrix also ran against an older and slower version of our Rust programs, and
-against today's Koob loses sort. In life our Rust program kept the width of the field from its compiler, while Koob's file told it. A new table with one core
-each follows.
+<!-- numbers one-core-line -->Intel Core i7-12700K, 2027-01-02, 1 core for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 30 runs<!-- /numbers -->.
 
-Koob checks every integer for overflow and ordinary Rust doesn't, which is most of what it loses in fib and collatz. When Rust uses
-all 4 cores it is ahead in most of them, by up to 6.9 times. [Speed](docs/speed.md) has every table and the
-commands to repeat them, also for web pages against React and Solid.
+Two of them can't be split. Of the other 17, with 8 cores each, Koob is <!-- numbers all-cores-count -->faster in 4, about the same in 2 and slower in 11<!-- /numbers -->. Koob shares loops between cores by itself, but it doesn't
+find every loop that could be shared. In Rust we wrote that by hand:
+
+<!-- numbers all-cores -->
+| Koob is faster | About the same | Rust is faster |
+|---|---|---|
+| path 0.68 | fib 1.01 | collatz 1.07 |
+| life 0.87 | replay 1.01 | contacts 1.10 |
+| rules 0.87 | | matrix 1.27 |
+| fractal 0.92 | | fight 1.41 |
+| | | maze 1.42 |
+| | | sort 1.96 |
+| | | sparks 2.86 |
+| | | rollback 5.86 |
+| | | enemies 7.42 |
+| | | words 8.79 |
+| | | primes 9.62 |
+<!-- /numbers -->
+
+<!-- numbers all-cores-line -->Intel Core i7-12700K, 2027-01-02, 8 cores for each language, Koob 0.1.11 at a6355c4, Rust 1.100.0, Blood 0.0.30, medians of 30 runs<!-- /numbers -->.
+
+Koob checks every integer for overflow, which Rust only does if it is told to. [Speed](docs/speed.md) has every table and the commands to repeat them, also for web
+pages against React and Solid.
 
 ## What is different
 
@@ -119,7 +138,7 @@ test("clicking", () => {
 | | Koob | Rust | Blood | Rattle |
 |---|---|---|---|---|
 | Made for | Game rules, web pages, small tools | Anything close to the machine | General programs | Programs proven correct |
-| After an edit | 15 to 60 ms to finished tests in 36,000 lines | 0.2 to 1.4 s in such a project, depending on how it is split | About 0.2 s to check one line in 3.6 million | Aims for under 100 ms to a program |
+| After an edit | <!-- numbers edits-koob -->10 to 61 ms<!-- /numbers --> to finished tests in about 40,000 lines, <!-- numbers edits-anew -->36 to 87 ms<!-- /numbers --> if it starts anew | <!-- numbers edits-rust -->178 to 345 ms<!-- /numbers --> in the same project in 12 packages | About 0.2 s to check one line in 3.6 million | Aims for under 100 ms to a program |
 | Tests | Only those the edit reaches, and bots | All tests of what was rebuilt | Skips those that can't have changed, with generated input | Proofs beside the code |
 | Memory | Values, counted by the compiler | Ownership and lifetimes | Ownership without lifetimes | Ownership and proofs |
 | Runs on | Linux, macOS, Windows, browsers, inside Rust on phones | Nearly everything | Linux, macOS, WebAssembly, Windows as an experiment | Linux on x86 |

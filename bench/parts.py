@@ -13,6 +13,8 @@ import tempfile
 import time
 import tomllib
 
+import conditions
+
 root = Path(__file__).resolve().parents[1]
 parts = root / "bench/parts"
 language = tomllib.loads((root / "Cargo.toml").read_text())["package"]["name"]
@@ -143,6 +145,7 @@ def main():
     parser.add_argument("--seeds", type=int, default=1024)
     parser.add_argument("--trials", type=int, default=3)
     args = parser.parse_args()
+    conditions.show({"Koob": 1, "Rust": 1}, args.compiler)
     names = {p.stem for p in parts.glob(f"*.{language}")}
     if names != {p.stem for p in parts.glob("*.rs")} or set(args.names) - names:
         parser.error(f"need matching workloads from {sorted(names)}")

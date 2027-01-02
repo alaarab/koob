@@ -7,11 +7,14 @@ import argparse
 import json
 import os
 import re
+import sys
 from pathlib import Path
 import statistics
 import subprocess
 import tempfile
 import time
+
+import conditions
 
 
 def generate(root, lines, ext):
@@ -213,6 +216,7 @@ if __name__ == "__main__":
     parser.add_argument("--tools", nargs="+", choices=["map", "rg", "ra"], default=["map", "rg", "ra"])
     parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()
+    conditions.show({"Koob": conditions.all_threads()}, args.compiler)
     if args.rounds < 1:
         parser.error("rounds must be positive")
     args.compiler = args.compiler.resolve()

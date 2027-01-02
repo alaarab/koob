@@ -19,6 +19,8 @@ struct Tree {
     last: i64,
     least: i64,
     body: Body,
+    /// What depends on the results of its own calls.
+    late: HashSet<R>,
 }
 
 /// What the worker does with a call.
@@ -125,7 +127,7 @@ pub fn find(f: usize, b: &Body, plain: &Plain) -> Option<Trees> {
         let wide = sites.len() as f64 * if called_in_loop(&b.code, f, false) { 4.0 } else { 1.0 };
         let levels = (MANY.ln() / wide.ln()).ceil() as i64;
         let least = if std::env::var_os("SHARE_ALL").is_some() { last } else { last.checked_add(levels * most)? };
-        Some(Trees(Tree { depth, last, least, body: b.clone() }, 0))
+        Some(Trees(Tree { depth, last, least, body: b.clone(), late: late.clone() }, 0))
     })
 }
 
@@ -180,6 +182,26 @@ fn decided_before(code: &[Inst], f: usize, late: &HashSet<R>) -> bool {
         Inst::Loop(x, _) => decided_before(x, f, late),
         _ => true,
     })
+}
+/// The code without all that depends on a result. An opened call has none yet, and nothing may be worked out from a number that
+/// stands for it: that could fail, or never end. Which calls there are doesn't depend on it, see `decided_before`.
+fn early(code: &[Inst], f: usize, late: &HashSet<R>) -> Vec<Inst> {
+    let mut out = vec![];
+    for i in code {
+        match i {
+            Inst::If(c, ..) if late.contains(c) => {}
+            Inst::If(c, x, y) => out.push(Inst::If(*c, early(x, f, late), early(y, f, late))),
+            Inst::Loop(x, at) => out.push(Inst::Loop(early(x, f, late), *at)),
+            Inst::Call(_, g, ..) if *g == f => out.push(i.clone()),
+            Inst::Return(_) => out.push(i.clone()),
+            i => {
+                let mut depends = false;
+                registers(&mut i.clone(), &mut |r, _| depends |= late.contains(r));
+                if !depends { out.push(i.clone()); }
+            }
+        }
+    }
+    out
 }
 /// Follows the code to each call, with the lowest number that `depth` can have there. The result has what is known after the code, and the
 /// lowest number for all calls in it. Without one for a call there is none at all.
@@ -313,7 +335,10 @@ impl Worker {
             Part::Open => Inst::Store(place, slot(self.params + 1, false), self.len),
             Part::Close => Inst::Load(self.next, place, slot(self.params + 1, false)),
         });
-        let mut body = t.body.code.clone();
+        let mut body = match part {
+            Part::Open => early(&t.body.code, self.f, &t.late),
+            Part::Close => t.body.code.clone(),
+        };
         rename(&mut body, &mut |r, _| *r += base);
         let body = self.own(body, part, place, t.body.returns[0]);
         // A return leaves this loop, which has one round.
@@ -350,7 +375,6 @@ impl Worker {
                             Inst::Int(one, 1),
                             Inst::Bin(Bin::AddWrap, after, self.len, one, 0),
                             Inst::Copy(self.len, after),
-                            if float { Inst::Float(outs[0], 0.0) } else { Inst::Int(outs[0], 0) },
                         ]);
                     } else {
                         let from = self.place(self.next, &mut out);

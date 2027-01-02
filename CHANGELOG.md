@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- Koob has a website, <https://alaarab.github.io/koob/>, with games to play in it. The new example `examples/grill` is on its first page.
+- The README is shorter. Its long chapters are now pages of their own in `docs`.
+
 ## 0.1.10
 
 - `koob play` can send the game back sooner by rebuilding only the functions that changed.

@@ -1,0 +1,852 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Grill</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #f4b71a; overflow: hidden; }
+  body { display: grid; place-items: center; }
+  canvas { touch-action: none; display: block; outline: none; }
+  #error { position: fixed; inset: auto 12px 12px; padding: 12px; background: #5a1420; color: #fff; font: 14px/1.4 system-ui; border-radius: 8px; }
+</style>
+<canvas id="c" tabindex="0" aria-label="Grill"></canvas>
+<div id="error" role="alert" hidden></div>
+<script>
+let WIDTH = 720, HEIGHT = 440, LOCS = [[0,64],[0,83],[0,86],[1,19],[1,23],[1,30],[1,36],[1,40],[1,41],[1,43],[1,44],[1,45],[1,47],[1,52],[1,53],[1,54],[1,55],[1,57],[1,58],[1,59],[1,60],[1,61],[1,52],[1,68],[1,69],[1,70],[1,71],[1,77],[1,79],[1,81],[1,82],[1,93],[1,94],[1,95],[1,99],[1,104],[1,105],[1,106],[1,107],[1,108],[1,109],[1,110],[1,111],[1,104],[1,120],[1,121],[1,122],[1,123],[1,127],[1,129],[1,130],[1,135],[1,136],[1,137],[1,138],[1,139],[1,140],[1,141],[1,138],[1,143],[1,144],[1,145],[1,146],[1,143],[1,148],[1,149],[1,150],[1,151],[1,148],[1,157],[1,158],[1,159],[1,161],[1,166],[1,167],[1,168],[1,169],[1,167],[1,176],[1,177],[1,178],[1,179],[1,180],[1,176],[1,183],[1,184],[1,185],[1,186],[1,187],[1,188],[1,183],[1,191],[1,192]], FILES = ["prelude","examples/grill/grill.koob","page","page"];
+const STEP = 1 / 60;
+let canvas = document.getElementById("c");
+const pictures = new Map();
+let wasm, stopped = false;
+// What compiled code calls in a browser, for games and pages.
+let audio, muted = false;
+const bytes = (p, n) => new Uint8Array(wasm.memory.buffer, p, n);
+// Without `ignoreBOM`, a U+FEFF at the start would be left out.
+const read = (p, n) => new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes(p, n).slice());
+const REASONS = { 1: "this expectation is false", 2: "integer overflow, or division by zero", 6: "ran out of memory", 7: "this string isn't a whole number", 8: "files can't be used in a browser", 9: "there is no such key in the map", 11: "this string isn't a number" };
+// The shortest digits that give the same 32-bit number.
+function shorten(x) {
+  if (!Number.isFinite(x)) return x;
+  const all = x.toExponential(100).replace("-", "").replace(".", "");
+  // Nine significant digits suffice to round-trip a finite 32-bit number.
+  for (let n = 0; n <= 8; n++) {
+    let near = x.toExponential(n);
+    // The executable rounds a tie to the even digit, and JavaScript rounds it up.
+    if (/[13579]e/.test(near) && /^50*e/.test(all.slice(n + 1))) near = near.replace(/\d(?=e)/, d => d - 1);
+    // Right above a power of two, the next digits can work where the nearest ones don't.
+    const up = near.replace(/[0-8](?=e)/, d => +d + 1);
+    for (const s of [near, up]) {
+      const y = +s, f = Math.fround(y), other = 2 * y - f;
+      // If y is a middle, compare the digits exactly. Every middle times 2^150 is an integer.
+      if (y !== f && Number.isFinite(f) && Math.fround(other) === other) {
+        const [digits, e] = s.split("e"), power = BigInt(+e - n);
+        const a = BigInt(digits.replace(".", "")) << 150n, b = BigInt(y * 2 ** 150);
+        const diff = power < 0n ? a - b * 10n ** -power : a * 10n ** power - b;
+        if ((diff < 0n ? Math.min(f, other) : diff > 0n ? Math.max(f, other) : f) === x) return y;
+      } else if (f === x) return y;
+    }
+  }
+  return x;
+}
+const env = {
+  fail(code, loc, a, b) {
+    const at = LOCS[loc], why = code === 3 ? `there is no item ${a} in a list or string of ${b}` : REASONS[code] || "unknown failure";
+    throw new Error((at ? `${FILES[at[0]]}:${at[1]}: ` : "") + why);
+  },
+  float_text(x, out, single) {
+    const b = new TextEncoder().encode(String(single ? shorten(x) : x));
+    bytes(out, b.length).set(b);
+    return b.length;
+  },
+  parse_float: (p, n) => Number(read(p, n)),
+  now: () => Date.now(),
+  random: () => Math.random(),
+  print: (p, n) => console.log(read(p, n)),
+  tone(from, to, seconds, volume) {
+    if (!audio || audio.state !== "running" || muted) return;
+    const t = audio.currentTime, o = audio.createOscillator(), v = audio.createGain();
+    o.type = "triangle";
+    o.frequency.setValueAtTime(Math.max(from, 1), t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(to, 1), t + seconds);
+    v.gain.setValueAtTime(Math.min(Math.max(volume, 0), 1) * 0.4, t);
+    v.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
+    o.connect(v).connect(audio.destination);
+    o.start(t);
+    o.stop(t + seconds);
+  },
+};
+// Saved state in a standalone page. The compiler supplies the same header
+// as Value::save, followed by private layout information for this module.
+// Only that trusted layout can supply slot offsets and list descriptors.
+const koobState = (() => {
+  const max = 64 << 20, utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const check = ok => { if (!ok) throw Error("this saved value is damaged"); };
+  const limit = ok => { if (!ok) throw Error("this state is too large"); };
+  const memory = () => new DataView(wasm.memory.buffer);
+  const length = p => memory().getUint32(p + 8, true);
+  function sum(data) {
+    let h = 0xcbf29ce484222325n;
+    for (const b of data) h = BigInt.asUintN(64, (h ^ BigInt(b)) * 0x100000001b3n);
+    return h;
+  }
+  const space = n => Math.min(max, (1 << 20) + n * 256);
+  const block = (n, row) => n ? 2 ** Math.ceil(Math.log2(32 + n * Math.max(1, row.cells.length * 8))) : 0;
+  function reader(data, local) {
+    let pos = 0, room = local ? max : space(data.length + 8);
+    const spend = cost => limit((room -= cost) >= 0);
+    function take(n) {
+      check(n <= data.length - pos);
+      pos += n;
+      return data.subarray(pos - n, pos);
+    }
+    function word() {
+      let x = 0n;
+      for (let i = 0; i < 10; i++) {
+        const b = data[pos++];
+        check(b !== undefined && (!i || b !== 0) && (i < 9 || b <= 1));
+        x |= BigInt(b & 127) << BigInt(7 * i);
+        if (b < 128) return x;
+      }
+    }
+    const number = () => Number(word());
+    const flag = () => { const b = data[pos++]; check(b < 2); return b; };
+    const count = () => { const n = number(); check(n <= data.length - pos); return n; };
+    const text = () => take(count());
+    const name = () => utf8.decode(text());
+    function many(f) {
+      const n = count();
+      spend(n * 256);
+      return Array.from({ length: n }, f);
+    }
+    function named(f) {
+      const seen = new Set();
+      return many(() => {
+        const key = name();
+        check(!seen.has(key));
+        seen.add(key);
+        return { name: key, ...f() };
+      });
+    }
+    check(utf8.decode(take(5)) === "state");
+    const version = data[pos++];
+    if (version !== 2) throw Error(`this value was saved in another format (version ${version}, expected 2). No values were restored`);
+    const single = flag(), size = count();
+    spend(size * 1024);
+    const type = () => { const t = number(); check(t < size + 4); return t; };
+    const types = [0, 1, 2, 3].map(kind => ({ kind }));
+    for (let i = 0; i < size; i++) {
+      const kind = number() + 4;
+      if (kind === 4) types.push({ kind, name: name(), fields: named(() => ({ type: type() })) });
+      else if (kind === 5) types.push({ kind, name: name(), cases: named(() => ({ args: many(() => ({ type: type(), box: flag() })) })) });
+      else if (kind === 6) types.push({ kind, items: [type()] });
+      else if (kind === 7) types.push({ kind, items: [type(), type()] });
+      else check(false);
+    }
+    const header = data.subarray(0, pos);
+    const tableCost = max - room;
+    if (local) {
+      if (!size) throw Error("save a struct, enum, list or map");
+      let id = 0;
+      for (const t of types) {
+        for (const f of t.fields ?? []) f.at = number();
+        for (const c of t.cases ?? []) for (const f of c.args) f.at = number();
+        if (t.items) t.layout = t.items.map(() => ({
+          id: id++, step: number(), cells: many(() => [number(), number()])
+        }));
+      }
+    }
+    return { header, single, types, tableCost, take, word, flag, number, count, text, spend, done: () => pos === data.length };
+  }
+  const schema = () => reader(bytes(wasm.state_info(), wasm.state_size()).slice(), true);
+  // A root uses eight bytes per slot. List items have their own packed layout.
+  const cell = (layout, slot) => layout ? layout.cells[slot] : [slot * 8, 8];
+  function integer(p, slot, layout, put) {
+    const [at, size] = cell(layout, slot), v = memory();
+    if (put === undefined) return size === 1 ? BigInt(v.getUint8(p + at)) : v.getBigInt64(p + at, true);
+    if (size === 1) v.setUint8(p + at, Number(put));
+    else v.setBigInt64(p + at, BigInt(put), true);
+  }
+  function decimal(p, slot, layout, put) {
+    const [at, size] = cell(layout, slot), v = memory();
+    if (put === undefined) return size === 4 ? v.getFloat32(p + at, true) : v.getFloat64(p + at, true);
+    if (size === 4) v.setFloat32(p + at, put, true);
+    else v.setFloat64(p + at, put, true);
+  }
+  const pointer = (p, slot, layout) => Number(integer(p, slot, layout));
+  function save() {
+    const { header, types, single, tableCost } = schema();
+    let cost = tableCost;
+    let out = new Uint8Array(1024), used = 0;
+    function add(n) {
+      limit(used + n <= max);
+      if (used + n > out.length) {
+        const next = new Uint8Array(Math.min(max, Math.max(out.length * 2, used + n)));
+        next.set(out);
+        out = next;
+      }
+      used += n;
+      return used - n;
+    }
+    function append(data) { const at = add(data.length); out.set(data, at); }
+    function byte(x) { const at = add(1); out[at] = x; }
+    function word(x) {
+      for (x = BigInt(x); x >= 128n; x >>= 7n) byte(Number(x & 127n) | 128);
+      byte(Number(x));
+    }
+    function write(id, p, slot, layout, depth) {
+      limit(depth <= 500);
+      const t = types[id];
+      if (id === 0) {
+        const x = integer(p, slot, layout);
+        word((x << 1n) ^ (x >> 63n));
+      } else if (id === 1) {
+        const x = decimal(p, slot, layout), at = add(single ? 4 : 8);
+        if (single) new DataView(out.buffer).setFloat32(at, x, true);
+        else new DataView(out.buffer).setFloat64(at, x, true);
+      } else if (id === 2) byte(Number(integer(p, slot, layout)));
+      else if (id === 3) {
+        const s = pointer(p, slot, layout), n = length(s);
+        cost += 64 + n * 2;
+        word(n);
+        append(bytes(s + 32, n));
+      } else if (t.fields) {
+        if (!t.fields.length) byte(0);
+        for (const f of t.fields) write(f.type, p, slot + f.at, layout, depth + 1);
+      } else if (t.cases) {
+        const i = Number(integer(p, slot, layout));
+        word(i);
+        for (const f of t.cases[i].args) write(f.type, p, slot + f.at, layout, depth + 1);
+      } else {
+        const n = length(pointer(p, slot, layout));
+        word(n);
+        if (t.kind === 7) cost += n * Math.max(64, 8 * (1 + t.layout[0].cells.length + t.layout[1].cells.length));
+        t.items.forEach((item, k) => {
+          const start = pointer(p, slot + k, layout) + 32, row = t.layout[k];
+          cost += block(n, row);
+          limit(cost <= max);
+          for (let i = 0; i < n; i++) write(item, start + i * row.step, 0, row, depth + 1);
+        });
+      }
+    }
+    append(header);
+    write(4, wasm.state_begin(0), 0, null, 0);
+    const end = add(8);
+    limit(cost <= space(used));
+    new DataView(out.buffer).setBigUint64(end, sum(out.subarray(0, end)), true);
+    return out.slice(0, used);
+  }
+  function restore(input, { moves = [], allowLoss = false } = {}) {
+    check(input instanceof Uint8Array && input.length >= 16);
+    limit(input.length <= max);
+    const file = new Uint8Array(input), data = file.subarray(0, file.length - 8);
+    check(sum(data) === new DataView(file.buffer).getBigUint64(data.length, true));
+    const src = reader(data, false), old = src.types, { types, single } = schema();
+    const changes = [], aliases = new Map();
+    let track = false;
+    function names(table) {
+      const result = new Map();
+      for (const t of table) if (t.name !== undefined) {
+        check(!result.has(t.name));
+        result.set(t.name, t);
+      }
+      return result;
+    }
+    const before = names(old), now = names(types), targets = new Set();
+    for (const [a, b] of moves) {
+      if (!before.has(a) || !now.has(b) || now.has(a) || before.has(b) || aliases.has(a) || targets.has(b))
+        throw Error("name one matching destination for each missing type: " + a + " to " + b);
+      aliases.set(a, b);
+      targets.add(b);
+    }
+    const short = t => t.name.slice(t.name.indexOf("::") + 2);
+    function show(table, t, left = { n: 32 }) {
+      if (!t) return "<removed>";
+      if (--left.n < 0) return "...";
+      if (t.name !== undefined) return t.name.slice(0, 256);
+      if (!t.items) return ["int", "number", "boolean", "string"][t.kind];
+      const args = t.items.map(i => show(table, table[i], left));
+      return t.kind === 6 ? args[0] + "[]" : "Record<" + args.join(", ") + ">";
+    }
+    function lost(path, from, to) {
+      if (changes.length === 64) {
+        changes[63] += " … further losses omitted";
+        track = false;
+        return;
+      }
+      const why = to ? "changed type" : "was removed or renamed";
+      changes.push("`" + path + "` " + why + " (old " + from + ", new " + show(types, to) + ")");
+    }
+    function same(a, b) {
+      if (b === undefined || !old[a]) return false;
+      const x = old[a], y = types[b];
+      return x.kind === y.kind && (aliases.get(x.name) ?? x.name) === y.name &&
+        (!x.items || x.items.every((t, i) => same(t, y.items[i])));
+    }
+    check(old[4]);
+    if (!same(4, 4)) throw Error("root changed type (old " + show(old, old[4]) + ", new " + show(types, types[4]) + "). Name a matching type in moves");
+    // Resolve the old names once. Cycles stop at an already planned pair.
+    const plans = new Map(), todo = [], moved = new Map();
+    function plan(a, b) {
+      if (!same(a, b)) b = undefined;
+      const key = a + "/" + b;
+      if (!plans.has(key)) {
+        const pair = { from: old[a], to: types[b] };
+        plans.set(key, pair);
+        if (pair.to && aliases.has(pair.from.name)) moved.set(pair.from.name, pair);
+        todo.push(pair);
+      }
+      return plans.get(key);
+    }
+    // A recursive argument lives in a one-item list. The box is storage,
+    // independent of the argument's identity and of its path in a report.
+    function logical(table, f) {
+      if (!f?.box) return f?.type;
+      const list = table[f.type];
+      check(list.kind === 6);
+      return list.items[0];
+    }
+    function field(f, dest) {
+      const a = logical(old, f), b = logical(types, dest);
+      const part = plan(a, b);
+      if (!part.to) track = true;
+      return { part, at: dest?.at, expected: types[b], box: f.box, row: dest?.box && types[dest.type].layout[0] };
+    }
+    const root = plan(4, 4);
+    for (const pair of todo) {
+      const { from, to } = pair;
+      if (from.fields) pair.fields = from.fields.map(f => {
+        const dest = to?.fields.find(g => g.name === f.name);
+        return { ...field(f, dest), name: f.name.slice(0, 128) };
+      });
+      if (from.cases) pair.cases = from.cases.map(c => {
+        const i = to?.cases.findIndex(d => d.name === c.name) ?? -1;
+        if (i < 0) track = true;
+        const args = c.args.map((f, k) => field(f, to?.cases[i]?.args[k]));
+        return { i, args, name: c.name.slice(0, 128) };
+      });
+      if (from.items) pair.items = from.items.map((x, k) => plan(x, to?.items[k]));
+    }
+    // Require the complete shape, including cases absent from this value.
+    const visited = new Set();
+    for (const [a, b] of aliases) {
+      const work = [moved.get(a)];
+      function match(ok) {
+        if (!ok) throw Error("no structural match for " + a + " to " + b);
+      }
+      while (work.length) {
+        const pair = work.pop();
+        if (visited.has(pair)) continue;
+        visited.add(pair);
+        match(pair?.to);
+        if (pair.fields) {
+          match(pair.fields.length === pair.to.fields.length);
+          for (const f of pair.fields) work.push(f.part);
+        }
+        if (pair.cases) {
+          match(pair.cases.length === pair.to.cases.length);
+          for (const c of pair.cases) {
+            match(c.i >= 0 && c.args.length === pair.to.cases[c.i].args.length);
+            for (const f of c.args) work.push(f.part);
+          }
+        }
+        if (pair.items) work.push(...pair.items);
+      }
+    }
+    // Inline defaults are zero, false, empty text or empty lists. A required
+    // recursive child is the exception. Its box must contain exactly one item.
+    function complete(t, p, slot, layout) {
+      const fields = t.fields ?? t.cases?.[Number(integer(p, slot, layout))].args;
+      for (const f of fields ?? []) {
+        if (f.box) check(length(pointer(p, slot + f.at, layout)) === 1);
+        else complete(types[f.type], p, slot + f.at, layout);
+      }
+    }
+    function list(row, n, p, slot, layout) {
+      src.spend(block(n, row));
+      const at = wasm.state_list(row.id, n) >>> 0;
+      integer(p, slot, layout, at);
+      return at + 32;
+    }
+    function readField(f, p, slot, layout, depth, path) {
+      if (f.box) {
+        check(src.count() === 1);
+        depth++;
+      }
+      if (track && p && !f.part.to) lost(path, show(old, f.part.from), f.expected);
+      if (p && f.part.to && f.row) {
+        const at = list(f.row, 1, p, slot + f.at, layout);
+        read(f.part, at, 0, f.row, depth, path);
+        complete(f.part.to, at, 0, f.row);
+      } else read(f.part, p, slot + f.at, layout, depth, path);
+    }
+    function read(pair, p, slot, layout, depth, path) {
+      check(depth <= 500);
+      const { from, to } = pair;
+      if (!to) p = 0;
+      switch (from.kind) {
+        case 0: {
+          const n = src.word(), x = (n >> 1n) ^ -(n & 1n);
+          if (p) integer(p, slot, layout, x);
+          return x;
+        }
+        case 1: {
+          const at = src.take(src.single ? 4 : 8).byteOffset;
+          const v = new DataView(file.buffer), x = src.single ? v.getFloat32(at, true) : v.getFloat64(at, true);
+          if (p) decimal(p, slot, layout, single ? Math.fround(x) : x);
+          return;
+        }
+        case 2: {
+          const x = src.flag();
+          if (p) integer(p, slot, layout, x);
+          return;
+        }
+        case 3: {
+          const b = src.text();
+          utf8.decode(b);
+          if (p && b.length) {
+            src.spend(64 + b.length * 2);
+            const s = wasm.state_text(b.length) >>> 0;
+            integer(p, slot, layout, s);
+            bytes(s + 32, b.length).set(b);
+          }
+          return b;
+        }
+        case 4:
+          if (!pair.fields.length) check(src.flag() === 0);
+          for (const f of pair.fields) readField(f, p, slot, layout, depth + 1, track && path + "." + f.name);
+          return;
+        case 5: {
+          const c = pair.cases[src.number()];
+          check(c);
+          if (p && track) {
+            path = (path ? path + "." : "") + short(to) + "." + c.name;
+            if (c.i < 0) lost(path, show(old, from) + "." + c.name);
+          }
+          if (c.i < 0) p = 0;
+          if (p) integer(p, slot, layout, c.i);
+          for (let k = 0; k < c.args.length; k++) readField(c.args[k], p, slot, layout, depth + 1, track && path + "[" + k + "]");
+          return;
+        }
+      }
+      const n = src.count();
+      if (!p) {
+        for (const item of pair.items) for (let i = 0; i < n; i++) read(item, 0, 0, null, depth + 1);
+        return;
+      }
+      let order, kept = n;
+      if (from.kind === 7) {
+        const key = pair.items[0], row = to.layout[0];
+        if (key.cases) {
+          // Enum keys can move or disappear. Read them before allocating
+          // the two columns, and put each value at its key's new position.
+          check(n <= key.cases.length && key.cases.every(c => !c.args.length));
+          src.spend(n * 64);
+          order = new Int32Array(n).fill(-1);
+          const indices = [];
+          let last = -1;
+          for (let i = 0; i < n; i++) {
+            const tag = src.number();
+            check(tag > last && tag < key.cases.length);
+            last = tag;
+            const now = key.cases[tag].i;
+            if (now >= 0) indices.push([now, i]);
+            else if (track) {
+              const name = key.cases[tag].name;
+              lost(path + ".keys[" + i + "]." + short(key.to) + "." + name, show(old, key.from) + "." + name);
+            }
+          }
+          indices.sort((a, b) => a[0] - b[0]);
+          kept = indices.length;
+          const start = list(row, kept, p, slot, layout);
+          indices.forEach(([tag, i], j) => {
+            integer(start + j * row.step, 0, row, tag);
+            order[i] = j;
+          });
+        } else {
+          const start = list(row, n, p, slot, layout);
+          let prev;
+          for (let i = 0; i < n; i++) {
+            const x = read(key, start + i * row.step, 0, row, depth + 1);
+            if (i && key.from.kind === 3) {
+              let k = 0;
+              while (k < prev.length && prev[k] === x[k]) k++;
+              check(k === prev.length ? k < x.length : prev[k] < x[k]);
+            } else if (i) check(prev < x);
+            prev = x;
+          }
+        }
+      }
+      const k = pair.items.length - 1, item = pair.items[k], row = to.layout[k];
+      const start = list(row, kept, p, slot + k, layout);
+      for (let i = 0; i < n; i++) {
+        const j = order ? order[i] : i, at = j < 0 ? 0 : start + j * row.step;
+        read(item, at, 0, row, depth + 1, track && path + (k ? ".values" : "") + "[" + i + "]");
+        if (at) complete(item.to, at, 0, row);
+      }
+    }
+    const at = wasm.state_begin(1);
+    try {
+      read(root, at, 0, null, 0, root.fields ? short(root.to) : "");
+      check(src.done());
+      if (changes.length && allowLoss !== true) throw Error(changes.join("\n"));
+      complete(root.to, at, 0, null);
+    } catch (e) {
+      wasm.state_end(0);
+      throw e;
+    }
+    wasm.state_end(1);
+    return changes;
+  }
+  return { save, restore };
+})();
+// The top byte of a color says how see-through it is, so that plain colors are solid.
+const color = c => "#" + (c & 0xffffff).toString(16).padStart(6, "0") + (255 - (c >>> 24)).toString(16).padStart(2, "0");
+// Draws a frame from the list of shapes that the game made in its memory. With WebGL that is
+// one call for all of them, however many there are. `Shape` in runtime.c has the same layout.
+const SHAPE = 12, ATLAS = 4096, [RECT, CIRCLE, PIE, LINE, PICTURE, TEXT] = [0, 1, 2, 3, 4, 5];
+const FONT = "600 100px system-ui, sans-serif";
+function hardwareContext() {
+  const context = canvas.getContext("webgl2", {
+    alpha: false, antialias: false, desynchronized: true, failIfMajorPerformanceCaveat: true
+  });
+  if (!context) return null;
+  // Some browsers still offer a software implementation with this flag.
+  const info = context.getExtension("WEBGL_debug_renderer_info");
+  const renderer = context.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : context.RENDERER);
+  if (!/SwiftShader|llvmpipe|softpipe|lavapipe|software rasterizer|Microsoft Basic Render Driver/i.test(renderer)) return context;
+  // A canvas that has accepted WebGL cannot also provide a 2D context.
+  // Keep its attributes and replace it before input handlers are attached.
+  const fresh = canvas.cloneNode(false);
+  canvas.replaceWith(fresh);
+  canvas = fresh;
+  context.getExtension("WEBGL_lose_context")?.loseContext();
+  return null;
+}
+const gl = true && hardwareContext();
+const g = gl ? null : canvas.getContext("2d");
+let scale = 1, ready = false;
+
+// Pictures and texts that were drawn before, all in one texture. Rows are filled from the left.
+const atlas = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }), a = atlas.getContext("2d", { willReadFrequently: true });
+let spots = new Map(), row = { x: 0, y: 0, h: 0 }, full = false;
+function forget() {
+  spots = new Map();
+  row = { x: 0, y: 0, h: 0 };
+  full = false;
+  wasm?.forget();
+}
+function place(key, w, h, paint) {
+  let spot = spots.get(key);
+  if (spot) return spot;
+  w = Math.min(Math.ceil(w), ATLAS - 2);
+  h = Math.min(Math.ceil(h), ATLAS - 2);
+  if (row.x + w + 2 > ATLAS) row = { x: 0, y: row.y + row.h, h: 0 };
+  // The texture starts empty with the next frame, and until then this isn't drawn.
+  if (row.y + h + 2 > ATLAS) { full = true; return [0, 0, 0, 0]; }
+  if (atlas.width < w + 2 || atlas.height < h + 2) { atlas.width = Math.max(atlas.width, w + 2); atlas.height = Math.max(atlas.height, h + 2); }
+  a.setTransform(1, 0, 0, 1, 0, 0);
+  a.clearRect(0, 0, w + 2, h + 2);
+  a.translate(1, 1);
+  paint(w, h);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, row.x, row.y, w + 2, h + 2, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
+  spot = [row.x + 1, row.y + 1, w, h];
+  row.x += w + 2;
+  row.h = Math.max(row.h, h + 2);
+  spots.set(key, spot);
+  return spot;
+}
+const names = [];
+const widths = new Map();
+a.font = FONT;
+Object.assign(env, {
+  find_picture(p, n, size, spot) {
+    const name = read(p, n), picture = pictures.get(name);
+    if (!picture) throw new Error(`there is no picture \`${name}\` in the game's folder`);
+    const out = new Uint16Array(wasm.memory.buffer, spot, 4), { image } = picture;
+    if (!gl) return void (out[0] = names.push(name) - 1);
+    const k = Math.min(size * scale, 2048) / Math.max(image.width, image.height);
+    out.set(place(`${size} ${name}`, image.width * k, image.height * k, (w, h) => a.drawImage(image, 0, 0, w, h)));
+  },
+  find_text(p, n, size, spot, shape) {
+    const text = read(p, n), out = new Uint16Array(wasm.memory.buffer, spot, 4), box = new Float32Array(wasm.memory.buffer, shape, 2);
+    if (!gl) { box[1] = size; return void (out[0] = names.push(text) - 1); }
+    let width = widths.get(text);
+    if (width === undefined) {
+      a.font = FONT;
+      if (widths.size > 5000) widths.clear();
+      widths.set(text, width = a.measureText(text).width / 100 + 0.2);
+    }
+    // Texts that grow or shrink are made in steps, and stretched in between.
+    const real = Math.min(Math.max(4, 1.15 ** Math.ceil(Math.log(size * scale) / Math.log(1.15))), 1000), h = real * 1.5;
+    box[0] = width * size;
+    box[1] = 1.5 * size;
+    out.set(place(`${real} ${text}`, width * real, h, (w, h) => {
+      a.font = FONT.replace("100", real);
+      a.textAlign = "center";
+      a.textBaseline = "middle";
+      a.fillStyle = "#fff";
+      a.fillText(text, w / 2, h / 2);
+    }));
+  },
+  frame(at, count, background) { (gl ? drawShapes : drawPlain)(at, count, background); },
+});
+
+let program, buffer, room = 0;
+function prepare() {
+  const shader = (type, text) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, "#version 300 es\nprecision highp float;\n" + text);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, `
+    layout(location=0) in vec4 box;
+    layout(location=1) in vec3 turned;
+    layout(location=2) in vec4 paint;
+    layout(location=3) in vec4 spot;
+    layout(location=4) in uint kind_;
+    uniform vec2 size;
+    uniform float scale;
+    out vec2 at, texel;
+    flat out vec2 half_, more;
+    flat out vec4 color;
+    flat out uint kind;
+    void main() {
+      vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1) - 0.5;
+      half_ = abs(box.zw) * 0.5;
+      // Room for the soft edge.
+      vec2 full = box.zw + (kind_ >= 4u ? 0.0 : 2.0 / scale);
+      at = corner * full;
+      float s = sin(turned.x), c = cos(turned.x);
+      vec2 p = box.xy + vec2(at.x * c - at.y * s, at.x * s + at.y * c);
+      gl_Position = vec4(p.x / size.x * 2.0 - 1.0, 1.0 - p.y / size.y * 2.0, 0, 1);
+      texel = (spot.xy + (corner + 0.5) * spot.zw) / ${ATLAS}.0;
+      more = turned.yz;
+      color = vec4(paint.bgr, 1.0 - paint.a);
+      kind = kind_;
+    }`));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, `
+    in vec2 at, texel;
+    flat in vec2 half_, more;
+    flat in vec4 color;
+    flat in uint kind;
+    uniform float scale;
+    uniform sampler2D pictures;
+    out vec4 result;
+    void main() {
+      float cover;
+      if (kind >= 4u) {
+        vec4 t = texture(pictures, texel);
+        result = kind == 4u ? t : vec4(color.rgb, 1) * (t.a * color.a);
+        return;
+      }
+      if (kind == 0u) {
+        vec2 d = clamp((half_ - abs(at)) * scale + 0.5, 0.0, 1.0);
+        cover = d.x * d.y;
+      } else {
+        float from = kind == 3u ? length(vec2(max(abs(at.x) - (half_.x - half_.y), 0.0), at.y)) : length(at);
+        cover = clamp((half_.y - from) * scale + 0.5, 0.0, 1.0);
+        if (kind == 2u) {
+          // How far this is behind the nearest straight edge.
+          vec2 p = vec2(at.x, abs(at.y));
+          float side = p.x * sin(more.x) - p.y * cos(more.x);
+          if (more.x < 1.5708 && p.x * cos(more.x) + p.y * sin(more.x) < 0.0) side = -1e3;
+          if (more.x > 1.5708 && p.x * cos(more.x) + p.y * sin(more.x) < 0.0) side = 1e3;
+          cover *= clamp(side * scale + 0.5, 0.0, 1.0);
+        }
+      }
+      result = vec4(color.rgb, 1) * (color.a * cover);
+    }`));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer = gl.createBuffer());
+  room = 0;
+  const part = (at, count, type, normal, from) => {
+    gl.enableVertexAttribArray(at);
+    gl.vertexAttribDivisor(at, 1);
+    gl.vertexAttribPointer(at, count, type, normal, 4 * SHAPE, from);
+  };
+  part(0, 4, gl.FLOAT, false, 0);
+  part(1, 3, gl.FLOAT, false, 16);
+  part(2, 4, gl.UNSIGNED_BYTE, true, 28);
+  part(3, 4, gl.UNSIGNED_SHORT, false, 32);
+  gl.enableVertexAttribArray(4);
+  gl.vertexAttribDivisor(4, 1);
+  gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, 4 * SHAPE, 40);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, ATLAS, ATLAS);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  forget();
+  ready = true;
+}
+if (gl) {
+  prepare();
+  canvas.addEventListener("webglcontextlost", e => { ready = false; e.preventDefault(); });
+  canvas.addEventListener("webglcontextrestored", prepare);
+}
+function drawShapes(at, count, background) {
+  if (!ready) return;
+  const bytes = 4 * SHAPE * count;
+  if (bytes > room) gl.bufferData(gl.ARRAY_BUFFER, room = bytes * 2, gl.STREAM_DRAW);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(wasm.memory.buffer, at, bytes));
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.uniform2f(gl.getUniformLocation(program, "size"), WIDTH, HEIGHT);
+  gl.uniform1f(gl.getUniformLocation(program, "scale"), scale);
+  gl.clearColor((background >> 16 & 255) / 255, (background >> 8 & 255) / 255, (background & 255) / 255, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+  if (full) forget();
+}
+
+// Without WebGL, the shapes are drawn one after the other.
+function drawPlain(at, count, background) {
+  const f = new Float32Array(wasm.memory.buffer, at, SHAPE * count), u = new Uint32Array(f.buffer, at, SHAPE * count), s = new Uint16Array(f.buffer, at, 2 * SHAPE * count);
+  g.setTransform(canvas.width / WIDTH, 0, 0, canvas.height / HEIGHT, 0, 0);
+  g.fillStyle = color(background);
+  g.fillRect(0, 0, WIDTH, HEIGHT);
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.lineCap = "round";
+  for (let k = 0; k < SHAPE * count; k += SHAPE) {
+    const x = f[k], y = f[k + 1], w = f[k + 2], h = f[k + 3], turn = f[k + 4], more = f[k + 5];
+    g.fillStyle = color(u[k + 7]);
+    switch (u[k + 10]) {
+      case RECT: g.fillRect(x - w / 2, y - h / 2, w, h); break;
+      case CIRCLE: g.beginPath(); g.arc(x, y, w / 2, 0, 7); g.fill(); break;
+      case PIE: g.beginPath(); g.moveTo(x, y); g.arc(x, y, w / 2, turn - more, turn + more); g.fill(); break;
+      case LINE: {
+        const dx = Math.cos(turn) * (w - h) / 2, dy = Math.sin(turn) * (w - h) / 2;
+        g.strokeStyle = g.fillStyle;
+        g.lineWidth = h;
+        g.beginPath(); g.moveTo(x - dx, y - dy); g.lineTo(x + dx + 0.001, y + dy); g.stroke();
+        break;
+      }
+      case PICTURE:
+        g.save();
+        g.translate(x, y);
+        g.rotate(turn);
+        g.drawImage(pictures.get(names[s[2 * k + 16]]).image, -w / 2, -h / 2, w, h);
+        g.restore();
+        break;
+      case TEXT: g.font = FONT.replace("100", h); g.fillText(names[s[2 * k + 16]], x, y);
+    }
+  }
+  names.length = 0;
+  wasm.forget();
+}
+
+let margin = 0;
+function resize() {
+  const k = Math.min(innerWidth / WIDTH, (innerHeight - margin) / HEIGHT), d = devicePixelRatio || 1;
+  canvas.style.width = WIDTH * k + "px";
+  canvas.style.height = HEIGHT * k + "px";
+  canvas.width = Math.round(WIDTH * k * d);
+  canvas.height = Math.round(HEIGHT * k * d);
+  if (scale !== (scale = canvas.width / WIDTH)) forget();
+}
+
+// Browsers only allow sound once the player has done something.
+const unlock = () => { audio ??= new AudioContext(); audio.resume(); };
+const keys = new Set();
+let fired = false;
+const finger = () => ({ x: 0, y: 0, touching: false, tapped: false, id: null });
+const first = finger(), second = finger();
+const at = (f, e) => {
+  const r = canvas.getBoundingClientRect();
+  f.x = (e.clientX - r.left) / r.width * WIDTH;
+  f.y = (e.clientY - r.top) / r.height * HEIGHT;
+};
+const of = e => [first, second].find(f => f.id === e.pointerId);
+canvas.addEventListener("pointerdown", e => {
+  unlock();
+  const f = of(e) ?? [first, second].find(f => f.id === null);
+  if (!f) return;
+  f.id = e.pointerId;
+  at(f, e);
+  f.touching = f.tapped = true;
+  canvas.setPointerCapture(e.pointerId);
+  canvas.focus();
+});
+canvas.addEventListener("pointermove", e => {
+  // A mouse has a place without a press too.
+  const f = of(e) ?? (first.id === null && e.pointerType === "mouse" ? first : null);
+  if (f) at(f, e);
+});
+const lift = e => { const f = of(e); if (f) { f.touching = false; f.id = null; } };
+canvas.addEventListener("pointerup", e => { unlock(); const f = of(e); if (f) at(f, e); lift(e); });
+canvas.addEventListener("pointercancel", lift);
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  unlock();
+  if (e.code === "KeyM" && !e.repeat) muted = !muted;
+  if (e.code === "Space" && !e.repeat) fired = true;
+  if (/^(Arrow|Space)/.test(e.code)) e.preventDefault();
+  keys.add(e.code);
+});
+addEventListener("keyup", e => keys.delete(e.code));
+addEventListener("blur", () => { keys.clear(); first.touching = second.touching = false; first.id = second.id = null; });
+addEventListener("resize", resize);
+
+const any = (...k) => +k.some(c => keys.has(c));
+// Bits for keys that follow one another, such as KeyA to KeyZ.
+const held = (kind, first, count) => {
+  let bits = 0;
+  for (let i = 0; i < count; i++) bits |= keys.has(kind + String.fromCharCode(first.charCodeAt() + i)) << i;
+  return bits;
+};
+function input() {
+  const i = [first.x, first.y, +first.touching, +first.tapped, any("ArrowLeft", "KeyA"), any("ArrowRight", "KeyD"),
+    any("ArrowUp", "KeyW"), any("ArrowDown", "KeyS"), any("Space"), +fired,
+    second.x, second.y, +second.touching, +second.tapped, held("Key", "A", 26), held("Digit", "0", 10)];
+  first.tapped = second.tapped = fired = false;
+  return i;
+}
+let step = () => wasm.update(...input(), STEP);
+function guarded(f) {
+  try { f(); } catch (e) {
+    stopped = true;
+    const box = document.getElementById("error");
+    box.textContent = "The game stopped. " + e.message;
+    box.hidden = false;
+    console.error(e);
+  }
+}
+let last = 0, owed = 0;
+function frame(t) {
+  if (stopped) return;
+  // The game always moves in steps of the same length, so it plays alike on every screen.
+  owed = Math.min(owed + (t - last) / 1000, 0.1);
+  last = t;
+  guarded(() => {
+    while (owed >= STEP) { step(); owed -= STEP; }
+    wasm.draw();
+  });
+  requestAnimationFrame(frame);
+}
+const load = text => WebAssembly.instantiate(Uint8Array.from(atob(text), c => c.charCodeAt(0)), { env }).then(r => r.instance.exports);
+// Loads the pictures that are new or have changed.
+async function get(all) {
+  await Promise.all(Object.entries(all).map(async ([name, source]) => {
+    if (pictures.get(name)?.source === source) return;
+    const image = new Image();
+    image.src = source;
+    await image.decode().catch(() => { throw new Error(`the picture \`${name}\` can't be read`); });
+    pictures.set(name, { source, image });
+  }));
+  for (const name of pictures.keys()) if (!(name in all)) pictures.delete(name);
+  forget();
+}
+let begin = () => get({}).then(() => load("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QQBBACkD4IjAgABCf3w3A+CIwIAADAELAkAgASkDCFANACABKQMAIgJCAVMNACAAKQMIIglCAVMNACABKQMQpyEKQgAhBANAAkAgASgCGCAEp0EYbGoiBSkDAEJ+g0ICUg0AIAggBSgCCGohBSAJIQIDQCAFKAIAIgYgBikDAEIBfDcDACAFIApqIQUgAkJ/fCICUEUNAAsgASkDACECCyAEQgF8IgQgAlMNAAsgACkDACEECyAAIARCf3w3AwALIANBEGokgICAgAAgBw8LQgZCfxCIgICAAAALQgZCfxCIgICAAAALQgZCfxCIgICAAAALIwAgAKcgAadBACkD+IjAgAC5QQApA4CJwIAAuRCCgICAAAALIwBBACABNwOAicCAAEEAIAA3A/iIwIAAQgMgAhCIgICAAAALmhkIAXwFfgF8AX8BfgF/An4CfCAQQQArA+CFwIAAoCERQQApA/CFwIAAIRJBACkD0IXAgAAhE0EAKQPIhcCAACEUQQApA8CFwIAAIRUCQAJAAkACQAJAAkACQAJAAkACQAJAAkBBACkD2IXAgAAiFkICVQ0AIBJQDQELIBBBACsD6IXAgACgIRcgElAhGAJAIANFDQAgGCAXRJqZmZmZmek/ZEEBc3ENAEEAKQOghcCAACIZQgV8IRQCQAJAQQApA5iFwIAAQgFSDQBBmIXAgAAhGiAUQQApA6iFwIAAVw0BCyAUQoCAgCBaDQVBmIXAgABBoIHAgABCBRCHgICAACIaKQMIQgV8IRQLIBNCACAYGyETIBogFDcDCEIAIRYgGiAZp0EFdGoiA0EgakIANwMAIANB0ABqQgA3AwAgA0HIAGpCADcDACADQcAAakIANwMAIANBOGpCADcDACADQTBqQgA3AwAgA0EoakIANwMAIANB4ABqQgA3AwAgA0HYAGpCzZmz5syZs/Y/NwMAIANB6ABqQgA3AwAgA0HwAGpCADcDACADQYABakIANwMAIANB+ABqQs2Zs+bMmbP+PzcDACADQYgBakIANwMAIANBkAFqQgA3AwAgA0GgAWpCADcDACADQZgBakKas+bMmbPmgsAANwMAIANBqAFqQgA3AwAgA0GwAWpCADcDACADQbgBakLNmbPmzJmzhsAANwMAIBWnIgMgAykDAEJ/fCIZNwMAIBqtIRREAAAAAAAAAAAhESAZQgBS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PyAPoSIWRAAAAAAAIGlAoqCcIhEgEWINAAJAIBFEAAAAAAAA4ENmRQ0AQv///////////wAhBwwBCwJAIBFEAAAAAAAA4MNlRQ0AQoCAgICAgICAgH8hBwwBCyAR/AYhBwsCQCAPRAAAAAAAgFRAoiAWRAAAAAAAgF5AoqCcIhEgEWINAAJAIBFEAAAAAAAA4ENmRQ0AQv///////////wAhCwwBCwJAIBFEAAAAAAAA4MNlRQ0AQoCAgICAgICAgH8hCwwBCyAR/AYhCwsCQAJAIA9EAAAAAAAAP0CiIBZEAAAAAADAWECioJwiDyAPYQ0AQgAhEgwBCwJAIA9EAAAAAAAA4ENmRQ0AQv///////////wAhEgwBCwJAIA9EAAAAAAAA4MNlRQ0AQoCAgICAgICAgH8hEgwBCyAP/AYhEgsgB0KAgICAgIAgfEKAgICAgIDAAFoNBSALQoCAgICAgIDAAHxCgICAgICAgIABWg0GIAtCCIYiC0IAUyAHQhCGIhcgC3wiByAXU0cNByASQgBTIAcgEnwiEiAHU0YNAUICQgEQiICAgAAAC0IAIQtCACEHAkBEAAAAAAAAAAAgH0SamZmZmZnpv6AiDyAPoCIPIA9EAAAAAAAA8D8gD0QAAAAAAADwP2MbIA8gD2IbIg8gD0QAAAAAAAAAAGUbIg9EAAAAAAAAQkCiRAAAAAAAAPA/IA+hIhZEAAAAAACAZECioJwiESARYg0AAkAgEUQAAAAAAADgQ2ZFDQBC////////////ACEHDAELAkAgEUQAAAAAAADgw2VFDQBCgICAgICAgICAfyEHDAELIBH8BiEHCwJAIA9EAAAAAAAAMkCiIBZEAAAAAACAVECioJwiESARYg0AAkAgEUQAAAAAAADgQ2ZFDQBC////////////ACELDAELAkAgEUQAAAAAAADgw2VFDQBCgICAgICAgICAfyELDAELIBH8BiELCwJAAkAgD0QAAAAAAAAqQKIgFkQAAAAAAAA/QKKgnCIPIA9hDQBCACESDAELAkAgD0QAAAAAAADgQ2ZFDQBC////////////ACESDAELAkAgD0QAAAAAAADgw2VFDQBCgICAgICAgICAfyESDAELIA/8BiESCyAHQoCAgICAgCB8QoCAgICAgMAAWg0HIAtCgICAgICAgMAAfEKAgICAgICAgAFaDQggC0IIhiILQgBTIAdCEIYiFyALfCIHIBdTRw0JIBJCAFMgByASfCISIAdTRw0KC0L///////////8AIBJCEIhC/wGDuiIRRMzMzMzMzNw/okSamZmZmZksQKCcIg/8BiAPRAAAAAAAAOBDZhsiB0KAgICAgIAgfEKAgICAgIDAAFoNCkL///////////8AIBJCCIhC/wGDuiIWRMzMzMzMzNw/okRnZmZmZmYaQKCcIg/8BiAPRAAAAAAAAOBDZhsiC0KAgICAgICAwAB8QoCAgICAgICAAVoNCyALQgiGIgtCAFMgB0IQhiIXIAt8IgcgF1NHDQxC////////////ACASQv8Bg7oiEETMzMzMzMzcP6JEmpmZmZmZEUCgnCIP/AYgD0QAAAAAAADgQ2YbIgtCAFMgByALfCIAIAdTRw0NQv///////////wAgEUQK16NwPQrnP6JEmpmZmZnZUUCgnCIP/AYgD0QAAAAAAADgQ2YbIgdCgICAgICAIHxCgICAgICAwABaDQ5C////////////ACAWRArXo3A9Cuc/okSlcD0K1yNMQKCcIg/8BiAPRAAAAAAAAOBDZhsiC0KAgICAgICAwAB8QoCAgICAgICAAVoNDyALQgiGIgtCAFMgB0IQhiIXIAt8IgcgF1NHDRBC////////////ACAQRArXo3A9Cuc/okRSuB6F61FDQKCcIg/8BiAPRAAAAAAAAOBDZhsiC0IAUyAHIAt8IiIgB1NzDS4gFUT6fmq8dJN4P6JEAAAAAAAA8D+gIQ8gFUQzMzMzMzPTP6IhESAgRAAAAAAAABxAoLYhE0EAKAL4hcCAACEGQgAhBwNAAkACQAJAIAYNAEEQIQgMAQsgBikDCCILIAYpAxBCMH9SDQEgC0LgAH4iC0Lh/////x9aDRQCQCALQiFaDQBBBiEIDAELIAtCgICAgAhaDRVBwAAgC0IfhHmnayEICwJAAkAgCEECdCIJKALQhsCAACIGRQ0AIAlB0IbAgABqIAYoAgA2AgAMAQsCQEEBIAh0IglBACgC2IjAgABBACgC1IjAgAAiBmtNDQAgCRCbgICAAEEAKALUiMCAACEGC0EAIAYgCWo2AtSIwIAAC0EAQQApA+CIwIAAQgF8NwPgiMCAACAGQQA2AhggBkIBIAithkJgfDcDEEIAIQsgBkIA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GGooAgAiAkUNACACKQMQIAF+IQELIABBBkHAACABQiB8Qv////8PgyIBQn98eadrIAFCwQBUG0ECdCICKALQhsCAADYCACACIAA2AtCGwIAAQQBBACkD4IjAgABCf3w3A+CIwIAAC50KCAF/AXwBfwN+An8BfgJ8AX4jgICAgABBoAFrIgEkgICAgAACQAJAIABEAAAAAAAAAABiDQAgACECDAELRAAAAAAAAPh/IQIgACAAoUQAAAAAAAAAAGINAAJAAkACQCAAmSICRAAAAAAAAFBBZkUNAEEAIQMgAUEAQZgB/AsAIAK9IgRC/////w+DIQVCACEGA0AgASADaiIHIAYgBzUCAHwgBSADQbCCwIAAajUCAH58IgY+AgAgB0EEaiIHIAZCIIggBzUCAHwgBSADQbSCwIAAajUCAH58IgY+AgAgBkIgiCEGIANBCGoiA0GQAUcNAAsgASAGPgKQASAEQiCIQv//P4NCgIDAAIQhBUIAIQZBACEDA0AgASADaiIHQQRqIgggBiAINQIAfCAFIANBsILAgABqNQIAfnwiBj4CACAHQQhqIgcgBkIgiCAHNQIAfCAFIANBtILAgABqNQIAfnwiBj4CACAGQiCIIQYgA0EIaiIDQZABRw0ACyABIAY+ApQBQbUQIARCNIinayIDQQV2IQcCQAJAIANBH3EiA0UNACABIAdBAnRqIgcpAgAgA60iBoghBSAEQv////////+vO1YNASAHQQhqKQIAIAaIIQYMAwsgASAHQQJ0aiIDKQIIIQYgAykCACEFDAILIAdBCGoiCCkCACAGiCEGIAg1AgBBwAAgA2utIgmGIAWEIQUgBEKAgICAgICAsD9UDQEgB0EQajUCACAJhiAGhCEGDAELAkACQCAARIPIyW0wX+Q/okQAAAAAAADgP6CcIgIgAmENAEIAIQYMAQsCQCACRAAAAAAAAOBDZkUNAEL///////////8AIQYMAQsCQCACRAAAAAAAAODDZUUNAEKAgICAgICAgIB/IQYMAQsgAvwGIQYLIAAgAkQAAEBU+yH5v6KgIgAgAkQAAGAaYbTQPaIiCqEiCyAAIAuhIAqhIAJEc3ADLooZo7uioKAhAgwBCwJAAkAgAEQAAAAAAAAAAGMNACAFIQQMAQtCACAFfSEEIAVQrSAGQn+FfCEGCyAEQgKGIQUCQAJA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IAGFQuujxJmxt5LolH9+IgFCH4ggAYWncSIRQQR0aigCACISRQ0AA0ACQCASIAxHDQAgCCARQQR0aigCBCALRg0GCyAIIBFBAWogEHEiEUEEdGooAgAiEg0ACwsCQCAMIAtHDQAgDSkDIEIAUg0AIARBf2ohBAwHC0IAIQEgDSkDAEIBUg0CIA0oAhgpAwAiE0IFVg0CAkACQCATpw4GAAEEBAABAAsgDSkDECAPfqciEEUNAiALQSBqIREgDEEgaiESAkADQCASLQAAIBEtAABHDQEgEkEBaiESIBFBAWohESAQQX9qIhBFDQQMAAsLQgAhAQwJCyALQSBqIREgDEEgaiESAkAgE0IFUg0AIA8hASAPQgFTDQICQANAIBIqAgAgESoCAFwNASASQQRqIRIgEUEEaiERIAFCf3wiAVANBAwACwtCACEBDAkLIA8hASAPQgFTDQECQANAIBIrAwAgESsDAGINASASQQhqIRIgEUEIaiERIAFCf3wiAVANAwwACwtCACEBDAgLIA8gAIVClfip+pe33puef3wiE0IeiCAThUK5y5Pn0e2RrL9/fiITQhuIIBOFQuujxJmxt5LolH9+IhNCH4ggE4UhACAPUA0BIA0pAxAgDSkDACITQgOGUg0BQgAhASANKQMIQgBSDQFCACEBIA0pAyBCAFINAQJAIBNCAVMNACANKAIYIRFCeCEUIBMhFQNAQgAhASARKQMAQgBSDQMgFEIIfCIUIBFBCGopAwBSDQMgEUEYaiERIBVCf3wiFVBFDQALCyATIA9+IhNCAVMNAEIAIQECQCATQgFRDQAgE0IBgyEVIAxBKGohESATQv7//////////wCDIRRCACEBA0AgEUF4aikDACAAhUKV+Kn6l7fem55/fCITQh6IIBOFQrnLk+fR7ZGsv39+IhNCG4ggE4VC66PEmbG3kuiUf34iE0IfiCARKQMAhSAThUKV+Kn6l7fem55/fCITQh6IIBOFQrnLk+fR7ZGsv39+IhNCG4ggE4VC66PEmbG3kuiUf34iE0IfiCAThSEAIBFBEGohESAUIAFCAnwiAVINAAsgFVANAQsgDEEgaiABp0EDdGopAwAgAIVClfip+pe33puef3wiAUIeiCABhUK5y5Pn0e2RrL9/fiIBQhuIIAGFQuujxJmxt5LolH9+IgFCH4ggAYUhAAsgDiAPNwMAIA8hAQsCQAJAIAEgDCkDCFENACANKQMAQgBSDQELIARBf2oiBEUNBCALRQ0EAkAgDCkDAEIBUg0AIAspAwBCAVENBQsCQCAGQQF0IAdHDQBBBkEgIAdBBXRBgAQgBxsiDUEfcmdrIA1BIUkbIglBIE8NAwJAAkAgCUECdCIRKALQhsCAACIKRQ0AIBFB0IbAgABqIAooAgA2AgAMAQsCQEEBIAl0IhFBACgC2IjAgABBACgC1IjAgAAiCmtNDQAgERCbgICAAEEAKALUiMCAACEKC0EAIAogEWo2AtSIwIAAC0EAQQApA+CIwIAAQgF8NwPgiMCAACAKQQA2AhggCkIBIAmthkJgfDcDECAKQgA3AwggCkIBNwMAIApBIGohDgJAIA1FDQAgDkEAIA38CwALAkAgBw0AIA4hCEEgIQcMAQsgB0EBdCIWQX9qIRJBACEXA0ACQCAIIBdBBHRqIhgoAgAiEUUNACAOIBIgEa1CH34gGCgCBCIQrYVClfip+pe33puef3wiAUIeiCABhUK5y5Pn0e2RrL9/fiIBQhuIIAGFQuujxJmxt5LolH9+IgFCH4ggAYWncSIJQQR0aiEKAkADQCAKKAIAIg1FDQECQCANIBFHDQAgCigCBCAQRg0CCyAOIAlBAWogEnEiCUEEdGohCgwACwsgCiAYKQMINwMIIAogGCkDADcDAAsgF0EBaiIXIAdHDQALIAhBcGopAwAhAQJAIAhBeGooAgAiCkUNACAKKQMQIAF+IQELIAhBYGoiCkEGQcAAIAFCIHxC/////w+DIgFCf3x5p2sgAULBAFQbQQJ0Ig0oAtCGwIAANgIAIA0gCjYC0IbAgABBAEEAKQPgiMCAAEJ/fDcD4IjAgAAgDiEIIBYhBwsgCCAHQX9qIhEgDK1CH34gC62FQpX4qfqXt96bnn98IgFCHoggAYVCucuT59Htkay/f34iAUIbiCABhULro8SZsbeS6JR/fiIBQh+IIAGFp3EiCUEEdGohCgJAA0AgCigCACINRQ0BAkAgDSAMRw0AIAooAgQgC0YNAgsgCCAJQQFqIBFxIglBBHRqIQoMAAsLIApCADcDCCAKIAs2AgQgCiAMNgIAIAZBAWohBgwECyAMIA0pAxAgAX6nIhBqIA0oAhggCkFwaiIKKQMAIhSnQRhsaiIRKAIIIhdqQSBqIRIgESkDACIPQnx8IhOnIRECQAJAIBNCAVYiDA0AAkACQCARDgIAAQALIBIxAAAhEwwCCyASKgIAu70hEwwBCyASKQMAIRMLAkACQCALDQBCACEVDAELIAsgEGogF2pBIGohEgJAIAwNAAJAAkAgEQ4CAAEACyASMQAAIRUMAgsgEioCALu9IRUMAQsgEikDACEVCyAKIBRCAXwiFDcDAAJAIBQgDSkDAFINACAKQgA3AwAgDiABQgF8NwMACwJAIA9CA1INAAJAIAQgBUcNAEEgIARBBnQiCkEfcmdrQQYgChsiDUEgTw0EAkACQCANQQJ0IhEoAtCGwIAAIgpFDQAgEUHQhsCAAGogCigCADYCAAwBCwJAQQEgDXQiEUEAKALYiMCAAEEAKALUiMCAACIKa00NACAREJuAgIAAQQAoAtSIwIAAIQoLQQAgCiARajYC1IjAgAALQQBBACkD4IjAgABCAXw3A+CIwIAAIApBADYCGCAKQgEgDa2GQmB8NwMQIApCADcDCCAKQgE3AwAgCkEgaiEKAkAgCUUNACAKIAMgCfwKAAALIARBAXQhBQJAIAMgAkYNACADQXBqKQMAIQECQCADQXhqKAIAIg1FDQAgDSkDECABfiEBCyADQWBqIg1BBkHAACABQiB8Qv////8PgyIBQn98eadrIAFCwQBUG0ECdCIRKALQhsCAADYCACARIA02AtCGwIAAQQBBACkD4IjAgABCf3w3A+CIwIAACyAKIQMLIAMgCWoiCkIANwMYIApCADcDECAKQgA3AwggCiAVPgIEIAogEz4CACAEQQFqIQQMBAsCQCALRQ0AAkAgD0ICUg0AQgAhASATpyINKQMIIg8gFaciCikDCFINBwJAIA9CAVENACANIApGDQYgD6ciCUUNBiAKQSBqIQogDUEgaiENA0AgDS0AACAKLQAARw0JIA1BAWohDSAKQQFqIQogCUF/aiIJRQ0HDAALCyANLQAgIAotACBGDQUMBwsCQCAPQnuDQgFSDQAgE78gFb9hDQVCACEBDAcLIBMgFVENBEIAIQEMBgsCQCAPQgJSDQAgE6ciDSkDCCIZIACFQpX4qfqXt96bnn98IgFCHoggAYVCucuT59Htkay/f34iAUIbiCABhULro8SZsbeS6JR/fiIBQh+IIAGFIQAgGUIBUw0EIA1BIGohCUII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")).then(w => {
+  wasm = w;
+  resize();
+  guarded(() => wasm.start());
+  requestAnimationFrame(t => { last = t; frame(t); });
+}).catch(e => guarded(() => { throw e; }));
+begin();
+</script>
+</html>

@@ -132,6 +132,58 @@ function step(w: Tree, input: int): Tree { return Tree.Branch(w) }
 """
 difference(recursive, recursive.replace("Leaf(1)", "Leaf(9)"), "input 0\n7\n", 0, "world.Leaf[0]", "1", "9")
 
+# Of several edits, the one that changed the play is named, with its line before and now.
+several = """const SPEED = 1
+const LIVES = 3
+type World = { x: int, lives: int }
+function start(): World { return { x: 0, lives: LIVES } }
+function step(w: World, input: int): World {
+  w.x += input * SPEED
+  if (w.x == 20) w.lives--
+  return w
+}
+function spare(): int { return 1 }
+"""
+edited = several.replace("return 1", "return 2").replace("w.x == 20", "w.x == 30").replace("const LIVES", "// Hearts.\nconst LIVES")
+code, out = compare_versions(several, edited, "input 1\n1\n")
+assert code == 1 and ":8: changed 1 replay, 0 with another end, first " in out and "a.play at tick 20" in out, out
+assert "- if (w.x == 20) w.lives--" in out and "+ if (w.x == 30) w.lives--" in out, out
+assert out.count(": changed ") == 1 and "no single edit" not in out, out
+# Each of two edits changes the play by itself. The one that comes first hides the other.
+code, out = compare_versions(several, several.replace("SPEED = 1", "SPEED = 2").replace("lives--", "lives -= 2"), "input 1\n1\n")
+assert code == 1 and ":1: changed 1 replay, 1 with another end" in out and out.count(": changed ") == 1, out
+# Of two lines next to each other only one matters. They are one edit, and the right line is named.
+for speed, lives, line, was, now in [("1", "4", 2, "const LIVES = 3", "const LIVES = 4"), ("2", "3 ", 1, "const SPEED = 1", "const SPEED = 2")]:
+    code, out = compare_versions(several, several.replace("SPEED = 1", "SPEED = " + speed + " // Steps.").replace("LIVES = 3", "LIVES = " + lives), "input 1\n1\n")
+    assert code == 1 and f":{line}: changed 1 replay" in out and out.count(": changed ") == 1 and f"- {was}" in out and f"+ {now}" in out, out
+# More lines than before can't be matched one by one, so all of them are shown.
+code, out = compare_versions(several, several.replace("  if (w.x == 20)", "  // Later is fairer.\n  if (w.x == 30)"), "input 1\n1\n")
+assert code == 1 and ":7-8: changed 1 replay" in out, out
+assert "- if (w.x == 20) w.lives--\n  + // Later is fairer.\n  + if (w.x == 30) w.lives--" in out, out
+long = several.replace("  return w\n", "".join(f"  w.lives += {i}\n" for i in range(1, 10)) + "  return w\n")
+code, out = compare_versions(several, long, "input 1\n1\n")
+assert code == 1 and ":8-16: changed 1 replay" in out and "+ w.lives += 6\n  + and 3 more lines" in out, out
+# What wasn't tried is said: edits after the first 16, and replays after the first 64.
+spares = several + "".join(f"// {i}\nfunction spare{i}(): int {{ return 1 }}\n" for i in range(20))
+code, out = compare_versions(spares, spares.replace("return 1", "return 2"), "input 1\n1\n")
+assert code == 0 and "tried" not in out, out
+late = spares + "const LATE = 1\n"  # Right below the last of them, so these two are one edit.
+late = late.replace("w.lives--", "w.lives -= LATE")
+code, out = compare_versions(late, late.replace("return 1", "return 2").replace("LATE = 1", "LATE = 2"), "input 1\n1\n")
+assert code == 1 and "1 of 1 changed by none of the 16 edits that were tried, of 21" in out and "no single edit" not in out, out
+with tempfile.TemporaryDirectory() as folder:
+    old, new = (Path(folder) / name for name in ("old", "new"))
+    for at, text in [(old, several), (new, edited)]:
+        (at / "replays").mkdir(parents=True)
+        (at / ("main." + Path(compiler).stem)).write_text(text)
+        for i in range(70):
+            (at / "replays" / f"{i}.play").write_text("input 1\n1\n")
+    r = subprocess.run([compiler, "impact", new, "--against", old], capture_output=True, text=True, timeout=20)
+    assert "changed 64 replays" in r.stdout and "only the 64 earliest of 70 changed replays were tried" in r.stdout, r.stdout
+# Only both together compile.
+code, out = compare_versions(several, several.replace("SPEED = 1", "PACE = 2").replace("* SPEED", "* PACE"), "input 1\n1\n")
+assert code == 1 and "1 of 1 changed by no single edit" in out, out
+
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     code = root / ("main." + Path(compiler).stem)

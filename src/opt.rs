@@ -429,7 +429,7 @@ fn body_with(p: &Program, b: &mut Body, known: Option<&Known>, given: &[Range]) 
             join(&mut o.seen[r], given.get(r).copied().unwrap_or(ANY));
         }
         let mut fields = std::mem::take(&mut o.fields);
-        if fields::steps(&mut fields, &code, &o.seen) {
+        if fields::steps(&mut fields, &code, &o.seen, b.params) {
             o = start(regs);
             (o.fields, o.left) = (fields, left);
             b.code = o.block(code);

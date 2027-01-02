@@ -111,9 +111,11 @@ pub(super) fn infer(code: &[Inst], n: usize, params: usize, given: &[Range]) -> 
 ///
 /// No item can get lower than the lowest number that was stored in any of them by itself, less the most that one store can take
 /// away from what it or another item had, for each time that it runs.
-pub(super) fn steps(fields: &mut Fields, code: &[Inst], seen: &[Range]) -> bool {
+pub(super) fn steps(fields: &mut Fields, code: &[Inst], seen: &[Range], params: usize) -> bool {
     let mut defs: Map<R, Vec<&Inst>> = Map::default();
     collect(code, &mut defs);
+    // A parameter also has the number that it came with, which no instruction here writes.
+    defs.retain(|&r, _| r as usize >= params);
     let mut stores = vec![];
     count(code, 1, &defs, seen, &mut stores);
     let mut spots: Map<Spot, Option<Steps>> = Map::default();

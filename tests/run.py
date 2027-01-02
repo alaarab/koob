@@ -1231,7 +1231,40 @@ os.execv(sys.argv[1], sys.argv[1:])
                 assert (r.returncode, r.stdout, r.stderr.splitlines()[0]) == (1, "" if more else "before\n", want), (cmd, set_, want, r)
         r = subprocess.run([compiler, "test", d], capture_output=True, text=True, timeout=60, env={**os.environ, "MAX_MEMORY": "0.125"})
         assert "ran out of memory. A test may use 1 GB\n" in r.stdout, r
+    if sys.platform != "win32":
+        cores_share_the_limit()
     return f"stops at {usual / 2**30:g} GB unless told otherwise"
+
+
+def cores_share_the_limit():
+    """Rounds that make lists run in a heap for each core. All of those together may not take more than the program may use."""
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / f"main.{name}").write_text("""
+function round(n: int, seed: int): int {
+  let xs: int[] = []
+  for (let i = 0; i < n; i++) if ((i + seed) % 9 != 0) xs.push(i)
+  return xs.length + xs[xs.length - 1] % 7
+}
+function main() uses Console {
+  let t = 0
+  for (let i = 0; i < 24; i++) t += round(6_000_000, i)
+  console.log(t)
+}
+""")
+        run(compiler, "build", d, "-o", f"{d}/native")
+        seen = {}
+        for how, cmd in (("run", [compiler, "run", d]), ("built", [f"{d}/native"])):
+            for cores in ("1", "8"):
+                # The limit counts for the program itself, so what the compiler takes comes on top in the first case.
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, env={**os.environ, "MAX_MEMORY": "0.5", "MAX_CORES": cores, "SHARE_ALL": "1"})
+                out = p.stdout.read()
+                _, status, used = os.wait4(p.pid, 0)
+                p.returncode = os.waitstatus_to_exitcode(status)
+                most = used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+                seen[how, cores] = (out, p.returncode, most >> 20)
+        assert len({r[:2] for r in seen.values()}) == 1 and seen["built", "1"][1] == 0, seen
+        assert all(r[2] < 600 for r in seen.values()), seen
+        if os.environ.get("SHOW_MEMORY"): print(seen)
 
 
 def filtered_memory():
@@ -1551,6 +1584,7 @@ jobs[f"nested values across builds and web pages {seed}"] = needs_node(lambda: r
 jobs[f"contact counts {seed}"] = lambda: run(sys.executable, "tests/fuzz_contacts.py", compiler, seed).strip()
 jobs[f"neighbor rows {seed}"] = lambda: run(sys.executable, "tests/fuzz_neighbors.py", compiler, seed).strip()
 jobs[f"loops on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_cores.py", compiler, seed, seconds).strip()
+jobs[f"rounds that make lists on several cores {seed}"] = lambda: run(sys.executable, "tests/fuzz_alone.py", compiler, seed, seconds).strip()
 jobs[f"changed parameters {seed}"] = lambda: run(sys.executable, "tests/fuzz_parameters.py", compiler, seed).strip()
 jobs[f"type parameters and copies {seed}"] = lambda: run(sys.executable, "tests/fuzz_generics.py", compiler, seed, seconds).strip()
 jobs[f"functions as arguments {seed}"] = lambda: run(sys.executable, "tests/fuzz_functions.py", compiler, seed, seconds).strip()

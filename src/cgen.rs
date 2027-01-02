@@ -687,6 +687,32 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         }
     }
     let written = Rc::new(written);
+    // Clang puts a function that is called in one place right there, and works the numbers that it always gets into it. A loop that makes
+    // lists is written twice, as shared rounds and as it was for when one fails. That second call must not change this. Without such
+    // numbers a large function is often faster by itself.
+    let mut lone = HashSet::new();
+    if !several {
+        let mut sites = vec![0; funcs.len()];
+        let mut shared = vec![];
+        for b in &bodies {
+            opt::each(&b.code, &mut |i| match i {
+                Inst::Call(_, f, ..) => sites[place[f]] += 1,
+                Inst::Cores { f, alone: true, .. } => shared.push(place[f]),
+                _ => {}
+            });
+        }
+        for k in shared {
+            let mut fixed = HashSet::new();
+            opt::each(&bodies[k].code, &mut |i| if let Inst::Int(r, _) | Inst::Float(r, _) = i { fixed.insert(*r); });
+            opt::each(&bodies[k].code, &mut |i| if let Inst::Call(_, f, args, _) = i {
+                if args.iter().any(|r| fixed.contains(r)) {
+                    lone.insert(place[f]);
+                }
+            });
+        }
+        lone.retain(|&k: &usize| sites[k] == 2);
+    }
+
     let code = |s: &mut String, n: usize| {
         let mut o = Out::new(p);
         o.names = written.clone();
@@ -701,6 +727,8 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
             o.func(funcs[k], &bodies[k]);
             if seen(k) {
                 o.code.replace_range(start..start + "static ".len(), "");
+            } else if !several && lone.contains(&k) {
+                o.code.insert_str(start, "__attribute__((always_inline)) inline ");
             }
         }
         o.shapes(heads.iter().map(|&k| &bodies[k]), s);
@@ -714,7 +742,12 @@ pub fn native(p: &Program, funcs: &[usize], main: usize, files: &[String]) -> Ve
         s.push_str(&o.code);
     };
     const PROGRAM: &str = "\n// ---- The program ----\n\n";
-    let tables = if p.tables.objects.is_empty() { "" } else { "#define TABLES\n" };
+    let mut tables = String::from(if p.tables.objects.is_empty() { "" } else { "#define TABLES\n" });
+    let mut alone = false;
+    bodies.iter().for_each(|b| opt::each(&b.code, &mut |i| alone |= matches!(i, Inst::Cores { alone: true, .. })));
+    if alone {
+        tables.push_str("#define OWN_HEAPS\n");
+    }
     let mut s = format!("{tables}{}{RUNTIME}{PROGRAM}", if several { "#define PIECES\n" } else { "" });
     let first = place[&main];
     if several {
@@ -1123,12 +1156,12 @@ impl<'a> Out<'a> {
                 let loc = if *site == crate::ir::NO_CALL { self.line.clone() } else { site.to_string() };
                 format!("{{ Slot a[{}];{sets} rt_given(run->given[{f}], VAL(a), VAL(a + {n}), {});{gets} }}", n + outs.len() + 1, loc)
             }
-            Inst::Cores { f, args, from, to, outs, counts, parallel } => {
+            Inst::Cores { f, args, from, to, outs, counts, alone, parallel } => {
                 let part = |r: &R| if b.regs[*r as usize] { 'f' } else { 'i' };
                 let sets: String = args.iter().enumerate().map(|(k, r)| format!(" a[{k}].{} = r{r};", part(r))).collect();
                 let n = args.len();
                 let gets: String = outs.iter().enumerate().map(|(k, r)| format!(" r{r} = a[{}].{};", n + k, part(r))).collect();
-                let counts = *counts as u8;
+                let counts = *counts as u8 | (*alone as u8) << 1;
                 let name = self.name(*f);
                 let direct = parallel.map_or_else(String::new, |r| format!(" if (!r{r}) {name}(VAL(a), r{from}, r{to}); else"));
                 format!("{{ Slot a[{}];{sets}{direct} rt_cores(VAL({name}), VAL(a), {n}, {}, r{from}, r{to}, {counts});{gets} }}", n + outs.len() + 1, outs.len())

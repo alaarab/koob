@@ -127,7 +127,7 @@ enum { EXPECT = 1, ARITHMETIC, INDEX, STACK, TIMEOUT, MEMORY, NUMBER, IO, KEY, G
 
 // Threads share literals, and code inside a program in Rust can run on several. So it leaves
 // their counts alone.
-#if defined(HOSTED) || defined(PART) || defined(TABLES)
+#if defined(HOSTED) || defined(PART) || defined(TABLES) || defined(OWN_HEAPS)
 #define COUNTS(o) ((o)->count >= 0)
 #else
 #define COUNTS(o) 1
@@ -197,6 +197,15 @@ typedef struct Heap {
 #if !defined(HOSTED) || defined(JIT)
 // The heap of a program. `jit_run` has it to itself, and starts over each time.
 STATE Heap first;
+#endif
+#if !defined(__wasm__) && (defined(JIT) || defined(OWN_HEAPS) && !defined(HOSTED))
+// Rounds of a loop that make lists, but get only numbers from outside and only give back sums, run on several cores too. Each thread
+// has a heap of its own for them, where nothing is left after a round. If one fails, the heap starts over, and so does the loop.
+#define OWN
+STATE LOCAL Heap own;
+#define OF_PROGRAM(h) ((h) == &first || (h) == &own)
+#else
+#define OF_PROGRAM(h) ((h) == &first)
 #endif
 STATE LOCAL int64_t fail_a, fail_b;
 
@@ -344,6 +353,9 @@ static LOCAL struct {
 #ifdef JIT
 #include "trace.h"
 #endif
+#elif defined(OWN)
+STATE LOCAL Heap *heap_now START(&first);
+#define HEAP heap_now
 #else
 #define HEAP (&first)
 #endif
@@ -611,7 +623,70 @@ static COLD _Noreturn void too_much(void) {
 #if defined(_WIN32) || defined(__linux__)
 STATE char *region_ready;
 #endif
+#ifdef OWN
+// How many addresses each thread's own heap has. All of them together have as many as the program may use. Rounds that need more run on
+// one core. `configure_helpers` finds this out once, because the heaps are there from then on.
+STATE size_t own_room;
+static COLD void share_room(int threads) {
+    if (!region_limit) region_limit = most_memory();
+    size_t each = region_limit / threads & ~(size_t)0xffff;
+    own_room = each < (size_t)1 << 32 ? each : (size_t)1 << 32;
+}
+static COLD void own_grow(size_t need) {
+    size_t room = own_room;
+    if (!own.region) {
+#ifdef _WIN32
+        char *at = VirtualAlloc(NULL, room, MEM_RESERVE, PAGE_READWRITE);
+        if (!at) rt_fail(MEMORY, -1);
+#else
+        char *at = mmap(NULL, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (at == MAP_FAILED) rt_fail(MEMORY, -1);
+#ifdef __linux__
+        madvise(at, room, MADV_DONTDUMP);
+#endif
+#endif
+        own.region = own.region_next = own.region_end = at;
+    }
+    size_t used = own.region_next - own.region;
+    if (need > room - used) rt_fail(MEMORY, -1);
+#ifdef _WIN32
+    size_t have = own.region_end - own.region, want = used + need;
+    want += want / 2 + (1 << 20);
+    want = want < room ? (want + 0xffff) & ~(size_t)0xffff : room;
+    if (!VirtualAlloc(own.region_end, want - have, MEM_COMMIT, PAGE_READWRITE)) rt_fail(MEMORY, -1);
+    own.region_end = own.region + want;
+#else
+    own.region_end = own.region + room;
+#endif
+}
+// Starts over. Nothing in the heap is needed any more.
+static void own_empty(void) {
+    memset(own.free_lists, 0, sizeof own.free_lists);
+    own.region_next = own.region;
+    own.live = 0;
+}
+// After a loop, or rounds that failed. What took much memory gives it back, and much is less if the program may not use a lot.
+static void own_done(void) {
+    size_t used = own.region_next - own.region, keep = own_room / 8 < (size_t)64 << 20 ? own_room / 8 : (size_t)64 << 20;
+    if (used <= keep) return;
+    own_empty();
+#ifdef _WIN32
+    if (VirtualFree(own.region, own.region_end - own.region, MEM_DECOMMIT)) own.region_end = own.region;
+#elif defined(__linux__)
+    madvise(own.region, used, MADV_DONTNEED);
+#else
+    // macOS keeps the memory after `madvise`. `own_grow` gets new addresses for the next loop.
+    if (munmap(own.region, own_room) == 0) own.region = own.region_next = own.region_end = NULL;
+#endif
+}
+#endif
 static COLD void region_grow(size_t need) {
+#ifdef OWN
+    if (HEAP == &own) {
+        own_grow(need);
+        return;
+    }
+#endif
 #ifdef JIT
     if (HEAP != &first) return add_region(HEAP, need);
 #endif
@@ -842,7 +917,7 @@ static inline void keep_items(const char *items, const Desc *d, int64_t len) {
 static inline Run *script_run(void) {
 #ifdef HOSTED
 #ifdef JIT
-    if (HEAP == &first) return NULL;
+    if (OF_PROGRAM(HEAP)) return NULL;
 #endif
     return &HEAP->run;
 #else
@@ -1051,7 +1126,7 @@ static inline int64_t *mark_of(Obj *o) { return (int64_t *)(BYTES(o) + o->cap); 
 static inline void charge(Heap *h, int64_t n) {
 #ifdef JIT
     // The command has a timer instead.
-    if (h == &first) return;
+    if (OF_PROGRAM(h)) return;
 #endif
     if ((h->run.steps -= n) < 0) rt_fail(TIMEOUT, -1);
 }
@@ -2426,6 +2501,7 @@ STATE struct {
     const Slot *args;
     Slot *sums;
     int64_t arg_count, sum_count, from, to, piece, counts;
+    int alone;
     _Atomic(int64_t) failed_at;
     int code;
     int64_t loc, a, b;
@@ -2491,7 +2567,14 @@ static inline void no_call(void) {
     thread.call = 0;
 #endif
 }
-static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
+// With `alone` the rounds make lists, in the heap of this thread.
+static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to, int alone) {
+#ifdef OWN
+    Heap *const before = HEAP;
+    if (alone) HEAP = &own;
+#else
+    (void)alone;
+#endif
 #ifdef JIT
     thread.trap_address = 0;
     rounds_frame = (uintptr_t)__builtin_frame_address(0);
@@ -2503,6 +2586,16 @@ static int try_rounds(Rounds rounds, Slot *args, int64_t from, int64_t to) {
         rounds(VAL(args), from, to);
     } else no_call();
     in_rounds = 0;
+#ifdef OWN
+    if (alone) {
+        HEAP = before;
+#ifdef CHECK_MEMORY
+        if (!code && own.live) fprintf(stderr, "%lld values were left in the memory of a core\n", (long long)own.live), _exit(99);
+#endif
+        // First give back what it took: `own_empty` forgets how much that was.
+        if (code) own_done(), own_empty();
+    }
+#endif
     if (code == STACK) after_overflow();
     return code;
 }
@@ -2516,13 +2609,16 @@ static void replay(Slot *out, int64_t m) {
 }
 // A timing sample can fail after a sum would already have overflowed. Only the
 // original loop knows which came first. Never overwrite an outer jump target.
-static int direct(Rounds rounds, Slot *args, int64_t n, int64_t m, int64_t from, int64_t to) {
+static int direct(Rounds rounds, Slot *args, int64_t n, int64_t m, int64_t from, int64_t to, int alone) {
     if (!m) {
         rounds(VAL(args), from, to);
         return 1;
     }
     if (!in_rounds) {
-        int code = try_rounds(rounds, args, from, to);
+        int code = try_rounds(rounds, args, from, to, alone);
+#ifdef OWN
+        if (alone) own_done();
+#endif
         if (!code) return 1;
         if (code == TIMEOUT) rt_fail(code, fail_loc);
     }
@@ -2540,7 +2636,7 @@ static void share_job(void) {
         if (offset >= (uint64_t)(job.to - job.from)) break;
         int64_t from = job.from + (int64_t)offset;
         if (from > job.failed_at) break;
-        int code = try_rounds(job.rounds, args, from, job.to - from < job.piece ? job.to : from + job.piece);
+        int code = try_rounds(job.rounds, args, from, job.to - from < job.piece ? job.to : from + job.piece, job.alone);
         if (code) {
             lock(&job_lock);
             if (from < job.failed_at) {
@@ -2561,6 +2657,9 @@ static void share_job(void) {
         add_sums(job.sums, sums, m, job.counts);
         unlock(&job_lock);
     }
+#ifdef OWN
+    if (job.alone) own_done();
+#endif
 }
 static void *helper(void *unused) {
 #ifdef JIT
@@ -2622,6 +2721,9 @@ static COLD void configure_helpers(void) {
     const char *most = getenv("MAX_CORES");
     int64_t n = most ? atoi(most) : core_count();
     helper_limit = n <= 1 ? 0 : n > MAX_HELPERS ? MAX_HELPERS : (int)n - 1;
+#ifdef OWN
+    share_room(helper_limit + 1);
+#endif
     // The tests do this, with pieces of one round.
     share_all = getenv("SHARE_ALL") != NULL;
 }
@@ -2643,7 +2745,10 @@ static COLD void start_helpers(void) {
 #endif
     helper_limit = helper_count;
 }
-RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to, int64_t counts) {
+// `how` is 1 for bounded counts, and 2 for rounds that make lists. Those have sums, so that they can start over.
+RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int64_t to, int64_t how) {
+    int64_t counts = how & 1;
+    int alone = how >> 1;
     // A count can accompany stores. Never run such a loop twice.
     int64_t retry = counts ? 0 : m;
     Rounds rounds = (Rounds)(uintptr_t)f;
@@ -2654,7 +2759,10 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         come_back();
     }
     if (helper_limit == 0 || in_rounds) {
-        direct(rounds, args, n, retry, from, to);
+        // Only rounds that make lists themselves can have such a loop in them. This is then already in the heap of this thread, and
+        // after a failure all of them start over.
+        if (alone && in_rounds) rounds(VAL(args), from, to);
+        else direct(rounds, args, n, retry, from, to, alone);
         return;
     }
     memset(sums, 0, sizeof sums);
@@ -2662,7 +2770,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
     int64_t piece = (to - from) / 256 + 1, start = nanoseconds(), first = from, took = 0;
     while (from < to && took < 4000 && !share_all) {
         int64_t end = to - from < piece ? to : from + piece;
-        if (!direct(rounds, args, n, retry, from, end)) return;
+        if (!direct(rounds, args, n, retry, from, end, alone)) return;
         add_sums(sums, args + n, m, counts);
         from = end;
         piece = piece > (to - from) / 2 ? to - from : piece * 2;
@@ -2676,7 +2784,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
     }
     if (rest < 40000 || !helper_count) {
         if (from < to) {
-            if (!direct(rounds, args, n, retry, from, to)) return;
+            if (!direct(rounds, args, n, retry, from, to, alone)) return;
             add_sums(sums, args + n, m, counts);
         }
     } else {
@@ -2687,7 +2795,7 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         sharing = 1;
         lock(&job_lock);
         job.rounds = rounds, job.args = args, job.sums = sums, job.arg_count = n, job.sum_count = m, job.to = to, job.piece = piece;
-        job.code = 0, job.counts = counts;
+        job.code = 0, job.counts = counts, job.alone = alone;
         job.from = from, job.next = 0;
         job.failed_at = INT64_MAX;
         job.turn++;

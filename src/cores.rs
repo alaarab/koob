@@ -18,6 +18,13 @@ const PLAIN: [&str; 19] = [
 ];
 /// Those that give back their first list, changed.
 const SAME_LIST: [&str; 12] = ["unique", "reuse", "cut", "push", "insert", "remove", "shorten", "sort", "sort_by", "append", "reverse", "extend"];
+/// Those that make, change or free lists, and touch nothing else. None of them makes a text.
+const LISTS: [&str; 22] = [
+    "empty_list", "list", "unique", "reuse", "cut", "push", "fits_extend", "extend", "shorten", "remove", "append", "slice_list", "reverse",
+    "insert", "last", "retain", "release", "sort", "sort_by", "list_eq", "rows_eq", "find",
+];
+/// Rounds that make lists are worth sharing even if there are few of them, if each does at least this much.
+const LONG_ROUND: u64 = 200;
 /// The work that a loop needs before it's worth asking the runtime, in simple instructions.
 const ENOUGH: u64 = 8000;
 /// Sums must stay below this, which is far enough from overflow for rounding not to matter.
@@ -31,6 +38,8 @@ const LOWEST: f64 = -2.0;
 pub struct Estimate {
     cost: u64,
     can_reserve: bool,
+    /// Whether it also makes or changes lists. That can only happen in a heap of its own, see `alone`.
+    lists: bool,
 }
 pub type Plain = HashMap<usize, Estimate>;
 
@@ -38,8 +47,9 @@ pub fn plain<'b>(bodies: impl Iterator<Item = (usize, &'b Body)>) -> Plain {
     // Calls come after what they call in most programs, and one that doesn't isn't plain.
     let mut plain = Plain::new();
     for (i, b) in bodies {
-        if is_plain(&b.code, &plain, false) {
-            plain.insert(i, Estimate { cost: cost(&b.code, &plain), can_reserve: can_reserve(&b.code, &plain) });
+        let lists = !is_plain(&b.code, &plain, false);
+        if !lists || keeps_to_lists(&b.code, &plain) {
+            plain.insert(i, Estimate { cost: cost(&b.code, &plain), can_reserve: !lists && can_reserve(&b.code, &plain), lists });
         }
     }
     plain
@@ -48,12 +58,39 @@ fn is_plain(code: &[Inst], plain: &Plain, stores: bool) -> bool {
     let mut fine = true;
     each(code, &mut |i| match i {
         Inst::Runtime(_, name, _, _) => fine &= PLAIN.contains(name),
-        Inst::Call(_, f, ..) => fine &= plain.contains_key(f),
+        Inst::Call(_, f, ..) => fine &= plain.get(f).is_some_and(|e| !e.lists),
         Inst::Store(..) => fine &= stores,
         Inst::Cores { .. } | Inst::Given(..) => fine = false,
         _ => {}
     });
     fine
+}
+/// Whether code only computes something, and works with lists.
+fn keeps_to_lists(code: &[Inst], plain: &Plain) -> bool {
+    let mut fine = true;
+    each(code, &mut |i| match i {
+        Inst::Runtime(_, name, _, _) => fine &= PLAIN.contains(name) || LISTS.contains(name),
+        Inst::Call(_, f, ..) => fine &= plain.contains_key(f),
+        Inst::Cores { .. } | Inst::Given(..) => fine = false,
+        _ => {}
+    });
+    fine
+}
+/// Whether all that the loop gets from outside are numbers. It can then only reach lists that it made itself, and literals, which never
+/// change. So each core can do rounds in a heap of its own.
+fn alone(f: &Func, code: &[Inst], changed: &HashSet<R>) -> bool {
+    let mut lengths: HashMap<R, u32> = HashMap::new();
+    let mut uses: HashMap<R, u32> = HashMap::new();
+    each(code, &mut |i| {
+        if let Inst::Len(_, list) = i {
+            *lengths.entry(*list).or_default() += 1;
+        }
+        registers(&mut shallow(i), &mut |r, w| if !w { *uses.entry(*r).or_default() += 1 });
+    });
+    uses.iter().all(|(&r, &n)| {
+        changed.contains(&r) || f.number(r, 4) || lengths.get(&r) == Some(&n)
+            || matches!(f.defs.get(&r), Some(Inst::Table(..) | Inst::Text(..) | Inst::Desc(..)))
+    })
 }
 fn cost(code: &[Inst], plain: &Plain) -> u64 {
     let one = |i: &Inst| match i {
@@ -79,17 +116,25 @@ pub(crate) struct Func {
     defs: HashMap<R, Inst>,
     /// Every register that is copied to one with several writes.
     copies: HashMap<R, Vec<R>>,
+    /// Those that something computes with, so they can't be lists.
+    numbers: HashSet<R>,
 }
 impl Func {
     pub fn new(regs: Vec<bool>, params: usize, code: &[Inst]) -> Func {
         let n = regs.len();
-        let mut f = Func { regs, origins: vec![], writes: vec![0; n], reads: vec![0; n], defs: HashMap::new(), copies: HashMap::new() };
+        let mut f = Func { regs, origins: vec![], writes: vec![0; n], reads: vec![0; n], defs: HashMap::new(), copies: HashMap::new(), numbers: HashSet::new() };
         f.writes[..params].fill(1);
         count(code, &mut f.writes, &mut f.reads);
         each(code, &mut |i| {
             if let Inst::Copy(r, a) = i {
                 if f.writes[*r as usize] > 1 {
                     f.copies.entry(*r).or_default().push(*a);
+                }
+            }
+            if let Inst::Bin(op, r, a, b, _) = i {
+                f.numbers.insert(*r);
+                if !matches!(op, Bin::Eq | Bin::Ne) {
+                    f.numbers.extend([*a, *b]);
                 }
             }
             registers(&mut shallow(i), &mut |r, w| {
@@ -105,6 +150,14 @@ impl Func {
         self.writes.push(1);
         self.reads.push(1);
         self.regs.len() as R - 1
+    }
+    /// Whether it is known to hold a number, and not a list or a text.
+    fn number(&self, r: R, depth: u32) -> bool {
+        self.regs[r as usize] || self.numbers.contains(&r) || match self.defs.get(&r) {
+            Some(Inst::Int(..) | Inst::Un(..) | Inst::Len(..)) => true,
+            Some(Inst::Copy(_, a)) => depth > 0 && self.number(*a, depth - 1),
+            _ => false,
+        }
     }
     /// The number in a register that never holds another one.
     fn int(&self, r: R) -> Option<i64> {
@@ -157,7 +210,7 @@ pub fn body(b: &mut Body, plain: &Plain, first: Option<usize>, chunks: &mut Vec<
         Some(first) => {
             let groups = groups(&f, &code);
             f.origins = std::mem::take(&mut b.origins);
-            let code = share(&mut f, code, plain, &groups, first, chunks);
+            let code = share(&mut f, code, plain, &groups, first, chunks, &fallback);
             b.origins = std::mem::take(&mut f.origins);
             code
         }
@@ -349,7 +402,7 @@ fn can_try(code: &[Inst], plain: &Plain) -> bool {
     each(code, &mut |i| match i {
         Inst::Runtime(_, "push", ..) => pushes += 1,
         Inst::Runtime(_, name, ..) => pure &= *name == "last" || PLAIN.contains(name),
-        Inst::Call(_, f, ..) => pure &= plain.contains_key(f),
+        Inst::Call(_, f, ..) => pure &= plain.get(f).is_some_and(|e| !e.lists),
         Inst::Given(..) => pure = false,
         _ => {}
     });
@@ -560,22 +613,30 @@ fn just_made(before: &[Inst], code: &[Inst], groups: &Groups) -> HashMap<R, R> {
     if clear { made } else { HashMap::new() }
 }
 
-fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: usize, chunks: &mut Vec<Body>) -> Vec<Inst> {
+/// `fallback` has the loops that `restore_loops` puts back later.
+fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: usize, chunks: &mut Vec<Body>, fallback: &HashMap<R, Inst>) -> Vec<Inst> {
     let mut out = Vec::with_capacity(code.len());
     for i in code {
         match i {
             Inst::If(c, x, y) => {
-                let x = share(f, x, plain, groups, first, chunks);
-                out.push(Inst::If(c, x, share(f, y, plain, groups, first, chunks)));
+                let x = share(f, x, plain, groups, first, chunks, fallback);
+                out.push(Inst::If(c, x, share(f, y, plain, groups, first, chunks, fallback)));
             }
             Inst::Loop(x, at) => {
-                let l = counted(f, &x, false).filter(|l| !short(f, l));
+                let l = counted(f, &x, false).filter(|l| !short(f, l) || !is_plain(&x, plain, true) && cost(&x, plain) >= LONG_ROUND);
                 match l.and_then(|l| Some((independent(f, &x, &l, plain, groups, &just_made(&out, &x, groups))?, l))) {
                     Some((work, l)) => {
+                        // Rounds that make lists have loops of their own, which are written as functions too. Clang does better with those.
+                        // Only the shared rounds call them, as the original loop is just for failures.
+                        let body = work.alone.then(|| {
+                            let mut body = share(f, x.clone(), plain, groups, first, chunks, fallback);
+                            restore_loops(&mut body, &mut fallback.clone());
+                            body
+                        });
                         let id = first + chunks.len();
-                        chunks.push(chunk(f, x, at, &l, &work, id, plain, &mut out));
+                        chunks.push(chunk(f, x, body, at, &l, &work, id, plain, &mut out));
                     }
-                    None => out.push(Inst::Loop(share(f, x, plain, groups, first, chunks), at)),
+                    None => out.push(Inst::Loop(share(f, x, plain, groups, first, chunks, fallback), at)),
                 }
             }
             i => out.push(i),
@@ -678,11 +739,14 @@ struct Work {
     counts: bool,
     /// Pairs of lists that must be distinct at loop entry.
     apart: Vec<(R, R)>,
+    /// Whether the rounds make lists, each core in its own heap.
+    alone: bool,
 }
 
 /// Checks that the rounds of a loop don't depend on each other.
 fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Groups, made: &HashMap<R, R>) -> Option<Work> {
-    if !is_plain(code, plain, true) {
+    let lists = !is_plain(code, plain, true);
+    if lists && !keeps_to_lists(code, plain) {
         return None;
     }
     let changed = written(code);
@@ -710,6 +774,12 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
     if !new_each_round(code, &changed, &mut HashSet::new()) {
         return None;
     }
+    if lists {
+        // The results are sums, which can start over. So nothing that a round does is seen before all of them are done.
+        let all: HashSet<R> = written(code).into_iter().collect();
+        let fine = (!sums.is_empty() || !extremes.is_empty()) && alone(f, code, &all);
+        return fine.then_some(Work { sums, extremes, counts: false, apart: vec![], alone: true });
+    }
     // Each list that changes may only be used at the place that belongs to the round.
     let mut stores = vec![];
     let mut loads = vec![];
@@ -734,7 +804,7 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
     let counts = !sums.is_empty() && extremes.is_empty() && sums.iter().all(|&s| writes[s as usize] == 1) && increments(f, code, &sums, false);
     let mut apart = vec![];
     if stores.is_empty() {
-        return (!sums.is_empty() || !extremes.is_empty()).then_some(Work { sums, extremes, counts, apart });
+        return (!sums.is_empty() || !extremes.is_empty()).then_some(Work { sums, extremes, counts, apart, alone: false });
     }
     // The same for a largest number.
     if !extremes.is_empty() {
@@ -815,7 +885,7 @@ fn independent(f: &Func, code: &[Inst], l: &Counted, plain: &Plain, groups: &Gro
             passes |= args.iter().any(|&a| bases.contains_key(&group(a)));
         }
     });
-    (!passes).then_some(Work { sums, extremes, counts, apart })
+    (!passes).then_some(Work { sums, extremes, counts, apart, alone: false })
 }
 /// Whether each round writes the registers in `changed` before it reads them.
 fn new_each_round(code: &[Inst], changed: &HashSet<R>, known: &mut HashSet<R>) -> bool {
@@ -938,8 +1008,9 @@ fn packed(f: &Func, code: &[Inst], l: &Counted, changed: &HashSet<R>) -> Option<
 fn enough_rounds(cost: u64) -> i64 {
     if std::env::var_os("SHARE_ALL").is_some() { 0 } else { (ENOUGH / cost).max(1) as i64 }
 }
-/// Writes a loop as a function that does some of its rounds, and calls that.
-fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, work: &Work, id: usize, plain: &Plain, out: &mut Vec<Inst>) -> Body {
+/// Writes a loop as a function that does some of its rounds, and calls that. `body` is what those do, if it isn't the same code.
+#[allow(clippy::too_many_arguments)]
+fn chunk(f: &mut Func, original: Vec<Inst>, body: Option<Vec<Inst>>, location: Option<u32>, l: &Counted, work: &Work, id: usize, plain: &Plain, out: &mut Vec<Inst>) -> Body {
     let code = &original[..];
     let sums = &work.sums;
     let results = !sums.is_empty() || !work.extremes.is_empty();
@@ -950,9 +1021,9 @@ fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, 
     let mut names: HashMap<R, R> = HashMap::new();
     let mut inner = vec![];
     let mut args = vec![];
-    let changed: HashSet<R> = written(code).into_iter().collect();
+    let mut body = body.unwrap_or_else(|| code.to_vec());
+    let changed: HashSet<R> = written(&body).into_iter().collect();
     let slot = |k: usize, float: bool| Spot { list: u32::MAX - 1, from: 8 * k as u32, cell: if float { Cell::Float } else { Cell::Int } };
-    let mut body = code.to_vec();
     if let Inst::Bin(_, _, _, b, _) = &mut body[l.at] {
         *b = R::MAX;
     }
@@ -1052,7 +1123,7 @@ fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, 
         // function on the current thread, including its packed arithmetic.
         let runs = f.reg(false);
         out.push(Inst::Bin(Bin::Lt, runs, l.i, end, 0));
-        let call = Inst::Cores { f: id, args, from: l.i, to: end, outs: vec![], counts: false, parallel: Some(many) };
+        let call = Inst::Cores { f: id, args, from: l.i, to: end, outs: vec![], counts: false, alone: false, parallel: Some(many) };
         let run = vec![call, Inst::Copy(l.i, end)];
         if bounds.is_empty() {
             out.push(Inst::If(runs, run, vec![]));
@@ -1099,7 +1170,7 @@ fn chunk(f: &mut Func, original: Vec<Inst>, location: Option<u32>, l: &Counted, 
     for _ in &work.extremes {
         outs.extend([f.reg(false), f.reg(true)]);
     }
-    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: outs.clone(), counts: work.counts, parallel: None }];
+    let mut shared = vec![Inst::Cores { f: id, args, from: l.i, to: end, outs: outs.clone(), counts: work.counts, alone: work.alone, parallel: None }];
     // The sums only count if none of them could have overflowed on the way.
     let mut fine = f.reg(false);
     shared.push(Inst::Int(fine, 1));

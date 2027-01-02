@@ -83,7 +83,7 @@ static void *all(void *unused) {
     // A number that stays would give the time after it a wrong name.
     assert(jit_run(fail_in_call, fakes, 0, 1 << 30, &out, NULL, in_code, &calls) == NUMBER && !*rt_call_place());
     Slot none_given[1] = {{0}};
-    assert(try_rounds(fail_in_rounds, none_given, 0, 1) == NUMBER && !*rt_call_place());
+    assert(try_rounds(fail_in_rounds, none_given, 0, 1, 0) == NUMBER && !*rt_call_place());
     assert(jit_run(forever, fakes, 100, 1 << 30, &out, NULL, in_code, &calls) == TIMEOUT);
     assert(profile_stop() > 0);
     return unused;

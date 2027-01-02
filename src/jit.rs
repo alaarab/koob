@@ -1310,7 +1310,7 @@ impl Gen<'_, '_, '_> {
                 let v = self.b.ins().iconst(I64, at);
                 self.set(*r, v);
             }
-            Inst::Cores { f, args, from, to, outs, counts, parallel } => {
+            Inst::Cores { f, args, from, to, outs, counts, alone, parallel } => {
                 let size = 8 * (args.len() + outs.len()).max(1) as u32;
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
                 let at = self.b.ins().stack_addr(I64, slot, 0);
@@ -1334,7 +1334,7 @@ impl Gen<'_, '_, '_> {
                 });
                 let f = self.b.ins().func_addr(I64, f);
                 let (n, m) = (self.b.ins().iconst(I64, args.len() as i64), self.b.ins().iconst(I64, outs.len() as i64));
-                let counts = self.b.ins().iconst(I64, *counts as i64);
+                let counts = self.b.ins().iconst(I64, *counts as i64 | (*alone as i64) << 1);
                 self.call(self.ids.runtime["cores"], &[f, at, n, m, from, to, counts], &[]);
                 if let Some(after) = after {
                     self.b.ins().jump(after, &[]);

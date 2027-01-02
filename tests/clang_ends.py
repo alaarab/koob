@@ -78,6 +78,15 @@ exit 1
     made = run(compiler, "build", source, "-o", built, CLANG=str(slow), CLANG_SECONDS="1")
     assert made.returncode == 0 and made.stdout.count("\n") == 1 and "did not finish within 1 seconds of work. Trying again" in made.stdout, made
     assert run(built).stdout == want.stdout
+    # With more time it has to compile again, as what it made in a hurry isn't the best.
+    made = run(compiler, "build", source, "-o", built)
+    assert made.returncode == 0 and not made.stdout and run(built).stdout == want.stdout, made
+    # A mistake that comes late is a mistake, and its words have to be seen.
+    late = folder / "late"
+    late.write_text("#!/bin/sh\nsleep 2\necho 'LLVM ERROR: out of memory' >&2\nexit 1\n")
+    late.chmod(0o755)
+    made = run(compiler, "build", source, "-o", built, CLANG=str(late), CLANG_SECONDS="1", XDG_CACHE_HOME=str(folder / "other"))
+    assert made.returncode != 0 and "LLVM ERROR: out of memory" in made.stderr and "did not finish" not in made.stdout, made
     built.unlink()
     made = run(compiler, "build", source, "-o", built, CLANG=str(slow), CLANG_SECONDS="1", NEVER="1")
     assert made.returncode == 1 and "within 1 seconds of work, twice" in made.stdout and not built.exists(), made

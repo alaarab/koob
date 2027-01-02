@@ -78,12 +78,16 @@ pub enum Clang {
 /// Runs clang. Some small loops in loops keep it busy for days if it writes out every round, so then it has to do without that.
 pub fn clang(c: &mut Command) -> std::io::Result<Clang> {
     limit(c);
-    c.arg("-fno-crash-diagnostics").stdout(Stdio::inherit()).stderr(Stdio::piped());
+    c.stdout(Stdio::inherit()).stderr(Stdio::piped());
     let mut out = c.output()?;
     let slow = out_of_time(&out);
     if slow {
         println!("clang did not finish within {} seconds of work. Trying again without writing out the rounds of loops, which can make the program slower. CLANG_SECONDS=600 gives it more", patience());
-        out = c.arg("-fno-unroll-loops").output()?;
+        // In front, as a program in clang's place may take the last argument for the output.
+        let mut again = Command::new(c.get_program());
+        again.arg("-fno-unroll-loops").args(c.get_args()).stdout(Stdio::inherit()).stderr(Stdio::piped());
+        limit(&mut again);
+        out = again.output()?;
     }
     let _ = std::io::stderr().write_all(&out.stderr);
     if out_of_time(&out) {
@@ -295,15 +299,16 @@ fn objects(program: &str, flags: &[&str], pieces: &[String], own: &Path, dir: Op
             return Some(object);
         }
         write(&source, code.as_bytes())?;
-        match clang(Command::new(program).args(flags).arg(&source).arg("-o").arg(&object)) {
-            Ok(true) => {}
-            Ok(false) => return None,
+        let end = match clang(Command::new(program).args(flags).arg(&source).arg("-o").arg(&object)) {
+            Ok(Clang::Failed) => return None,
+            Ok(end) => end,
             Err(e) => {
                 println!("could not start {program}, which this command needs: {e}");
                 return None;
             }
-        }
-        if let (Some(p), Ok(new)) = (place(), std::fs::read(&object)) {
+        };
+        // A later build may have more time, so this only keeps the best code.
+        if let (Clang::Done, Some(p), Ok(new)) = (end, place(), std::fs::read(&object)) {
             keep(&p, new, i);
         }
         Some(object)

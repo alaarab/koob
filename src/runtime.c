@@ -2782,6 +2782,12 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         share_calls(rounds, args, n);
         return;
     }
+    // A loop in a loop is only shared if the outer one isn't, as with few rounds. So the tests leave out about every second one.
+    static uint32_t left_out = 1;
+    if (backwards && !in_rounds && !alone && !m && ((left_out = left_out * 1103515245 + 12345) >> 16 & 1)) {
+        rounds(VAL(args), from, to);
+        return;
+    }
     if (helper_limit == 0 || in_rounds) {
         // Only rounds that make lists themselves can have such a loop in them. This is then already in the heap of this thread, and
         // after a failure all of them start over.

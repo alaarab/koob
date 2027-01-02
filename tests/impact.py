@@ -132,6 +132,30 @@ function step(w: Tree, input: int): Tree { return Tree.Branch(w) }
 """
 difference(recursive, recursive.replace("Leaf(1)", "Leaf(9)"), "input 0\n7\n", 0, "world.Leaf[0]", "1", "9")
 
+# Of several edits, the one that changed the play is named, with its line before and now.
+several = """const SPEED = 1
+const LIVES = 3
+type World = { x: int, lives: int }
+function start(): World { return { x: 0, lives: LIVES } }
+function step(w: World, input: int): World {
+  w.x += input * SPEED
+  if (w.x == 20) w.lives--
+  return w
+}
+function spare(): int { return 1 }
+"""
+edited = several.replace("return 1", "return 2").replace("w.x == 20", "w.x == 30").replace("const LIVES", "// Hearts.\nconst LIVES")
+code, out = compare_versions(several, edited, "input 1\n1\n")
+assert code == 1 and ":8: changed 1 replay, 0 with another end, first " in out and "a.play at tick 20" in out, out
+assert "- if (w.x == 20) w.lives--" in out and "+ if (w.x == 30) w.lives--" in out, out
+assert out.count(": changed ") == 1 and "no single edit" not in out, out
+# Each of two edits changes the play by itself. The one that comes first hides the other.
+code, out = compare_versions(several, several.replace("SPEED = 1", "SPEED = 2").replace("lives--", "lives -= 2"), "input 1\n1\n")
+assert code == 1 and ":1: changed 1 replay, 1 with another end" in out and out.count(": changed ") == 1, out
+# Only both together compile.
+code, out = compare_versions(several, several.replace("SPEED = 1", "PACE = 2").replace("* SPEED", "* PACE"), "input 1\n1\n")
+assert code == 1 and "1 of 1 changed by no single edit" in out, out
+
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     code = root / ("main." + Path(compiler).stem)

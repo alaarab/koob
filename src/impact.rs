@@ -1,6 +1,6 @@
 //! Replay the same scripts on each save. Compare against the first successful
 //! run so that a broken edit or an undo cannot silently move the baseline.
-use crate::{drive, project::Project, replay::Trace, syntax::RULE, NAME};
+use crate::{cause::{self, Changed}, drive, project::Project, replay::Trace, syntax::RULE, NAME};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
@@ -9,6 +9,7 @@ pub(crate) struct Baseline {
     replays: BTreeMap<OsString, (blake3::Hash, Trace)>,
     // Relative file, title and occurrence (test names can repeat).
     definitions: BTreeMap<(String, String, usize), ([u8; 32], String)>,
+    sources: BTreeMap<String, String>,
 }
 
 // A command to paste in the same directory. Declaration names are
@@ -88,7 +89,10 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
     };
     let mut next = Baseline::default();
     edits(p, baseline.as_ref(), &mut next);
+    next.sources = cause::sources(p);
     let (mut changed, mut compared, mut skipped) = (0, 0, 0);
+    // What a later part of the report needs to find the edit behind each difference.
+    let mut others = Vec::new();
     let paths = match p.replay_paths() {
         Ok(paths) => paths,
         Err(e) => {
@@ -139,12 +143,14 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
         }
         let scripts: Vec<_> = batch.iter().map(|(_, name, text, ..)| (name.as_str(), text.as_str())).collect();
         let mut items = batch.iter();
+        let text = |name: &str| scripts.iter().find(|s| s.0 == name).unwrap().1.to_string();
         if !scripts.is_empty() && !drive::samples(p, &game, &scripts, &mut |now, result| {
             let &(key, ref name, _, hash, before) = items.next().unwrap();
             if let Err(e) = result {
                 if let (Some((_, old)), Some(now)) = (before, now) {
                     // A truncated run says nothing about the missing steps.
-                    if let Ok(Some((tick, change, _))) = old.difference(&now, true) {
+                    if let Ok(Some((tick, change, same_end))) = old.difference(&now, true) {
+                        others.push(Changed { name: name.clone(), text: text(name), before: old, tick, same_end });
                         println!("{name}: first difference at tick {tick}, replay failed\n  {change}");
                     }
                 }
@@ -166,6 +172,7 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
                 if let Some((tick, change, same_end)) = difference {
                     let end = if same_end { "same" } else { "different" };
                     println!("{name}: first difference at tick {tick}, {end} final state\n  {change}");
+                    others.push(Changed { name: name.clone(), text: text(name), before: old, tick, same_end });
                     changed += 1;
                 }
             } else {
@@ -186,7 +193,8 @@ pub(crate) fn report(p: &mut Project, baseline: &mut Option<Baseline>) -> i32 {
             skipped += 1;
         }
     }
-    if baseline.is_some() {
+    if let Some(old) = baseline.as_ref() {
+        cause::report(p, &old.sources, &others);
         println!("{changed} of {compared} replays changed, {skipped} not compared");
     } else if skipped > 0 {
         println!("no baseline, {skipped} failed");

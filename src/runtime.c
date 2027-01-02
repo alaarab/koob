@@ -2746,9 +2746,10 @@ RT void rt_cores(int64_t f, int64_t at, int64_t n, int64_t m, int64_t from, int6
         come_back();
     }
     if (helper_limit == 0 || in_rounds) {
-        // The loop itself does as well on one core, with the memory of the program.
-        if (alone) replay(args + n, m);
-        else direct(rounds, args, n, retry, from, to, 0);
+        // Only rounds that make lists themselves can have such a loop in them. This is then already in the heap of this thread, and
+        // after a failure all of them start over.
+        if (alone && in_rounds) rounds(VAL(args), from, to);
+        else direct(rounds, args, n, retry, from, to, alone);
         return;
     }
     memset(sums, 0, sizeof sums);

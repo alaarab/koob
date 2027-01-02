@@ -1,6 +1,6 @@
 """Random loops that fill lists, and then a read of the last item or of the first one that isn't there. The compiler
 leaves out the check of a place where it knows how long a list is at least, so a wrong length shows as a missing error."""
-import os, pathlib, random, subprocess, sys, tempfile, time
+import math, os, pathlib, random, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 compiler, seed, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]) if len(sys.argv) > 3 else 0
@@ -37,7 +37,7 @@ class Make:
         """A condition that is true now and then."""
         r = self.rnd
         a, k = r.choice([*self.counters, "n"]), r.randrange(6)
-        return r.choice([(f"{a} == {k}", lambda v: v[a] == k), (f"{a} % 3 == {k % 3}", lambda v: v[a] % 3 == k % 3),
+        return r.choice([(f"{a} == {k}", lambda v: v[a] == k), (f"{a} % 3 == {k % 3}", lambda v: math.fmod(v[a], 3) == k % 3),
                          (f"{a} < {k}", lambda v: v[a] < k), (f"{a} >= 0", lambda v: v[a] >= 0), ("n < 0", lambda v: False)])
 
     def block(self, deep, least=1):

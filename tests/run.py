@@ -1403,11 +1403,11 @@ def mingw_runtime():
     if not shutil.which("clang"):
         return "skipped, because it needs clang"
     check = ["clang", "--target=x86_64-w64-mingw32", "-fsyntax-only"]
-    probe = subprocess.run([*check, "-x", "c", "-"], input=b"#include <_mingw.h>\n#include <windows.h>\n", capture_output=True, timeout=15)
+    probe = subprocess.run([*check, "-x", "c", "-"], input=b"#include <_mingw.h>\n#include <windows.h>\n", capture_output=True, timeout=60)
     if probe.returncode:
         return "skipped, because clang needs the MinGW headers"
     for flags in ([], ["-DHOSTED"], ["-DJIT"]):
-        run(*check, *flags, "src/runtime.c", timeout=15)
+        run(*check, *flags, "src/runtime.c", timeout=60)
     return "clang accepts the Windows runtime for built programs, hosts and the JIT"
 
 

@@ -1519,6 +1519,7 @@ for e in sorted((root / "examples").iterdir()):
 for s in (32, 115):
     jobs[f"counting loop coverage {s}"] = lambda s=s: run(sys.executable, "tests/fuzz_counts.py", compiler, s, 0).strip()
 jobs[f"limits of an int {seed}"] = lambda: run(sys.executable, "tests/fuzz_bounds.py", compiler, seed, seconds).strip()
+jobs[f"lengths of lists {seed}"] = lambda: run(sys.executable, "tests/fuzz_length.py", compiler, seed, seconds).strip()
 jobs[f"loops that count {seed}"] = lambda: run(sys.executable, "tests/fuzz_counts.py", compiler, seed, seconds).strip()
 jobs[f"small choices {seed}"] = lambda: run(sys.executable, "tests/fuzz_choices.py", compiler, seed, seconds).strip()
 jobs[f"order and names {seed}"] = lambda: run(sys.executable, "tests/fuzz_order.py", compiler, seed, seconds).strip()

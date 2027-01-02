@@ -925,9 +925,11 @@ fn share(f: &mut Func, code: Vec<Inst>, plain: &Plain, groups: &Groups, first: u
                 let l = counted(f, &x, false).filter(|l| !short(f, l) || !is_plain(&x, plain, true) && cost(&x, plain) >= LONG_ROUND);
                 match l.and_then(|l| Some((independent(f, &x, &l, plain, groups, &just_made(f, &out, &x, groups))?, l))) {
                     Some((work, l)) => {
-                        // Rounds that make lists have loops of their own, which are written as functions too. Clang does better with those.
+                        // Rounds that make or fill lists have loops of their own, which are written as functions too. Clang does better with those.
                         // Only the shared rounds call them, as the original loop is just for failures.
-                        let body = work.alone.then(|| {
+                        let mut rows = false;
+                        each(&x, &mut |i| registers(&mut shallow(i), &mut |r, _| rows |= f.fresh.contains(r)));
+                        let body = (work.alone || rows).then(|| {
                             let mut body = share(f, x.clone(), plain, groups, first, chunks, fallback);
                             restore_loops(&mut body, &mut fallback.clone());
                             body

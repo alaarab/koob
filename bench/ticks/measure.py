@@ -9,8 +9,12 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import conditions
+
 here = pathlib.Path(__file__).resolve().parent
 target = pathlib.Path(sys.argv[1]).resolve()
+conditions.show({"Koob": "as in each row", "Rust": "as in each row"})
 compiler = target / "release" / next(here.glob("main.*")).suffix[1:]
 ways = {
     "live": [compiler, "run", here / f"main.{compiler.name}"],

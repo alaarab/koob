@@ -4,9 +4,12 @@ import pathlib, statistics, subprocess, sys, tempfile, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tests"))
 from lsp import Editor
 
+import conditions
+
 compiler = pathlib.Path(sys.argv[1]).resolve()
 shared = "--shared" in sys.argv[2:]
 args = [a for a in sys.argv[2:] if a != "--shared"]
+conditions.show({"Koob": conditions.all_threads()}, sys.argv[1])
 rounds = int(args[0]) if args else 20
 if rounds < 2:
     sys.exit("Pass at least two rounds to measure a percentile")

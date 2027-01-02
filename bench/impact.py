@@ -11,7 +11,10 @@ import sys
 import tempfile
 import time
 
+import conditions
+
 compiler, rounds = sys.argv[1], int(sys.argv[2])
+conditions.show({"Koob": conditions.all_threads()}, compiler)
 seconds = int(sys.argv[3]) if len(sys.argv) > 3 else 2
 ticks = seconds * 60
 assert 2 <= seconds <= 1092 and rounds > 0 and sys.platform == "linux"

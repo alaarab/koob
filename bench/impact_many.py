@@ -7,9 +7,12 @@ import sys
 import tempfile
 import time
 
+import conditions
+
 compiler = Path(sys.argv[1])
 saves = int(sys.argv[2]) if len(sys.argv) > 2 else 5
 rocks = sys.argv[3:] == ["rocks"]
+conditions.show({"Koob": conditions.all_threads()}, compiler)
 game = """function start(): int { return 0 }
 function step(w: int, input: int): int {
   if (input == 0) return 0

@@ -4,12 +4,15 @@ import ctypes
 import os
 from pathlib import Path
 import platform
+import sys
 import select
 import statistics
 import struct
 import subprocess
 import time
 import tomllib
+
+import conditions
 
 root = Path(__file__).resolve().parents[1]
 sources = root / "bench/gap"
@@ -153,6 +156,7 @@ def run():
     parser.add_argument("--time", action="store_true", help="also report process CPU time")
     parser.add_argument("--checked-rust", action="store_true", help="control run with Rust integer overflow checks enabled")
     args = parser.parse_args()
+    conditions.show({"Koob": 1, "Rust": 1})
     if not 1 <= args.seeds < 10000 or args.trials < 1:
         parser.error("need 1..9999 seeds and at least one trial")
     names = {f.stem for f in sources.glob(f"*.{language}")}

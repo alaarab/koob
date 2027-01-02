@@ -23,10 +23,14 @@ def computer():
         return platform.processor() or platform.machine()
 
 
-def show(cores, compiler=None):
+def all_threads():
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+
+
+def show(cores, compiler=None, out=None):
     """Prints the computer, the day, the commit, the versions, how many cores each language may use, and the command.
 
-    `cores` is a number for each language, such as {"Koob": 1, "Rust": 1}."""
+    `cores` is a number for each language, such as {"Koob": 1, "Rust": 1}. `out` is sys.stderr where a program reads the results."""
     # Not where a link to a folder for builds leads, as that is in no repository.
     at = pathlib.Path(compiler).absolute().parent if compiler else pathlib.Path(__file__).resolve().parent
     at = next((p for p in (at, *at.parents) if (p / ".git").exists()), at)
@@ -37,4 +41,4 @@ def show(cores, compiler=None):
     command = " ".join(["python3", os.path.relpath(sys.argv[0]), *sys.argv[1:]])
     load = f"load at the start {os.getloadavg()[0]:.2f}" if hasattr(os, "getloadavg") else "load unknown"
     print("; ".join([computer(), f"{os.cpu_count()} threads", str(datetime.date.today()), load, f"Koob {commit}", *versions,
-                     "cores: " + ", ".join(f"{name} {n}" for name, n in cores.items()), f"`{command}`"]), flush=True)
+                     "cores: " + ", ".join(f"{name} {n}" for name, n in cores.items()), f"`{command}`"]), file=out, flush=True)

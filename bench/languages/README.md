@@ -11,6 +11,8 @@ What these four are for differs, and the numbers don't show that:
 ## What is measured
 
 - `speed`: the 19 programs of [`suite.py`](../suite.py) on one core. [`blood`](blood) has them in Blood, written after its guide of 0.0.30. All results have to be the same.
+- `cores`: the same programs on all cores. Rust's are written for that by hand with [`rayon`](https://docs.rs/rayon), Koob's are the same files as on one core, and
+  the compiler shares the work. Blood's are written for one core, so it has no times there.
 - `edits`: one project of 2,100 functions and 2,100 tests in each language ([`project.py`](project.py), 39,000 to 42,000 lines). From saving a change to the answer of all tests, for
   each kind of change apart. Before each change that counts comes one that has to make a test fail, so an old answer can't pass for a new one. Rust has the project
   twice: as one package, and as 12, which builds less again after a change.

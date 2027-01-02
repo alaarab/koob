@@ -1,9 +1,11 @@
-"""Compares Koob with Rust and Blood: how soon tests answer after a change, a clean build, running time on one core, and size.
+"""Compares Koob with Rust and Blood: how soon tests answer after a change, a clean build, running time on one core and on all, and size.
 
 usage, from the folder of the repository:
     docker build -t koob-languages -f bench/languages/Dockerfile bench
     docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --cpuset-cpus 0-7 \\
-        --tmpfs /work:exec,size=8g koob-languages [speed|edits|builds|sizes]... [--turns N] > results.md
+        --tmpfs /work:exec,size=8g koob-languages [speed|cores|edits|builds|sizes]... [--turns N] > results.md
+
+One part at a time gives each table a file of its own, with every run in it. `cores` uses all that --cpuset-cpus gives.
 
 The compilers take turns, in a new order each time, so whatever else the computer does slows all of them down.
 The tables have the median and, in brackets, the range. What each run took stands below them as JSON."""
@@ -64,18 +66,23 @@ def build_suite():
     return {"Koob": out / "koob", "Rust": out / "rust/release/suite", "Rust, checked": out / "checked/release/suite", "Blood": out / "blood2", "Blood, AVX2": out / "blood3"}
 
 
-def speed(n, built):
-    times, results = {}, {}
-    for _, order in turns(n, built):
+# Blood's programs are written for one core, so they have no times on all of them.
+def speed(n, built, all_cores=False):
+    times, results, cores = {}, {}, len(os.sched_getaffinity(0))
+    ways = [w for w in built if not (all_cores and w.startswith("Blood"))]
+    for _, order in turns(n, ways):
         for way in order:
-            _, r = run(["taskset", "-c", "2", built[way]], env={"MAX_CORES": "1"})
+            if all_cores:
+                _, r = run([built[way]] + ["cores"] * way.startswith("Rust"), env={"MAX_CORES": str(cores), "RAYON_NUM_THREADS": str(cores)})
+            else:
+                _, r = run(["taskset", "-c", str(sorted(os.sched_getaffinity(0))[:3][-1]), built[way]], env={"MAX_CORES": "1"})
             out = r.stdout.split()
             assert len(out) == 3 * PROGRAMS, (way, r.stdout)
             for name, result, ms in zip(out[::3], out[1::3], out[2::3]):
                 # The languages write a fraction differently, so this compares numbers.
                 assert results.setdefault(name, float(result)) == float(result), (way, name, result, results[name])
                 times.setdefault(name, {}).setdefault(way, []).append(int(ms))
-    table("Running time on one core", "milliseconds", times, list(built))
+    table(f"Running time on all cores, {cores} threads" if all_cores else "Running time on one core", "milliseconds", times, list(built))
     against = {name: statistics.median(by["Koob"]) / max(statistics.median(by["Rust"]), 1) for name, by in times.items()}
     print("\nKoob's time divided by Rust's, the largest loss first: " + ", ".join(f"{name} {r:.2f}" for name, r in sorted(against.items(), key=lambda x: -x[1])) + ".")
 
@@ -201,21 +208,24 @@ def sizes(built, projects):
 
 
 args = sys.argv[1:]
-n = 5
+n = None
 if "--turns" in args:
     at = args.index("--turns")
     n = int(args[at + 1])
     del args[at : at + 2]
-parts = args or ["edits", "builds", "speed", "sizes"]
+parts = args or ["edits", "builds", "speed", "cores", "sizes"]
+assert set(parts) <= {"edits", "builds", "speed", "cores", "sizes"}, parts
 cpu = next(line.split(":")[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name"))
 version = lambda *cmd: run(cmd)[1].stdout.splitlines()[0]
-notes += [f"{cpu}, {len(os.sched_getaffinity(0))} threads", f"load at the start {os.getloadavg()[0]:.2f}", version("cargo", "install", "--list", "--root", "/opt/koob").rstrip(":"), version("rustc", "--version"), version("blood", "--version"), version("clang", "--version"), f"{n} turns"]
-built = build_suite() if {"speed", "sizes"} & set(parts) else {}
+notes += [f"{cpu}, {len(os.sched_getaffinity(0))} threads", f"load at the start {os.getloadavg()[0]:.2f}", version("cargo", "install", "--list", "--root", "/opt/koob").rstrip(":"), version("rustc", "--version"), version("blood", "--version"), version("clang", "--version"), f"{n} turns" if n else "5 turns, 15 for the running times"]
+built = build_suite() if {"speed", "cores", "sizes"} & set(parts) else {}
 if "edits" in parts:
-    edits(n)
-projects = builds(n) if {"builds", "sizes"} & set(parts) else {}
+    edits(n or 5)
+projects = builds(n or 5) if {"builds", "sizes"} & set(parts) else {}
 if "speed" in parts:
-    speed(max(n, 15), built)
+    speed(n or 15, built)
+if "cores" in parts:
+    speed(n or 15, built, True)
 if "sizes" in parts:
     sizes(built, projects)
 notes.append(f"load at the end {os.getloadavg()[0]:.2f}")

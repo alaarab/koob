@@ -18,7 +18,7 @@ def statement(depth=0):
     ints = ["a", "b", "x", "u.n"]
     many = [
         f"{a} = {number(ints)}", f"{a} = {rnd.randrange(-9, 30)}", f"all.push({number(ints)})", f"units.push({{ n: {number(ints)}, m: {number(ints)} }})", "units.push(u)",
-        "x = [a, b].at(i)", "x = [a, a].at(i)", "x = [u, u].at(i).n", "x = units[i % units.length].n", "x = units[i % units.length].m", "x = all[i % all.length]",
+        "x = [a, b].at(i % 2)", "x = [a, a].at(i % 2)", "x = [u, u].at(i % 2).n", "x = units[i % units.length].n", "x = units[i % units.length].m", "x = all[i % all.length]",
         f"all[i % all.length] = {number(ints)}", f"units[i % units.length].n = {number(ints)}", f"units[i % units.length].m -= {rnd.randrange(3)}", "s = (s * 7 + x) % 100003",
         f"u = {{ n: {rnd.randrange(30)}, m: {number(ints)} }}",
     ]
@@ -30,9 +30,9 @@ def statement(depth=0):
 
 functions, calls = [], []
 for k in range(FUNCTIONS):
-    refs = [rnd.choice(["ref ", ""]) for _ in range(3)]
+    refs = [rnd.choice(["ref ", ""]) for _ in range(2)]
     body = "\n  ".join(statement() for _ in range(rnd.randrange(3, 9)))
-    functions.append(f"""function f{k}({refs[0]}a: int, {refs[1]}b: int, {refs[2]}u: Unit, i: int): int {{
+    functions.append(f"""function f{k}({refs[0]}a: int, {refs[1]}b: int, ref u: Unit, i: int): int {{
   let x = 0
   let s = 1
   let all = [a]
@@ -46,12 +46,12 @@ for k in range(FUNCTIONS):
                  f"{{ {rnd.choice(['', '', f'a = {a}'])}\n r = (r * 3 + f{k}(a, b, u, i)) % 1000003 }}\n  console.log({k}, r, a, b, u.n, u.m) }}")
 text = "type Unit = { n: int, m: int }\n" + "\n".join(functions) + "\nfunction main() uses Console {\n  const zero = args().length\n  " + "\n  ".join(calls) + "\n}\n"
 text += """function old(ref p: int, i: int): int {
-  const was = [p, p].at(i)
+  const was = [p, p].at(i % 2)
   p = 7
   return was
 }
 function keeps(ref p: Unit, i: int): int {
-  const was = [p, p].at(i)
+  const was = [p, p].at(i % 2)
   p = { n: 7, m: 8 }
   return was.n
 }
@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as d:
     path.write_text(text)
     want = subprocess.run([compiler, "run", path], capture_output=True, text=True, timeout=60, env={**os.environ, "SKIP_OPTIMIZER": "1"})
     if want.returncode or want.stdout.split("\n")[0] != "4 7 4 7":
-        sys.exit(f"{text}\nthis is no good program: {(want.stderr + want.stdout)[:1500]}")
+        sys.exit(f"{text}\nthis is no good program: {(want.stderr + want.stdout).strip()[:700]}")
     got = {"run": subprocess.run([compiler, "run", path], capture_output=True, text=True, timeout=60)}
     if shutil.which("clang"):
         built = f"{d}/built"

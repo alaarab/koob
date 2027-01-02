@@ -5,7 +5,7 @@ difference. What is measured and how: [README](README.md).
 
 ### Running time on one core
 
-**The row life is unfair to Rust and Blood.** Our programs kept the width of the field from their compilers, while Koob's file tells it. When both know it, Rust is faster than Koob.
+**The row life is unfair to Rust and Blood.** Our programs kept the width of the field from their compilers, while Koob's file tells it. When both know it, Rust is faster than Koob on the computer where we checked it.
 
 | milliseconds | Koob | Rust | Rust, checked | Blood | Blood, AVX2 | Rattle |
 |---|---|---|---|---|---|---|

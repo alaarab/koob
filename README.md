@@ -67,7 +67,7 @@ More about each command is in [Tools](docs/tools.md), and all the [examples](doc
 | | | maze 1.83 |
 
 A 14th, life, stood here as a win until 2 January 2027. That was unfair: our Koob program told its compiler how wide the field is, and our Rust
-program kept it from Rust's. When both know it, Rust is faster. It comes back when it is measured again.
+program kept it from Rust's. When both know it, Rust is faster on the computer where we checked it. It comes back when it is measured again.
 
 Koob checks every integer for overflow and ordinary Rust doesn't, which is most of what it loses in fib and collatz. When Rust uses
 all 4 cores it is ahead in most of them, by up to 6.9 times. [Speed](docs/speed.md) has every table and the

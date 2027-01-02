@@ -97,7 +97,7 @@ def build_suite():
     return {"Koob": out / "koob", "Rust": out / "rust/release/suite", "Rust, checked": out / "checked/release/suite", "Blood": out / "blood2", "Blood, AVX2": out / "blood3"}
 
 
-# These two can't be split, see ../suite/suite.rs, so they stand on one core in every language.
+# These two can't get faster that way, see ../suite/suite.rs, so they stand on one core in every language.
 ONE_CORE = {"gravity", "shapes"}
 
 

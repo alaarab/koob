@@ -56,7 +56,7 @@ and on all: under 0.95 is won, over 1.05 is lost.
 | rollback | 20.2 | 34.6 | 20.9 | 20.8 | 20.9 | even, 0.97 | even, 0.97 |
 
 Two results don't count, because our Rust was written badly there. In life it kept the width of the field from its compiler, while Koob's file tells it. When both
-know the width, Rust is faster, as we found on another computer. And sparks took longer on all cores than on one, because it waited for all of them after every step. Without that waiting, Rust
+know the width, Rust is faster on the computer where we checked it, which is another one. And sparks took longer on all cores than on one, because it waited for all of them after every step. Without that waiting, Rust
 was faster there, too. On all cores, primes, enemies and rollback used only one core in Rust, although they can be split, so those three flatter Koob as well. All of this will be
 measured again.
 

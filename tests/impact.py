@@ -167,10 +167,10 @@ assert code == 1 and ":8-16: changed 1 replay" in out and "+ w.lives += 6\n  + a
 spares = several + "".join(f"// {i}\nfunction spare{i}(): int {{ return 1 }}\n" for i in range(20))
 code, out = compare_versions(spares, spares.replace("return 1", "return 2"), "input 1\n1\n")
 assert code == 0 and "tried" not in out, out
-late = spares + "const LATE = 1\n"
+late = spares + "const LATE = 1\n"  # Right below the last of them, so these two are one edit.
 late = late.replace("w.lives--", "w.lives -= LATE")
 code, out = compare_versions(late, late.replace("return 1", "return 2").replace("LATE = 1", "LATE = 2"), "input 1\n1\n")
-assert code == 1 and "1 of 1 changed by none of the 16 edits that were tried, of 22" in out and "no single edit" not in out, out
+assert code == 1 and "1 of 1 changed by none of the 16 edits that were tried, of 21" in out and "no single edit" not in out, out
 with tempfile.TemporaryDirectory() as folder:
     old, new = (Path(folder) / name for name in ("old", "new"))
     for at, text in [(old, several), (new, edited)]:

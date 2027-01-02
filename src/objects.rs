@@ -26,6 +26,76 @@ fn folder() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// For how many seconds of work clang may try to make the fastest code. CLANG_SECONDS can name others.
+pub fn patience() -> u64 {
+    std::env::var("CLANG_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60)
+}
+/// Lets a program only compute for that long, and everything it starts. A busy computer doesn't count, as waiting is no work.
+/// Windows has nothing so simple, so it has no limit there. This makes the start slower for a program that uses much memory.
+fn limit(c: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let seconds = patience();
+        // Only calls that are allowed between fork and exec.
+        unsafe {
+            c.pre_exec(move || {
+                let mut most: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(libc::RLIMIT_CPU, &mut most) == 0 {
+                    most.rlim_cur = (seconds as libc::rlim_t).min(most.rlim_max);
+                    libc::setrlimit(libc::RLIMIT_CPU, &most);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = c;
+}
+/// Whether the limit ended it: clang itself, or the process that it started for the work, which it then names.
+fn out_of_time(out: &std::process::Output) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        // Linux and macOS have words of their own for this signal, which clang repeats.
+        let said = |what: &str| out.stderr.windows(what.len()).any(|w| w.eq_ignore_ascii_case(what.as_bytes()));
+        out.status.signal() == Some(libc::SIGXCPU) || !out.status.success() && (said("cpu time limit exceeded") || said("cputime limit exceeded"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = out;
+        false
+    }
+}
+/// How clang ended.
+#[derive(PartialEq)]
+pub enum Clang {
+    Done,
+    /// It did it only without writing out the rounds of loops, so more time could make faster code.
+    Slower,
+    Failed,
+}
+/// Runs clang. Some small loops in loops keep it busy for days if it writes out every round, so then it has to do without that.
+pub fn clang(c: &mut Command) -> std::io::Result<Clang> {
+    limit(c);
+    c.arg("-fno-crash-diagnostics").stdout(Stdio::inherit()).stderr(Stdio::piped());
+    let mut out = c.output()?;
+    let slow = out_of_time(&out);
+    if slow {
+        println!("clang did not finish within {} seconds of work. Trying again without writing out the rounds of loops, which can make the program slower. CLANG_SECONDS=600 gives it more", patience());
+        out = c.arg("-fno-unroll-loops").output()?;
+    }
+    let _ = std::io::stderr().write_all(&out.stderr);
+    if out_of_time(&out) {
+        println!("clang did not finish within {} seconds of work, twice", patience());
+    }
+    Ok(match out.status.success() {
+        false => Clang::Failed,
+        true if slow => Clang::Slower,
+        true => Clang::Done,
+    })
+}
+
 /// The start of each piece's key: everything that its object depends on besides its code. Whatever is added here, each part has its length in
 /// front, so that no two lists of parts look the same.
 fn start<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> blake3::Hasher {
@@ -225,9 +295,9 @@ fn objects(program: &str, flags: &[&str], pieces: &[String], own: &Path, dir: Op
             return Some(object);
         }
         write(&source, code.as_bytes())?;
-        match Command::new(program).args(flags).arg(&source).arg("-o").arg(&object).status() {
-            Ok(s) if s.success() => {}
-            Ok(_) => return None,
+        match clang(Command::new(program).args(flags).arg(&source).arg("-o").arg(&object)) {
+            Ok(true) => {}
+            Ok(false) => return None,
             Err(e) => {
                 println!("could not start {program}, which this command needs: {e}");
                 return None;

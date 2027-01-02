@@ -10,14 +10,26 @@ tests). Time from saving a one-line edit to the test results:
 
 `python3 bench/generate.py OUT 100 koob`, then `python3 bench/edit_loop.py target/release/koob OUT 5`.
 
+**These times make the lead look larger than it is.** `koob watch` keeps running with the project in memory, while `cargo test` and `go test` start anew each
+time. And this Rust is one package. Measured again on 2 January 2027:
+
+| | Koob | Rust | Where |
+|---|---|---|---|
+| Both start anew, one test reaches the edit | 30 ms, `koob test` | 627 ms | This project on 4 cores of an x86 laptop that was also doing other work, Rust 1.100.0 |
+| Both start anew, 545 tests reach it | 88 ms | 644 ms | The same |
+| `koob watch` against Rust in 12 packages | 10 to 52 ms | 176 to 441 ms | A [similar project](../bench/languages/README.md) on an i7-12700K, Koob 0.1.10, Rust 1.100.0 |
+
+The first table is from 24 December 2026, with Koob 0.1.0. We didn't write down its computer. The tests are tiny, so all of this is about compiling, not about testing.
+
 An optimized executable of 2,000 generated functions (36,000 lines) on an Apple M4, in seconds:
 
 | | Koob `build` | `cargo build --release` |
 |---|---|---|
 | All of it | 2.0 to 2.4 | 5.9 to 6.2 |
-| After a change to one line | 0.4 | 4.8 to 6.1 |
 
-The Rust is one crate there. Split into several, a change would take less. Koob keeps the pieces that didn't change in the user's folder for caches.
+Until 2 January 2027 a second row said that Koob is also faster after a change to one line, 0.4 against 4.8 to 6.1. That was unfair: `cargo build --release` only
+keeps what didn't change if it is asked to, with `CARGO_INCREMENTAL=1`. Then **Rust is faster**, 0.24 to 0.27 s against 0.60 to 0.70, for a function that nothing else
+calls, on an x86 laptop that was also doing other work. The Rust is also one crate there. Koob keeps the pieces that didn't change in the user's folder for caches.
 Run `python3 bench/rebuild.py target/release/koob` for a clean build, an edit and an unchanged build, or add `--perf` on Linux for instruction and cache counts.
 
 Running time in `bench/speed`, in milliseconds:
@@ -69,12 +81,14 @@ The check for overflow is most of what Koob loses
 in fib and Collatz against Rust on one core. On all cores the Rust shares more: Koob doesn't yet share calls of a function to itself, loops that look for
 the largest value, or functions that make lists.
 
-A step of `examples/swarm` with 20,000 bugs takes 1.5 ms in Koob on several cores (3.5 on one core), 3.1 to 3.6 ms in
-ordinary Rust and 15 ms in JavaScript with Node. In a browser it takes about 5 ms.
+With one core each, a step of `examples/swarm` with 20,000 bugs takes about as long in Koob as in Rust: 3.5 ms against 3.1 to 3.6. JavaScript with Node takes 15.
+Koob shares the loop between cores by itself and then takes 1.5 ms. Our Rust and JavaScript don't share it. In a browser Koob takes about 5 ms.
 
 The rules of those enemies take 14 ns for each enemy and tick in Koob, about 20 ns when a
 program in Rust loads them, and about 6,700 ns in
 Rhai 1.27, an interpreter that Rust engines use for scripts.
+
+The numbers in `bench/speed`, of the swarm and of these rules are from 24 December 2026, with Koob 0.1.0. We didn't write down the computer.
 
 ## Pages
 

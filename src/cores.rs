@@ -54,7 +54,7 @@ pub fn plain<'b>(bodies: impl Iterator<Item = (usize, &'b Body)>) -> Plain {
         let lists = !is_plain(&b.code, &plain, false);
         if !lists || keeps_to_lists(&b.code, &plain) {
             let f = Func::new(b.regs.clone(), b.params, &b.code).learn(&b.code, &plain);
-            let numbers = (0..b.params).map(|r| f.number(r as R, 4)).collect();
+            let numbers = (0..b.params).map(|r| f.number(r as R)).collect();
             plain.insert(i, Estimate { cost: cost(&b.code, &plain), can_reserve: !lists && can_reserve(&b.code, &plain), lists, numbers });
         }
     }
@@ -94,7 +94,7 @@ fn alone(f: &Func, code: &[Inst], changed: &HashSet<R>) -> bool {
         registers(&mut shallow(i), &mut |r, w| if !w { *uses.entry(*r).or_default() += 1 });
     });
     uses.iter().all(|(&r, &n)| {
-        changed.contains(&r) || f.number(r, 4) || lengths.get(&r) == Some(&n)
+        changed.contains(&r) || f.number(r) || lengths.get(&r) == Some(&n)
             || matches!(f.defs.get(&r), Some(Inst::Table(..) | Inst::Text(..) | Inst::Desc(..)))
     })
 }
@@ -122,7 +122,7 @@ pub(crate) struct Func {
     defs: HashMap<R, Inst>,
     /// Every register that is copied to one with several writes.
     copies: HashMap<R, Vec<R>>,
-    /// Those that something computes with, so they can't be lists.
+    /// Those that are known to hold a number, and not a list or a text.
     numbers: HashSet<R>,
     /// Where a row begins in a list that `rows` made room in, and the counter of the outer loop. No two rounds of that one share an item.
     rows: HashMap<R, R>,
@@ -153,7 +153,45 @@ impl Func {
                 }
             });
         });
+        f.settle();
         f
+    }
+    /// Adds all variables that only ever get numbers, also if they get them from each other. This looks at each copy once, as a program can
+    /// have very many.
+    fn settle(&mut self) {
+        let mut users = HashMap::<R, Vec<R>>::new();
+        let mut other = vec![];
+        for r in 0..self.regs.len() as R {
+            let from = match self.defs.get(&r) {
+                Some(Inst::Copy(_, a)) => std::slice::from_ref(a),
+                Some(Inst::Int(..) | Inst::Un(..) | Inst::Len(..)) => &[],
+                None => match self.copies.get(&r) {
+                    Some(all) if all.len() == self.writes[r as usize] as usize => &all[..],
+                    _ => {
+                        other.push(r);
+                        continue;
+                    }
+                },
+                _ => {
+                    other.push(r);
+                    continue;
+                }
+            };
+            from.iter().for_each(|a| users.entry(*a).or_default().push(r));
+        }
+        other.retain(|r| !self.number(*r));
+        // What gets something that may be no number may be none either, unless something computes with it.
+        let mut maybe = vec![false; self.regs.len()];
+        other.iter().for_each(|r| maybe[*r as usize] = true);
+        while let Some(a) = other.pop() {
+            for &r in users.get(&a).into_iter().flatten() {
+                if !maybe[r as usize] && !self.number(r) {
+                    maybe[r as usize] = true;
+                    other.push(r);
+                }
+            }
+        }
+        self.numbers.extend((0..self.regs.len() as R).filter(|r| !maybe[*r as usize]));
     }
     /// What a called function computes with is a number here, too.
     fn learn(mut self, code: &[Inst], plain: &Plain) -> Func {
@@ -164,6 +202,7 @@ impl Func {
                 }
             }
         });
+        self.settle();
         self
     }
     pub fn reg(&mut self, float: bool) -> R {
@@ -173,14 +212,8 @@ impl Func {
         self.regs.len() as R - 1
     }
     /// Whether it is known to hold a number, and not a list or a text.
-    fn number(&self, r: R, depth: u32) -> bool {
-        self.regs[r as usize] || self.numbers.contains(&r) || match self.defs.get(&r) {
-            Some(Inst::Int(..) | Inst::Un(..) | Inst::Len(..)) => true,
-            Some(Inst::Copy(_, a)) => depth > 0 && self.number(*a, depth - 1),
-            // A variable that only ever gets numbers.
-            None => depth > 0 && self.copies.get(&r).is_some_and(|all| all.len() == self.writes[r as usize] as usize && all.iter().all(|&a| self.number(a, depth - 1))),
-            _ => false,
-        }
+    fn number(&self, r: R) -> bool {
+        self.regs[r as usize] || self.numbers.contains(&r)
     }
     /// The number in a register that never holds another one.
     fn int(&self, r: R) -> Option<i64> {

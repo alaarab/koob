@@ -303,7 +303,7 @@ function main() uses Console { console.log(go(parseInt(args()[0]))) }
 }
 function main() uses Console { console.log(go(parseInt(args()[0]))) }
 '''),
-    (100, 14, '''function go(n: int): int {
+    (100, 15, '''function go(n: int): int {
   let sum = 0
   let at = 0
   for (let k = 0; k < 3; k++) {
@@ -381,7 +381,7 @@ function main() uses Console {
  console.log(go(k, n)) }
 }
 '''),
-    (400, 15, '''function go(n: int): int {
+    (400, 16, '''function go(n: int): int {
   let sum = 0
   let at = 0
   let xs: int[] = []

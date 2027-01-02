@@ -57,8 +57,8 @@ and on all: under 0.95 is won, over 1.05 is lost.
 
 Two results don't count, because our Rust was written badly there. In life it kept the width of the field from its compiler, while Koob's file tells it. When both
 know the width, Rust is faster on the computer where we checked it, which is another one. And sparks took longer on all cores than on one, because it waited for all of them after every step. Without that waiting, Rust
-was faster there, too. On all cores, primes, enemies and rollback used only one core in Rust, although they can be split, so those three flatter Koob as well. All of this will be
-measured again.
+was faster there, too. On all cores, primes, enemies and rollback used only one core in Rust, although they can be split, so those three flatter Koob as well. Matrix and sort are
+from an older and slower version of our Rust programs, too. All of this will be measured again.
 
 Without these, Koob wins 4 against one core, is even in 3 and loses 6. The check for overflow is most of what it loses
 in fib and Collatz on one core. On all cores the Rust shares more: Koob doesn't yet share calls of a function to itself, loops that look for

@@ -49,7 +49,8 @@ fn multiply(a: [Vec<f64>], b: [Vec<f64>], n: u64) -> Vec<Vec<f64>> {
         let row: Vec<f64> = [0.0 for _ in 0..n]
         for k in 0..n {
             let f = a[y][k]
-            for x in 0..n { row[x] += f * b[k][x] }
+            let r = b[k][0..n]
+            for x in 0..n { row[x] += f * r[x] }
         }
         out.push(move row)
     }

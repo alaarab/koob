@@ -1,5 +1,5 @@
 // The programs of lang/main.koob in ordinary, safe Rust. With the argument `cores` they use all cores, with rayon, written for
-// that by hand. Two can't: a round of `gravity` is ten pairs, 33 ns in all, and needs the round before, and `shapes` adds fractions, where
+// that by hand. Two can't get faster that way: a round of `gravity` is ten pairs, 33 ns in all, and needs the round before, and `shapes` adds fractions, where
 // another order gives another sum.
 mod game;
 use rayon::prelude::*;

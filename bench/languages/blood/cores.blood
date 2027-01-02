@@ -25,7 +25,8 @@ fn cores_matrix() -> f64 needs { std.tasks.Tasks } {
         let row: Vec<f64> = [0.0 for _ in 0..n]
         for k in 0..n {
             let f = a[y][k]
-            for x in 0..n { row[x] += f * b[k][x] }
+            let r = b[k][0..n]
+            for x in 0..n { row[x] += f * r[x] }
         }
         row
     }

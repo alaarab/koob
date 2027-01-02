@@ -115,7 +115,7 @@ def speed(n, built, all_cores=False):
                 repeated.append(f"{way}: {wrong}")
             else:
                 sys.exit(f"the clocks don't agree: {repeated}")
-            assert len(out) == 3 * PROGRAMS, (way, r.stdout)
+            assert len(out) == 3 * PROGRAMS, (way, out)
             for name, result, ms in zip(out[::3], out[1::3], out[2::3]):
                 # The languages write a fraction differently, so this compares numbers.
                 assert results.setdefault(name, float(result)) == float(result), (way, name, result, results[name])

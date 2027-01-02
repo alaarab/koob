@@ -348,6 +348,30 @@ fn needs(s: &mut Script, name: &str, args: [koob::Value; 2]) -> i64 {
     low
 }
 
+#[test]
+fn functions_that_call_each_other_take_the_same_steps_in_every_order() {
+    let path = std::env::temp_dir().join(format!("{NAME}-circle-{}.{NAME}", std::process::id()));
+    let a = "function a(s: string, n: int): string { return n == 0 ? s : b(s + \"x\", n - 1) }\n";
+    let b = "function b(s: string, n: int): string { return n == 0 ? c(s, 0) : a(s + \"y\", n - 1) }\n";
+    let c = "function c(s: string, n: int): string { return n == 0 ? s : a(s, n - 1) }\n";
+    let others = ["", "function aa(): string { return b(\"\", 5) }\n", "function other(): string { return c(\"\", 5) + b(\"\", 3) }\n"];
+    let text = "x".repeat(256);
+    let mut found = vec![];
+    for other in others {
+        for order in [[a, b, c], [b, a, c], [c, b, a], [b, c, a]] {
+            for code in [[other, &order.concat()].concat(), [&order.concat(), other].concat()] {
+                std::fs::write(&path, &code).unwrap();
+                let mut s = Script::load(&path).unwrap();
+                found.push((needs(&mut s, "a", [text.as_str().into(), 1.into()]), needs(&mut s, "a", [text.as_str().into(), 40.into()]), code));
+            }
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+    for f in &found {
+        assert_eq!((f.0, f.1), (found[0].0, found[0].1), "{}", f.2);
+    }
+}
+
 /// Each round copies the whole text once, whichever way two places came to share it.
 #[test]
 fn a_text_that_is_kept_somewhere_else_costs_its_copy() {

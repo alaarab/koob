@@ -90,6 +90,7 @@ fn all(
     let mut done: Vec<Option<Body>> = bodies.iter().map(|_| None).collect();
     let mut in_order = vec![];
     let (mut known, mut found) = (Known::default(), Map::default());
+    let firsts = firsts(p, funcs, &at, &bodies);
     // What a function calls comes before it, except in a circle.
     for start in 0..bodies.len() {
         let mut todo = vec![(start, false)];
@@ -117,6 +118,11 @@ fn all(
                 done[k] = Some(b);
                 in_order.push(k);
             } else if bodies[k].is_some() && !todo.contains(&(k, true)) {
+                // A circle always starts at the same function, whoever calls it first. Which calls stay counts as steps.
+                if let Some(&first) = firsts.get(&k).filter(|&&f| f != k && bodies[f].is_some() && !todo.contains(&(f, true))) {
+                    todo.extend([(k, false), (first, false)]);
+                    continue;
+                }
                 todo.push((k, true));
                 calls(&bodies[k].as_ref().unwrap().code, &mut |f| todo.extend(at.get(&f).map(|&k| (k, false))));
             }
@@ -194,6 +200,55 @@ fn all(
     }
     let kept = done.into_iter().map(Option::unwrap).zip(funcs.iter().copied()).filter(|(_, i)| keep.contains(i));
     kept.chain(chunks.into_iter().zip(first..)).unzip()
+}
+
+/// For each function in a circle of calls, the one of that circle whose name comes first.
+fn firsts(p: &Program, funcs: &[usize], at: &HashMap<usize, usize>, bodies: &[Option<Body>]) -> HashMap<usize, usize> {
+    let calls: Vec<Vec<usize>> = bodies.iter().map(|b| {
+        let mut all = vec![];
+        calls(&b.as_ref().unwrap().code, &mut |f| all.extend(at.get(&f)));
+        all.sort_unstable();
+        all.dedup();
+        all
+    }).collect();
+    // Tarjan's way to find them, without recursion: a long chain of calls must not need a deep stack.
+    const NEW: usize = usize::MAX;
+    let (mut number, mut low) = (vec![NEW; calls.len()], vec![NEW; calls.len()]);
+    let (mut open, mut is_open, mut count) = (vec![], vec![false; calls.len()], 0);
+    let mut firsts = HashMap::new();
+    for start in 0..calls.len() {
+        let mut walk = if number[start] == NEW { vec![(start, 0)] } else { vec![] };
+        while let Some(&mut (k, ref mut next)) = walk.last_mut() {
+            if *next == 0 {
+                (number[k], low[k]) = (count, count);
+                count += 1;
+                open.push(k);
+                is_open[k] = true;
+            }
+            if let Some(&to) = calls[k].get(*next) {
+                *next += 1;
+                if number[to] == NEW {
+                    walk.push((to, 0));
+                } else if is_open[to] {
+                    low[k] = low[k].min(number[to]);
+                }
+                continue;
+            }
+            walk.pop();
+            if let Some(&(up, _)) = walk.last() {
+                low[up] = low[up].min(low[k]);
+            }
+            if low[k] == number[k] {
+                let circle = open.split_off(open.iter().rposition(|&o| o == k).unwrap());
+                circle.iter().for_each(|&c| is_open[c] = false);
+                if circle.len() > 1 {
+                    let first = *circle.iter().min_by_key(|&&c| (p.names.get(p.funcs[funcs[c]].1.name), c)).unwrap();
+                    firsts.extend(circle.iter().map(|&c| (c, first)));
+                }
+            }
+        }
+    }
+    firsts
 }
 
 /// After small lists have chosen their storage, a filter can be writing to its

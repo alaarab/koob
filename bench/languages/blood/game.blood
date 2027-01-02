@@ -1,0 +1,133 @@
+/// The programs of ../../suite/game.rs. They belong to the same package and namespace as suite.blood.
+namespace suite
+
+fn matches(n: i64, play: i64 -> i64) -> i64 {
+    let total: i64 = 0
+    for seed in 0..n.black_box() { total += play(seed) }
+    total
+}
+
+@derive(Copy)
+struct Fighter { hp: i64, target: u64, stun: i64, burn: i64 }
+
+fn fight(seed: i64) -> i64 {
+    let team = Vec.from_fn(200) { i => Fighter { hp: 100, target: (i + 101) % 200, stun: 0, burn: 0 } }
+    let score: i64 = 0
+    for tick in 0..500i64 {
+        for i in 0..team.len() {
+            let u = team[i].clone()
+            if u.burn > 0 {
+                u.hp -= 2
+                u.burn -= 1
+            }
+            if u.hp <= 0 {
+                u.hp = 100
+                u.stun = 5
+                u.burn = 0
+                score += i.to_i64() + tick
+            }
+            if u.stun > 0 {
+                u.stun -= 1
+            } else {
+                if team[u.target].hp <= 0 || tick % 17 == 0 { u.target = (i + 1 + 2 * (((seed + tick).to_u64() + i) % 100)) % 200 }
+                let hit = (seed + i.to_i64() * 7 + tick) % 23
+                team[u.target].hp -= 1 + hit % 5
+                if hit == 0 { team[u.target].stun = 3 }
+                if hit == 1 { team[u.target].burn = 6 }
+            }
+            team[i] = u
+        }
+    }
+    for u in team { score += u.hp + u.target.to_i64() + u.stun + u.burn }
+    score
+}
+
+@derive(Copy)
+struct Disc { x: i64, y: i64, r: i64, vx: i64, vy: i64 }
+
+fn contacts(seed: i64) -> i64 {
+    let discs = [Disc { x: (i * 31 + seed) % 512, y: i * 191 % 512, r: 3 + i % 6, vx: 1 + i % 5, vy: 1 + i % 7 } for i in 0..384i64]
+    let hits: i64 = 0
+    for _ in 0..16u64 {
+        for d in mut discs {
+            d.x = (d.x + d.vx) % 512
+            d.y = (d.y + d.vy) % 512
+        }
+        for i in 0..discs.len() {
+            let a = discs[i]
+            for b in discs[i + 1..discs.len()] {
+                let dx = a.x - b.x
+                let dy = a.y - b.y
+                let r = a.r + b.r
+                if dx * dx + dy * dy <= r * r { hits += 1 }
+            }
+        }
+    }
+    hits
+}
+
+const FREE: u64 = std.u64.MAX
+const GOAL: u64 = 64 * 66 + 64
+
+fn path(seed: i64) -> i64 {
+    let parent = Vec.from_fn(66 * 66) { i =>
+        let edge = i < 66 || i >= 65 * 66 || i % 66 == 0 || i % 66 == 65
+        if edge || (i * 7919 + seed.to_u64() * 97) % 101 < 17 { 0u64 } else { FREE }
+    }
+    parent[67] = 67
+    parent[GOAL] = FREE
+    let queue: std.VecDeque<u64> = std.VecDeque.new()
+    queue.push_back(67)
+    while parent[GOAL] == FREE {
+        let .Some(here) = queue.pop_front() else { return 0 }
+        for to in [here + 1, here + 66, here - 1, here - 66] {
+            if parent[to] == FREE {
+                parent[to] = here
+                queue.push_back(to)
+            }
+        }
+    }
+    let sum: i64 = 0
+    let at = GOAL
+    while at != 67 {
+        sum += at.to_i64()
+        at = parent[at]
+    }
+    sum
+}
+
+@derive(Copy)
+struct Rule { damage: i64, shield: i64, delay: i64 }
+
+fn rules(seed: i64) -> i64 {
+    let table = [Rule { damage: 5 + i % 19, shield: i % 11, delay: 1 + i % 8 } for i in 0..256i64]
+    let total: i64 = 0
+    let next = seed
+    for i in 0..100_000i64 {
+        let r = table[((next + i * 31) % 256).to_u64()]
+        total += std.num.max(r.damage - r.shield, 0)
+        next += r.delay
+    }
+    total + next
+}
+
+fn advance(mut hp: [i64], input: i64) -> i64 {
+    let sum: i64 = 0
+    for i in 0..hp.len() {
+        hp[i] = (hp[i] + input + i.to_i64()) % 101
+        sum += hp[i]
+    }
+    sum
+}
+
+fn replay(seed: i64) -> i64 {
+    let hp: [i64; 200] = [100; 200]
+    let total: i64 = 0
+    for tick in 0..1000i64 {
+        let saved = hp
+        total += advance(mut hp, tick + seed)
+        hp = saved
+        total += advance(mut hp, tick + seed + 1)
+    }
+    total
+}

@@ -1,0 +1,235 @@
+// A grill of koobideh. Tap a skewer to turn it, and tap it again when both sides are golden.
+// It plays by itself until you touch it.
+
+const TITLE = "Grill"
+const WIDTH = 720
+const HEIGHT = 440
+const SKEWERS = 5
+const LIVES = 3
+const GOLDEN = 0.8
+const BURNT = 1.3
+
+type Skewer = { up: number, down: number, lift: number, wait: number }
+type World = { skewers: Skewer[], served: int, best: int, burnt: int, time: number, rest: number, alone: boolean }
+
+function raw(wait: number): Skewer { return { up: 0, down: 0, lift: 0, wait } }
+
+function fresh(): World {
+  let skewers: Skewer[] = []
+  for (let i = 0; i < SKEWERS; i++) skewers.push(raw(i * 0.9))
+  return { skewers, served: 0, best: 0, burnt: 0, time: 0, rest: 0, alone: false }
+}
+
+function isGolden(side: number): boolean { return side >= GOLDEN && side < BURNT }
+function isDone(s: Skewer): boolean { return isGolden(s.up) && isGolden(s.down) }
+
+// What the page shows first: a full grill that looks after itself.
+function start(): World {
+  let w = fresh()
+  w.alone = true
+  for (let i = 0; i < SKEWERS; i++) w.skewers[i] = { up: 0.2 + i * 0.19, down: 0.1 + noise(i) * 0.6, lift: 0, wait: 0 }
+  return w
+}
+
+// Every place on the coals has its own heat, and the fire grows with each skewer served.
+function heat(place: int, served: int): number {
+  return (0.17 + noise(place * 7 + 3) * 0.1) * (1 + Math.min(served, 60) * 0.015)
+}
+
+function turn(ref w: World, place: int) {
+  const s = w.skewers[place]
+  if (s.wait > 0) return
+  if (isDone(s)) {
+    w.served++
+    w.best = Math.max(w.best, w.served)
+    w.skewers[place] = raw(0.5)
+  } else {
+    w.skewers[place] = { up: s.down, down: s.up, lift: 1, wait: 0 }
+  }
+}
+
+function cook(ref w: World, dt: number) {
+  for (let i = 0; i < w.skewers.length; i++) {
+    const s = w.skewers[i]
+    if (s.wait > 0) {
+      w.skewers[i].wait = Math.max(s.wait - dt, 0)
+    } else {
+      w.skewers[i].down += heat(i, w.served) * dt
+      w.skewers[i].lift = Math.max(s.lift - dt * 3, 0)
+      if (w.skewers[i].down >= BURNT) {
+        w.burnt++
+        w.skewers[i] = raw(1)
+      }
+    }
+  }
+}
+
+function update(ref w: World, input: Input, dt: number) {
+  w.time += dt
+  if (w.alone || w.burnt >= LIVES) {
+    w.rest += dt
+    if (input.tapped && (w.alone || w.rest > 0.8)) {
+      const best = w.alone ? 0 : w.best
+      w = { ...fresh(), best }
+      return
+    }
+  }
+  if (w.burnt >= LIVES) return
+  if (w.alone) {
+    for (let i = 0; i < SKEWERS; i++) if (w.skewers[i].down > 0.92) turn(w, i)
+  } else if (input.tapped) {
+    const place = Math.floor((input.x - 42) / 112)
+    if (place >= 0 && place < SKEWERS) turn(w, place)
+  }
+  w.rest = 0
+  cook(w, dt)
+}
+
+// ---- Picture ----
+
+function mix(a: int, b: int, part: number): int {
+  const t = clamp(part, 0, 1)
+  return rgb(
+    Math.floor((a >> 16 & 255) * (1 - t) + (b >> 16 & 255) * t),
+    Math.floor((a >> 8 & 255) * (1 - t) + (b >> 8 & 255) * t),
+    Math.floor((a & 255) * (1 - t) + (b & 255) * t))
+}
+
+function meat(side: number): int {
+  return side < GOLDEN ? mix(0xc97a63, 0xa4521f, side / GOLDEN) : mix(0xa4521f, 0x24120d, (side - GOLDEN) / (BURNT - GOLDEN))
+}
+
+function drawCoals(time: number) uses Canvas {
+  rect(18, 84, 684, 280, 0x17110f)
+  for (let i = 0; i < 260; i++) {
+    const x = 34 + noise(i * 3) * 652
+    const y = 100 + noise(i * 3 + 1) * 248
+    const glow = 0.5 + 0.5 * Math.sin(time * (0.5 + noise(i) * 1.3) + i)
+    const size = 8 + noise(i * 3 + 2) * 9
+    circle(x, y, size + 3, 0x17110f)
+    circle(x, y, size, mix(0x3a211b, 0xa8330c, glow * glow))
+    if (noise(i * 5) > 0.45) circle(x - 1, y - 1, size * 0.6, fade(mix(0xc8380e, 0xff9d2a, glow), glow * 0.8))
+  }
+  rect(10, 70, 700, 16, 0x4a4746)
+  rect(10, 362, 700, 16, 0x4a4746)
+  rect(10, 70, 700, 3, 0x7d7977)
+  rect(10, 362, 700, 3, 0x7d7977)
+}
+
+function drawBlade(x: number, lift: number) uses Canvas {
+  rect(x - 7, 26 - lift, 14, 390, 0xa9adb1)
+  rect(x - 7, 26 - lift, 4, 390, 0xdfe2e4)
+  circle(x, 424 - lift, 9, 0xa9adb1)
+  circle(x, 424 - lift, 4, 0x2d2523)
+}
+
+function drawMeat(x: number, s: Skewer, place: int) uses Canvas {
+  const lift = Math.sin(s.lift * Math.PI) * 18
+  drawBlade(x, lift)
+  if (s.wait > 0) return
+  const big = 1 + lift * 0.006
+  const color = meat(s.up)
+  const dark = mix(color, 0x1a0c08, 0.55)
+  const light = mix(color, 0xffc98a, 0.28)
+  // Fingers press the meat onto the blade, which leaves one ridge beside the other.
+  for (let i = 0; i < 17; i++) circle(x + 7, 112 + i * 14.5 - lift * 0.3, 31, fade(0x000000, 0.22))
+  for (let i = 0; i < 17; i++) circle(x, 106 + i * 14.5 - lift, (30 + noise(place * 50 + i) * 4) * big, dark)
+  for (let i = 0; i < 17; i++) circle(x - 1, 105 + i * 14.5 - lift, (27 + noise(place * 50 + i) * 4) * big, color)
+  for (let i = 0; i < 9; i++) {
+    const y = 104 + i * 29 - lift
+    line(x - 17, y, x + 9, y - 3, 11, fade(light, 0.55))
+    line(x - 15, y - 3, x - 3, y - 5, 4, fade(0xffe6bf, 0.25 + Math.min(s.up, 1) * 0.3))
+  }
+  for (let i = 0; i < 8; i++) {
+    const y = 119 + i * 29 - lift
+    line(x - 28, y + 2, x + 28, y - 3, 5, fade(dark, 0.9))
+    line(x - 26, y + 5, x + 26, y, 2, fade(light, 0.35))
+  }
+  for (let i = 0; i < 20; i++) {
+    const at = place * 90 + i * 3
+    const y = 100 + noise(at) * 240 - lift
+    circle(x - 20 + noise(at + 1) * 40, y, 1.5 + noise(at + 2) * 3, fade(0x1a0c08, Math.min(s.up, 1.2) * 0.45))
+  }
+}
+
+// The side that you can't see. Gold is the time to turn.
+function drawGauge(x: number, s: Skewer) uses Canvas {
+  if (s.wait > 0) return
+  rect(x - 32, 44, 64, 12, 0x17110f)
+  rect(x - 32 + 64 * GOLDEN / BURNT, 44, 64 - 64 * GOLDEN / BURNT, 12, 0x6b4a08)
+  const color = isGolden(s.down) ? 0xffc62e : 0xe8632b
+  rect(x - 32, 44, 64 * Math.min(s.down / BURNT, 1), 12, color)
+  if (isDone(s)) label(x, 24, 18, 0x17110f, "Serve")
+}
+
+function drawSmoke(x: number, side: number, time: number, place: int) uses Canvas {
+  if (side < 1) return
+  for (let i = 0; i < 6; i++) {
+    const age = (time * 0.7 + i / 6 + noise(place)) % 1
+    circle(x + Math.sin(age * 6 + i) * 14, 250 - age * 220, 12 + age * 22, fade(0x3a3230, (1 - age) * 0.4 * Math.min((side - 1) * 5, 1)))
+  }
+}
+
+function draw(w: World) uses Canvas {
+  clear(0xf4b71a)
+  drawCoals(w.time)
+  for (let i = 0; i < SKEWERS; i++) {
+    const x = 98.0 + i * 112
+    drawMeat(x, w.skewers[i], i)
+    drawGauge(x, w.skewers[i])
+    drawSmoke(x, w.skewers[i].down, w.time, i)
+  }
+  drawBlade(655, 0)
+  for (let i = 0; i < 5; i++) {
+    circle(658, 127 + i * 50, 26, fade(0x000000, 0.25))
+    circle(655, 124 + i * 50, 25, 0xa3200f)
+    circle(655, 124 + i * 50, 21, 0xcf3318)
+    circle(647, 116 + i * 50, 6, fade(0xffd9a0, 0.5))
+    line(641, 134 + i * 50, 668, 130 + i * 50, 4, fade(0x1a0c08, 0.5))
+  }
+  label(655, 50, 24, 0x17110f, `${w.served}`)
+  for (let i = 0; i < LIVES; i++) circle(633 + i * 22, 404, 7, i < w.burnt ? 0x17110f : 0xcf3318)
+  if (w.burnt >= LIVES) {
+    rect(160, 170, 400, 100, 0x17110f)
+    label(360, 205, 30, 0xffc62e, `${w.served} served, best ${w.best}`)
+    label(360, 245, 18, 0xfbfaf5, "Tap to light the coals again")
+  }
+}
+
+// ---- Tests ----
+
+test("a skewer is served once both sides are golden", () => {
+  let w = fresh()
+  w.skewers[0] = { up: 0.9, down: 0.4, lift: 0, wait: 0 }
+  turn(w, 0)
+  expect(w.served == 0)
+  expect(w.skewers[0].down).toBe(0.9)
+  w.skewers[0].up = 0.85
+  turn(w, 0)
+  expect(w.served == 1)
+  expect(w.skewers[0].wait > 0)
+})
+
+test("a side left on the coals burns, and three end the game", () => {
+  let w = fresh()
+  for (let i = 0; i < 60 * 30; i++) update(w, noInput(), 1 / 60)
+  expect(w.burnt == LIVES)
+  expect(w.served == 0)
+})
+
+test("alone it serves for ten minutes and burns nothing", () => {
+  let w = start()
+  for (let i = 0; i < 60 * 600; i++) update(w, noInput(), 1 / 60)
+  expect(w.burnt == 0)
+  expect(w.served > 200)
+})
+
+test("a tap takes over with fresh skewers", () => {
+  let w = start()
+  for (let i = 0; i < 60 * 30; i++) update(w, noInput(), 1 / 60)
+  update(w, { ...noInput(), tapped: true, touching: true, x: 98, y: 200 }, 1 / 60)
+  expect(!w.alone)
+  expect(w.served == 0)
+})
+
+never("a served skewer is lost", (before: World, w: World) => !before.alone && before.burnt < LIVES && w.served < before.served)

@@ -1118,13 +1118,13 @@ impl<'p, 'a> Lower<'p, 'a> {
     fn words_of(&self, e: &'p Expr) -> Option<(&'p Expr, usize, usize)> {
         let (Kind::Method(n, args) | Kind::Call(n, args)) = &e.kind else { return None };
         let [text] = &args[..] else { return None };
-        let own = |name: &str| match self.p.by_name.get(&self.p.names.find(name)?) {
-            // The first file is the library.
-            Some(&Global::Func(i)) if self.p.funcs[i].0 == 0 => Some(i),
-            _ => None,
-        };
-        (self.p.names.get(*n) == "words" && text.ty.get() == Ty::Text && text.cast.get() == Cast::None && own("words").is_some())
-            .then(|| Some((text, own("Text.word")?, own("Text.word_end")?)))?
+        // The first file is the library. Its names with a dot are hidden from programs, which can have their own `Text`.
+        let Some(&Global::Func(i)) = self.p.by_name.get(n) else { return None };
+        if self.p.names.get(*n) != "words" || self.p.funcs[i].0 != 0 || text.ty.get() != Ty::Text || text.cast.get() != Cast::None {
+            return None;
+        }
+        let own = |name: &str| (0..self.p.funcs.len()).find(|&i| self.p.funcs[i].0 == 0 && self.p.names.get(self.p.funcs[i].1.name) == name);
+        Some((text, own("Text.word").unwrap(), own("Text.word_end").unwrap()))
     }
     /// One word at a time. A list of all words would need memory for each, and all at once.
     fn words_loop(&mut self, name: Sym, (text, word, word_end): (&'p Expr, usize, usize), b: &'p Block, line: u32) {

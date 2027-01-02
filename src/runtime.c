@@ -624,13 +624,16 @@ static COLD _Noreturn void too_much(void) {
 STATE char *region_ready;
 #endif
 #ifdef OWN
-// How many addresses each thread's own heap has. Rounds that need more run on one core.
-static size_t own_room(void) {
+// How many addresses each thread's own heap has. All of them together have as many as the program may use. Rounds that need more run on
+// one core. `configure_helpers` finds this out once, because the heaps are there from then on.
+STATE size_t own_room;
+static COLD void share_room(int threads) {
     if (!region_limit) region_limit = most_memory();
-    return region_limit < (size_t)1 << 32 ? region_limit : (size_t)1 << 32;
+    size_t each = region_limit / threads & ~(size_t)0xffff;
+    own_room = each < (size_t)1 << 32 ? each : (size_t)1 << 32;
 }
 static COLD void own_grow(size_t need) {
-    size_t room = own_room();
+    size_t room = own_room;
     if (!own.region) {
 #ifdef _WIN32
         char *at = VirtualAlloc(NULL, room, MEM_RESERVE, PAGE_READWRITE);
@@ -2711,6 +2714,9 @@ static COLD void configure_helpers(void) {
     const char *most = getenv("MAX_CORES");
     int64_t n = most ? atoi(most) : core_count();
     helper_limit = n <= 1 ? 0 : n > MAX_HELPERS ? MAX_HELPERS : (int)n - 1;
+#ifdef OWN
+    share_room(helper_limit + 1);
+#endif
     // The tests do this, with pieces of one round.
     share_all = getenv("SHARE_ALL") != NULL;
 }

@@ -155,9 +155,9 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
         clang = None if sys.platform == "win32" else checking(d)
-        enough = Enough(seconds, programs=30, **({"built": 3} if clang else {}))
+        enough = Enough(seconds, programs=30, failed=1, **({"built": 3} if clang else {}))
         path = d / f"main.{pathlib.Path(compiler).name}"
-        while enough.more(programs=count, built=built):
+        while enough.more(programs=count, failed=failed, built=built):
             path.write_text(Program(rnd).text())
             want = run(compiler, "run", path, SKIP_OPTIMIZER="1")
             assert not re.search(r"\d+ errors?\n$", want.stdout + want.stderr), (path.read_text(), want.stdout + want.stderr)
@@ -180,7 +180,7 @@ def main():
                     sys.exit(f"{how} differs for {keep}\nwithout the optimizer:\n{want.returncode} {(want.stdout + want.stderr)[-500:]}\n{how}:\n{got.returncode} {(got.stdout + got.stderr)[-900:]}")
     print(f"seed {seed}: {count} programs with small lists did the same with the optimizer. {with_places} had {places} lists without a place on the heap, {failed} stopped with a failure, {built} ran with checked memory {enough}")
     assert with_places > count / 2, "the compiler rarely keeps a small list off the heap"
-    assert 0 < failed < count * 0.8, "too few or too many programs fail"
+    assert failed < count * 0.8, "too many programs fail"
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@
 before the loop, if nothing else touches them and they are equally long. Each program has to do the same as without the optimizer.
 
 usage: fuzz_made_first.py COMPILER SEED [SECONDS]"""
-import os, pathlib, random, shutil, subprocess, sys, tempfile, time
+import os, pathlib, random, shutil, subprocess, sys, tempfile
+from enough import Enough
 
 compiler, seed = sys.argv[1], int(sys.argv[2])
 seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 10
@@ -60,7 +61,7 @@ def table(k):
 }}"""
 
 
-start = time.time()
+enough = Enough(seconds, programs=20, made_first=8)
 count = moved = failed = checked = skipped = 0
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / f"p.{name}"
@@ -73,7 +74,7 @@ with tempfile.TemporaryDirectory() as d:
         sanitize.mkdir()
         (sanitize / "clang").write_text(f'#!/bin/sh\nexec {shutil.which("clang")} "$@" {FLAGS}\n')
         (sanitize / "clang").chmod(0o755)
-    while count < 20 or time.time() < start + seconds:
+    while enough.more(programs=count, made_first=moved):
         text = "type P = { x: int, y: number, z: int }\n" + table(0) + "\nfunction main() uses Console {\n  const a = [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10], [11, 12], [13, 14]]\n"
         for _ in range(3):
             text += f"  console.log(f0({rnd.choice([0, 1, 3, 7, 7, 30])}, {rnd.choice([0, 1, 2, 6, 6, 17])}, a))\n"
@@ -99,5 +100,4 @@ with tempfile.TemporaryDirectory() as d:
         moved += "MulWrap" in run(compiler, "run", path, SHOW_CODE="1", SHARE_ALL="1")[2]
         failed += want[0] != 0
         count += 1
-assert moved >= 5, f"only {moved} of {count} programs had lists that are made first"
-print(f"seed {seed}: {count} programs did the same, {moved} with lists that are made first. {failed} stopped with a failure, {checked} were built with memory checks")
+print(f"seed {seed}: {count} programs did the same, {moved} with lists that are made first. {failed} stopped with a failure, {checked} were built with memory checks {enough}")
